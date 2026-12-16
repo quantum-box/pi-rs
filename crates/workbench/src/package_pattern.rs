@@ -90,6 +90,32 @@ pub(crate) fn relative_path<'a>(
     })
 }
 
+/// Order only already selected candidates. A Windows network authority and
+/// share can differ in case, while individual directories can be case-sensitive.
+/// Both operands have already passed through comparable_path.
+pub(crate) fn extension_url_contains(path: &Path, source: &Path) -> bool {
+    if path.starts_with(source) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        let mut path = path.components();
+        let mut source = source.components();
+        if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
+            (path.next(), source.next())
+            && let (Prefix::UNC(host, share), Prefix::UNC(other_host, other_share)) =
+                (a.kind(), b.kind())
+        {
+            return windows_path_component_eq(host, other_host)
+                && windows_path_component_eq(share, other_share)
+                && path.as_path().starts_with(source.as_path());
+        }
+    }
+    false
+}
+
 /// Strip a theme path prefix lexically, using Windows ordinal case comparison
 /// on Windows. Preserve the spelling of the remaining path components.
 #[doc(hidden)]

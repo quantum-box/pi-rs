@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::package_filter::{normalize_filter_path, resolve_filter_pattern};
 use crate::package_pattern::{
-    ResourceMatcher, comparable_path, has_extglob, has_path_glob, is_literal_theme_source,
-    relative_path,
+    ResourceMatcher, comparable_path, extension_url_contains, has_extglob, has_path_glob,
+    is_literal_theme_source, relative_path,
 };
 
 pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -451,7 +451,7 @@ pub(crate) fn order_manifest_extensions_with_filter_root<T>(
         let position = matchers
             .iter()
             .position(|(literal, matcher)| match (literal, matcher) {
-                (Some(literal), None) => lexical_comparison.starts_with(literal),
+                (Some(literal), None) => extension_url_contains(&lexical_comparison, literal),
                 (Some(literal), _) => lexical.starts_with(literal),
                 (None, Some((_, true, matcher))) if visible => matcher.matches(path, root),
                 (None, Some((_, false, matcher))) if visible => lexical
@@ -597,6 +597,35 @@ mod extension_url_tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn file_url_escapes_distinguish_a_literal_star_from_a_glob() {
+        let root = Path::new("/pkg");
+        let literal = root.join("extensions/a*");
+        let sibling = root.join("extensions/a1");
+        let other = root.join("extensions/z");
+        for (name, expected) in [
+            ("a*", [&literal, &sibling, &other]),
+            ("a%2A", [&literal, &other, &sibling]),
+        ] {
+            let mut entries = [&other, &sibling, &literal];
+            let patterns = [
+                format!("file:///pkg/extensions/{name}"),
+                "extensions/z".into(),
+                "extensions/*".into(),
+            ];
+            order_manifest_extensions(
+                &mut entries,
+                root,
+                &patterns,
+                false,
+                || None,
+                |p| p.as_path(),
+            );
+            assert_eq!(entries, expected, "{name}");
+        }
+    }
+
     #[test]
     fn unescaped_star_in_extension_file_url_keeps_glob_order() {
         let base = "file:///C:/pkg";
@@ -623,10 +652,29 @@ mod extension_url_tests {
 
     #[cfg(windows)]
     #[test]
+    fn extension_url_comparison_keeps_the_case_of_directories_and_files() {
+        let source = Path::new(r"\\server\share\pkg\extensions");
+        assert!(extension_url_contains(
+            Path::new(r"\\SERVER\Share\pkg\extensions\one.exe"),
+            source
+        ));
+        for path in [
+            r"\\server\Share\Pkg\extensions\one.exe",
+            r"\\server\other\pkg\extensions\one.exe",
+            r"\\other\share\pkg\extensions\one.exe",
+            r"\\server\share\pkg\extensions-old\one.exe",
+        ] {
+            assert!(!extension_url_contains(Path::new(path), source));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn extension_file_urls_order_safe_verbatim_paths() {
         for (root, url) in [
             (r"\\?\C:\pkg", "file:///C:/pkg"),
             (r"\\?\UNC\server\share\pkg", "file://server/share/pkg"),
+            (r"\\?\UNC\SERVER\Share\pkg", "file://server/share/pkg"),
         ] {
             let root = Path::new(root);
             let first = root.join(r"extensions\a[1].exe");

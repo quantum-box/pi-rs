@@ -11080,7 +11080,10 @@ candidates by its literal path, including brackets and percent-encoded
 wildcards. An unescaped asterisk in the URL path retains its glob meaning.
 A directory URL gives descendants that same position. On Windows, safe
 verbatim paths can match their corresponding drive or UNC spelling.
-URL ordering never adds an executable to the approved list.
+Only the server and share in a UNC prefix compare without regard to case.
+The remaining spelling stays case-sensitive. Windows file URLs require
+an absolute drive path or a network share. URL ordering never adds an
+executable to the approved list.
 [Pinned Pi manifest sources](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L2578-L2631), [pinned Pi override matching](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L764-L891)
 `ResourceFactory::load_with_prepared_package_resource_provenance` combines
 the same prepared package resources with direct and approved extension grants
