@@ -3790,6 +3790,123 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
     }
 
     #[test]
+    fn external_theme_globs_use_the_same_rules_for_every_candidate() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("package");
+        let shared = directory.path().join("shared");
+        let hidden = directory.path().join(".shared");
+        for folder in [&root, &shared, &hidden] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let base = directory
+            .path()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let cases = [
+            ("../shared/theme.json", "*/{..,*}/theme.json", true),
+            (
+                "../.shared/theme.json",
+                "{*,themes}/{..,.other,*}/theme{,s}.[j]son",
+                true,
+            ),
+            ("../.shared/theme.json", "*/{..,*}/.theme.json", false),
+            (
+                "../.shared/theme.json",
+                "{[.][.],themes}/.shared/[t]heme.json",
+                true,
+            ),
+            ("../.shared/theme.json", ".[.]/.shared/theme.json", true),
+            ("../.shared/theme.json", "[.]./.shared/theme.json", true),
+            ("../.shared/theme.json", "../[.][s]hared/theme.json", true),
+            ("../.shared/theme.json", "../[.]sh*/theme.json", false),
+            ("../.shared/theme.json", ".*{,s}/.shared/theme.json", false),
+            ("../.shared/theme.json", "**/{..,*}/[t]heme.json", false),
+            ("../.shared/theme.json", "@BASE@/**/*/the{,me}.json", false),
+            (
+                "../.shared/theme.json",
+                "@BASE@/**/{.shared,other}/theme{,s}.[j]son",
+                true,
+            ),
+            (
+                "../shared/theme.json",
+                "@BASE@/**/shared/theme{,s}.[j]son",
+                true,
+            ),
+            (
+                "../shared/theme.json",
+                "@BASE@/{missing/..,other}/shared/theme.json",
+                true,
+            ),
+            (
+                "../.shared/$theme.json",
+                "../.shared/${legacy,}theme.[j]son",
+                false,
+            ),
+            (
+                "../.shared/${legacy,}theme.json",
+                "../.shared/${legacy,}theme.[j]son",
+                true,
+            ),
+            (
+                "../.shared/${legacy,}themes.json",
+                "../.shared/{${legacy,},old}theme{,s}.[j]son",
+                true,
+            ),
+            (
+                "../.shared/${legacy,}themes.json",
+                "${legacy,}theme{,s}.[j]son",
+                true,
+            ),
+            (
+                "../.shared/${legacy,}themes.json",
+                "@BASE@/.shared/${legacy,}theme{,s}.[j]son",
+                true,
+            ),
+            (
+                "../.shared/.theme1.json",
+                "../.shared/.{theme[1,2],legacy}.json",
+                false,
+            ),
+            (
+                "../.shared/.legacy.json",
+                "../.shared/.{theme[1,2],legacy}.json",
+                true,
+            ),
+            (
+                "../.shared/.theme2.json",
+                "../.shared/.{theme[12],legacy}.json",
+                true,
+            ),
+            (
+                "../.shared/theme2.json",
+                "../.shared/theme{1..3}.json",
+                true,
+            ),
+            (
+                "../.shared/aaaaaaa.json",
+                "../{..,.shared}/{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}.json",
+                true,
+            ),
+        ];
+        for (entry, pattern, excluded) in cases {
+            let path = directory.path().join(entry.strip_prefix("../").unwrap());
+            std::fs::write(&path, "{}").unwrap();
+            let paths = [path];
+            let exclude = format!("!{}", pattern.replace("@BASE@", &base));
+            let declaration = json!({ "themes": [entry, exclude] });
+            let selected = collect_package_themes(&root, &declaration).unwrap();
+            let expected = if excluded { &[] } else { paths.as_slice() };
+            assert_eq!(selected.as_slice(), expected, "{entry} against {pattern}");
+            let filter = ResourceFilter::new(&declaration, "themes").unwrap();
+            assert_eq!(
+                filter.states(&paths, &root).unwrap(),
+                [(0, !excluded)],
+                "{entry} against {pattern}"
+            );
+        }
+    }
+
+    #[test]
     fn external_theme_manifest_and_settings_match_relative_paths() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("package");

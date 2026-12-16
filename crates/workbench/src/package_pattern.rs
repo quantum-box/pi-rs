@@ -168,22 +168,21 @@ impl<'a> ResourceMatcher<'a> {
         let comparison = comparable_path(path);
         let comparison_root = comparable_path(root);
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
-        let relative = relative_path(path, root, &comparison, &comparison_root)
-            .map(Cow::Borrowed)
-            .or_else(|| {
-                if !allow_external_relative {
-                    return None;
-                }
-                external_relative_path(&comparison, &comparison_root)
-                    .or_else(|| {
-                        if cfg!(windows) {
-                            external_relative_path(path, root)
-                        } else {
-                            None
-                        }
-                    })
-                    .map(Cow::Owned)
-            });
+        let inside = relative_path(path, root, &comparison, &comparison_root);
+        let relative = inside.map(Cow::Borrowed).or_else(|| {
+            if !allow_external_relative {
+                return None;
+            }
+            external_relative_path(&comparison, &comparison_root)
+                .or_else(|| {
+                    if cfg!(windows) {
+                        external_relative_path(path, root)
+                    } else {
+                        None
+                    }
+                })
+                .map(Cow::Owned)
+        });
         let mut candidates = vec![
             comparison.as_ref(),
             relative.as_deref().unwrap_or(&comparison),
@@ -208,17 +207,18 @@ impl<'a> ResourceMatcher<'a> {
             candidates.push(path);
             candidates.extend(skill_directory(path));
         }
-        candidates
-            .into_iter()
-            .map(normalize)
-            .chain(
-                skill_parent
-                    .and_then(Path::file_name)
-                    .into_iter()
-                    .chain(comparison.file_name())
-                    .map(|name| name.to_string_lossy().into_owned()),
-            )
-            .any(|candidate| self.matches_candidate(&candidate))
+        let external = inside.is_none() && relative.is_some();
+        let mut candidates = candidates.into_iter().map(normalize).chain(
+            skill_parent
+                .and_then(Path::file_name)
+                .into_iter()
+                .chain(comparison.file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
+        );
+        if external {
+            return self.matches_external_candidates(candidates);
+        }
+        candidates.any(|candidate| self.matches_candidate(&candidate))
     }
 
     /// Match a package-relative prompt source using the path glob only.
@@ -232,36 +232,64 @@ impl<'a> ResourceMatcher<'a> {
         })
     }
 
-    fn matches_candidate(&self, candidate: &str) -> bool {
-        // The extglob translators cover ASCII paths without hidden components.
-        // Other spellings keep using the native glob matcher.
-        if candidate.is_ascii() && !candidate.split('/').any(|part| part.starts_with('.')) {
-            let matched = if let Some(regex) = &self.negative_extglob {
-                regex.is_match(candidate).ok()
-            } else {
-                self.positive_extglob
-                    .as_ref()
-                    .map(|regex| regex.is_match(candidate))
-            };
-            if let Some(matched) = matched {
+    fn matches_external_candidates(&self, candidates: impl Iterator<Item = String>) -> bool {
+        if self.glob.is_none() && self.positive_extglob.is_none() && self.negative_extglob.is_none()
+        {
+            return false;
+        }
+        let pattern = protect_dollar_braces(self.pattern);
+        let variants = expand_braces(&pattern, true);
+        candidates.into_iter().any(|candidate| {
+            if let Some(matched) = self.matches_translated_extglob(&candidate) {
                 return matched != self.negated;
             }
+            if self.glob.is_none() {
+                return false;
+            }
+            let matched = if let Some(variants) = &variants {
+                variants
+                    .iter()
+                    .any(|variant| matches_external_segments(&candidate, variant, false))
+            } else {
+                matches_external_segments(&candidate, &pattern, true)
+            };
+            self.accepts_candidate(&candidate, matched)
+        })
+    }
+
+    fn matches_translated_extglob(&self, candidate: &str) -> Option<bool> {
+        // The extglob translators cover ASCII paths without hidden components.
+        if !candidate.is_ascii() || candidate.split('/').any(|part| part.starts_with('.')) {
+            return None;
+        }
+        if let Some(regex) = &self.negative_extglob {
+            regex.is_match(candidate).ok()
+        } else {
+            self.positive_extglob
+                .as_ref()
+                .map(|regex| regex.is_match(candidate))
+        }
+    }
+
+    fn matches_candidate(&self, candidate: &str) -> bool {
+        if let Some(matched) = self.matches_translated_extglob(candidate) {
+            return matched != self.negated;
         }
         let Some(glob) = &self.glob else {
             return false;
         };
-        // An external theme can have a package-relative path beginning with
-        // "..". A wildcard must not consume that parent component.
-        let external = candidate.starts_with("../");
-        let matched = if external && self.pattern.contains('{') {
-            // Check each expansion as a unit. An empty alternative can
-            // change which path segment matches a literal parent.
+        let external_relative = candidate.starts_with("../");
+        let matched = if external_relative && self.pattern.contains('{') {
             matches_hidden_filter_segments(candidate, self.pattern)
         } else {
             glob.is_match(candidate)
-                && ((self.directory_roots && !external)
+                && ((self.directory_roots && !external_relative)
                     || matches_hidden_filter_segments(candidate, self.pattern))
         };
+        self.accepts_candidate(candidate, matched)
+    }
+
+    fn accepts_candidate(&self, candidate: &str, matched: bool) -> bool {
         matched != self.negated
             || self
                 .subtree
@@ -287,61 +315,250 @@ fn matches_hidden_filter_segments(candidate: &str, pattern: &str) -> bool {
     if !candidate.split('/').any(|segment| segment.starts_with('.')) {
         return true;
     }
+    let external_relative = candidate.starts_with("../");
     if pattern.contains('{') {
-        if let Some(variants) = expand_braces(pattern, candidate.starts_with("../")) {
+        if let Some(variants) = expand_braces(pattern, external_relative) {
             return variants
                 .iter()
                 .any(|variant| matches_hidden_filter_segments(candidate, variant));
         }
-        // Keep the existing fallback for unresolved hidden-file alternatives.
-        // For external paths still check each parent segment, even when a
-        // later brace is outside the supported syntax or expansion limits.
-        if !candidate.starts_with("../") {
+        if !external_relative {
             return true;
         }
     }
     let components: Vec<_> = candidate.split('/').collect();
+    matches_filter_segments(&components, pattern.split('/'), false, external_relative)
+}
+
+fn split_external_path(path: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    if path.starts_with('/') {
+        parts.push("");
+        if cfg!(windows) && path.starts_with("//") {
+            parts.push("");
+        }
+    }
+    parts.extend(path.split('/').filter(|part| !part.is_empty()));
+    if parts.is_empty() || (path.ends_with('/') && !path.trim_matches('/').is_empty()) {
+        parts.push("");
+    }
+    parts
+}
+
+fn matches_external_segments(candidate: &str, pattern: &str, expand_segments: bool) -> bool {
+    let parts = split_external_path(pattern);
+    let root_len = external_glob_root_len(&parts);
+    let mut normalized = Vec::with_capacity(parts.len());
+    for segment in parts {
+        let previous = normalized.last().copied();
+        if segment == "**" && previous == Some("**") {
+            continue;
+        }
+        // Minimatch reduces literal /.. after expansion, including wildcard
+        // predecessors, but keeps leading parents and those after . or **.
+        if segment == ".."
+            && previous.is_some_and(|part: &str| !matches!(part, "" | "." | ".." | "**"))
+            && normalized.len() > root_len
+        {
+            normalized.pop();
+        } else {
+            normalized.push(segment);
+        }
+    }
+    let components = split_external_path(candidate);
+    matches_filter_segments(&components, normalized.into_iter(), true, expand_segments)
+}
+
+fn external_glob_root_len(parts: &[&str]) -> usize {
+    if !cfg!(windows) {
+        return 0;
+    }
+    let is_drive = |part: &str| {
+        let bytes = part.as_bytes();
+        matches!(bytes, [letter, b':'] if letter.is_ascii_alphabetic())
+    };
+    match parts {
+        ["", "", "?", unc, _, _, ..] if unc.eq_ignore_ascii_case("UNC") => 6,
+        ["", "", _, _, ..] => 4,
+        [drive, ..] if is_drive(drive) => 1,
+        _ => 0,
+    }
+}
+
+fn matches_filter_segments<'a>(
+    components: &[&str],
+    patterns: impl Iterator<Item = &'a str>,
+    external: bool,
+    expand_segments: bool,
+) -> bool {
     let mut matched = vec![false; components.len() + 1];
     matched[0] = true;
-    for segment in pattern.split('/') {
+    let mut patterns = patterns.peekable();
+    while let Some(segment) = patterns.next() {
         if segment == "**" {
+            // A terminal globstar in minimatch needs a remaining path portion.
+            if external && patterns.peek().is_none() {
+                matched[components.len()] = false;
+            }
             for (index, component) in components.iter().enumerate() {
                 matched[index + 1] |= matched[index] && !component.starts_with('.');
             }
             continue;
         }
-        // A pattern with an unsupported or oversized expansion can still
-        // contain a simple brace group in one path segment. Dot matching
-        // and the literal parent rule belong to the matching alternative.
-        let expanded = segment
-            .contains('{')
+        // When the full expansion exceeds a bound, a segment can still have
+        // simple alternatives. Keep the dot and parent checks with each one.
+        let expanded = (expand_segments && segment.contains('{'))
             .then(|| expand_braces(segment, true))
             .flatten();
-        let patterns = expanded.as_deref().map_or_else(
+        let alternatives = expanded.as_deref().map_or_else(
             || vec![segment],
             |variants| variants.iter().map(String::as_str).collect(),
         );
-        let matchers = patterns
+        let matchers = alternatives
             .into_iter()
             .filter_map(|part| {
-                let glob = resource_glob(part, true).ok()?;
-                let dot = part.starts_with('.') || part.starts_with("[.]");
-                Some((part == "..", dot, glob.compile_matcher()))
+                let glob = if external {
+                    external_segment_glob(part)
+                } else {
+                    resource_glob(part, true)
+                }
+                .ok()?;
+                let dot = part.starts_with('.')
+                    || (part.starts_with("[.]") && (!external || is_literal_segment(part)));
+                let parent =
+                    part == ".." || (external && matches!(part, ".[.]" | "[.]." | "[.][.]"));
+                Some((part, parent, dot, glob.compile_matcher()))
             })
             .collect::<Vec<_>>();
         for (index, component) in components.iter().enumerate().rev() {
             matched[index + 1] = matched[index]
-                && matchers.iter().any(|(parent, dot, matcher)| {
+                && matchers.iter().any(|(part, parent, dot, matcher)| {
                     if *component == ".." {
                         *parent
+                    } else if external && component.is_empty() {
+                        part.is_empty()
                     } else {
                         (*dot || !component.starts_with('.')) && matcher.is_match(component)
                     }
                 });
         }
         matched[0] = false;
+        if !matched.iter().any(|&value| value) {
+            return false;
+        }
     }
     matched[components.len()]
+}
+
+// brace-expansion preserves a balanced group immediately after a dollar.
+// Quote its delimiters before expanding surrounding groups. Its other glob
+// syntax (such as '*' or a character class) still belongs to the matcher.
+fn protect_dollar_braces(pattern: &str) -> Cow<'_, str> {
+    if !pattern.contains("${") {
+        return Cow::Borrowed(pattern);
+    }
+    let mut protected = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(dollar) = rest.find("${") {
+        let start = dollar + 1;
+        let mut depth = 0;
+        let end = rest[start..].char_indices().find_map(|(offset, ch)| {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(start + offset + 1);
+                    }
+                }
+                _ => {}
+            }
+            None
+        });
+        let Some(end) = end else {
+            break;
+        };
+        protected.push_str(&rest[..start]);
+        for ch in rest[start..end].chars() {
+            if matches!(ch, '{' | '}' | ',') {
+                protected.push('\\');
+            }
+            protected.push(ch);
+        }
+        rest = &rest[end..];
+    }
+    protected.push_str(rest);
+    Cow::Owned(protected)
+}
+
+fn split_glob_class(pattern: &str) -> Option<(&str, &str)> {
+    let body = pattern.strip_prefix('[')?;
+    let items = body.strip_prefix(['!', '^']).unwrap_or(body);
+    let first = items.chars().next()?.len_utf8();
+    let close = body.len() - items.len() + first + items[first..].find(']')?;
+    Some((&body[..close], &body[close + 1..]))
+}
+
+fn is_literal_segment(mut pattern: &str) -> bool {
+    // Minimatch can parse a singleton class as a literal character when the
+    // whole segment is literal. In a glob such as [.]sh*, the class is magic
+    // and cannot opt in to matching a hidden path.
+    if has_extglob(pattern) {
+        return false;
+    }
+    while let Some(ch) = pattern.chars().next() {
+        let tail = &pattern[ch.len_utf8()..];
+        match ch {
+            '*' | '?' | '{' | '}' => return false,
+            '[' => {
+                if let Some((body, rest)) = split_glob_class(pattern) {
+                    if body.starts_with(['!', '^']) || body.chars().count() != 1 {
+                        return false;
+                    }
+                    pattern = rest;
+                    continue;
+                }
+            }
+            '\\' => {
+                pattern = tail
+                    .chars()
+                    .next()
+                    .map_or(tail, |escaped| &tail[escaped.len_utf8()..]);
+                continue;
+            }
+            _ => {}
+        }
+        pattern = tail;
+    }
+    true
+}
+
+fn external_segment_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
+    if !pattern.contains('\\') {
+        return resource_glob(pattern, true);
+    }
+    // globset treats backslashes inside a class as class members. Remove the
+    // protection there, where braces and commas already have literal meaning.
+    let mut glob = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(open) = rest.find('[') {
+        let Some((_, tail)) = split_glob_class(&rest[open..]) else {
+            break;
+        };
+        glob.push_str(&rest[..open]);
+        glob.extend(
+            rest[open..rest.len() - tail.len()]
+                .chars()
+                .filter(|&ch| ch != '\\'),
+        );
+        rest = tail;
+    }
+    glob.push_str(rest);
+    globset::GlobBuilder::new(&glob)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .allow_unclosed_class(true)
+        .build()
 }
 
 pub const MAX_EXTGLOB_PATTERN: usize = 1024;
@@ -369,8 +586,17 @@ fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
         if depth > MAX_BRACE_DEPTH || pattern.len() > MAX_BRACE_INPUT {
             return None;
         }
-        let Some(start) = pattern.find('{') else {
-            if pattern.contains('}') || out.len() >= MAX_BRACE_VARIANTS {
+        let mut escaped = false;
+        let mut delimiters = pattern.char_indices().filter(|&(_, ch)| {
+            if std::mem::take(&mut escaped) {
+                return false;
+            }
+            escaped = allow_empty && ch == '\\';
+            !escaped && matches!(ch, '{' | '}' | ',')
+        });
+        let first_brace = delimiters.by_ref().find(|&(_, ch)| ch != ',');
+        let Some((start, '{')) = first_brace else {
+            if first_brace.is_some() || out.len() >= MAX_BRACE_VARIANTS {
                 return None;
             }
             *bytes = bytes.checked_add(pattern.len())?;
@@ -380,10 +606,10 @@ fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
             out.push(pattern.to_owned());
             return Some(());
         };
-        let mut level = 0usize;
+        let mut level = 1usize;
         let mut end = None;
         let mut separators = Vec::new();
-        for (i, ch) in pattern.char_indices().skip_while(|(i, _)| *i < start) {
+        for (i, ch) in delimiters {
             match ch {
                 '{' => {
                     level += 1;
@@ -528,6 +754,28 @@ fn expand_braces(pattern: &str, allow_empty: bool) -> Option<Vec<String>> {
     let mut bytes = 0;
     expand(pattern, 0, &mut out, &mut bytes, allow_empty)?;
     Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn external_brace_expansion_retains_its_limits() {
+    let within_limit = format!("${{literal,}}{}", "{a,b}".repeat(7));
+    let protected = protect_dollar_braces(&within_limit);
+    assert_eq!(expand_braces(&protected, true).unwrap().len(), 128);
+    assert!(expand_braces(&("{a,b}".repeat(8)), true).is_none());
+    assert!(expand_braces("{1..129}", true).is_none());
+    let wide = format!("{}{}", "a".repeat(1000), "{a,b}".repeat(7));
+    assert!(expand_braces(&wide, true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn package_local_theme_keeps_the_existing_filter_rules() {
+    let root = Path::new("package");
+    let theme = root.join("themes/.hidden/theme.json");
+    let pattern = "themes/*/[t]heme.json";
+    assert!(ResourceMatcher::new(pattern, false, true).matches_package_theme(&theme, root));
+    assert!(!ResourceMatcher::new(pattern, false, false).matches_package_theme(&theme, root));
 }
 
 // One top-level negation with literal alternatives and a simple component

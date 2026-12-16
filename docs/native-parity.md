@@ -3393,7 +3393,14 @@ their declared resources, and filters remain limited to that declared set.
 Settings filter globs require an explicit leading dot to match a hidden path
 component. A visible basename can still match independently of its hidden
 parent path. Native manifest discovery and brace combinations outside the
-bounded expansion retain native glob matching.
+bounded expansion retain native glob matching. For a theme with a relative
+path outside its package, the relative path, absolute path and basename use
+the same bounded brace expansion and segment matching. Braces and commas in
+balanced dollar-prefixed groups are literal. Each expanded pattern resolves
+ordinary segments followed by `/..` before matching. Matching a
+hidden component requires an explicit leading dot in the corresponding
+pattern segment. A leading parent component can match `..` or its literal
+bracket spellings.
 Settings filters treat an unclosed character class as literal text and ignore
 ordinary glob patterns that start with `#`. Exact overrides can select a path
 containing `#`.
