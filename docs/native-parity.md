@@ -2016,8 +2016,12 @@ For agent runs, MCP servers connect in the background and enable their
 discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
-a prompt will run the model, after command dispatch and input hooks. Once a
-server publishes tools, model requests and tool dispatch use the last successful
+a prompt will run the model, after command dispatch and input hooks.
+Before waiting, native reconciles the current registrations. It cancels
+withdrawn or superseded attempts. A replacement starts after cleanup of the
+previous connection. Current attempts share the same deadline, including time
+spent waiting for that cleanup.
+Once a server publishes tools, model requests and tool dispatch use the last successful
 catalog while automatic `tools/list` rechecks run in the background. Each server
 has at most one outstanding recheck, bounded by its request timeout and ten
 seconds. A completed successful recheck can update the catalog at the next model

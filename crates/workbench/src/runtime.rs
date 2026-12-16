@@ -864,14 +864,18 @@ impl Runtime {
         apply
     }
 
-    pub(super) async fn wait_for_mcp_first_prompt(&self, args: &Cli) {
-        self.catalog
-            .wait_for_first_model(effective_limits(args).model_timeout)
-            .await;
+    pub(super) async fn wait_for_mcp_first_prompt(&mut self, args: &Cli) -> Result<()> {
+        let deadline = self
+            .catalog
+            .first_model_wait_deadline(effective_limits(args).model_timeout);
+        if tokio::time::Instant::now() < deadline {
+            self.refresh_mcp(false).await?;
+        }
+        Ok(())
     }
 
-    pub async fn refresh_mcp(&mut self, _args: &Cli) -> Result<()> {
-        if let Some(update) = self.catalog.reconcile(&self.registry, true).await? {
+    pub(super) async fn refresh_mcp(&mut self, retry_missing: bool) -> Result<()> {
+        if let Some(update) = self.catalog.reconcile(&self.registry, retry_missing).await? {
             self.registry = update.registry;
             if let Some(prompt) = update.system_prompt {
                 self.system_prompt = prompt;
@@ -1557,10 +1561,14 @@ impl McpStartups {
             .collect()
     }
 
-    fn first_model_readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+    fn first_model_readiness(
+        &self,
+        added: &std::collections::BTreeMap<String, mcp_config::BackgroundDiscovery>,
+    ) -> impl std::future::Future<Output = ()> + Send + use<> {
         let ready = self
             .pending
             .values()
+            .chain(added.values())
             .filter_map(mcp_config::BackgroundDiscovery::direct_readiness)
             .collect::<Vec<_>>();
         async move {
@@ -1795,16 +1803,12 @@ impl LiveMcpCatalog {
         self.spawn_close_task(name, attempt.close());
     }
 
-    async fn wait_for_first_model(&self, budget: Duration) {
-        let (deadline, ready) = {
-            let mut startups = self.startups.lock().expect("MCP startups");
-            // Worker preflight and model refresh share the first prompt's deadline.
-            let deadline = *startups.first_model_deadline.get_or_insert_with(|| {
-                tokio::time::Instant::now() + budget.min(mcp_config::STARTUP_WAIT_LIMIT)
-            });
-            (deadline, startups.first_model_readiness())
-        };
-        let _ = tokio::time::timeout_at(deadline, ready).await;
+    fn first_model_wait_deadline(&self, budget: Duration) -> tokio::time::Instant {
+        let mut startups = self.startups.lock().expect("MCP startups");
+        // Worker preflight and model refresh share the first prompt's deadline.
+        *startups.first_model_deadline.get_or_insert_with(|| {
+            tokio::time::Instant::now() + budget.min(mcp_config::STARTUP_WAIT_LIMIT)
+        })
     }
 
     async fn wait_for_startups(&self, current: &Registry, budget: Duration) {
@@ -2052,7 +2056,7 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     }
 
     async fn wait_for_model(&self, budget: Duration) {
-        self.wait_for_first_model(budget).await;
+        self.first_model_wait_deadline(budget);
     }
 
     fn refreshes_before_call(&self, current: &Registry, name: &str) -> bool {
@@ -2317,17 +2321,15 @@ impl LiveMcpCatalog {
                 // A cancelled refresh can drop these attempts during the first-model wait.
                 startups: added.background,
             };
-            let deadline = {
+            // Reconcile registrations before waiting so superseded attempts
+            // cannot consume the time available for their replacements.
+            let readiness = {
                 let startups = self.startups.lock().expect("MCP startups");
-                startups.first_model_deadline
+                startups
+                    .first_model_deadline
+                    .map(|deadline| (deadline, startups.first_model_readiness(&pending.startups)))
             };
-            if let Some(deadline) = deadline {
-                let ready = futures_util::future::join_all(
-                    pending
-                        .startups
-                        .values()
-                        .filter_map(mcp_config::BackgroundDiscovery::direct_readiness),
-                );
+            if let Some((deadline, ready)) = readiness {
                 let _ = tokio::time::timeout_at(deadline, ready).await;
             }
             {
