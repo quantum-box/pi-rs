@@ -24,7 +24,7 @@ use pi_rs_workbench::package_manifest::{
     manifest_pi, resource_patterns, select_resource_with, select_resource_with_includes,
     validate_resource_patterns,
 };
-use pi_rs_workbench::package_pattern::{has_path_glob, is_literal_theme_source};
+use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob, is_literal_theme_source};
 use pi_rs_workbench::process_cleanup::Children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -703,18 +703,6 @@ fn collect_package_themes_with_home(
         package_filter::matches_package_theme(path, root, pattern, exact, true, &home)
             .unwrap_or(false)
     };
-    let selects = |path: &Path, patterns: &[String], visible_to_globs: bool| {
-        let matches = |pattern: &str, exact| matches_theme(path, pattern, exact);
-        select_resource_with_includes(
-            patterns,
-            |pattern| {
-                !is_literal_theme_source(pattern)
-                    && (visible_to_globs || !is_package_theme_glob(pattern))
-                    && matches(pattern, false)
-            },
-            matches,
-        )
-    };
     let mut themes = Vec::new();
     let package_root = normalize_filter_path(root);
     // Resolve named sources before applying manifest overrides. Enumerating a
@@ -753,23 +741,62 @@ fn collect_package_themes_with_home(
             }
         }
     }
-    let patterns: Vec<_> = patterns
-        .into_iter()
-        .map(|pattern| normalize_package_theme_glob(root, pattern))
+    let globs: BTreeMap<_, _> = patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with(['!', '+', '-']) && is_package_theme_glob(pattern))
+        .filter_map(|pattern| {
+            normalize_package_theme_glob(root, pattern)
+                .map(|normalized| (pattern.as_str(), normalized))
+        })
         .collect();
+    let override_only = patterns
+        .iter()
+        .all(|pattern| pattern.starts_with(['!', '+', '-']));
     for entry in walk_package_theme_tree(root, false).flatten() {
-        if entry.file_type().is_some_and(|kind| kind.is_file())
-            && entry.file_name().as_encoded_bytes().ends_with(b".json")
-            && selects(
-                entry.path(),
-                &patterns,
-                entry.path().strip_prefix(root).is_ok_and(|relative| {
-                    relative
-                        .components()
-                        .all(|part| !part.as_os_str().to_string_lossy().starts_with('.'))
-                }),
-            )
+        if !entry.file_type().is_some_and(|kind| kind.is_file())
+            || !entry.file_name().as_encoded_bytes().ends_with(b".json")
         {
+            continue;
+        }
+        let path = entry.path();
+        let visible_below = |base: &Path| {
+            path.strip_prefix(base).is_ok_and(|relative| {
+                relative
+                    .components()
+                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            })
+        };
+        let visible = visible_below(root);
+        let matches = |pattern: &str, exact| matches_theme(path, pattern, exact);
+        if override_only
+            && !visible
+            && !patterns
+                .iter()
+                .filter_map(|pattern| pattern.strip_prefix('+'))
+                .any(|pattern| matches(pattern, true))
+        {
+            continue;
+        }
+        if select_resource_with_includes(
+            &patterns,
+            |pattern| {
+                if is_package_theme_glob(pattern) {
+                    visible && globs.get(pattern).is_some_and(|glob| matches(glob, false))
+                } else {
+                    // A named directory can itself be hidden. Its discovered
+                    // descendants must be visible relative to the named path.
+                    !is_literal_theme_source(pattern)
+                        && matches(pattern, false)
+                        && (visible
+                            || visible_below(&literal_theme_path(root, pattern))
+                            || path
+                                .ancestors()
+                                .take_while(|ancestor| visible_below(ancestor))
+                                .any(|ancestor| matches_theme(ancestor, pattern, true)))
+                }
+            },
+            matches,
+        ) {
             themes.push(entry.into_path());
         }
     }
@@ -1887,38 +1914,32 @@ fn is_package_theme_glob(pattern: &str) -> bool {
     pattern.contains(['*', '?'])
 }
 
-fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
+fn normalize_package_theme_glob(root: &Path, pattern: &str) -> Option<String> {
     use std::path::Component;
 
-    if pattern.starts_with(['!', '+', '-']) || !is_package_theme_glob(&pattern) {
-        return pattern;
+    // File URLs keep the URL parser's path normalization.
+    if pattern.starts_with("file://") {
+        return Some(pattern.to_owned());
     }
-    // Resource matching already expands home paths and file URLs.
-    if pattern.starts_with("~/")
-        || (cfg!(windows) && pattern.starts_with("~\\"))
-        || pattern.starts_with("file://")
-    {
-        return pattern;
-    }
-    let spelling = pattern.as_str();
     #[cfg(windows)]
-    let spelling = &pi_rs_workbench::windows_shell_path(spelling);
-    let input = package_glob_path(spelling);
+    let windows_pattern = pi_rs_workbench::windows_shell_path(pattern);
+    #[cfg(windows)]
+    let pattern = windows_pattern.as_str();
+    let input = package_glob_path(pattern);
+    // Once the entry is a glob, brackets, braces and extglobs also mark
+    // pattern components. Resolving a parent across one widens the search.
+    let is_pattern = |part: &str| has_path_glob(part) || has_extglob(part);
+    if pattern.starts_with("~/") || (cfg!(windows) && pattern.starts_with("~\\")) {
+        // Validate before resource matching expands and normalizes the home path.
+        split_package_glob(root, &input, is_pattern)?;
+        return Some(pattern.to_owned());
+    }
     let rooted_on_package_volume = input.has_root() && !input.is_absolute();
     let mut normalized = if rooted_on_package_volume
         || input.components().any(|part| part == Component::ParentDir)
     {
-        // Keep parent resolution before the first glob component and preserve
-        // the package walk as the boundary for discovery.
-        let Some((literal, suffix)) =
-            split_package_glob(dunce::simplified(root), &input, is_package_theme_glob)
-        else {
-            return pattern;
-        };
+        let (literal, suffix) = split_package_glob(dunce::simplified(root), &input, is_pattern)?;
         let suffix: PathBuf = suffix.components().collect();
-        if suffix.as_os_str().is_empty() {
-            return pattern;
-        }
         package_glob_spelling(dunce::simplified(&literal), &suffix)
     } else {
         // Components remove interior dots and repeated separators. A leading
@@ -1930,11 +1951,11 @@ fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
         }
         normalized
     };
-    let directory_only = matches!(spelling.rsplit(['/', '\\']).next(), Some("" | "."));
+    let directory_only = matches!(pattern.rsplit(['/', '\\']).next(), Some("" | "."));
     if directory_only && !normalized.ends_with('/') {
         normalized.push('/');
     }
-    normalized
+    Some(normalized)
 }
 
 fn expand_prompt_glob_variant(root: &Path, pattern: &str) -> Vec<PathBuf> {
@@ -3661,6 +3682,54 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
     }
 
     #[test]
+    fn package_theme_directory_discovery_skips_hidden_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let themes = root.join("themes");
+        let visible = themes.join("visible.json");
+        let hidden = themes.join(".draft.json");
+        let hidden_tree_theme = themes.join(".nested/visible.json");
+        std::fs::create_dir_all(hidden_tree_theme.parent().unwrap()).unwrap();
+        for path in [
+            &visible,
+            &hidden,
+            &hidden_tree_theme,
+            &themes.join("ignored-from-root.json"),
+            &themes.join("ignored-in-themes.json"),
+            &themes.join(".nested/.draft.json"),
+        ] {
+            std::fs::write(path, "{}").unwrap();
+        }
+        std::fs::write(root.join(".ignore"), "/themes/ignored-from-root.json\n").unwrap();
+        std::fs::write(
+            themes.join(".ignore"),
+            "ignored-in-themes.json\n!.draft.json\n!.nested/\n",
+        )
+        .unwrap();
+
+        for pi in [
+            json!({}),
+            json!({"themes": ["themes"]}),
+            json!({"themes": ["!themes/missing.json"]}),
+        ] {
+            assert_eq!(
+                collect_package_themes(root, &pi).unwrap(),
+                [visible.clone()],
+                "{pi}"
+            );
+        }
+        let nested = json!({"themes": ["themes/.nested"]});
+        assert_eq!(
+            collect_package_themes(root, &nested).unwrap(),
+            [hidden_tree_theme]
+        );
+        let direct = json!({"themes": ["themes", "themes/.draft.json"]});
+        let mut selected = collect_package_themes(root, &direct).unwrap();
+        selected.sort();
+        assert_eq!(selected, [hidden, visible]);
+    }
+
+    #[test]
     fn malformed_theme_globs_still_fail_manifest_validation() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
@@ -4244,6 +4313,41 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
     }
 
     #[test]
+    fn package_theme_globs_preserve_pattern_components_when_resolving_parents() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
+        let nested = root.join("assets/a/nested.json");
+        let unrelated = root.join("assets/unrelated.json");
+        std::fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        for file in [&nested, &unrelated] {
+            std::fs::write(file, "{}").unwrap();
+        }
+
+        for component in ["*", "?", "[ab]", "{a,b}", "@(a|b)"] {
+            let pattern = format!("assets/{component}/../*.json");
+            let pi = json!({"themes": [&pattern]});
+            assert!(
+                collect_package_themes(&root, &pi).unwrap().is_empty(),
+                "{pi}"
+            );
+            let mixed = json!({"themes": [pattern, "assets/a/nested.json"]});
+            assert_eq!(
+                collect_package_themes(&root, &mixed).unwrap(),
+                std::slice::from_ref(&nested),
+                "{mixed}"
+            );
+        }
+
+        let glob = json!({"themes": ["assets/missing/../[ab]/*.json"]});
+        assert_eq!(collect_package_themes(&root, &glob).unwrap(), [nested]);
+        let literal = json!({"themes": ["assets/[ab]/../unrelated.json"]});
+        assert_eq!(
+            collect_package_themes(&root, &literal).unwrap(),
+            [unrelated]
+        );
+    }
+
+    #[test]
     fn package_theme_globs_keep_home_expansion_and_override_precedence() {
         let directory = tempfile::tempdir().unwrap();
         let home = dunce::canonicalize(directory.path()).unwrap();
@@ -4265,6 +4369,7 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         let force_include = "+~/package/assets/review-a.json";
         let force_exclude = "-assets/review-a.json";
         assert_eq!(select(&[include]), std::slice::from_ref(&theme));
+        assert!(select(&["~/package/assets/[ab]/../review*.json"]).is_empty());
         #[cfg(windows)]
         assert_eq!(
             select(&[r"~\package\assets\missing\..\review*.json"]),
@@ -4408,7 +4513,7 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             ),
         ] {
             let root = Path::new(root);
-            let patterns = [normalize_package_theme_glob(root, pattern.to_owned())];
+            let patterns = [normalize_package_theme_glob(root, pattern).unwrap()];
             let theme = root.join(r"assets\review-a.json");
             assert!(manifest_selected(&theme, root, &patterns), "{pattern}");
         }

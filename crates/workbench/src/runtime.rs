@@ -247,7 +247,7 @@ impl Runtime {
         let resources = resources::Resources::load_with_discovered(args, &discovered)?;
         for warning in &resources.warnings {
             if !self.resources.warnings.contains(warning) {
-                eprintln!("{warning}");
+                report_resource_warning(args, warning);
             }
         }
         let servers = self.catalog.servers();
@@ -2023,6 +2023,16 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
     }
 }
 
+fn report_resource_warning(args: &Cli, warning: &str) {
+    if args.stdin_control && args.mode == Some(super::OutputMode::Rpc) {
+        // Worker stderr is forwarded as an RPC error. Send diagnostics on the
+        // ordered event stream so the RPC host writes them to its own stderr.
+        output(json!({"type":"warning","message":warning}));
+    } else {
+        eprintln!("{warning}");
+    }
+}
+
 async fn configure_after(
     args: &Cli,
     interactive_mcp: bool,
@@ -2034,7 +2044,7 @@ async fn configure_after(
         .await?;
     let local_resources = resources::Resources::load(args)?;
     for warning in &local_resources.warnings {
-        eprintln!("{warning}");
+        report_resource_warning(args, warning);
     }
     let configured_extensions = load_configured_extensions(args, &local_resources).await?;
     let mcp_enabled = mcp_config::mcp_enabled(args)?;

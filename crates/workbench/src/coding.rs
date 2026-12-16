@@ -2290,25 +2290,18 @@ fn local_edit_preview_diff(
     root: &Path,
     args: &Value,
 ) -> Option<std::result::Result<String, String>> {
-    let display = args["path"].as_str().filter(|path| !path.is_empty())?;
+    let requested = args["path"].as_str().filter(|path| !path.is_empty())?;
     let args = crate::text_edit::prepare_arguments(args.clone()).ok()?;
     let preview = || {
+        let mut args = args;
         let tool = CodingTool {
             root: root.to_owned(),
             unrestricted: true,
             shell: ShellConfig::default(),
             kind: Kind::Edit(None),
         };
-        let path = tool.edit_path(display)?;
-        let access_error = |error: std::io::Error| {
-            #[cfg(unix)]
-            let mapped = unix_edit_access_error(error, display);
-            #[cfg(windows)]
-            let mapped = windows_edit_access_error(error, display);
-            #[cfg(not(any(unix, windows)))]
-            let mapped = Error::Io(error);
-            mapped
-        };
+        let (display, path) = tool.edit_path(requested, None, None)?;
+        let access_error = |error| tool.edit_access_error(Error::Io(error), &display);
         validate_text_file(path.metadata().map_err(access_error)?, true)?;
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -2321,6 +2314,7 @@ fn local_edit_preview_diff(
         validate_text_file(file.metadata()?, true)?;
         let mut original = String::new();
         file.read_to_string(&mut original)?;
+        args["path"] = json!(&display);
         let (edited, _) = crate::text_edit::apply(&original, &args)?;
         let (original, edited) = crate::text_edit::normalized_diff_inputs(&original, &edited);
         let diff = crate::text_edit::EditDiff::new(&original, &edited);
@@ -3526,11 +3520,6 @@ impl CodingTool {
         self.canonical_path(&self.input_path(&self.root, value)?)
     }
 
-    fn edit_path(&self, display_path: &str) -> Result<PathBuf> {
-        self.path(display_path)
-            .map_err(|error| self.edit_access_error(error, display_path))
-    }
-
     fn input_path(&self, root: &Path, value: &str) -> Result<PathBuf> {
         self.check_input(value)?;
         crate::coding_paths::existing(root, value).map(|(_, path)| path)
@@ -4145,6 +4134,31 @@ impl CodingTool {
         }
     }
 
+    fn edit_path(
+        &self,
+        requested: &str,
+        cancellation: Option<&pi_rs::CancellationToken>,
+        exact: Option<&Path>,
+    ) -> Result<(String, PathBuf)> {
+        let (display, selected) = match exact {
+            Some(path) => (requested.to_owned(), path.to_owned()),
+            None => crate::coding_paths::lookup(
+                &self.root,
+                requested,
+                cancellation,
+                crate::coding_paths::Probe::File,
+            )
+            .map_err(|error| self.edit_access_error(error, requested))?,
+        };
+        if let Some(cancellation) = cancellation {
+            check_mutation_cancelled(cancellation)?;
+        }
+        let path = self
+            .canonical_path(&selected)
+            .map_err(|error| self.edit_access_error(error, &display))?;
+        Ok((display, path))
+    }
+
     fn edit_cancellable(
         &self,
         mut args: Value,
@@ -4153,21 +4167,8 @@ impl CodingTool {
         observe_diff: impl FnOnce(&str, &str, &str, &str),
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
-        let requested = string(&args, "path")?;
-        let (display_path, selected_path) = match exact {
-            Some(path) => (requested.to_owned(), path.to_owned()),
-            None => crate::coding_paths::lookup(
-                &self.root,
-                requested,
-                Some(cancellation),
-                crate::coding_paths::Probe::File,
-            )
-            .map_err(|error| self.edit_access_error(error, requested))?,
-        };
-        check_mutation_cancelled(cancellation)?;
-        let path = self
-            .canonical_path(&selected_path)
-            .map_err(|error| self.edit_access_error(error, &display_path))?;
+        let (display_path, path) =
+            self.edit_path(string(&args, "path")?, Some(cancellation), exact)?;
         let _lock = mutation_lock(&path, cancellation)?;
         check_mutation_cancelled(cancellation)?;
         #[cfg(unix)]
@@ -9475,6 +9476,23 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Edit(None),
         };
+        let mut invalid = args.clone();
+        invalid["oldText"] = json!("missing");
+        let preview_error = preview_local_edit(root.path(), &invalid).unwrap().unwrap_err();
+        let result = editor
+            .invoke(
+                invalid,
+                ToolContext {
+                    operation_id: uuid::Uuid::new_v4(),
+                    cancellation: pi_rs::CancellationToken::new(),
+                },
+            )
+            .await;
+        assert!(result.is_error(), "{result:?}");
+        assert_eq!(result.tool_content(), preview_error);
+        assert!(preview_error.starts_with("Could not find the exact text in meeting notes.md."));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\n");
+
         let result = editor
             .invoke_local_mutation(
                 args,
@@ -9508,6 +9526,27 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
         assert!(!root.path().join("meeting\u{3000}notes.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_local_edit_names_an_unusable_alternate() {
+        let root = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink("absent.txt", root.path().join("meeting notes.md")).unwrap();
+        let args = json!({"path":"meeting\u{3000}notes.md","oldText":"before","newText":"after"});
+        let tool = CodingTool {
+            root: root.path().to_owned(),
+            unrestricted: true,
+            shell: ShellConfig::default(),
+            kind: Kind::Edit(None),
+        };
+        let preview_error = preview_local_edit(root.path(), &args).unwrap().unwrap_err();
+        let execution_error = edit_error_text(tool.edit(&args).unwrap_err());
+        assert_eq!(preview_error, execution_error);
+        assert_eq!(
+            preview_error,
+            "Could not edit file: meeting notes.md. Error code: ENOENT."
+        );
     }
 
     #[test]

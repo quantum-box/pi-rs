@@ -1135,6 +1135,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     input.flush().unwrap();
     let (wire, response) = loop {
         let (wire, event) = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            !event["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(": prompt template path does not exist")),
+            "resource diagnostics belong on stderr, got {wire}"
+        );
         if event["id"] == "commands" {
             break (wire, event);
         }
@@ -1875,13 +1881,19 @@ fn home_relative_resources_preserve_literal_home_components() {
         assert!(output.status.success(), "{configured}: {output:?}");
         if !configured {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             for (path, kind) in &missing {
                 let warning = format!("{}: {kind} path does not exist", path.display());
-                assert!(
-                    stderr.lines().any(|line| line.ends_with(&warning)),
-                    "Missing warning for {}: {stderr}",
+                assert_eq!(
+                    stderr
+                        .lines()
+                        .filter(|line| line.ends_with(&warning))
+                        .count(),
+                    1,
+                    "Expected one warning for {}: {stderr}",
                     path.display()
                 );
+                assert!(!stdout.contains(&format!("{kind} path does not exist")));
             }
         }
         let reply = String::from_utf8(output.stdout)

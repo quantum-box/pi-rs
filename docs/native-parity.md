@@ -2674,10 +2674,13 @@ An explicit Pi `package.json` resource list contributes themes only and prevents
 previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
 Positive package prompt and theme path globs resolve parents in their literal
-prefix before matching. Positive theme path globs also collapse dot components
-and repeated separators. On Windows, a path rooted without its own volume uses
-the package's drive or share. Theme matching expands home-relative paths and
-file URLs. A positive theme glob starting with `~/` uses a literal `~` directory
+prefix before matching. For theme filesystem paths containing an asterisk or
+question mark, bracket classes, brace alternatives and extglobs can also start
+the pattern portion. A parent component in that portion prevents theme
+discovery for that entry. Positive theme path globs also collapse dot
+components and repeated separators. On Windows, a path rooted without its own
+volume uses the package's drive or share. Theme matching expands home-relative
+paths and file URLs. A positive theme glob starting with `~/` uses a literal `~` directory
 at the package root when present and expands against the home directory
 otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
@@ -2685,11 +2688,11 @@ Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.
 An explicit file entry can name a hidden file, including a file named `.json`,
 or a file under a hidden path, subject to manifest exclusions and exact
-overrides. An explicit directory with literal bracket, brace or extglob
-punctuation can itself be hidden or ignored. Both discovery paths skip
-dot-prefixed descendants even when an ignore rule would re-include them.
-Native discovery applies ignore files from the named directory downward.
-Name a hidden child directly to include it.
+overrides. Directory discovery skips dot-prefixed descendants even when an
+ignore rule would re-include them. Name a hidden child directly to include it.
+An explicit directory can itself be hidden. For names containing literal
+bracket, brace or extglob punctuation, native discovery starts applying ignore
+rules at the named directory, so an ignore rule above it does not block the walk.
 In native and SDK theme manifests, source entries without an asterisk or
 question mark treat extglob, bracket and brace punctuation as part of the
 literal path, as in Pi. Literal delimiters may be unpaired. Manifest exclusions
@@ -4122,7 +4125,8 @@ Arrays, single objects,
 JSON-encoded edits and legacy oldText/newText arguments use the same normalization
 as execution. A readable, read-only file can therefore show a diff before execution
 reports the permissions error. Fully formed calls with match errors show the
-diagnostic in the call panel.
+diagnostic in the call panel. When local lookup selects an alternate spelling,
+the preview and execution report that spelling in their diagnostics.
 
 The bounded diff appears with either `expandTools` setting in regular and
 fullscreen terminal modes, including new edits in an OSC 7577-restored session.
@@ -8900,8 +8904,10 @@ files. A declared root takes precedence over nested skills. Name and
 description diagnostics preserve otherwise loadable skills. Malformed
 prompt templates report their path while other templates remain usable.
 Prompt descriptions without frontmatter use a bounded first-line preview.
-Missing explicit prompt template paths are silently skipped, while native glob
-patterns that match no files remain errors.
+A missing literal path supplied with `--prompt-template` produces a warning
+once per resolved path. Other templates remain available. In RPC mode, the
+host writes resource warnings to stderr and keeps them out of JSON responses.
+Native glob patterns that match no files remain errors.
 
 Native `grep` now applies inclusion and exclusion globs with the same
 walker semantics as ripgrep, including workspace-relative patterns. Explicit
