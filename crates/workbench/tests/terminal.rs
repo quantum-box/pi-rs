@@ -2693,7 +2693,7 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("keybindings.json"),
-            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"],"app.message.followUp":"alt+enter"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2708,6 +2708,8 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
 import json, sys
 session = '00000000-0000-0000-0000-000000000001'
 child = '00000000-0000-0000-0000-000000000002'
+image = dict(type='image', mimeType='image/png',
+             data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
            {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
 for line in sys.stdin:
@@ -2726,18 +2728,26 @@ for line in sys.stdin:
         data = dict(conversationId=child, isRunning=False,
                     messages=[dict(role='user', content='CHILD-TRANSCRIPT')])
     elif command == 'prompt':
-        assert request['message'] == '/mcp-other', request
-        assert pending
+        if pending:
+            assert request['message'] == '/mcp-other' and request['images'] == [], request
+            answer = 'EDITED-PROMPT-RECEIVED'
+        else:
+            expected = '/mcp-other reconnect FIRST-QUEUED\n\nSECOND-QUEUED\n\nLATER-DRAFT'
+            assert request['message'] == expected and request['images'] == [image], request
+            answer = 'EDITED-ATTACHMENT-RECEIVED'
         data = {}
     elif command == 'clear_queue':
         assert request['includeContent'] and pending
-        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        data = dict(inputs=[
+            dict(inputMode='steer', content=[dict(type='text', text='FIRST-QUEUED')]),
+            dict(inputMode='followUp', content=[dict(type='text', text='SECOND-QUEUED'), image]),
+        ])
         pending = []
     else:
         raise AssertionError(command)
     print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
     if command == 'prompt':
-        message = dict(role='assistant', content=[dict(type='text', text='EDITED-PROMPT-RECEIVED')])
+        message = dict(role='assistant', content=[dict(type='text', text=answer)])
         print(json.dumps(dict(type='message_end', message=message)), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2801,6 +2811,19 @@ for line in sys.stdin:
                     && !frame.contains("edit all queued messages")
             })
         });
+
+        // Ctrl+PageUp, then Ctrl+A to prepend the command to the restored draft.
+        master.write_all(b"\x1b[5;5~\x01/mcp reconnect ").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                completion_terminal_text(frame).contains("/mcp reconnect FIRST-QUEUED")
+            })
+        });
+        // Place the caret after /mcp, try Alt+Enter, then edit and submit with Enter.
+        master
+            .write_all(b"\x01\x06\x06\x06\x06\x1b\r-other\r")
+            .unwrap();
+        output_until(&mut master, |text| text.contains("EDITED-ATTACHMENT-RECEIVED"));
     }
 }
 
