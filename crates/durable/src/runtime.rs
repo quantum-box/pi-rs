@@ -27524,6 +27524,9 @@ impl Harness {
                     let retained_leading_block = !output_replaced
                         && leading_output == LeadingToolOutput::Retained
                         && !leading_block_replaced;
+                    // Keep legacy envelope detection only while the leading block is unchanged.
+                    let leading_block_unchanged = retained_output_unchanged
+                        && original_block_result.output.first() == block_result.output.first();
                     retained_output_unchanged &= !blocks_replaced;
                     if blocks_replaced {
                         derived.clear();
@@ -27539,7 +27542,10 @@ impl Harness {
                             },
                         )
                     });
-                    let mut is_structured = if retained_leading_block && bounded.is_none() {
+                    let mut is_structured = if retained_leading_block
+                        && bounded.is_none()
+                        && (is_structured.is_some() || leading_block_unchanged)
+                    {
                         is_structured
                     } else {
                         Some(false)
