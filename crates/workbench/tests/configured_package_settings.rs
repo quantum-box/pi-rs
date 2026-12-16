@@ -726,16 +726,18 @@ async fn native_file_url_orders_selected_extensions_as_literal_paths() {
     let cache = home.join("cache");
     fs::create_dir(&cache).unwrap();
     let literal = root.join("extensions/a[1]");
+    let raw_bracket = root.join("extensions/b[");
     let similar = root.join("extensions/a1");
     let z = root.join("extensions/z");
     let nested = root.join("nested/child");
     let sibling = root.join("nested-backup/child");
-    for path in [&literal, &similar, &z, &nested, &sibling] {
+    for path in [&literal, &raw_bracket, &similar, &z, &nested, &sibling] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         executable(path, "fixture");
     }
     let extensions_url = reqwest::Url::from_directory_path(root.join("extensions")).unwrap();
     let file_url = extensions_url.join("a%5B1%5D").unwrap();
+    let raw_bracket_url = format!("{extensions_url}b[");
     let directory_url = reqwest::Url::from_directory_path(root.join("nested")).unwrap();
     fs::write(
         root.join("pi-package.json"),
@@ -746,6 +748,7 @@ async fn native_file_url_orders_selected_extensions_as_literal_paths() {
                 directory_url.as_str(),
                 "nested-backup/child",
                 "nested/child",
+                raw_bracket_url,
                 "extensions/*",
             ]}
         })
@@ -790,10 +793,26 @@ async fn native_file_url_orders_selected_extensions_as_literal_paths() {
             z.clone(),
             nested.clone(),
             sibling.clone(),
+            raw_bracket.clone(),
             similar.clone(),
         ]
     );
     prepared.slots[0].grant.filters.extensions = Some(vec![format!("-{file_url}")]);
+    assert_eq!(
+        load(&prepared),
+        [
+            z.clone(),
+            nested.clone(),
+            sibling.clone(),
+            raw_bracket.clone(),
+            similar.clone(),
+        ]
+    );
+    prepared.slots[0]
+        .extension_candidates
+        .as_mut()
+        .unwrap()
+        .retain(|path| path != &raw_bracket);
     assert_eq!(load(&prepared), [z, nested, sibling, similar]);
 }
 
