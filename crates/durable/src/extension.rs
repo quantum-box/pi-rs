@@ -269,11 +269,42 @@ pub enum OutputProvenance {
     Infer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum LeadingToolOutput {
     Retained,
     Replaced,
     ReplacedWithMetadata,
+}
+
+impl LeadingToolOutput {
+    fn apply_result_hook(
+        &mut self,
+        before: &ToolResult,
+        after: &ToolResult,
+        provenance: OutputProvenance,
+        output_is_replaced: bool,
+    ) {
+        let metadata_changed = after.structured_output != before.structured_output
+            || after.attachments != before.attachments;
+        let leading_replaced = output_is_replaced
+            && (provenance == OutputProvenance::Replaced
+                || !appends_output_note(&before.output, &after.output));
+        self.apply_replacement(leading_replaced, metadata_changed);
+    }
+
+    fn apply_replacement(&mut self, leading_replaced: bool, metadata_changed: bool) {
+        if leading_replaced {
+            *self = if metadata_changed {
+                Self::ReplacedWithMetadata
+            } else {
+                Self::Replaced
+            };
+        } else if metadata_changed && *self == Self::ReplacedWithMetadata {
+            // The replacement's metadata must come from the same hook.
+            *self = Self::Replaced;
+        }
+    }
 }
 
 fn output_replaced<T: PartialEq>(before: &T, after: &T, provenance: OutputProvenance) -> bool {
@@ -370,6 +401,14 @@ pub struct ToolBlockResult {
 }
 
 impl ToolBlockResult {
+    fn attachment_values(&self) -> &[Value] {
+        self.extra
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
     fn valid(&self) -> bool {
         !self.extra.contains_key("output")
             && !self.extra.contains_key("diagnostics")
@@ -415,11 +454,13 @@ pub struct HookTask {
     pub input: Value,
 }
 
-/// The selected message range; entry identifiers are not available in this host.
+/// The selected message range for the Durable compaction hook.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionInput {
     pub reason: CompactionReason,
     pub messages: Vec<pi_rs_core::Message>,
+    /// Application kind and data indexed by the selected user occurrence in `messages`.
+    pub input_entries: std::collections::BTreeMap<usize, crate::input_entry::InputEntry>,
     /// Ordered user and tool blocks indexed into `messages`, preserving occurrence IDs.
     /// A bound message is an empty placeholder; its blocks are the content.
     pub content_blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
@@ -1507,6 +1548,11 @@ impl Resolved {
                 .unwrap_or(false)
             })
     }
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|extension| !extension.hooks.is_empty())
+    }
     pub(crate) fn supports_compaction_blocks(&self) -> bool {
         self.extensions
             .iter()
@@ -1658,24 +1704,12 @@ impl Resolved {
                                     &remaining_derived,
                                 );
                             }
-                            let metadata_changed = value.structured_output
-                                != result.structured_output
-                                || value.attachments != result.attachments;
-                            let leading_replaced = output_is_replaced
-                                && (provenance == OutputProvenance::Replaced
-                                    || !appends_output_note(&result.output, &value.output));
-                            if leading_replaced {
-                                leading_output = if metadata_changed {
-                                    LeadingToolOutput::ReplacedWithMetadata
-                                } else {
-                                    LeadingToolOutput::Replaced
-                                };
-                            } else if metadata_changed
-                                && leading_output == LeadingToolOutput::ReplacedWithMetadata
-                            {
-                                // The replacement's metadata must come from the same hook.
-                                leading_output = LeadingToolOutput::Replaced;
-                            }
+                            leading_output.apply_result_hook(
+                                &result,
+                                &value,
+                                provenance,
+                                output_is_replaced,
+                            );
                             output_changed |= output_is_replaced;
                             result = value;
                             replaced = true;
@@ -1796,7 +1830,8 @@ impl Resolved {
             extra,
         })
     }
-    /// Run a durable hook chain, rejecting each invalid replacement before invoking the next hook.
+    /// Run each selected hook's text-result callback before its block callback.
+    /// Validate each replacement before passing it to the next callback.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn after_tool_blocks_checked<F, G>(
         &self,
@@ -1807,12 +1842,13 @@ impl Resolved {
         validate_initial: F,
         validate: G,
         strip_structured: bool,
-    ) -> Result<ToolBlockResult, String>
+    ) -> Result<(ToolBlockResult, LeadingToolOutput), String>
     where
         F: Fn(&ToolBlockResult) -> Result<(), String> + Sync,
         G: Fn(&ToolBlockResult) -> Result<(), String> + Sync,
     {
         validate_initial(&result)?;
+        let mut leading_output = LeadingToolOutput::Retained;
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 if let Some(input) = Self::durable_text_result(&result)? {
@@ -1822,28 +1858,48 @@ impl Resolved {
                     })
                     .await
                     {
-                        Ok(Some((value, _))) if value != input => {
-                            let mut candidate =
-                                Self::durable_result_blocks(value, &input, &result)?;
-                            if strip_structured {
-                                candidate.extra.remove("structuredOutput");
+                        Ok(Some((value, provenance))) => {
+                            leading_output.apply_result_hook(
+                                &input,
+                                &value,
+                                provenance,
+                                output_replaced(&input.output, &value.output, provenance),
+                            );
+                            if value != input {
+                                let mut candidate =
+                                    Self::durable_result_blocks(value, &input, &result)?;
+                                if strip_structured {
+                                    candidate.extra.remove("structuredOutput");
+                                }
+                                validate(&candidate)?;
+                                result = candidate;
                             }
-                            validate(&candidate)?;
-                            result = candidate;
                         }
-                        Ok(Some(_)) => (),
                         Ok(None) => (),
                         Err(error) => return Err(error),
                     }
                 }
-                match protect(async { hook.after_tool_blocks(call, &result, nested, ctx).await })
-                    .await
+                match protect(async {
+                    hook.after_tool_blocks_with_provenance(call, &result, nested, ctx)
+                        .await
+                })
+                .await
                 {
-                    Ok(Some(mut value)) => {
+                    Ok(Some((mut value, provenance))) => {
                         if strip_structured {
                             value.extra.remove("structuredOutput");
                         }
                         validate(&value)?;
+                        leading_output.apply_replacement(
+                            leading_block_replaced(
+                                result.output.first(),
+                                value.output.first(),
+                                provenance,
+                            ),
+                            result.extra.get("structuredOutput")
+                                != value.extra.get("structuredOutput")
+                                || result.attachment_values() != value.attachment_values(),
+                        );
                         result = value;
                     }
                     Ok(None) => (),
@@ -1851,7 +1907,7 @@ impl Resolved {
                 }
             }
         }
-        Ok(result)
+        Ok((result, leading_output))
     }
     pub(crate) async fn runtime_after_tool_blocks_with_derived(
         &self,

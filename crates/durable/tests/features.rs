@@ -6002,3 +6002,299 @@ async fn prototype_default_compaction_preserves_provider_cancelled_error() {
         Err(pi_rs_durable::runtime::Error::Model(Error::Cancelled))
     ));
 }
+
+#[test]
+fn legacy_submission_round_trip_omits_unset_entry_metadata() {
+    use pi_rs_durable::runtime::{Status, Submission};
+    let id = uuid::Uuid::from_u128(37);
+    let original = serde_json::json!({
+        "id": id, "request_id": "legacy", "content": "existing input", "status": "Queued"
+    });
+    let submission: Submission = serde_json::from_value(original.clone()).unwrap();
+    assert!(submission.input_entry.is_none());
+    assert_eq!(submission.status, Status::Queued);
+    let encoded = serde_json::to_value(&submission).unwrap();
+    assert!(encoded.get("input_entry").is_none());
+    for field in ["id", "request_id", "content", "status"] {
+        assert_eq!(encoded[field], original[field], "{field}");
+    }
+}
+
+#[test]
+fn session_history_skips_host_observations_without_new_transcript_entries() {
+    use durable_store::Store;
+    use pi_rs_durable::{
+        observer::{Cursor, Observer},
+        runtime::SessionEntry,
+    };
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let data = json!({"note": "saved"});
+    let write_id = h
+        .submit_write(id, None, "app.note".into(), Some(data.clone()))
+        .unwrap();
+    h.submit(id, None, "old input".into()).unwrap();
+    let limit = NonZeroUsize::new(32).unwrap();
+    let messages = h
+        .session_messages(&h.session_messages_start(id).unwrap(), limit)
+        .unwrap()
+        .entries;
+    assert!(messages.iter().any(|entry| {
+        matches!(&entry.message, Message::User { content } if content == "old input")
+            && entry.input_entry.is_none()
+    }));
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert!(tree.entries.iter().any(|node| {
+        matches!(&node.entry, SessionEntry::Custom { entry, .. }
+            if entry.id == write_id && entry.data.as_ref() == Some(&data))
+    }));
+    let head = h.history_head(id).unwrap();
+    drop(h);
+
+    let store = Store::open(&path).unwrap();
+    let observer = Observer::new(&store, id);
+    let previous = observer
+        .read(Cursor(head.0 - 1), NonZeroUsize::MIN)
+        .unwrap();
+    let record = &previous.records[0];
+    assert_eq!(record.cursor, head);
+    let transcript = &record.value["_transcript"];
+    assert!(!transcript.is_null());
+    assert!(messages.iter().any(|entry| entry.history.commit == head.0));
+    for value in [
+        json!({"submissions": null}),
+        json!({"_transcript": transcript, "submissions": null}),
+    ] {
+        let append = observer.prepare_append(&value).unwrap();
+        assert!(append.cursor.0 > head.0);
+        store.commit(&append.checks, &append.mutations).unwrap();
+    }
+    drop(store);
+
+    let h = Harness::open_paused(&path, opts()).unwrap();
+    let reopened = h
+        .session_messages(&h.session_messages_start(id).unwrap(), limit)
+        .unwrap();
+    assert_eq!(reopened.entries, messages);
+    assert!(reopened.older.is_none());
+    assert_eq!(
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap(),
+        tree
+    );
+}
+
+#[tokio::test]
+async fn input_entry_metadata_survives_queue_reopen_and_historical_fork() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let cancel = CancellationToken::new();
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let first_entry = InputEntry {
+        kind: "app.first".into(),
+        data: Some(serde_json::Value::Null),
+    };
+    let second_entry = InputEntry {
+        kind: "app.second".into(),
+        data: Some(json!({"n": 2})),
+    };
+    let first_submission = h
+        .submit_with_entry(
+            root,
+            Some("first".into()),
+            "same".into(),
+            AdmissionOptions::default(),
+            first_entry.clone(),
+        )
+        .unwrap();
+    assert!(
+        h.submit_with_entry(
+            root,
+            Some("first".into()),
+            "same".into(),
+            AdmissionOptions::default(),
+            InputEntry {
+                kind: String::new(),
+                data: None
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        h.submit_with_entry(
+            root,
+            Some("first".into()),
+            "changed".into(),
+            AdmissionOptions::default(),
+            second_entry.clone()
+        )
+        .unwrap(),
+        first_submission
+    );
+    h.submit_with_entry(
+        root,
+        Some("second".into()),
+        "same".into(),
+        AdmissionOptions::default(),
+        second_entry.clone(),
+    )
+    .unwrap();
+
+    let page = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 1, "queued input must not yet be placed");
+    assert_eq!(users[0].input_entry.as_ref(), Some(&first_entry));
+    let first_id = users[0].history.id;
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    h.resume(&cancel).await.unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert_eq!(users[0].input_entry.as_ref(), Some(&second_entry));
+    assert_eq!(users[1].input_entry.as_ref(), Some(&first_entry));
+    assert_ne!(users[0].history.id, first_id);
+    let fork = h.fork_by_entry_id(root, first_id).unwrap();
+    drop(h);
+
+    let h = Harness::open_paused(&path, opts()).unwrap();
+    let page = h
+        .session_messages(
+            &h.session_messages_start(fork).unwrap(),
+            NonZeroUsize::new(128).unwrap(),
+        )
+        .unwrap();
+    let users: Vec<_> = page
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.message, Message::User { content } if content == "same"))
+        .collect();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0].history.id, first_id);
+    assert_eq!(users[0].input_entry.as_ref(), Some(&first_entry));
+}
+
+#[tokio::test]
+async fn input_entry_metadata_survives_compaction_and_checkout() {
+    use pi_rs_durable::{input_entry::InputEntry, runtime::AdmissionOptions};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let cancel = CancellationToken::new();
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let root = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 128,
+        })
+        .unwrap();
+    let metadata = InputEntry {
+        kind: "app.note".into(),
+        data: Some(json!({"n": 1})),
+    };
+    h.submit_with_entry(
+        root,
+        Some("marked".into()),
+        "old".into(),
+        AdmissionOptions::default(),
+        metadata.clone(),
+    )
+    .unwrap();
+    h.resume(&cancel).await.unwrap();
+    h.submit_and_run(root, None, "latest".into(), &cancel)
+        .await
+        .unwrap();
+    let before = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let original = before
+        .entries
+        .iter()
+        .find(|entry| entry.input_entry.as_ref() == Some(&metadata))
+        .unwrap()
+        .history
+        .id;
+    assert!(h.request_compaction(root, 0).unwrap());
+    h.resume(&cancel).await.unwrap();
+    drop(h);
+    let mut h = Harness::open_paused(&path, opts()).unwrap();
+    let history = h
+        .session_messages(
+            &h.session_messages_start(root).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap();
+    let old = history
+        .entries
+        .iter()
+        .find(|entry| entry.history.id == original)
+        .unwrap();
+    assert_eq!(old.input_entry.as_ref(), Some(&metadata));
+    h.checkout_session_entry(root, original).unwrap();
+    let tree = h
+        .session_tree(&h.session_entries_start(root).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(original));
+    let fork = h.fork_by_entry_id(root, original).unwrap();
+    let entries = h
+        .session_messages(
+            &h.session_messages_start(fork).unwrap(),
+            NonZeroUsize::new(32).unwrap(),
+        )
+        .unwrap()
+        .entries;
+    assert_eq!(
+        entries
+            .iter()
+            .find(|entry| entry.history.id == original)
+            .unwrap()
+            .input_entry
+            .as_ref(),
+        Some(&metadata)
+    );
+}

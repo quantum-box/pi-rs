@@ -320,7 +320,7 @@ fn register_with_policy(
         implementation: implementation.into(),
         version,
         children: names,
-        hook: hook.map(|(_, hook)| hook),
+        hook: hook.map(|(_, hook)| ExecutorHook::Single(hook)),
         replay_safe,
         block_results,
         unavailable,
@@ -355,7 +355,7 @@ pub(super) fn register_conversation_candidate(
     selected: Option<(
         crate::extension::StableExtensionSelection,
         crate::extension::RegistrationEvidence,
-        Arc<dyn crate::extension::Hook>,
+        Arc<super::SelectedBeforeHooks>,
     )>,
     replay_safe: bool,
     conversation_cancel: Option<(String, Arc<dyn DurableParkCancel>, bool, bool)>,
@@ -488,7 +488,7 @@ pub(super) fn register_conversation_candidate(
         implementation: implementation.into(),
         version,
         children: names,
-        hook,
+        hook: hook.map(ExecutorHook::Selected),
         replay_safe,
         block_results: has_hook,
         unavailable: false,
@@ -1135,6 +1135,11 @@ impl crate::extension::Memo for ConversationAbortMemo<'_, '_> {
     }
 }
 
+enum ExecutorHook {
+    Single(Arc<dyn crate::extension::Hook>),
+    Selected(Arc<super::SelectedBeforeHooks>),
+}
+
 struct Executor {
     stateful: Option<Arc<super::CheckpointableTool>>,
     tool: Arc<dyn DurableAsyncTool>,
@@ -1142,7 +1147,7 @@ struct Executor {
     implementation: String,
     version: u32,
     children: HashMap<String, Arc<TaskTool>>,
-    hook: Option<Arc<dyn crate::extension::Hook>>,
+    hook: Option<ExecutorHook>,
     replay_safe: bool,
     block_results: bool,
     unavailable: bool,
@@ -2049,11 +2054,16 @@ impl Executor {
         }))
     }
     fn hook_registry(&self) -> Result<crate::extension::Resolved, String> {
+        let hook: Arc<dyn crate::extension::Hook> =
+            match self.hook.as_ref().ok_or("missing hook")? {
+                ExecutorHook::Single(hook) => hook.clone(),
+                ExecutorHook::Selected(hook) => hook.clone(),
+            };
         let mut registry = crate::extension::Registry::default();
         registry
             .install(crate::extension::Extension {
                 name: "durable-hook".into(),
-                hooks: vec![self.hook.as_ref().ok_or("missing hook")?.clone()],
+                hooks: vec![hook],
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
@@ -2395,15 +2405,27 @@ impl Executor {
                 snapshot: &snapshot,
                 memo: &memo,
             };
-            let selected = self.hook_registry()?;
             let nested = matches!(task.owner(), crate::task::TaskOwner::Task(_));
+            let operation = async {
+                if let Some(ExecutorHook::Selected(hooks)) = &self.hook
+                    && matches!(task.owner(), crate::task::TaskOwner::Conversation(_))
+                {
+                    return hooks
+                        .checked_after_tool_blocks(&call, &initial, nested, &ctx)
+                        .await;
+                }
+                let (value, reports) = self
+                    .hook_registry()?
+                    .after_tool_blocks(&call, initial, nested, &ctx)
+                    .await?;
+                if !reports.is_empty() {
+                    return Err("block hook failed".into());
+                }
+                Ok((value, crate::extension::LeadingToolOutput::Retained))
+            };
             tokio::select! { biased;
                 _ = cancel.cancelled() => Err("after hook cancelled".to_string()),
-                result = selected.after_tool_blocks(&call, initial, nested, &ctx) => {
-                    let (value, reports) = result?;
-                    if !reports.is_empty() { return Err("block hook failed".into()); }
-                    Ok(value)
-                }
+                result = operation => result,
             }
         });
         if cancel.is_cancelled() {
@@ -2421,15 +2443,21 @@ impl Executor {
             );
         }
         memo.stage_signal_check(docs)?;
-        let result = result?;
+        let (result, leading_output) = result?;
         admission.replay_safe_durable_check(cancel)?;
         validate_content_hook_result(&result, required.as_ref(), false)?;
-        let value = serde_json::to_value(DurableTaskResult::Rich {
+        let mut value = serde_json::to_value(DurableTaskResult::Rich {
             task_content_v1: result,
         })
         .map_err(|e| e.to_string())?;
         if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > 60 * 1024 {
             return Err("rich result exceeds size limit".into());
+        }
+        // Persist the hook decision with the result it describes. Existing
+        // receipts without this field still use the raw-outcome checks.
+        if host_error.is_none() && leading_output != crate::extension::LeadingToolOutput::Retained {
+            value[super::LEADING_TOOL_OUTPUT_FIELD] =
+                serde_json::to_value(leading_output).map_err(|e| e.to_string())?;
         }
         if host_error.is_none() {
             self.stage_nested_subject(task, docs, &args, admission, cancel);

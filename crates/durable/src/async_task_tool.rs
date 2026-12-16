@@ -626,6 +626,8 @@ pub enum DurableTaskResult {
     Outcome(Outcome),
 }
 
+pub(crate) const LEADING_TOOL_OUTPUT_FIELD: &str = "leading_tool_output";
+
 /// Read the finalized abort after-hook receipt after the task is cancelled.
 /// Absence means no usable abort hook result was committed.
 pub fn read_aborted_after_result(
@@ -2811,6 +2813,7 @@ impl StandaloneBeforeHookHost {
 }
 
 struct SelectedBeforeHooks(crate::extension::Resolved);
+
 #[async_trait::async_trait]
 impl crate::extension::Hook for SelectedBeforeHooks {
     async fn before_tool(
@@ -2842,6 +2845,27 @@ impl crate::extension::Hook for SelectedBeforeHooks {
         nested: bool,
         context: &crate::extension::Context<'_>,
     ) -> Result<Option<crate::extension::ToolBlockResult>, String> {
+        let (value, _) = self
+            .checked_after_tool_blocks(call, result, nested, context)
+            .await?;
+        Ok((value != *result).then_some(value))
+    }
+}
+
+impl SelectedBeforeHooks {
+    async fn checked_after_tool_blocks(
+        &self,
+        call: &crate::extension::ToolCall,
+        result: &crate::extension::ToolBlockResult,
+        nested: bool,
+        context: &crate::extension::Context<'_>,
+    ) -> Result<
+        (
+            crate::extension::ToolBlockResult,
+            crate::extension::LeadingToolOutput,
+        ),
+        String,
+    > {
         let required = result.diagnostics.iter().find(|diagnostic| {
             matches!(
                 diagnostic.code.as_deref(),
@@ -2856,8 +2880,7 @@ impl crate::extension::Hook for SelectedBeforeHooks {
                 )
             )
         });
-        let value = self
-            .0
+        self.0
             .after_tool_blocks_checked(
                 call,
                 result.clone(),
@@ -2872,8 +2895,7 @@ impl crate::extension::Hook for SelectedBeforeHooks {
                     )
                 }),
             )
-            .await?;
-        Ok((value != *result).then_some(value))
+            .await
     }
 }
 
@@ -3254,7 +3276,7 @@ impl crate::task_scheduler::Handler for SealedExecutor {
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        let result = rt.block_on(async {
+        let (result, _) = rt.block_on(async {
             let call = crate::extension::ToolCall {
                 name: self.identity.spec.name.clone(),
                 arguments: args,
