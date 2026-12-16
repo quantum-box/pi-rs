@@ -410,6 +410,15 @@ impl Model for WorkbenchModel {
         )
     }
 
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        if indices.is_empty() {
+            return 0;
+        }
+        let filtered = self.filtered(request.clone());
+        self.client
+            .estimate_selected_message_tokens(&filtered, indices)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
         self.client.context_window(model).await
     }
@@ -692,6 +701,15 @@ impl Model for PreparedWorkbenchModel {
         }
         self.inner.estimate_message_tokens(request, message)
     }
+
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        if self.check_model(&request.model).is_err() {
+            return u64::MAX;
+        }
+        self.inner
+            .estimate_selected_message_tokens(request, indices)
+    }
+
     async fn context_window(&self, model: &str) -> Option<u32> {
         if self.check_model(model).is_err() {
             return None;
@@ -1045,6 +1063,153 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn measured_context_budget_projects_reused_mcp_reader_call_ids() {
+        use pi_rs::{
+            Extension, Limits, Outcome, SessionBuilder, Tool, ToolCall, ToolContext, ToolSpec,
+            Usage,
+        };
+        use std::sync::Arc;
+
+        const READER: &str = "mcp__docs__read_resource";
+
+        struct Reader;
+
+        impl Extension for Reader {
+            fn id(&self) -> &str {
+                "reader-fixture"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![Arc::new(Self)]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for Reader {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: READER.into(),
+                    description: "Read a fixture image".into(),
+                    parameters: json!({
+                        "type":"object",
+                        "properties":{"uri":{"type":"string"}},
+                        "required":["uri"]
+                    }),
+                }
+            }
+
+            fn is_mcp_resource_reader(&self) -> bool {
+                true
+            }
+
+            async fn invoke(&self, arguments: Value, _: ToolContext) -> Outcome {
+                let uri = arguments["uri"].as_str().unwrap();
+                let blob = match uri {
+                    "mock://small" => "YQ==".into(),
+                    "mock://large" => "AAAA".repeat(16 * 1024),
+                    _ => panic!("unexpected fixture URI {uri}"),
+                };
+                Outcome::Structured {
+                    data: json!({"contents":[{"uri":uri,"mimeType":"image/png","blob":blob}]}),
+                    attachments: vec![],
+                }
+            }
+        }
+
+        struct MeasuredModel(WorkbenchModel);
+
+        #[async_trait::async_trait]
+        impl Model for MeasuredModel {
+            fn context_identity(&self) -> Option<String> {
+                Some("fixture".into())
+            }
+
+            fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
+                assert!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|message| matches!(message, Message::Tool { .. }))
+                        .count()
+                        < 2,
+                    "the second reader result should use the measured context budget"
+                );
+                self.0.estimate_request_tokens(request)
+            }
+
+            fn estimate_message_tokens(&self, request: &ModelRequest, message: &Message) -> u64 {
+                self.0.estimate_message_tokens(request, message)
+            }
+
+            fn estimate_selected_message_tokens(
+                &self,
+                request: &ModelRequest,
+                indices: &[usize],
+            ) -> u64 {
+                self.0.estimate_selected_message_tokens(request, indices)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let results = request
+                    .messages
+                    .iter()
+                    .filter(|message| matches!(message, Message::Tool { .. }))
+                    .count();
+                let mut events = Vec::new();
+                let calls = match results {
+                    0 | 1 => vec![ToolCall {
+                        id: "read".into(),
+                        name: READER.into(),
+                        arguments: json!({"uri": ["mock://small", "mock://large"][results]})
+                            .to_string(),
+                    }],
+                    2 => {
+                        events.push(Ok(ModelEvent::Text("done".into())));
+                        vec![]
+                    }
+                    _ => panic!("unexpected number of tool results"),
+                };
+                events.push(Ok(ModelEvent::Complete {
+                    calls,
+                    usage: Some(Usage {
+                        input_tokens: 100 + 1_200 * results as u64,
+                        output_tokens: 20,
+                    }),
+                }));
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        let model = MeasuredModel(WorkbenchModel {
+            mcp_catalog: None,
+            prompt_models: None,
+            strict_policy: None,
+            client: Client::Google(
+                pi_rs::google::Google::new("https://fixture.invalid", "key").unwrap(),
+            ),
+            block_images: false,
+            supports_images: Some(true),
+            session_affinity: &[],
+            price: None,
+        });
+        let mut session = SessionBuilder::new(Arc::new(model), "fixture")
+            .extension(Arc::new(Reader))
+            .unwrap()
+            .limits(Limits {
+                context_window: Some(8_192),
+                ..Limits::default()
+            })
+            .in_memory()
+            .unwrap();
+        session
+            .controls()
+            .set_auto_compaction_enabled(false)
+            .unwrap();
+
+        assert_eq!(session.prompt("Read both images").await.unwrap(), "done");
+    }
 
     #[tokio::test]
     async fn responses_session_cache_key_uses_external_identity_and_skips_summaries() {
