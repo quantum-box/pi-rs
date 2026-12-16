@@ -2666,13 +2666,17 @@ An explicit Pi `package.json` resource list contributes themes only and prevents
 previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
 Positive package prompt and theme path globs resolve parents in their literal
-prefix before matching. On Windows, a path rooted without its own volume uses
+prefix before matching. Positive theme path globs also collapse dot components
+and repeated separators. On Windows, a path rooted without its own volume uses
 the package's drive or share. Theme matching expands home-relative paths and
 file URLs. A positive theme glob starting with `~/` uses a literal `~` directory
 at the package root when present and expands against the home directory
 otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
-Theme glob scans stay inside the package and honor its ignore rules.
+Theme glob scans stay inside the package and honor its ignore rules. A positive
+theme glob skips files with a dot-prefixed component below the package root.
+Explicit file and directory entries can still select such paths, subject to
+manifest exclusions and exact overrides.
 Prompt path globs retain bounded traversal, and a parent after an unresolved
 glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination

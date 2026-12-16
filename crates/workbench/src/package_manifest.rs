@@ -317,6 +317,15 @@ pub fn is_native_executable(_path: &Path, metadata: &Metadata) -> bool {
 
 /// Apply native include, exclude, force-include and force-exclude precedence.
 pub fn select_resource_with(filters: &[String], matches: impl Fn(&str, bool) -> bool) -> bool {
+    select_resource_with_includes(filters, |pattern| matches(pattern, false), &matches)
+}
+
+/// Apply native manifest precedence with a separate matcher for positive entries.
+pub fn select_resource_with_includes(
+    filters: &[String],
+    matches_include: impl Fn(&str) -> bool,
+    matches_override: impl Fn(&str, bool) -> bool,
+) -> bool {
     if filters.is_empty() {
         return false;
     }
@@ -324,25 +333,25 @@ pub fn select_resource_with(filters: &[String], matches: impl Fn(&str, bool) -> 
         .iter()
         .filter(|filter| !filter.starts_with(['!', '+', '-']))
         .peekable();
-    let mut included = plain.peek().is_none() || plain.any(|pattern| matches(pattern, false));
+    let mut included = plain.peek().is_none() || plain.any(|pattern| matches_include(pattern));
     if filters
         .iter()
         .filter_map(|filter| filter.strip_prefix('!'))
-        .any(|pattern| matches(pattern, false))
+        .any(|pattern| matches_override(pattern, false))
     {
         included = false;
     }
     if filters
         .iter()
         .filter_map(|filter| filter.strip_prefix('+'))
-        .any(|pattern| matches(pattern, true))
+        .any(|pattern| matches_override(pattern, true))
     {
         included = true;
     }
     if filters
         .iter()
         .filter_map(|filter| filter.strip_prefix('-'))
-        .any(|pattern| matches(pattern, true))
+        .any(|pattern| matches_override(pattern, true))
     {
         included = false;
     }

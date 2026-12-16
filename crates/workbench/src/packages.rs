@@ -21,7 +21,8 @@ use pi_rs_workbench::package_manifest::{
 };
 use pi_rs_workbench::package_manifest::{
     extension_stem_matches, has_resource_fields, local_startup_manifest, manifest_pi,
-    resource_patterns, select_resource_with, validate_resource_patterns,
+    resource_patterns, select_resource_with, select_resource_with_includes,
+    validate_resource_patterns,
 };
 use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob};
 use pi_rs_workbench::process_cleanup::Children;
@@ -702,30 +703,40 @@ fn collect_package_themes_with_home(
     {
         for pattern in &mut patterns {
             if (pattern.starts_with("~/") || (cfg!(windows) && pattern.starts_with("~\\")))
-                && (has_path_glob(pattern) || has_extglob(pattern))
+                && is_package_theme_glob(pattern)
             {
                 pattern.insert_str(0, "./");
             }
         }
     }
-    let selects = |path: &Path, patterns: &[String]| {
-        select_resource_with(patterns, |pattern, exact| {
+    let selects = |path: &Path, patterns: &[String], visible_to_globs: bool| {
+        let matches = |pattern: &str, exact| {
             package_filter::matches_resource(path, root, pattern, exact, true, &home)
                 .unwrap_or(false)
-        })
+        };
+        select_resource_with_includes(
+            patterns,
+            |pattern| {
+                (visible_to_globs || !is_package_theme_glob(pattern)) && matches(pattern, false)
+            },
+            matches,
+        )
     };
     let mut themes = Vec::new();
     // Explicit files are authoritative: ignore files and symlink traversal
     // rules for directory scans must not hide a named manifest entry.
     for pattern in &patterns {
         let candidate = pattern.strip_prefix('+').unwrap_or(pattern);
-        if pattern.starts_with(['!', '-']) || has_path_glob(candidate) {
+        if pattern.starts_with(['!', '-'])
+            || has_path_glob(candidate)
+            || (!pattern.starts_with('+') && has_extglob(candidate))
+        {
             continue;
         }
         let path = root.join(candidate.replace('\\', "/"));
         if path.is_file()
             && path.extension().is_some_and(|ext| ext == "json")
-            && selects(&path, &patterns)
+            && selects(&path, &patterns, true)
         {
             themes.push(path);
         }
@@ -748,7 +759,15 @@ fn collect_package_themes_with_home(
     {
         if entry.file_type().is_some_and(|kind| kind.is_file())
             && entry.file_name().to_string_lossy().ends_with(".json")
-            && selects(entry.path(), &patterns)
+            && selects(
+                entry.path(),
+                &patterns,
+                entry.path().strip_prefix(root).is_ok_and(|relative| {
+                    relative
+                        .components()
+                        .all(|part| !part.as_os_str().to_string_lossy().starts_with('.'))
+                }),
+            )
         {
             themes.push(entry.into_path());
         }
@@ -1837,11 +1856,14 @@ fn package_glob_spelling(literal: &Path, suffix: &Path) -> String {
     pattern
 }
 
+fn is_package_theme_glob(pattern: &str) -> bool {
+    has_path_glob(pattern) || has_extglob(pattern)
+}
+
 fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
     use std::path::Component;
 
-    let is_pattern = |part: &str| has_path_glob(part) || has_extglob(part);
-    if pattern.starts_with(['!', '+', '-']) || !is_pattern(&pattern) {
+    if pattern.starts_with(['!', '+', '-']) || !is_package_theme_glob(&pattern) {
         return pattern;
     }
     // Resource matching already expands home paths and file URLs.
@@ -1856,17 +1878,36 @@ fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
     let spelling = &pi_rs_workbench::windows_shell_path(spelling);
     let input = package_glob_path(spelling);
     let rooted_on_package_volume = input.has_root() && !input.is_absolute();
-    if !rooted_on_package_volume && !input.components().any(|part| part == Component::ParentDir) {
-        return pattern;
-    }
-    // Keep the theme walk and its ignore rules. Only rebase positive path
-    // patterns that need lexical resolution.
-    match split_package_glob(dunce::simplified(root), &input, is_pattern) {
-        Some((literal, suffix)) if !suffix.as_os_str().is_empty() => {
-            package_glob_spelling(dunce::simplified(&literal), suffix)
+    let mut normalized = if rooted_on_package_volume
+        || input.components().any(|part| part == Component::ParentDir)
+    {
+        // Keep parent resolution before the first glob component and preserve
+        // the package walk as the boundary for discovery.
+        let Some((literal, suffix)) =
+            split_package_glob(dunce::simplified(root), &input, is_package_theme_glob)
+        else {
+            return pattern;
+        };
+        let suffix: PathBuf = suffix.components().collect();
+        if suffix.as_os_str().is_empty() {
+            return pattern;
         }
-        _ => pattern,
+        package_glob_spelling(dunce::simplified(&literal), &suffix)
+    } else {
+        // Components remove interior dots and repeated separators. A leading
+        // dot keeps a literal tilde relative during resource matching.
+        let path: PathBuf = input.components().collect();
+        let mut normalized = path.to_string_lossy().replace('\\', "/");
+        if normalized.starts_with("~/") {
+            normalized.insert_str(0, "./");
+        }
+        normalized
+    };
+    let directory_only = matches!(spelling.rsplit(['/', '\\']).next(), Some("" | "."));
+    if directory_only && !normalized.ends_with('/') {
+        normalized.push('/');
     }
+    normalized
 }
 
 fn expand_prompt_glob_variant(root: &Path, pattern: &str) -> Vec<PathBuf> {
@@ -3793,7 +3834,18 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
 
         let include = "~/package/assets/missing/../review*.json";
         assert_eq!(select(&[include]), std::slice::from_ref(&theme));
-        assert_eq!(select(&["~/package/assets/review*.json"]), std::slice::from_ref(&theme));
+        for include in [
+            "~/package/assets/review*.json",
+            "~/./package//assets/review*.json",
+            "~/package/assets/missing/.././review*.json",
+            "~/package/**/./review*.json",
+        ] {
+            assert_eq!(
+                select(&[include]),
+                std::slice::from_ref(&theme),
+                "{include}"
+            );
+        }
         #[cfg(windows)]
         assert_eq!(
             select(&[r"~\package\assets\missing\..\review*.json"]),
@@ -3801,6 +3853,46 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         );
         assert!(select(&["~/package/assets/review-home*.json"]).is_empty());
         assert!(select(&[include, "!./~/package/assets/review*.json"]).is_empty());
+    }
+
+    #[test]
+    fn package_theme_globs_skip_hidden_paths_relative_to_the_package() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(directory.path()).unwrap();
+        let root = home.join(".package");
+        let assets = root.join("~/assets");
+        let visible = assets.join("visible.json");
+        let hidden_file = assets.join(".draft.json");
+        let hidden_dir_file = assets.join(".drafts/theme.json");
+        std::fs::create_dir_all(hidden_dir_file.parent().unwrap()).unwrap();
+        for file in [&visible, &hidden_file, &hidden_dir_file] {
+            std::fs::write(file, "{}").unwrap();
+        }
+        let select = |patterns: &[&str]| {
+            collect_package_themes_with_home(&root, &json!({"themes": patterns}), || {
+                Some(home.clone())
+            })
+            .unwrap()
+        };
+
+        let glob = "~/./assets/**/*.json";
+        assert_eq!(select(&[glob]), std::slice::from_ref(&visible));
+        assert_eq!(select(&["**/./*.json"]), std::slice::from_ref(&visible));
+        assert!(select(&["~/assets/.*.json", "~/assets/.drafts/*.json"]).is_empty());
+
+        let file = "./~/assets/.draft.json";
+        let dir = "./~/assets/.drafts";
+        assert_eq!(select(&[file]), std::slice::from_ref(&hidden_file));
+        assert_eq!(select(&[dir]), std::slice::from_ref(&hidden_dir_file));
+        let exclude = "!./~/assets/**/*.json";
+        let force_include = format!("+{}", hidden_file.display());
+        let force_exclude = format!("-{}", hidden_file.display());
+        assert!(select(&[glob, dir, exclude]).is_empty());
+        assert_eq!(
+            select(&[glob, exclude, &force_include]),
+            std::slice::from_ref(&hidden_file)
+        );
+        assert!(select(&[glob, exclude, &force_include, &force_exclude]).is_empty());
     }
 
     #[test]
