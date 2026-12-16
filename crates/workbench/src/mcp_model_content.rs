@@ -1399,7 +1399,7 @@ mod tests {
                     Some(expected)
                 );
 
-                project_tool_results(&mut request, [], &McpToolNames::default());
+                project_tool_results(&mut request, [], &McpToolNameOwners::default());
                 let (_, content) = tools(&request.messages);
                 if self.application {
                     assert_eq!(content, self.body);
