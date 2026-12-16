@@ -707,10 +707,13 @@ already replaced the park's argument record, cancellation can use the wake's
 validated arguments when its saved intent identifies the same committed park
 and checkpoint. Waiting at an admission gate does not establish execution
 intent. Recovery preserves the original attempt through parked descendants.
-For a conversation checkpointable child, a reservation verified as ordinary
-execution leaves the abort budget available for cleanup. Generic tasks count
-each interrupted running reservation, including one running when the abort was
-marked.
+A nested tool retains the full cleanup budget only when the saved dispatch
+and arguments prove that the reservation caught by the abort mark ran. The
+evidence remains valid if the original registration is no longer loaded.
+A reservation interrupted before dispatch consumes a retry, even when an
+earlier dispatch or park supplies the subject arguments. Ordinary tasks
+count each interrupted running reservation, including one running when
+the abort was marked.
 After a wake, an interrupted call can retain a subject from the confirmed
 wake intent even if no after result was saved. An interrupted first execution
 of a non-replay-safe child can also retain its subject when the original
@@ -740,9 +743,11 @@ claim, lease and graph evidence. During recovery of an interrupted
 nested woken claim, writer contention or a conflict on a graph-wide prefix
 retains the subject evaluation in memory. A retry reuses the reserved
 evaluation when the claim, tool registration, and evidence still match. A
-change to the saved evidence prevents both reuse and reevaluation. With legacy
-graph tracking, changes under the fenced graph prefixes after receipt
-preparation require reconciliation.
+change to the saved evidence prevents both reuse and reevaluation. Live woken
+settlement also reserves its subject evaluation with the original checks before
+calling the tool's subject callback, so reopening can verify the same evidence.
+With legacy graph tracking, changes under the fenced graph prefixes after
+receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 At the restart limit, pi-rs gives a replay-safe conversation child one

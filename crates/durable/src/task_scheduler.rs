@@ -15946,14 +15946,9 @@ impl Scheduler {
             mutations: Vec::new(),
         };
         let mut next = running.clone();
-        if running.task.is_task_tool()
-            && matches!(running.task.owner(), TaskOwner::Task(_))
-            && self
-                .registry
-                .is_conversation_checkpointable_task(&running.task)
-            && (self.stage_aborted_subject_intent(&running.task, &mut subject)?
-                || running.task.abort_mark_caught_execution())
-        {
+        // The task and its persisted dispatch prove which reservation ran,
+        // even when the original registration is unavailable during recovery.
+        if self.stage_aborted_subject_intent(&running.task, &mut subject)? {
             // The marked reservation was running the tool. Keep the abort
             // budget for its cleanup, including on older marks with proof.
             next.task.yield_ready().map_err(Error::Transition)?;
@@ -15976,6 +15971,11 @@ impl Scheduler {
             CutoffSubjectAttempt::invalidate(retry);
             return Ok(None);
         };
+        if let Some((_, graph_version)) = woken_claim {
+            // A saved woken receipt can reach recovery after process loss.
+            // Persist the original checks before evaluating the subject here too.
+            return self.recover_cutoff_subject(task, evidence, graph_version, retry);
+        }
         let reg = self.registered(task)?;
         if let Some(previous) = retry {
             return Ok(previous.reuse(reg, &evidence));
@@ -34167,9 +34167,9 @@ mod tests {
             "child",
             true,
             |_: &Task| panic!("child replayed"),
-            |task: &Task| {
-                assert_eq!(task.restarts(), 0);
-                assert!(!task.is_final_abort_attempt());
+            move |task: &Task| {
+                assert_eq!(task.restarts(), u32::from(!arguments_saved));
+                assert_eq!(task.is_final_abort_attempt(), !arguments_saved);
                 Ok(Step::Succeed(json!(null)))
             },
         );
@@ -34187,14 +34187,15 @@ mod tests {
         assert_eq!(marked.attempt_id(), Some(child_attempt));
 
         // Reopen with the graph marked but the original execution reservation
-        // still alive in storage. Its argument evidence and fresh budget survive.
+        // still alive in storage. Only this attempt's own dispatch and
+        // arguments prove it ran before the abort and preserve the full budget.
         drop(scheduler);
         let mut scheduler = Scheduler::open(&path, registry).unwrap();
         let tasks = scheduler.ts();
         let recovered = tasks.load(child.id()).unwrap().unwrap();
         assert_eq!(recovered.task.state(), &TaskState::Ready);
         assert_eq!(recovered.task.attempt_id(), None);
-        assert_eq!(recovered.task.restarts(), 0);
+        assert_eq!(recovered.task.restarts(), u32::from(!arguments_saved));
         let marker_key = aborted_subject_intent_key(child.id());
         if let Some(expected) = &expected_marker {
             let store = tasks.store();
@@ -34224,7 +34225,7 @@ mod tests {
         let terminal = scheduler.get(child.id()).unwrap().unwrap();
         assert_eq!(terminal.state(), &TaskState::Cancelled);
         assert_eq!(terminal.attempt_id(), None);
-        assert_eq!(terminal.restarts(), 0);
+        assert_eq!(terminal.restarts(), u32::from(!arguments_saved));
         let marker = scheduler
             .ts()
             .store()

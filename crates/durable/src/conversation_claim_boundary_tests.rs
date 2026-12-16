@@ -13233,6 +13233,16 @@ async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_subjec
     .await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_live_subject_crash() {
+    exercise_nested_woken_live_receipt(
+        false,
+        NestedWokenSettlement::LiveSubjectCrashWithEvidenceChange,
+    )
+    .await;
+}
+
 fn nested_woken_root_conversation(store: &durable_store::Store) -> uuid::Uuid {
     crate::task_store::TaskStore::new(store)
         .list()
@@ -13274,6 +13284,7 @@ enum NestedWokenSettlement {
     RecoverAfterSubjectCrash,
     RecoverAfterGraphWrite { related: bool },
     RecoverAfterSubjectCrashWithEvidenceChange,
+    LiveSubjectCrashWithEvidenceChange,
 }
 
 async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
@@ -13281,7 +13292,10 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
 
     let contend_recovery = matches!(settlement, RecoverWithBusyWriter);
     let small_budget = matches!(settlement, RecoverWithBusyWriter | RecoverAfterSubjectCrash);
-    let changed_after_crash = matches!(settlement, RecoverAfterSubjectCrashWithEvidenceChange);
+    let changed_after_crash = matches!(
+        settlement,
+        RecoverAfterSubjectCrashWithEvidenceChange | LiveSubjectCrashWithEvidenceChange
+    );
     let interrupt_subject = matches!(settlement, RecoverAfterSubjectCrash) || changed_after_crash;
     let graph_write = match settlement {
         RecoverAfterGraphWrite { related } => Some(related),
@@ -13343,7 +13357,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         assert!(!child.task.abort_requested());
         assert_eq!(child.task.state(), &crate::task::TaskState::Running);
     }
-    if !matches!(settlement, NestedWokenSettlement::Live) {
+    if !matches!(settlement, Live | LiveSubjectCrashWithEvidenceChange) {
         let mut stopped = launch(true, true);
         let saved = tokio::time::timeout(Duration::from_secs(10), async {
             while !dir.path().join("woken-receipt").exists() {
@@ -13381,7 +13395,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         .await;
         stopped.kill().unwrap();
         stopped.wait().unwrap();
-        entered.expect("woken recovery did not enter subject evaluation");
+        entered.expect("worker did not enter woken subject evaluation");
         if changed_after_crash {
             let store = durable_store::Store::open(dir.path().join("db")).unwrap();
             rewrite_nested_woken_conversation(&store, nested_woken_root_conversation(&store));

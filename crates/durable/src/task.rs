@@ -519,12 +519,6 @@ impl Task {
         Ok(())
     }
 
-    pub(crate) fn abort_mark_caught_execution(&self) -> bool {
-        self.abort_requested
-            && self.aborted_execution_attempt.is_some()
-            && self.aborted_execution_attempt == self.attempt_id
-    }
-
     pub(crate) fn yield_ready(&mut self) -> Result<(), TransitionError> {
         self.require_running()?;
         self.state = TaskState::Ready;

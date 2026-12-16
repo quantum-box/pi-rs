@@ -2065,6 +2065,7 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
         }
     }
 
+    let mut interrupted_reservations = Vec::new();
     let deliveries = if wake_before_abort {
         // With the driver stopped, control exactly when the next reservation
         // commits and leave its handler undispatched.
@@ -2188,6 +2189,7 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
             for parked in &children {
                 let id = parked.task.id();
                 let expected = if reserved.iter().any(|invocation| invocation.task_id() == id) {
+                    interrupted_reservations.push(id);
                     TaskState::Running
                 } else {
                     TaskState::Ready
@@ -2245,9 +2247,11 @@ async fn exercise_parked_child_subjects(timing: ParkAbortTiming, replace_evidenc
     for record in children {
         let child = tasks.load(record.task.id()).unwrap().unwrap().task;
         assert_eq!(child.state(), &TaskState::Cancelled);
-        if reserve_before_abort {
-            assert_eq!(child.restarts(), 0, "the wake was not an abort attempt");
-        }
+        assert_eq!(
+            child.restarts(),
+            u32::from(interrupted_reservations.contains(&child.id())),
+            "an interrupted wake reservation without its own dispatch consumes a retry"
+        );
         let left = child.input()["value"] == "left";
         if left {
             left_id = Some(child.id());
@@ -3267,7 +3271,7 @@ async fn abort_of_recovered_initial_children_uses_only_verified_execution_argume
                 .unwrap();
             let task = tasks.load(id).unwrap().unwrap().task;
             assert_eq!(task.state(), &TaskState::Cancelled);
-            assert_eq!(task.restarts(), 0);
+            assert_eq!(task.restarts(), u32::from(reserve_again));
             let expected = if dispatched && !replace_arguments {
                 json!({"Ok":{"path":"normalized/path"}})
             } else {
