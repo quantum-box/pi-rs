@@ -1820,7 +1820,10 @@ impl DurableTaskHost for Host<'_, '_> {
                 .await?
                 .read_nested_park_cancel_subject(child.task_id());
         }
-        Ok(task.nested_tool_subject().cloned())
+        Ok(task
+            .nested_cutoff_subject()
+            .or_else(|| task.nested_tool_subject())
+            .cloned())
     }
 
     async fn wait_child_result(
@@ -2799,6 +2802,33 @@ impl Executor {
         }
         Ok(Step::Succeed(value))
     }
+    fn restart_subject_arguments(&self, dispatch: &Task) -> Option<serde_json::Value> {
+        let checkpoint = dispatch.checkpoint();
+        let arguments = match checkpoint.phase.as_str() {
+            "replay-safe-async-prepared" => {
+                let stored: HookCheckpoint =
+                    serde_json::from_value(checkpoint.data.clone()).ok()?;
+                if stored.version != 1 || stored.outcome.is_some() || stored.host_error.is_some() {
+                    return None;
+                }
+                stored.arguments
+            }
+            "replay-safe-async-wait" if parked_task_woke(dispatch) => {
+                let stored: ParkCheckpoint =
+                    serde_json::from_value(checkpoint.data.clone()).ok()?;
+                if !matches!(stored.version, 1 | 2)
+                    || (stored.version == 2 && stored.park_attempt.is_none_or(|id| id.is_nil()))
+                {
+                    return None;
+                }
+                stored.arguments
+            }
+            _ => return None,
+        };
+        self.validate_hook_arguments(&arguments).ok()?;
+        Some(arguments)
+    }
+
     fn run_with_restart_cleanup(
         &self,
         task: &Task,
@@ -2811,7 +2841,7 @@ impl Executor {
         {
             return Err("restart hook identity changed".into());
         }
-        if let Some(value) = admission.restart_hook_receipt(self, None)? {
+        if let Some(value) = admission.restart_hook_receipt(self, None, None)? {
             super::validate_restart_after_result(&value)?;
             return Ok(Step::Succeed(serde_json::Value::Null));
         }
@@ -2897,7 +2927,28 @@ impl Executor {
         {
             return Err("restart hook identity changed during execution".into());
         }
-        admission.restart_hook_receipt(self, Some(&value))?;
+        let dispatch = admission.restart_subject_dispatch();
+        let subject = if let Some(dispatch) = dispatch.as_ref()
+            && let Some(arguments) = self.restart_subject_arguments(dispatch)
+        {
+            let subject = self.nested_subject(task, &arguments);
+            if !self
+                .identity
+                .matches(self.tool.as_ref(), &self.implementation, self.version)
+            {
+                return Err("restart hook identity changed during subject computation".into());
+            }
+            subject.map(|subject| (dispatch, subject))
+        } else {
+            None
+        };
+        admission.restart_hook_receipt(
+            self,
+            Some(&value),
+            subject
+                .as_ref()
+                .map(|(dispatch, subject)| (*dispatch, self.identity.spec.name.as_str(), subject)),
+        )?;
         #[cfg(test)]
         {
             let hook = restart_receipt_hooks().lock().unwrap().remove(&task.id());
@@ -2951,6 +3002,23 @@ impl Handler for Executor {
         }
         Ok(lease)
     }
+    fn nested_cutoff_subject(
+        &self,
+        task: &Task,
+        arguments: &serde_json::Value,
+    ) -> Option<pi_rs_core::NestedToolSubject> {
+        if !self
+            .identity
+            .matches(self.tool.as_ref(), &self.implementation, self.version)
+            || !arguments.is_object()
+            || !jsonschema::validator_for(&self.identity.spec.parameters)
+                .is_ok_and(|schema| schema.is_valid(arguments))
+        {
+            return None;
+        }
+        self.nested_subject(task, arguments)
+    }
+
     fn requires_park_cancel_claim(&self) -> bool {
         self.park_cancel.is_some()
     }
@@ -4418,6 +4486,7 @@ impl Handler for Executor {
                 }
                 return Err("normalized arguments do not match schema".into());
             }
+            admission.record_cancel_subject_arguments(cancellation, &args)?;
             let context = ToolContext {
                 operation_id: task.id(),
                 cancellation: cancellation.clone(),

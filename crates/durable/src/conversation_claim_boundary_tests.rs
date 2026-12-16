@@ -12561,21 +12561,28 @@ async fn nested_woken_owned_graph_mark_requires_ancestor_fence() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(false).await;
+    exercise_nested_woken_live_receipt(false, false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn selected_nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(true).await;
+    exercise_nested_woken_live_receipt(true, false).await;
 }
 
-async fn exercise_nested_woken_live_receipt(selected: bool) {
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_subject_survives_recovery_without_after() {
+    exercise_nested_woken_live_receipt(false, true).await;
+}
+
+async fn exercise_nested_woken_live_receipt(selected: bool, reopen_before_settlement: bool) {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     if selected {
         std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     }
-    let launch = |resume: bool| {
+    let launch = |resume: bool, hold_receipt: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -12588,9 +12595,12 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
                 .env("PI_TEST_NESTED_WOKEN_RESUME", "1")
                 .env("PI_TEST_WOKEN_REAL", "1");
         }
+        if hold_receipt {
+            command.env("PI_TEST_WOKEN_HOLD_AFTER_RECEIPT", dir.path());
+        }
         command.spawn().unwrap()
     };
-    let mut initial = launch(false);
+    let mut initial = launch(false, false);
     tokio::time::timeout(Duration::from_secs(20), async {
         while !dir.path().join("nested-woken").exists() {
             assert!(initial.try_wait().unwrap().is_none());
@@ -12615,7 +12625,20 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         assert!(!child.task.abort_requested());
         assert_eq!(child.task.state(), &crate::task::TaskState::Running);
     }
-    let mut resumed = launch(true);
+    if reopen_before_settlement {
+        let mut stopped = launch(true, true);
+        let saved = tokio::time::timeout(Duration::from_secs(10), async {
+            while !dir.path().join("woken-receipt").exists() {
+                assert!(stopped.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stopped.kill().unwrap();
+        stopped.wait().unwrap();
+        saved.expect("nested woken receipt did not reach the recovery boundary");
+    }
+    let mut resumed = launch(true, false);
     let (child_id, interrupted) = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             assert!(resumed.try_wait().unwrap().is_none());
@@ -12644,6 +12667,18 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
                     let receipt: Value = serde_json::from_slice(&receipt.value).unwrap();
                     assert_eq!(receipt["version"], if selected { 2 } else { 1 });
                     assert_eq!(!receipt["after_result"].is_null(), selected);
+                    let expected = Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("nested/normalized"),
+                    )]));
+                    if selected {
+                        assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                        assert!(child.task.nested_cutoff_subject().is_none());
+                    } else {
+                        assert_eq!(child.task.nested_cutoff_subject(), Some(&expected));
+                        assert!(child.task.nested_cancel_subject().is_none());
+                        assert!(receipt["nested_subject"].is_null());
+                    }
                     break (
                         child.task.id(),
                         child.task.woken_interrupted_attempt().unwrap(),
@@ -12672,6 +12707,15 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         .load(child_id)
         .unwrap()
         .unwrap();
+    if !selected {
+        assert_eq!(
+            terminal.task.nested_cutoff_subject(),
+            Some(&Ok(serde_json::Map::from_iter([(
+                "path".into(),
+                json!("nested/normalized"),
+            )])))
+        );
+    }
     let boundary = store.put_version().unwrap();
     let wake_checks = crate::async_task_tool::unsafe_park_proof::woken_terminal_checks(
         &store,
@@ -12721,7 +12765,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         crate::task::TaskState::Failed(_)
     ));
     drop(reopened);
-    let mut second_reopen = launch(true);
+    let mut second_reopen = launch(true, false);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(second_reopen.try_wait().unwrap().is_none());
     second_reopen.kill().unwrap();

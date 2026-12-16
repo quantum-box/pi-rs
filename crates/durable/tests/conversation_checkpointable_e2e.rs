@@ -39,14 +39,28 @@ impl Tool for LiveChildrenTool {
         }
     }
 
+    async fn prepare_arguments(&self, mut arguments: Value) -> pi_rs_core::ExtensionResult<Value> {
+        if self.name == "leaf" {
+            arguments["path"] = json!("normalized/path");
+        }
+        Ok(arguments)
+    }
+
     fn nested_call_subject(
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
-        if self.name == "leaf" && arguments["value"] == "left" {
-            return Err("leaf subject unavailable".into());
+        assert_eq!(self.name, "leaf");
+        match arguments["path"].as_str() {
+            Some("normalized/path") if arguments["value"] == "left" => {
+                Err("leaf subject unavailable".into())
+            }
+            Some(path) => Ok(Some(serde_json::Map::from_iter([(
+                "path".into(),
+                json!(path),
+            )]))),
+            None => Err("missing normalized path".into()),
         }
-        Ok(None)
     }
 
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
@@ -288,17 +302,17 @@ fn live_children_setup(
 
 #[tokio::test]
 async fn immediately_admitted_siblings_run_and_settle_while_parent_is_running() {
-    exercise_immediately_admitted_siblings(false, false, false).await;
+    exercise_immediately_admitted_siblings(false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn immediately_admitted_siblings_are_cancelled_with_their_parent() {
-    exercise_immediately_admitted_siblings(true, false, false).await;
+    exercise_immediately_admitted_siblings(true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn immediately_admitted_unsafe_siblings_publish_committed_results() {
-    exercise_immediately_admitted_siblings(false, true, false).await;
+    exercise_immediately_admitted_siblings(false, true, false, false).await;
 }
 
 #[tokio::test]
@@ -756,18 +770,24 @@ async fn failed_nested_child_keeps_the_subject_of_its_validated_arguments() {
 
 #[tokio::test]
 async fn immediately_admitted_children_can_settle_under_an_unsafe_parent() {
-    exercise_immediately_admitted_siblings(false, true, true).await;
+    exercise_immediately_admitted_siblings(false, true, true, false).await;
 }
 
 #[tokio::test]
 async fn aborting_an_unsafe_parent_cancels_immediately_admitted_children() {
-    exercise_immediately_admitted_siblings(true, true, true).await;
+    exercise_immediately_admitted_siblings(true, true, true, false).await;
+}
+
+#[tokio::test]
+async fn abort_ignores_replaced_execution_arguments() {
+    exercise_immediately_admitted_siblings(true, false, false, true).await;
 }
 
 async fn exercise_immediately_admitted_siblings(
     abort: bool,
     unsafe_children: bool,
     unsafe_parent: bool,
+    replaced_arguments: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -821,6 +841,32 @@ async fn exercise_immediately_admitted_siblings(
             .count(),
         2
     );
+    if replaced_arguments {
+        let right = tasks
+            .iter()
+            .find(|entry| entry.task.input()["value"] == "right")
+            .unwrap();
+        let key = format!(
+            "durable/checkpointable-cancel-subject/{}/arguments",
+            right.task.id()
+        )
+        .into_bytes();
+        let entry = store.get(&key).unwrap().unwrap();
+        let mut proof: Value = serde_json::from_slice(&entry.value).unwrap();
+        proof["arguments"]["path"] = json!("substituted/path");
+        store
+            .commit(
+                &[durable_store::Check {
+                    key: key.clone(),
+                    expected: durable_store::Expected::Version(entry.version),
+                }],
+                &[durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&proof).unwrap(),
+                }],
+            )
+            .unwrap();
+    }
     if abort {
         let result = tokio::time::timeout(
             Duration::from_secs(15),
@@ -850,7 +896,19 @@ async fn exercise_immediately_admitted_siblings(
         }) {
             let cancelled = store.load(child.task.id()).unwrap().unwrap();
             assert_eq!(cancelled.task.state(), &TaskState::Cancelled);
+            let task = serde_json::to_value(&cancelled.task).unwrap();
+            let expected = if child.task.input()["value"] == "left" {
+                json!({"Err":"leaf subject unavailable"})
+            } else if replaced_arguments {
+                Value::Null
+            } else {
+                json!({"Ok":{"path":"normalized/path"}})
+            };
+            assert_eq!(task["nested_tool_subject"], expected);
+            assert!(task["nested_cancel_subject"].is_null());
         }
+        let root = store.load(root.task.id()).unwrap().unwrap();
+        assert!(serde_json::to_value(&root.task).unwrap()["nested_tool_subject"].is_null());
     } else {
         release.add_permits(2);
         tokio::time::timeout(Duration::from_secs(15), scheduler.wait(conversation))
@@ -867,30 +925,52 @@ async fn exercise_immediately_admitted_siblings(
         .into_iter()
         .filter(|batch| batch.phase == "subject_dropped")
         .collect();
-    if abort {
-        assert!(reports.is_empty());
-    } else {
-        let [batch] = reports.as_slice() else {
-            panic!("expected a single nested subject report: {reports:?}");
-        };
-        assert_eq!(batch.conversation_id, conversation);
-        assert!(tasks.iter().any(|entry| {
-            entry.task.id() == batch.operation_id
-                && entry.task.input()["value"] == "left"
-                && entry.task.owner() == &pi_rs_durable::task::TaskOwner::Task(root.task.id())
-        }));
-        let [report] = batch.reports.as_slice() else {
-            panic!("expected one subject diagnostic: {batch:?}");
-        };
-        assert_eq!(report.extension, "leaf");
-        assert_eq!(report.operation, "subject");
-        assert_eq!(report.error, "leaf subject unavailable");
+    let [batch] = reports.as_slice() else {
+        panic!("expected a single nested subject report: {reports:?}");
+    };
+    assert_eq!(batch.conversation_id, conversation);
+    assert!(tasks.iter().any(|entry| {
+        entry.task.id() == batch.operation_id
+            && entry.task.input()["value"] == "left"
+            && entry.task.owner() == &pi_rs_durable::task::TaskOwner::Task(root.task.id())
+    }));
+    let [report] = batch.reports.as_slice() else {
+        panic!("expected one subject diagnostic: {batch:?}");
+    };
+    assert_eq!(report.extension, "leaf");
+    assert_eq!(report.operation, "subject");
+    assert_eq!(report.error, "leaf subject unavailable");
+    if !abort {
         let marker = format!(
             "runtime/extension-report-index/{conversation}/{}/subject_dropped",
             batch.operation_id
         );
         assert!(store.get(marker.as_bytes()).unwrap().is_some());
-        let indexed: Vec<_> = scheduler
+    }
+    let indexed: Vec<_> = scheduler
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 16)
+        .unwrap()
+        .into_iter()
+        .filter(|delivery| delivery.batch.phase == "subject_dropped")
+        .map(|delivery| delivery.batch)
+        .collect();
+    assert_eq!(indexed, reports);
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+    if abort {
+        let (options, _) = live_children_setup(
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            Arc::new(tokio::sync::Semaphore::new(0)),
+            None,
+            false,
+            unsafe_children,
+            LiveChildrenParent::Checkpointable { unsafe_parent },
+            false,
+        );
+        let reopened = Scheduler::open(&path, options).unwrap();
+        let indexed: Vec<_> = reopened
             .subscribe_extension_reports()
             .unwrap()
             .read(0, 16)
@@ -900,9 +980,8 @@ async fn exercise_immediately_admitted_siblings(
             .map(|delivery| delivery.batch)
             .collect();
         assert_eq!(indexed, reports);
+        reopened.shutdown().await.unwrap();
     }
-    driver.shutdown().unwrap();
-    scheduler.shutdown().await.unwrap();
 }
 
 #[tokio::test]

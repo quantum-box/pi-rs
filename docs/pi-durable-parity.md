@@ -646,7 +646,7 @@ A replay-safe child that returns an execution error after input validation
 retains its subject with the failed task.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
-JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/3bb36e890c0b1935567684a550ab48b83f1cba36/packages/durable/docs/spec.md#L4184-L4216).
 An oversized subject or callback error produces a `subject_dropped` warning
 in the call details. When subject metadata is present, call rows that exceed
 the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
@@ -666,9 +666,18 @@ terminal commit from a saved receipt.
 The cancellation commits any subject warning with the terminal task. The
 extension report subscription indexes the saved warning on its next read,
 including after reopening. The terminal transaction stores the warning
-independently of the observer's index. Subject handling remains open for
-cancellation during ordinary execution, interruption without verified after
-evidence, and settlement at the restart limit.
+independently of the observer's index. Ordinary cancellation similarly retains
+the subject of an owned child whose exact execution attempt recorded validated
+final arguments. A claimed interruption after wake can retain the subject
+from the authenticated wake intent even when no selected after result was
+saved. The interrupted outcome still requires reconciliation. Older ordinary
+executions without final argument evidence have no subject on cancellation.
+A standalone nested tool also retains its subject at the restart limit
+when cleanup runs and the execution reservation has a matching intent with
+validated arguments. Settlement uses the saved cleanup receipt, including
+any warning. Reopening a completed cleanup does not recompute the subject.
+Model-issued calls, attempts without a verified intent, and attempts beyond
+the limit that skip cleanup do not acquire a subject.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.

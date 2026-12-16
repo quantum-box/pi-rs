@@ -97,8 +97,21 @@ impl Task {
     }
 
     pub(crate) fn nested_tool_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
-        if self.abort_requested
+        // An internal restart drain still settles as a restart failure.
+        if self.restart_externally_aborted()
             || !matches!(self.state, TaskState::Succeeded(_) | TaskState::Failed(_))
+        {
+            return None;
+        }
+        self.nested_tool_subject.as_ref()
+    }
+
+    /// Execution-intent metadata committed with an aborted or interrupted child.
+    /// Receipt-backed after metadata is exposed separately.
+    pub(crate) fn nested_cutoff_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if !self.restart_externally_aborted()
+            || !matches!(self.state, TaskState::Cancelled | TaskState::Failed(_))
+            || !matches!(self.owner, TaskOwner::Task(_))
         {
             return None;
         }

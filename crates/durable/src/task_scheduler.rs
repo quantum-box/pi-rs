@@ -86,6 +86,15 @@ pub trait Handler: Send + Sync {
     > {
         Err(crate::nested_identity::LeaseFailure::Mismatch)
     }
+    /// Derive presentation metadata from execution arguments authenticated by the scheduler.
+    #[doc(hidden)]
+    fn nested_cutoff_subject(
+        &self,
+        _task: &Task,
+        _arguments: &Value,
+    ) -> Option<pi_rs_core::NestedToolSubject> {
+        None
+    }
     /// Abort-only reservation. The default never grants ordinary admission or memo access.
     fn run_abort_with_admission(
         &self,
@@ -173,6 +182,7 @@ pub(crate) enum HookFenceError {
 }
 enum CheckpointableFence<'a> {
     CreateIntent,
+    ExecutionArguments,
     Undispatched,
     Hook,
     Progress(&'a crate::async_task_tool::DurableToolProgress),
@@ -1222,6 +1232,112 @@ pub(crate) struct ConversationCancelReceipt {
     pub nested_subject: Option<pi_rs_core::NestedToolSubject>,
 }
 
+// Separate from Task and from result receipts. The join records which execution
+// was aborted before the scheduler replaces its attempt ID with a cleanup ID.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelSubjectIntent {
+    attempt: Uuid,
+    arguments: Value,
+}
+
+fn cancel_subject_intent_key(id: Uuid) -> Vec<u8> {
+    format!("durable/checkpointable-cancel-subject/{id}/arguments").into_bytes()
+}
+
+fn cancel_subject_dispatch_key(id: Uuid, attempt: Uuid) -> Vec<u8> {
+    format!("durable/checkpointable-cancel-subject/{id}/{attempt}/dispatch").into_bytes()
+}
+
+fn aborted_subject_intent_key(id: Uuid) -> Vec<u8> {
+    format!("durable/checkpointable-cancel-subject/{id}/aborted").into_bytes()
+}
+
+impl CancelSubjectIntent {
+    fn execution_checks(
+        &self,
+        store: &durable_store::Store,
+        task: &Task,
+        arguments_version: u64,
+        joining: bool,
+    ) -> Result<Option<[durable_store::Check; 2]>, Error> {
+        let namespace = if task.replay_safe() {
+            "durable/replay-safe-async"
+        } else {
+            "durable/unsafe-park-async"
+        };
+        let key = format!("{namespace}/{}/{}/intent", task.id(), self.attempt).into_bytes();
+        let Some(entry) = store.get(&key).map_err(task_store::Error::from)? else {
+            return Ok(None);
+        };
+        let Ok(mut intent) = serde_json::from_slice::<Task>(&entry.value) else {
+            return Ok(None);
+        };
+        if self.attempt.is_nil()
+            || intent.attempt_id() != Some(self.attempt)
+            || intent.state() != &TaskState::Running
+            || intent.abort_requested()
+            || intent.id() != task.id()
+            || intent.owner() != task.owner()
+            || intent.kind() != task.kind()
+            || intent.definition_version() != task.definition_version()
+            || intent.input() != task.input()
+            || intent.replay_safe() != task.replay_safe()
+            || intent.checkpoint() != task.checkpoint()
+            || (task.checkpoint().phase != "initial"
+                && (!matches!(
+                    task.checkpoint().phase.as_str(),
+                    "replay-safe-async-prepared" | "replay-safe-async-wait"
+                ) || task.checkpoint().data.get("arguments") != Some(&self.arguments)))
+        {
+            return Ok(None);
+        }
+        if joining && (intent.request_abort().is_err() || intent != *task) {
+            return Ok(None);
+        }
+        // The argument record and its dispatch marker must come from the same
+        // checked write. A later replacement of either record loses that link.
+        let dispatch_key = cancel_subject_dispatch_key(task.id(), self.attempt);
+        let Some(dispatch) = store.get(&dispatch_key).map_err(task_store::Error::from)? else {
+            return Ok(None);
+        };
+        let arguments_key = cancel_subject_intent_key(task.id());
+        let commit = store
+            .commit_for_version(&arguments_key, arguments_version)
+            .map_err(task_store::Error::from)?;
+        let intent_commit = store
+            .commit_for_version(&key, entry.version)
+            .map_err(task_store::Error::from)?;
+        if !dispatch.value.is_empty()
+            || !intent_commit
+                .zip(commit)
+                .is_some_and(|(intent, dispatch)| intent < dispatch)
+            || commit
+                != store
+                    .commit_for_version(&dispatch_key, dispatch.version)
+                    .map_err(task_store::Error::from)?
+        {
+            return Ok(None);
+        }
+        Ok(Some([
+            durable_store::Check {
+                key,
+                expected: durable_store::Expected::Version(entry.version),
+            },
+            durable_store::Check {
+                key: dispatch_key,
+                expected: durable_store::Expected::Version(dispatch.version),
+            },
+        ]))
+    }
+}
+
+struct NestedCutoffSubject {
+    value: pi_rs_core::NestedToolSubject,
+    conversation: Uuid,
+    checks: Vec<durable_store::Check>,
+}
+
 fn stage_cancel_subject_report(
     store: &durable_store::Store,
     transaction: &mut task_store::OwnedBatch,
@@ -1229,7 +1345,10 @@ fn stage_cancel_subject_report(
     conversation: Uuid,
     tool: &crate::task_tool::Identity,
 ) -> Result<(), Error> {
-    if let Some(Err(reason)) = task.nested_cancel_subject() {
+    if let Some(Err(reason)) = task
+        .nested_cancel_subject()
+        .or_else(|| task.nested_cutoff_subject())
+    {
         crate::report::stage_batch(
             store,
             transaction,
@@ -1887,6 +2006,91 @@ fn restart_receipt_key(id: Uuid) -> Vec<u8> {
 fn restart_intent_key(id: Uuid, attempt: Uuid) -> Vec<u8> {
     format!("durable/replay-safe-async/{id}/restart-intent/{attempt}").into_bytes()
 }
+fn restart_subject_intent_key(id: Uuid) -> Vec<u8> {
+    format!("durable/replay-safe-async/{id}/restart-subject-intent").into_bytes()
+}
+
+fn restart_subject_receipt_key(id: Uuid) -> Vec<u8> {
+    format!("durable/replay-safe-async/{id}/restart-subject").into_bytes()
+}
+
+fn replay_safe_dispatch_key(id: Uuid, attempt: Uuid) -> Vec<u8> {
+    format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes()
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartSubjectIntent {
+    attempt: Uuid,
+    version: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestartSubjectReceipt {
+    conversation: Uuid,
+    tool: String,
+    subject: pi_rs_core::NestedToolSubject,
+}
+
+struct RestartSubjectDispatch {
+    task: Task,
+    conversation: Uuid,
+    checks: Vec<durable_store::Check>,
+}
+
+fn restart_subject_dispatch(
+    store: &durable_store::Store,
+    task: &Task,
+) -> Option<RestartSubjectDispatch> {
+    if !task.holds_restart_cleanup()
+        || task.restart_externally_aborted()
+        || !matches!(task.owner(), TaskOwner::Task(_))
+    {
+        return None;
+    }
+    let key = restart_subject_intent_key(task.id());
+    let entry = store.get(&key).ok()??;
+    let proof: RestartSubjectIntent = serde_json::from_slice(&entry.value).ok()?;
+    let intent_key = replay_safe_dispatch_key(task.id(), proof.attempt);
+    let intent_entry = store.get(&intent_key).ok()??;
+    let intent: Task = serde_json::from_slice(&intent_entry.value).ok()?;
+    if intent_entry.version != proof.version
+        || proof.attempt.is_nil()
+        || intent.attempt_id() != Some(proof.attempt)
+        || intent.id() != task.id()
+        || intent.owner() != task.owner()
+        || intent.input() != task.input()
+        || intent.kind() != task.kind()
+        || intent.definition_version() != task.definition_version()
+        || intent.checkpoint() != task.checkpoint()
+        || intent.state() != &TaskState::Running
+        || intent.abort_requested()
+        || !intent.is_task_tool()
+        || !intent.replay_safe()
+        || intent.restart_limit() != task.restart_limit()
+        || intent.restarts().checked_add(1) != Some(task.restart_limit())
+    {
+        return None;
+    }
+    let (conversation, mut checks) = standalone_cleanup_owner_checks(store, task).ok()?;
+    checks.extend([
+        durable_store::Check {
+            key,
+            expected: durable_store::Expected::Version(entry.version),
+        },
+        durable_store::Check {
+            key: intent_key,
+            expected: durable_store::Expected::Version(intent_entry.version),
+        },
+    ]);
+    Some(RestartSubjectDispatch {
+        task: intent,
+        conversation,
+        checks,
+    })
+}
+
 pub(crate) fn restart_receipt_evidence(
     store: &durable_store::Store,
     task: &Task,
@@ -1946,6 +2150,13 @@ fn interrupted_owner_checks(
     store: &durable_store::Store,
     task: &Task,
 ) -> Result<Vec<durable_store::Check>, String> {
+    standalone_cleanup_owner_checks(store, task).map(|(_, checks)| checks)
+}
+
+fn standalone_cleanup_owner_checks(
+    store: &durable_store::Store,
+    task: &Task,
+) -> Result<(Uuid, Vec<durable_store::Check>), String> {
     let tasks = TaskStore::new(store);
     let mut current = task.clone();
     let mut seen = HashSet::new();
@@ -2002,11 +2213,10 @@ fn interrupted_owner_checks(
                     key: edge,
                     expected: durable_store::Expected::Missing,
                 });
-                break;
+                return Ok((*id, checks));
             }
         }
     }
-    Ok(checks)
 }
 pub(crate) fn interrupted_receipt_evidence(
     store: &durable_store::Store,
@@ -7755,10 +7965,15 @@ impl AdmissionHandle<'_> {
             .map_err(|e| e.to_string())?;
         Ok(None)
     }
+    pub(crate) fn restart_subject_dispatch(&self) -> Option<Task> {
+        restart_subject_dispatch(self.owner_store(), &self.running.task).map(|proof| proof.task)
+    }
+
     pub(crate) fn restart_hook_receipt(
         &self,
         handler: &dyn Handler,
         result: Option<&Value>,
+        subject: Option<(&Task, &str, &pi_rs_core::NestedToolSubject)>,
     ) -> Result<Option<Value>, String> {
         if !self.abort || !self.standalone || self.lease.retired {
             return Err("invalid cleanup lease".into());
@@ -7851,19 +8066,47 @@ impl AdmissionHandle<'_> {
                 park_cancel_claim: None,
             })
             .map_err(|e| e.to_string())?;
+            let checks = [
+                task_check,
+                missing_receipt,
+                durable_store::Check {
+                    key: intent_key,
+                    expected: durable_store::Expected::Version(entry.version),
+                },
+            ];
+            let receipt = durable_store::Mutation::Put { key, value: bytes };
+            if let Some((dispatch, tool, subject)) = subject
+                && valid_cancel_subject(Some(subject), true)
+                && let Some(mut proof) = restart_subject_dispatch(owner.store(), &current.task)
+                && proof.task == *dispatch
+            {
+                let key = restart_subject_receipt_key(current.task.id());
+                proof.checks.extend_from_slice(&checks);
+                proof.checks.push(durable_store::Check {
+                    key: key.clone(),
+                    expected: durable_store::Expected::Missing,
+                });
+                let subject = durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&RestartSubjectReceipt {
+                        conversation: proof.conversation,
+                        tool: tool.into(),
+                        subject: subject.clone(),
+                    })
+                    .map_err(|e| e.to_string())?,
+                };
+                match owner
+                    .store()
+                    .commit(&proof.checks, &[receipt.clone(), subject])
+                {
+                    Ok(()) => return Ok(Some(result.clone())),
+                    Err(durable_store::Error::Conflict { .. }) => (),
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
             owner
                 .store()
-                .commit(
-                    &[
-                        task_check,
-                        missing_receipt,
-                        durable_store::Check {
-                            key: intent_key,
-                            expected: durable_store::Expected::Version(entry.version),
-                        },
-                    ],
-                    &[durable_store::Mutation::Put { key, value: bytes }],
-                )
+                .commit(&checks, &[receipt])
                 .map_err(|e| e.to_string())?;
             return Ok(Some(result.clone()));
         }
@@ -8084,7 +8327,7 @@ impl AdmissionHandle<'_> {
                 .unwrap()
         };
         let denied = self
-            .restart_hook_receipt(handler, Some(result))
+            .restart_hook_receipt(handler, Some(result), None)
             .is_err_and(|error| error.contains("stale cleanup lease"));
         let key = format!(
             "durable/replay-safe-async/{}/restart-after",
@@ -8184,6 +8427,51 @@ impl AdmissionHandle<'_> {
             result => result,
         }
     }
+    pub(crate) fn record_cancel_subject_arguments(
+        &self,
+        cancellation: &pi_rs_core::CancellationToken,
+        arguments: &Value,
+    ) -> Result<(), String> {
+        let task = &self.running.task;
+        if !self.is_conversation_checkpointable() || !matches!(task.owner(), TaskOwner::Task(_)) {
+            return Ok(());
+        }
+        let attempt = task.attempt_id().ok_or("missing execution attempt")?;
+        let dispatch_key = cancel_subject_dispatch_key(task.id(), attempt);
+        let value = serde_json::to_vec(&CancelSubjectIntent {
+            attempt,
+            arguments: arguments.clone(),
+        })
+        .map_err(|error| error.to_string())?;
+        let checks = [durable_store::Check {
+            key: dispatch_key.clone(),
+            expected: durable_store::Expected::Missing,
+        }];
+        let mutations = [
+            durable_store::Mutation::Put {
+                key: cancel_subject_intent_key(task.id()),
+                value,
+            },
+            durable_store::Mutation::Put {
+                key: dispatch_key,
+                value: Vec::new(),
+            },
+        ];
+        for _ in 0..8 {
+            match self.replay_safe_durable_fence(
+                false,
+                task.replay_safe(),
+                Some(cancellation),
+                CheckpointableFence::ExecutionArguments,
+                (&checks, &mutations),
+            ) {
+                Err(HookFenceError::Conflict) => continue,
+                result => return result.map(|_| ()).map_err(|error| error.to_string()),
+            }
+        }
+        Err("execution arguments conflicted with concurrent changes".into())
+    }
+
     pub(crate) fn checkpointable_hook_snapshot(&self) -> Result<serde_json::Value, String> {
         let Some(harness) = self.validator else {
             return Ok(serde_json::Value::Null);
@@ -8465,7 +8753,10 @@ impl AdmissionHandle<'_> {
             &[]
         };
         let dispatched = progress
-            || matches!(phase, CheckpointableFence::ScriptJournal(_))
+            || matches!(
+                phase,
+                CheckpointableFence::ExecutionArguments | CheckpointableFence::ScriptJournal(_)
+            )
             || matches!(phase, CheckpointableFence::SubjectReport { .. }) && !after_subject_report;
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         if (!self.standalone && (test_namespace || self.validator.is_none()))
@@ -11201,6 +11492,12 @@ impl Scheduler {
                 .task
                 .kind()
                 .is_some_and(|kind| kind.starts_with("pi-rs.unsafe-park-async.v1.hook.woken."));
+        let cutoff_subject_abort = matches!(completed.result, InvocationResult::Abort(_))
+            && completed.running.task.is_task_tool()
+            && matches!(completed.running.task.owner(), TaskOwner::Task(_))
+            && self
+                .registered(&completed.running.task)
+                .is_ok_and(|reg| reg.conversation_checkpointable.is_some());
         let conversation_cancel_abort = matches!(completed.result, InvocationResult::Abort(None))
             && self
                 .registered(&completed.running.task)
@@ -11496,12 +11793,8 @@ impl Scheduler {
                         let (_, checks) =
                             restart_receipt_evidence(self.ts().store(), &running.task, &entry)
                                 .map_err(Error::Handler)?;
-                        let mut next = running.clone();
-                        next.task
-                            .finish_restart_cleanup()
-                            .map_err(Error::Transition)?;
-                        let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                        batch.checks.extend(checks);
+                        let batch =
+                            self.prepare_restart_finish(&running, Some(&entry), Some(checks))?;
                         commit_abort(&batch)?;
                     }
                     Some(_) if running.task.holds_restart_cleanup() => {
@@ -11511,25 +11804,7 @@ impl Scheduler {
                             .store()
                             .get(&key)
                             .map_err(task_store::Error::from)?;
-                        let mut next = running.clone();
-                        next.task
-                            .finish_restart_cleanup()
-                            .map_err(Error::Transition)?;
-                        let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                        if let Some(entry) = entry {
-                            batch.checks.push(durable_store::Check {
-                                key: key.clone(),
-                                expected: durable_store::Expected::Version(entry.version),
-                            });
-                            batch
-                                .mutations
-                                .push(durable_store::Mutation::Delete { key });
-                        } else {
-                            batch.checks.push(durable_store::Check {
-                                key,
-                                expected: durable_store::Expected::Missing,
-                            });
-                        }
+                        let batch = self.prepare_restart_finish(&running, entry.as_ref(), None)?;
                         commit_abort(&batch)?;
                     }
                     None if abort_definition.is_some() => {
@@ -11883,25 +12158,23 @@ impl Scheduler {
                             commit_abort(&batch)?;
                         }
                     }
-                    None if independent_abort => {
-                        let mut next = running.clone();
-                        next.task.cancel().map_err(Error::Transition)?;
-                        let batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                        self.ts()
-                            .store()
-                            .commit_with_prefix_put_fence(
-                                &batch.checks,
-                                &batch.mutations,
-                                &[
-                                    task_store::PREFIX,
-                                    crate::ownership_edge::PREFIX,
-                                    b"runtime/conversation/",
-                                ],
-                                ordering_graph_version,
-                            )
-                            .map_err(task_store::Error::from)?;
+                    None => {
+                        let selection_gate = self.cutoff_subject_selection_gate(&running.task);
+                        let _selection = selection_gate
+                            .as_ref()
+                            .map(|gate| gate.lock())
+                            .transpose()
+                            .map_err(|_| Error::Poisoned)?;
+                        let subject = self.nested_cutoff_subject(&running.task, None)?;
+                        if subject.is_none() && !independent_abort {
+                            self.ts().update(&running, |task| task.cancel())?;
+                        } else {
+                            let mut next = running.clone();
+                            next.task.cancel().map_err(Error::Transition)?;
+                            let batch = self.prepare_cutoff_settlement(&mut next, subject)?;
+                            commit_abort(&batch)?;
+                        }
                     }
-                    None => self.ts().update(&running, |task| task.cancel())?,
                     Some(reason) => {
                         let task_store = self.ts();
                         let store = task_store.store();
@@ -11964,19 +12237,18 @@ impl Scheduler {
                                     .conversation_checkpointable
                                     .as_ref()
                                     .is_some_and(|(_, _, selection)| selection.is_some());
-                                let selection_gate = selected
-                                    .then(|| {
-                                        self.validator
-                                            .as_ref()
-                                            .map(|h| h.checkpointable_extension_gate())
-                                    })
-                                    .flatten();
+                                let selection_gate = self
+                                    .validator
+                                    .as_ref()
+                                    .map(|h| h.checkpointable_extension_gate());
                                 let _selection = selection_gate
                                     .as_ref()
                                     .map(|gate| gate.lock())
                                     .transpose()
                                     .map_err(|_| Error::Poisoned)?;
-                                let _identity = if selected {
+                                let _identity = if selected
+                                    || reg.handler.conversation_woken_cancel_enabled()
+                                {
                                     match reg.handler.conversation_cleanup_identity_lease() {
                                         Ok(identity) => Some(identity),
                                         Err(crate::nested_identity::LeaseFailure::Busy) => {
@@ -11988,7 +12260,7 @@ impl Scheduler {
                                     None
                                 };
                                 let mut _nested_identity_leases = Vec::new();
-                                let after = if _identity.is_some() {
+                                let after = if selected && _identity.is_some() {
                                     match (
                                         self.validator.as_ref(),
                                         woken_after_candidate_checks_inner(
@@ -12056,7 +12328,16 @@ impl Scheduler {
                                 if let Some(after) = &after {
                                     next.task.set_nested_cancel_subject(after.subject.clone());
                                 }
-                                let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
+                                let subject = if after.is_none() && _identity.is_some() {
+                                    self.nested_cutoff_subject(
+                                        &running.task,
+                                        Some((&claim, boundary)),
+                                    )?
+                                } else {
+                                    None
+                                };
+                                let mut batch =
+                                    self.prepare_cutoff_settlement(&mut next, subject)?;
                                 batch.checks.extend(ancestry_checks);
                                 batch.checks.push(durable_store::Check {
                                     key: woken_key,
@@ -12313,13 +12594,22 @@ impl Scheduler {
                                     .map_err(|e| Error::Handler(e.to_string()))?,
                             });
                             commit_abort(&batch)?;
-                        } else if independent_abort {
-                            let mut next = running.clone();
-                            next.task.fail(reason).map_err(Error::Transition)?;
-                            let batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                            commit_abort(&batch)?;
                         } else {
-                            self.ts().update(&running, |task| task.fail(reason))?;
+                            let selection_gate = self.cutoff_subject_selection_gate(&running.task);
+                            let _selection = selection_gate
+                                .as_ref()
+                                .map(|gate| gate.lock())
+                                .transpose()
+                                .map_err(|_| Error::Poisoned)?;
+                            let subject = self.nested_cutoff_subject(&running.task, None)?;
+                            if subject.is_none() && !independent_abort {
+                                self.ts().update(&running, |task| task.fail(reason))?;
+                            } else {
+                                let mut next = running.clone();
+                                next.task.fail(reason).map_err(Error::Transition)?;
+                                let batch = self.prepare_cutoff_settlement(&mut next, subject)?;
+                                commit_abort(&batch)?;
+                            }
                         }
                     }
                 }
@@ -12446,7 +12736,7 @@ impl Scheduler {
         // A conflict on that record cannot be fixed by retrying the same
         // immutable snapshot, even if its graph is otherwise independent.
         // Return the original outcome and lease for reconciliation instead.
-        if (independent_abort || woken_abort)
+        if (independent_abort || woken_abort || cutoff_subject_abort)
             && let Some((running, InvocationResult::Abort(_))) = &backup
             && !running.task.holds_interrupted_cleanup()
             && matches!(&result,
@@ -12490,6 +12780,7 @@ impl Scheduler {
             running.task.holds_interrupted_cleanup()
                 || woken_abort
                 || independent_abort
+                || cutoff_subject_abort
                 || conversation_cancel_abort
         }) {
             let (running, result) = backup.take().expect("checked above");
@@ -13707,6 +13998,139 @@ impl Scheduler {
         self.commit_independent_abort_batch(&batch, graph_version)
     }
 
+    fn prepare_restart_failure(
+        &self,
+        snapshot: &task_store::StoredTask,
+    ) -> Result<task_store::OwnedBatch, Error> {
+        let mut next = snapshot.clone();
+        next.task
+            .hold_restart_failure()
+            .map_err(Error::Transition)?;
+        let tasks = self.ts();
+        let mut batch = tasks.prepare_save(&[Save::Update(&next)])?;
+        let task = &snapshot.task;
+        let store = tasks.store();
+        // Bind only the reservation that reached the limit, before the failure
+        // transition clears its attempt ID and wake. A prepared call alone is
+        // insufficient, and a previous dispatch may have used the same checkpoint.
+        if self.validator.is_none()
+            && task.is_task_tool()
+            && matches!(task.owner(), TaskOwner::Task(_))
+            && task.restarts().checked_add(1) == Some(task.restart_limit())
+            && matches!(
+                task.checkpoint().phase.as_str(),
+                "replay-safe-async-prepared" | "replay-safe-async-wait"
+            )
+            && let Some(attempt) = task.attempt_id().filter(|attempt| !attempt.is_nil())
+        {
+            let intent = replay_safe_dispatch_key(task.id(), attempt);
+            let key = restart_subject_intent_key(task.id());
+            if let Some(entry) = store.get(&intent).map_err(task_store::Error::from)?
+                && serde_json::from_slice::<Task>(&entry.value).is_ok_and(|record| record == *task)
+                && store.get(&key).map_err(task_store::Error::from)?.is_none()
+            {
+                batch.checks.extend([
+                    durable_store::Check {
+                        key: intent,
+                        expected: durable_store::Expected::Version(entry.version),
+                    },
+                    durable_store::Check {
+                        key: key.clone(),
+                        expected: durable_store::Expected::Missing,
+                    },
+                ]);
+                batch.mutations.push(durable_store::Mutation::Put {
+                    key,
+                    value: serde_json::to_vec(&RestartSubjectIntent {
+                        attempt,
+                        version: entry.version,
+                    })
+                    .map_err(|e| Error::Handler(e.to_string()))?,
+                });
+            }
+        }
+        Ok(batch)
+    }
+
+    fn prepare_restart_finish(
+        &self,
+        snapshot: &task_store::StoredTask,
+        receipt: Option<&durable_store::Entry>,
+        evidence: Option<Vec<durable_store::Check>>,
+    ) -> Result<task_store::OwnedBatch, Error> {
+        let tasks = self.ts();
+        let store = tasks.store();
+        let mut next = snapshot.clone();
+        next.task
+            .finish_restart_cleanup()
+            .map_err(Error::Transition)?;
+        let key = restart_receipt_key(snapshot.task.id());
+        let subject_key = restart_subject_receipt_key(snapshot.task.id());
+        let subject = if let Some(receipt) = receipt
+            && evidence.is_some()
+            && let Some(entry) = store.get(&subject_key).map_err(task_store::Error::from)?
+            && let Ok(subject) = serde_json::from_slice::<RestartSubjectReceipt>(&entry.value)
+            && valid_cancel_subject(Some(&subject.subject), true)
+            && let Some(proof) = restart_subject_dispatch(store, &snapshot.task)
+            && proof.conversation == subject.conversation
+            && let Some(commit) = store
+                .commit_for_version(&key, receipt.version)
+                .map_err(task_store::Error::from)?
+            && store
+                .commit_for_version(&subject_key, entry.version)
+                .map_err(task_store::Error::from)?
+                == Some(commit)
+        {
+            next.task
+                .set_nested_tool_subject(Some(subject.subject.clone()));
+            Some((subject, entry.version, proof.checks))
+        } else {
+            None
+        };
+        let mut batch = tasks.prepare_save(&[Save::Update(&next)])?;
+        if let Some(checks) = evidence {
+            batch.checks.extend(checks);
+        } else if let Some(entry) = receipt {
+            batch.checks.push(durable_store::Check {
+                key: key.clone(),
+                expected: durable_store::Expected::Version(entry.version),
+            });
+            batch
+                .mutations
+                .push(durable_store::Mutation::Delete { key });
+        } else {
+            batch.checks.push(durable_store::Check {
+                key,
+                expected: durable_store::Expected::Missing,
+            });
+        }
+        if let Some((subject, version, checks)) = subject {
+            batch.checks.extend(checks);
+            batch.checks.push(durable_store::Check {
+                key: subject_key,
+                expected: durable_store::Expected::Version(version),
+            });
+            if let Err(reason) = subject.subject {
+                crate::report::stage_batch(
+                    store,
+                    &mut batch,
+                    &crate::runtime::ExtensionReportBatch {
+                        conversation_id: subject.conversation,
+                        operation_id: snapshot.task.id(),
+                        phase: "subject_dropped".into(),
+                        reports: vec![crate::extension::Report {
+                            extension: subject.tool,
+                            operation: "subject".into(),
+                            error: reason,
+                        }],
+                    },
+                )
+                .map_err(|e| Error::Handler(e.to_string()))?;
+            }
+        }
+        Ok(batch)
+    }
+
     fn independent_recovery_failure(
         &self,
         item: &task_store::StoredTask,
@@ -14283,6 +14707,194 @@ impl Scheduler {
         }
     }
 
+    fn cutoff_subject_selection_gate(&self, task: &Task) -> Option<Arc<Mutex<()>>> {
+        if task.is_task_tool() && matches!(task.owner(), TaskOwner::Task(_)) {
+            self.validator
+                .as_ref()
+                .map(|harness| harness.checkpointable_extension_gate())
+        } else {
+            None
+        }
+    }
+
+    fn stage_aborted_subject_intent(
+        &self,
+        task: &Task,
+        batch: &mut task_store::OwnedBatch,
+    ) -> Result<bool, Error> {
+        if !task.abort_requested()
+            || !matches!(task.owner(), TaskOwner::Task(_))
+            || !task.is_task_tool()
+        {
+            return Ok(false);
+        }
+        let tasks = self.ts();
+        let store = tasks.store();
+        let key = cancel_subject_intent_key(task.id());
+        if let Some(entry) = store.get(&key).map_err(task_store::Error::from)?
+            && let Ok(intent) = serde_json::from_slice::<CancelSubjectIntent>(&entry.value)
+            && task.attempt_id() == Some(intent.attempt)
+            && let Some(checks) = intent.execution_checks(store, task, entry.version, true)?
+        {
+            let aborted = aborted_subject_intent_key(task.id());
+            batch.checks.extend(checks);
+            batch.checks.extend([
+                durable_store::Check {
+                    key,
+                    expected: durable_store::Expected::Version(entry.version),
+                },
+                durable_store::Check {
+                    key: aborted.clone(),
+                    expected: durable_store::Expected::Missing,
+                },
+            ]);
+            batch.mutations.push(durable_store::Mutation::Put {
+                key: aborted,
+                value: entry.version.to_be_bytes().to_vec(),
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn nested_cutoff_subject(
+        &self,
+        task: &Task,
+        woken_claim: Option<(&WokenConversationCancelClaim, u64)>,
+    ) -> Result<Option<NestedCutoffSubject>, Error> {
+        let (Some(harness), Ok(reg)) = (self.validator.as_ref(), self.registered(task)) else {
+            return Ok(None);
+        };
+        if !task.is_task_tool()
+            || !matches!(task.owner(), TaskOwner::Task(_))
+            || !self.registry.is_conversation_checkpointable_task(task)
+        {
+            return Ok(None);
+        }
+        let tasks = self.ts();
+        let store = tasks.store();
+        let (arguments, mut checks) = if let Some((claim, boundary)) = woken_claim {
+            // A selected after result has its own authentication path. A v1
+            // receipt (or no receipt) supplies no after result for that path.
+            let receipt_key = woken_conversation_receipt_key(task.id());
+            let receipt = store.get(&receipt_key).map_err(task_store::Error::from)?;
+            if let Some(entry) = &receipt
+                && !serde_json::from_slice::<WokenConversationCancelReceipt>(&entry.value)
+                    .is_ok_and(|r| {
+                        r.version == 1
+                            && r.claim == *claim
+                            && r.result == "callback returned"
+                            && r.after_result.is_none()
+                            && r.snapshot_version.is_none()
+                            && r.nested_subject.is_none()
+                    })
+            {
+                return Ok(None);
+            }
+            let Ok(mut checks) = woken_conversation_claim_checks_inner(
+                store,
+                task,
+                claim,
+                claim.cleanup_lease,
+                boundary,
+                true,
+            ) else {
+                return Ok(None);
+            };
+            checks.push(durable_store::Check {
+                key: receipt_key,
+                expected: receipt.map_or(durable_store::Expected::Missing, |entry| {
+                    durable_store::Expected::Version(entry.version)
+                }),
+            });
+            let Some(arguments) = task.checkpoint().data.get("arguments") else {
+                return Ok(None);
+            };
+            (arguments.clone(), checks)
+        } else {
+            let aborted = aborted_subject_intent_key(task.id());
+            let Some(marker) = store.get(&aborted).map_err(task_store::Error::from)? else {
+                return Ok(None);
+            };
+            let key = cancel_subject_intent_key(task.id());
+            let Some(entry) = store.get(&key).map_err(task_store::Error::from)? else {
+                return Ok(None);
+            };
+            let Ok(intent) = serde_json::from_slice::<CancelSubjectIntent>(&entry.value) else {
+                return Ok(None);
+            };
+            if marker.value.as_slice() != entry.version.to_be_bytes().as_slice()
+                || task.attempt_id() == Some(intent.attempt)
+            {
+                return Ok(None);
+            }
+            let Some(checks) = intent.execution_checks(store, task, entry.version, false)? else {
+                return Ok(None);
+            };
+            let mut checks = Vec::from(checks);
+            checks.extend([
+                durable_store::Check {
+                    key,
+                    expected: durable_store::Expected::Version(entry.version),
+                },
+                durable_store::Check {
+                    key: aborted,
+                    expected: durable_store::Expected::Version(marker.version),
+                },
+            ]);
+            (intent.arguments, checks)
+        };
+        let Ok((conversation, binding)) =
+            harness.checkpointable_nested_cancel_conversation_checks(task, &self.registry)
+        else {
+            return Ok(None);
+        };
+        if woken_claim.is_some_and(|(claim, _)| claim.conversation != conversation) {
+            return Ok(None);
+        }
+        if let Some(value) = reg.handler.nested_cutoff_subject(task, &arguments) {
+            checks.extend(binding);
+            return Ok(Some(NestedCutoffSubject {
+                value,
+                conversation,
+                checks,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn prepare_cutoff_settlement(
+        &self,
+        next: &mut task_store::StoredTask,
+        subject: Option<NestedCutoffSubject>,
+    ) -> Result<task_store::OwnedBatch, Error> {
+        let tasks = self.ts();
+        let Some(NestedCutoffSubject {
+            value,
+            conversation,
+            checks,
+        }) = subject
+        else {
+            return Ok(tasks.prepare_save(&[Save::Update(next)])?);
+        };
+        next.task.set_nested_tool_subject(Some(value));
+        let mut batch = tasks.prepare_save(&[Save::Update(next)])?;
+        batch.checks.extend(checks);
+        let (identity, _, _) = self
+            .registered(&next.task)?
+            .conversation_checkpointable
+            .as_ref()
+            .ok_or(Error::Registration)?;
+        stage_cancel_subject_report(
+            tasks.store(),
+            &mut batch,
+            &next.task,
+            conversation,
+            identity,
+        )?;
+        Ok(batch)
+    }
+
     fn yield_aborted_running(&self, latest: &task_store::StoredTask) -> Result<(), Error> {
         #[cfg(test)]
         if self.inject_aborted_yield_error == 1 {
@@ -14343,7 +14955,18 @@ impl Scheduler {
                 return Ok(());
             }
         }
-        self.ts().update(latest, |task| task.yield_ready())?;
+        let tasks = self.ts();
+        let mut next = latest.clone();
+        next.task.yield_ready().map_err(Error::Transition)?;
+        let mut batch = tasks.prepare_save(&[Save::Update(&next)])?;
+        if self.stage_aborted_subject_intent(&latest.task, &mut batch)? {
+            tasks
+                .store()
+                .commit(&batch.checks, &batch.mutations)
+                .map_err(task_store::Error::from)?;
+        } else {
+            tasks.update(latest, |task| task.yield_ready())?;
+        }
         #[cfg(test)]
         if self.inject_aborted_yield_error == 2 {
             return Err(task_store::Error::Store(durable_store::Error::LockPoisoned).into());
@@ -15199,14 +15822,16 @@ impl Scheduler {
                         None
                     };
                     if let Some(restart_failure) = update {
-                        let progress =
-                            self.independent_abort_update(&item, recovery_graph_version, |task| {
-                                if restart_failure {
-                                    task.hold_restart_failure()
-                                } else {
-                                    task.recover()
-                                }
-                            })?;
+                        let progress = if restart_failure {
+                            let batch = self.prepare_restart_failure(&item)?;
+                            self.commit_independent_abort_batch(&batch, recovery_graph_version)?
+                        } else {
+                            self.independent_abort_update(
+                                &item,
+                                recovery_graph_version,
+                                Task::recover,
+                            )?
+                        };
                         self.deferred_recovery.extend(deferred);
                         if progress {
                             continue 'scan;
@@ -15333,7 +15958,15 @@ impl Scheduler {
                                 .as_ref()
                                 .is_some_and(|(_, _, selection)| selection.is_some())
                         });
-                        let selection_gate = selected_reg.and_then(|_| {
+                        let cleanup_reg = if nested_ancestry.is_some() {
+                            self.registered(&item.task).ok().filter(|reg| {
+                                reg.conversation_checkpointable.is_some()
+                                    && reg.handler.conversation_woken_cancel_enabled()
+                            })
+                        } else {
+                            selected_reg
+                        };
+                        let selection_gate = cleanup_reg.and_then(|_| {
                             self.validator
                                 .as_ref()
                                 .map(|h| h.checkpointable_extension_gate())
@@ -15343,7 +15976,7 @@ impl Scheduler {
                             .map(|gate| gate.lock())
                             .transpose()
                             .map_err(|_| Error::Poisoned)?;
-                        let _identity = if let Some(reg) = selected_reg {
+                        let _identity = if let Some(reg) = cleanup_reg {
                             match reg.handler.conversation_cleanup_identity_lease() {
                                 Ok(identity) => Some(identity),
                                 Err(crate::nested_identity::LeaseFailure::Busy) => {
@@ -15357,7 +15990,8 @@ impl Scheduler {
                             None
                         };
                         let mut _nested_identity_leases = Vec::new();
-                        let after = if _identity.is_some()
+                        let after = if selected_reg.is_some()
+                            && _identity.is_some()
                             && task_marker.is_none()
                             && conversation_marker.is_none()
                         {
@@ -15444,7 +16078,18 @@ impl Scheduler {
                         if let Some(after) = &after {
                             next.task.set_nested_cancel_subject(after.subject.clone());
                         }
-                        let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
+                        let subject = if after.is_none()
+                            && nested_ancestry.is_some()
+                            && _identity.is_some()
+                        {
+                            self.nested_cutoff_subject(
+                                &item.task,
+                                Some((&claim, recovery_graph_version)),
+                            )?
+                        } else {
+                            None
+                        };
+                        let mut batch = self.prepare_cutoff_settlement(&mut next, subject)?;
                         batch
                             .checks
                             .retain(|check| check.key != task_key && check.key != conversation_key);
@@ -16090,7 +16735,16 @@ impl Scheduler {
                         }
                     }
                     // Defer even restart-limit failure until owned cleanup settles.
-                    self.ts().update(&item, |task| task.recover())?;
+                    let mut next = item.clone();
+                    next.task.recover().map_err(Error::Transition)?;
+                    let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
+                    if self.stage_aborted_subject_intent(&item.task, &mut batch)? {
+                        store
+                            .commit(&batch.checks, &batch.mutations)
+                            .map_err(task_store::Error::from)?;
+                    } else {
+                        self.ts().update(&item, |task| task.recover())?;
+                    }
                     continue;
                 }
                 // Standalone hosts install tools after opening the scheduler.
@@ -16732,8 +17386,11 @@ impl Scheduler {
                         if reg.restart_after
                             && item.task.checkpoint().phase != "replay-safe-async-after"
                         {
+                            let batch = self.prepare_restart_failure(&item)?;
                             self.ts()
-                                .update(&item, |task| task.hold_restart_failure())?;
+                                .store()
+                                .commit(&batch.checks, &batch.mutations)
+                                .map_err(task_store::Error::from)?;
                         } else {
                             recovery_failure!("restart limit".into());
                         }
@@ -17668,27 +18325,11 @@ impl Scheduler {
                     } else {
                         None
                     };
-                    let mut next = snapshot.clone();
-                    next.task
-                        .finish_restart_cleanup()
-                        .map_err(Error::Transition)?;
-                    let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                    if let Some((_, checks)) = evidence {
-                        batch.checks.extend(checks);
-                    } else if let Some(entry) = receipt {
-                        batch.checks.push(durable_store::Check {
-                            key: key.clone(),
-                            expected: durable_store::Expected::Version(entry.version),
-                        });
-                        batch
-                            .mutations
-                            .push(durable_store::Mutation::Delete { key });
-                    } else {
-                        batch.checks.push(durable_store::Check {
-                            key,
-                            expected: durable_store::Expected::Missing,
-                        });
-                    }
+                    let batch = self.prepare_restart_finish(
+                        snapshot,
+                        receipt.as_ref(),
+                        evidence.map(|(_, checks)| checks),
+                    )?;
                     self.poisoned
                         .store(true, std::sync::atomic::Ordering::Release);
                     #[cfg(test)]
@@ -18317,27 +18958,11 @@ impl Scheduler {
                     } else {
                         None
                     };
-                    let mut next = snapshot.clone();
-                    next.task
-                        .finish_restart_cleanup()
-                        .map_err(Error::Transition)?;
-                    let mut batch = self.ts().prepare_save(&[Save::Update(&next)])?;
-                    if let Some((_, checks)) = evidence {
-                        batch.checks.extend(checks);
-                    } else if let Some(entry) = receipt {
-                        batch.checks.push(durable_store::Check {
-                            key: key.clone(),
-                            expected: durable_store::Expected::Version(entry.version),
-                        });
-                        batch
-                            .mutations
-                            .push(durable_store::Mutation::Delete { key });
-                    } else {
-                        batch.checks.push(durable_store::Check {
-                            key,
-                            expected: durable_store::Expected::Missing,
-                        });
-                    }
+                    let batch = self.prepare_restart_finish(
+                        &snapshot,
+                        receipt.as_ref(),
+                        evidence.map(|(_, checks)| checks),
+                    )?;
                     let committed = if independent_only {
                         self.commit_independent_abort_batch(&batch, graph_version)?
                     } else {
