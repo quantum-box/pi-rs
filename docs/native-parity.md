@@ -3387,11 +3387,16 @@ basenames, as in Pi.
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
 own settings directory. Settings entries are trimmed before literal lookup.
+A configured skill path that exists after lexical resolution takes precedence
+over glob expansion, including when a missing component with brackets is
+removed by a parent segment.
 Native positive globs use the original spelling as a pattern. During glob
 expansion a pattern component matches directory names even when a directory
-exists with the pattern's literal spelling. An expanded home directory is a
-literal prefix. Explicit CLI skill globs use the literal-prefix precedence
-described below. Explicit CLI prompt globs resolve `..` lexically before
+exists with the pattern's literal spelling. Glob expansion treats an expanded
+home directory as a literal prefix. CLI resource paths also use that prefix
+when checking whether a glob remains after resolving parent segments.
+Explicit CLI skill globs use the literal-prefix precedence described below.
+Explicit CLI prompt globs resolve `..` lexically before
 following symlinks. Resolution can pass through missing literal directories
 and through existing directories whose names contain glob metacharacters.
 Surviving pattern components still match as globs. The first unresolved

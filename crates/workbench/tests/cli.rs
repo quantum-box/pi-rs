@@ -1693,9 +1693,79 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
 }
 
 #[test]
-fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separators() {
+fn configured_skills_load_existing_paths_after_resolving_parents() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home[12]");
+    for (base, name) in [
+        (root.path(), "settings-skill"),
+        (home.as_path(), "home-skill"),
+        (root.path(), "glob-skill"),
+    ] {
+        let directory = base.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Skill fixture\n---\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "skills": [
+                "absent[1]/../settings-skill/SKILL.md",
+                "~//absent[1]/../home-skill/SKILL.md",
+                "glob-*/SKILL.md",
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = isolated_cli_command(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--no-extensions", "--no-context-files"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id": "commands", "type": "get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("absent[1]"), "{stderr}");
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    let commands = reply["data"]["commands"].as_array().unwrap();
+    for name in ["skill:settings-skill", "skill:home-skill", "skill:glob-skill"] {
+        assert!(
+            commands.iter().any(|command| command["name"] == name),
+            "{name}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separators() {
+    let root = tempfile::tempdir().unwrap();
+    let home_parent = root.path().join("home[12]");
+    let home = home_parent.join("profile[34]");
+    std::fs::create_dir_all(home.join("literal[1]")).unwrap();
+    let missing = [
+        home.join("missing-template.md"),
+        home_parent.join("missing-parent-template.md"),
+    ];
     let mut home_with_separator = home.as_os_str().to_owned();
     home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
     let prompts = [
@@ -1756,6 +1826,12 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
             for (pattern, _, _) in prompts {
                 command.args(["--prompt-template", pattern]);
             }
+            command.args([
+                "--prompt-template",
+                "~/literal[1]/../missing-template.md",
+                "--prompt-template",
+                "~/literal[1]/../../missing-parent-template.md",
+            ]);
         }
 
         let mut child = command
@@ -1772,6 +1848,17 @@ fn home_relative_prompt_globs_load_from_cli_and_settings_with_repeated_separator
         .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{configured}: {output:?}");
+        if !configured {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for path in &missing {
+                let warning = format!("{}: prompt template path does not exist", path.display());
+                assert!(
+                    stderr.lines().any(|line| line.ends_with(&warning)),
+                    "Missing warning for {}: {stderr}",
+                    path.display()
+                );
+            }
+        }
         let reply = String::from_utf8(output.stdout)
             .unwrap()
             .lines()

@@ -315,10 +315,10 @@ pub(super) fn resolve(
         {
             let input = configured_input(&base, entry)?;
             let literal = normalize_resource_path(&input.literal_spelling);
-            let (path, allow_glob) = if kind == Kind::Theme {
-                input.select_theme(&base, literal)
-            } else {
-                input.select(&base, literal, kind)
+            let (path, allow_glob) = match kind {
+                Kind::Skill if input.pattern.is_some() && literal.exists() => (literal, false),
+                Kind::Theme => input.select_theme(&base, literal),
+                _ => input.select(&base, literal, kind),
             };
             if !allow_glob && !skill_file_is_markdown(kind, &path, warnings) {
                 continue;
@@ -533,7 +533,10 @@ impl InputPaths {
             if parent_removes_unresolved_pattern(base, spelling) {
                 return (pattern, true);
             }
-            if path_has_pattern(base, &literal) && !literal.exists() {
+            // Strip the literal base before resolving parents. If the path
+            // climbs out of that base, the retained base components stay literal.
+            let relative = spelling.strip_prefix(base).unwrap_or(spelling);
+            if path_contains_pattern(&normalize_resource_path(relative)) && !literal.exists() {
                 // Native globs retain their original whitespace, so the
                 // pattern can have different literal prefixes.
                 let pattern = if kind == Kind::Skill
@@ -601,7 +604,11 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
     let Some(text) = value.to_str() else {
         return Ok((literal, false));
     };
-    if text.starts_with("file://") || !has_pattern(text) || !path_has_pattern(&workspace, &path) {
+    if text.starts_with("file://") || !has_pattern(text) {
+        return Ok((literal, false));
+    }
+    let base = glob_base(&workspace, value);
+    if !path_has_pattern(&base, &path) {
         return Ok((literal, false));
     }
     // Existing skill paths and extension package directories take precedence
@@ -614,7 +621,7 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
     // component looked like a pattern or a symlink.
     if kind == Kind::Skill {
         let normalized = normalize_resource_path(&path);
-        if path_has_pattern(&workspace, &normalized) {
+        if path_has_pattern(&base, &normalized) {
             return Ok((normalized, true));
         }
     }
@@ -623,7 +630,7 @@ pub(super) fn cli_path(workspace: &Path, value: &Path, kind: Kind) -> Result<(Pa
         literal_spelling: absolute(&workspace, trimmed),
         pattern: Some(path),
     };
-    Ok(input.select(&workspace, literal, kind))
+    Ok(input.select(&base, literal, kind))
 }
 
 pub(super) fn resolve_literal_path(base: &Path, value: &Path) -> Result<PathBuf> {
@@ -638,7 +645,11 @@ fn local_path_spelling(base: &Path, value: &Path) -> Result<PathBuf> {
 }
 
 fn path_has_pattern(base: &Path, path: &Path) -> bool {
-    path.strip_prefix(base).unwrap_or(path).components().any(|component| {
+    path_contains_pattern(path.strip_prefix(base).unwrap_or(path))
+}
+
+fn path_contains_pattern(path: &Path) -> bool {
+    path.components().any(|component| {
         matches!(component, std::path::Component::Normal(name) if has_pattern(&name.to_string_lossy()))
     })
 }
