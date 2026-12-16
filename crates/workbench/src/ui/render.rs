@@ -151,6 +151,8 @@ pub struct Line {
     pub spans: Vec<Span>,
     pub background: Option<Color>,
     pub image: Option<super::images::Placement>,
+    // Carried only by live preview rows until the frontend flushes their frame.
+    pub(crate) edit_preview_frame: Option<uuid::Uuid>,
 }
 impl Line {
     pub fn plain(text: &str, color: Color) -> Self {
@@ -158,6 +160,7 @@ impl Line {
             spans: vec![Span::new(text, color)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn themed(text: &str, theme: &Theme, role: &str) -> Self {
@@ -165,6 +168,7 @@ impl Line {
             spans: vec![Span::themed(text, theme, role)],
             background: None,
             image: None,
+            edit_preview_frame: None,
         }
     }
     pub fn style_bytes(&mut self, bytes: Range<usize>, style: impl Fn(&mut Span)) {
@@ -385,6 +389,23 @@ pub enum ToolPart {
     Text(String),
     Warning(String),
     TruncationNotice(String),
+    AuthorizedEdit {
+        path: String,
+        shell: pi_rs::ToolRenderShell,
+    },
+    EditPreview {
+        text: String,
+        is_error: bool,
+        omitted: bool,
+        awaiting_frame: Option<uuid::Uuid>,
+        diff_sha256: Option<String>,
+    },
+    EditExecution {
+        diff_sha256: String,
+        display_diff_sha256: String,
+        equivalent_patch_sha256: Option<String>,
+    },
+    EditPatch(String),
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
@@ -501,7 +522,7 @@ pub enum Entry {
         failed: bool,
         finished: bool,
         parts: Vec<ToolPart>,
-        numbered_diff: bool,
+        numbered_diff: Option<String>,
         render_records: Option<crate::backend::ToolRenderRecords>,
         render_call_id: Option<String>,
         rendered: Option<std::sync::Arc<pi_rs::RenderedTool>>,
@@ -519,6 +540,7 @@ pub struct TranscriptOptions<'a> {
     pub show_link_urls: bool,
     pub hidden_thinking_label: Option<&'a str>,
     pub expand_key: Option<crossterm::event::KeyEvent>,
+    pub edit_preview_height: Option<usize>,
 }
 
 impl Entry {
@@ -527,12 +549,8 @@ impl Entry {
             Self::Image(image) => image.is_renderable(),
             Self::CustomMessage { images, .. } => images.iter().any(|image| image.is_renderable()),
             Self::Tool {
-                parts,
-                numbered_diff,
-                rendered,
-                ..
-            } if rendered.as_ref().is_some_and(|tool| tool.result.is_some())
-                || (expand_tools && !numbered_diff) =>
+                parts, rendered, ..
+            } if expand_tools || rendered.as_ref().is_some_and(|tool| tool.result.is_some()) =>
             {
                 parts
                     .iter()
@@ -542,6 +560,7 @@ impl Entry {
         }
     }
 
+    #[cfg(test)]
     pub fn user(text: String) -> Self {
         Self::user_markdown(text.into())
     }
@@ -972,48 +991,108 @@ impl Entry {
                 let shell_output = matches!(name.as_str(), "bash" | "bash (excluded)")
                     .then(|| strip_shell_ansi(output));
                 let output = shell_output.as_deref().unwrap_or(output);
-                let role = if *failed {
+                let preview = parts.iter().find_map(|part| match part {
+                    ToolPart::EditPreview {
+                        text,
+                        is_error,
+                        omitted,
+                        awaiting_frame,
+                        ..
+                    } => Some((text, *is_error, *omitted, *awaiting_frame)),
+                    _ => None,
+                });
+                let preview_height = preview
+                    .filter(|(_, _, _, frame)| !*finished && frame.is_some())
+                    .and(options.edit_preview_height);
+                let role = if let Some((_, is_error, omitted, _)) = preview.filter(|_| !*finished) {
+                    if omitted {
+                        "toolPendingBg"
+                    } else if is_error {
+                        "toolErrorBg"
+                    } else {
+                        "toolSuccessBg"
+                    }
+                } else if *failed {
                     "toolErrorBg"
                 } else if *finished {
                     "toolSuccessBg"
                 } else {
                     "toolPendingBg"
                 };
-                let self_framed = rendered
+                let authorized_edit = parts.iter().find_map(|part| match part {
+                    ToolPart::AuthorizedEdit { path, shell } => Some((path.as_str(), *shell)),
+                    _ => None,
+                });
+                let shell = rendered
                     .as_ref()
-                    .is_some_and(|rendered| rendered.shell == pi_rs::ToolRenderShell::SelfFramed);
+                    .map(|rendered| rendered.shell)
+                    .or_else(|| authorized_edit.map(|(_, shell)| shell));
+                let self_framed = shell == Some(pi_rs::ToolRenderShell::SelfFramed);
                 let inner = if self_framed { width.max(1) } else { inner };
                 let padding = if self_framed { 0 } else { padding };
                 let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok();
-                let detail = arguments
-                    .as_ref()
-                    .and_then(|value| {
-                        value
-                            .get("path")
-                            .or_else(|| value.get("command"))
-                            .or_else(|| value.get("pattern"))
+                let edit_path = authorized_edit.map(|(path, _)| path);
+                let detail = edit_path
+                    .or_else(|| {
+                        arguments
+                            .as_ref()
+                            .and_then(|value| {
+                                value
+                                    .get("path")
+                                    .or_else(|| value.get("command"))
+                                    .or_else(|| value.get("pattern"))
+                            })
+                            .and_then(serde_json::Value::as_str)
                     })
-                    .and_then(serde_json::Value::as_str)
                     .unwrap_or("");
                 let mut title = Span::themed(format!("{name} {detail}"), theme, "toolTitle");
                 title.bold = true;
-                let mut lines = match rendered
+                let has_text = |row: &Line| {
+                    row.spans
+                        .iter()
+                        .any(|span| text_width(span.text.trim()) > 0)
+                };
+                let custom_call = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.call.as_ref())
-                {
-                    Some(call) => extension_rows(call, theme, inner),
-                    None if *numbered_diff => {
+                    .and_then(|call| {
+                        let mut rows = extension_rows(call, theme, inner);
+                        if let Some(height) = preview_height {
+                            // Fall back to the standard heading when the custom rows are blank.
+                            let start = rows.iter().position(has_text)?;
+                            let limit = height.saturating_sub(2).max(1).min(height);
+                            if rows.len() > limit {
+                                rows.drain(..start);
+                                rows.truncate(limit);
+                            }
+                        }
+                        Some(rows)
+                    });
+                let has_custom_call = custom_call.is_some();
+                let mut lines = match custom_call {
+                    Some(rows) => rows,
+                    None if numbered_diff.is_some() || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
                         tool.bold = true;
-                        let path = arguments
-                            .as_ref()
-                            .and_then(|args| {
-                                args.get("file_path").and_then(serde_json::Value::as_str)
+                        let path = edit_path
+                            .or_else(|| {
+                                arguments
+                                    .as_ref()
+                                    .and_then(|args| args.get("file_path"))
+                                    .and_then(serde_json::Value::as_str)
                             })
                             .unwrap_or(detail);
                         let path = Span::themed(format!(" {path}"), theme, "accent");
+                        let mut heading = [tool, path];
+                        let mut heading_rows = wrap(&heading, inner);
+                        if let Some(height) = preview_height
+                            && heading_rows.len() > height.saturating_sub(2).max(1)
+                        {
+                            compact_edit_heading(&mut heading, inner);
+                            heading_rows = wrap(&heading, inner);
+                        }
                         let mut lines = vec![Line::default()];
-                        lines.extend(wrap(&[tool, path], inner));
+                        lines.extend(heading_rows);
                         lines.push(Line::default());
                         lines
                     }
@@ -1022,6 +1101,61 @@ impl Entry {
                 let custom_result = rendered
                     .as_ref()
                     .and_then(|rendered| rendered.result.as_ref());
+                if let Some((text, is_error, omitted, awaiting_frame)) = preview
+                    && (!*finished
+                        || omitted
+                        || if is_error || !*failed {
+                            custom_result.is_none()
+                        } else {
+                            rendered
+                                .as_ref()
+                                .is_none_or(|rendered| rendered.call.is_none())
+                        })
+                {
+                    let diagnostic = (omitted || is_error).then(|| {
+                        let color = if omitted { "warning" } else { "error" };
+                        let limit = preview_height.unwrap_or(usize::MAX).max(1);
+                        wrap_bounded(&[Span::themed(text, theme, color)], inner, limit)
+                    });
+                    let mut first = lines.len();
+                    let body_height = if let Some(height) = preview_height
+                        && has_custom_call
+                    {
+                        // The custom call has no standard panel spacers to skip.
+                        first = 0;
+                        Some(height.saturating_sub(lines.len()))
+                    } else if let Some(height) = preview_height {
+                        // Keep the heading and as much of the preview as possible together.
+                        first = 1; // Skip the panel's opening spacer.
+                        lines.pop();
+                        let remaining = height.saturating_sub(lines.len() - first);
+                        if remaining > diagnostic.as_ref().map_or(2, Vec::len) {
+                            lines.push(Line::default());
+                            Some(remaining - 1)
+                        } else {
+                            Some(remaining)
+                        }
+                    } else {
+                        preview_height
+                    };
+                    if let Some(diagnostic) = diagnostic {
+                        lines.extend(
+                            diagnostic.into_iter().take(body_height.unwrap_or(usize::MAX)),
+                        );
+                    } else if let Some(height) = body_height {
+                        lines.extend(super::diff::render_numbered_preview(
+                            text, theme, inner, height,
+                        ));
+                    } else {
+                        lines.extend(super::diff::render_numbered(text, theme, inner));
+                    }
+                    if !*finished && awaiting_frame.is_some() {
+                        for line in lines[first..].iter_mut().filter(|line| has_text(line)) {
+                            line.edit_preview_frame = awaiting_frame;
+                        }
+                    }
+                    lines.push(Line::default());
+                }
                 if let Some(result) = custom_result {
                     lines.extend(extension_rows(result, theme, inner));
                     if let Some((protocol, limit)) = options.inline_images {
@@ -1033,15 +1167,31 @@ impl Entry {
                             }
                         }
                     }
-                } else if *numbered_diff {
-                    lines.extend(super::diff::render_numbered(output, theme, inner));
-                    lines.push(Line::default());
                 } else {
+                    if let Some(diff) = numbered_diff {
+                        lines.extend(super::diff::render_numbered(diff, theme, inner));
+                        lines.push(Line::default());
+                    }
+                    let patch = parts.iter().find_map(|part| match part {
+                        ToolPart::EditPatch(patch) => Some(patch.as_str()),
+                        _ => None,
+                    });
+                    let combined;
+                    let output: &str = match patch {
+                        Some(patch) if output.is_empty() => patch,
+                        Some(patch) => {
+                            combined = format!("{output}\n{patch}");
+                            &combined
+                        }
+                        None => output,
+                    };
                     let output_lines: Vec<_> = output.lines().collect();
                     let has_warning = parts
                         .iter()
                         .any(|part| matches!(part, ToolPart::Warning(_)));
-                    let limit = if expand_tools {
+                    let limit = if expand_tools
+                        || preview.is_some_and(|(_, _, omitted, _)| !*finished || *failed || omitted)
+                    {
                         output_lines.len()
                     } else if has_warning {
                         0
@@ -1049,7 +1199,11 @@ impl Entry {
                         10
                     };
                     let render_text = |text: &str, lines: &mut Vec<Line>| {
-                        if name == "edit" {
+                        if name == "edit" && *failed && preview.is_some() {
+                            for line in text.split('\n') {
+                                lines.extend(wrap(&[Span::themed(line, theme, "error")], inner));
+                            }
+                        } else if name == "edit" {
                             lines.extend(super::diff::render(text, theme, inner));
                         } else {
                             for text in text.split('\n') {
@@ -1068,8 +1222,14 @@ impl Entry {
                     {
                         for part in parts {
                             match part {
-                                ToolPart::Text(text) => render_text(text, &mut lines),
-                                ToolPart::Warning(_) | ToolPart::TruncationNotice(_) => {}
+                                ToolPart::Text(text) | ToolPart::EditPatch(text) => {
+                                    render_text(text, &mut lines);
+                                }
+                                ToolPart::Warning(_)
+                                | ToolPart::TruncationNotice(_)
+                                | ToolPart::AuthorizedEdit { .. }
+                                | ToolPart::EditPreview { .. }
+                                | ToolPart::EditExecution { .. } => {}
                                 ToolPart::Image(image) => {
                                     if let Some(rows) = image.lines(width, limit, padding, protocol)
                                     {
@@ -1140,6 +1300,42 @@ impl Entry {
         lines
     }
 }
+
+fn compact_edit_heading([tool, path]: &mut [Span; 2], width: usize) {
+    let source = path.text.strip_prefix(' ').unwrap_or(&path.text);
+    let filename = source
+        .rsplit(std::path::is_separator)
+        .next()
+        .unwrap_or(source);
+    let title_width = text_width(&tool.text) + 2; // Space and ellipsis.
+    let keep_tool = width > title_width && text_width(filename) <= width - title_width;
+    if !keep_tool {
+        tool.set_source("");
+        if !source.contains('\n') && text_width(source) <= width {
+            let compact = source.to_owned();
+            path.set_source(&compact);
+            return;
+        }
+    }
+
+    let mut remaining = if keep_tool {
+        width - title_width
+    } else {
+        width - 1
+    };
+    let mut start = source.len();
+    for (index, glyph) in source.grapheme_indices(true).rev() {
+        let cells = grapheme_width(glyph);
+        if glyph == "\n" || cells > remaining {
+            break;
+        }
+        remaining -= cells;
+        start = index;
+    }
+    let prefix = if keep_tool { " …" } else { "…" };
+    path.set_source(&format!("{prefix}{}", &source[start..]));
+}
+
 fn extension_rows(
     rendered: &pi_rs::RenderedExtensionRows,
     theme: &Theme,
@@ -7850,7 +8046,7 @@ mod tests {
             output: "fallback result".into(),
             failed: true,
             finished: true,
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: None,
             render_call_id: None,
             rendered: Some(std::sync::Arc::new(rendered)),
@@ -7889,6 +8085,91 @@ mod tests {
     }
 
     #[test]
+    fn edit_preview_reserves_space_for_the_custom_heading_and_both_changes() {
+        let theme = Theme::system();
+        let operation = uuid::Uuid::new_v4();
+        for shell in [
+            pi_rs::ToolRenderShell::default(),
+            pi_rs::ToolRenderShell::SelfFramed,
+        ] {
+            let entry = Entry::Tool {
+                id: "preview".into(),
+                call_id: None,
+                name: "edit".into(),
+                arguments: r#"{"path":"b.txt"}"#.into(),
+                output: String::new(),
+                failed: false,
+                finished: false,
+                numbered_diff: None,
+                render_records: None,
+                render_call_id: None,
+                rendered: Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                    shell,
+                    call: Some(pi_rs::RenderedExtensionRows {
+                        lines: vec![
+                            vec![],
+                            vec![pi_rs::UiComponentSpan {
+                                text: "  ".into(),
+                                ..Default::default()
+                            }],
+                            vec![pi_rs::UiComponentSpan {
+                                text: "custom edit b.txt".into(),
+                                color: Some("accent".into()),
+                                ..Default::default()
+                            }],
+                        ],
+                        ..Default::default()
+                    }),
+                    result: None,
+                })),
+                parts: vec![ToolPart::EditPreview {
+                    text: "-1 old\n+1 new\n 2 context\n 3 more".into(),
+                    is_error: false,
+                    omitted: false,
+                    awaiting_frame: Some(operation),
+                    diff_sha256: None,
+                }],
+            };
+            let lines = entry.render(
+                &theme,
+                64,
+                false,
+                true,
+                TranscriptOptions {
+                    edit_preview_height: Some(3),
+                    ..Default::default()
+                },
+            );
+            let frame: Vec<_> = lines
+                .iter()
+                .filter(|line| line.edit_preview_frame == Some(operation))
+                .collect();
+            let text: Vec<String> = frame
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect();
+            assert_eq!(text.len(), 3, "{text:?}");
+            assert_eq!(text[0].trim(), "custom edit b.txt");
+            let full = entry.render(&theme, 64, false, true, TranscriptOptions::default());
+            let title = full
+                .iter()
+                .position(|line| line.spans.iter().any(|span| span.text == "custom edit b.txt"))
+                .unwrap();
+            assert!(title >= 2, "the unconstrained call keeps its spacers");
+            assert!(
+                text[1].contains("-1 old") && text[2].contains("+1 new"),
+                "{text:?}"
+            );
+            assert!(
+                frame[0]
+                    .spans
+                    .iter()
+                    .any(|s| s.text == "custom edit b.txt" && s.color == theme.color("accent"))
+            );
+        }
+    }
+
+    #[test]
     fn completed_numbered_edits_keep_the_pi_panel_layout_when_tools_collapse() {
         let theme = Theme::system();
         let mut output = (1..=14)
@@ -7901,10 +8182,10 @@ mod tests {
             call_id: None,
             name: "edit".into(),
             arguments: r#"{"file_path":"sample.txt"}"#.into(),
-            output,
+            output: String::new(),
             failed: false,
             finished: true,
-            numbered_diff: true,
+            numbered_diff: Some(output),
             render_records: None,
             render_call_id: None,
             rendered: None,
@@ -7981,7 +8262,7 @@ mod tests {
             output: "before\n[image]\nafter".into(),
             failed: false,
             finished: true,
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: None,
             render_call_id: None,
             rendered: None,

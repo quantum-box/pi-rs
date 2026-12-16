@@ -934,6 +934,100 @@ fn display_entry_fork_uses_end_of_commit_documents_for_ordered_batch() {
 }
 
 #[test]
+fn checkout_inherited_display_entry_keeps_the_archived_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let root = harness
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    harness
+        .reset(root, Some("before the marker".into()))
+        .unwrap();
+    let (first, later) = harness
+        .session_transaction(root, |tx| {
+            Ok((
+                tx.append_entry("marker.first", None)?,
+                tx.append_entry("marker.later", None)?,
+            ))
+        })
+        .unwrap();
+    let (mut state, version) = harness.load(root).unwrap();
+    state.messages.push(Message::User {
+        content: "old branch".into(),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let original_tree = harness
+        .session_tree(&harness.session_entries_start(root).unwrap())
+        .unwrap();
+    let old_leaf = original_tree.leaf_id.unwrap();
+    let child = harness.fork_by_entry_id(root, old_leaf).unwrap();
+    let document = crate::document::Address {
+        scope: child.to_string(),
+        name: "checkout".into(),
+        key: "current".into(),
+    };
+    harness
+        .session_transaction(child, |tx| {
+            tx.put_document(
+                &document,
+                serde_json::json!({"value":"current"})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            )
+        })
+        .unwrap();
+
+    harness.checkout_session_entry(child, first).unwrap();
+    drop(harness);
+
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    assert_eq!(
+        harness.document(&document).unwrap().unwrap().value["value"],
+        "current"
+    );
+    assert_eq!(
+        harness.conversation(child).unwrap().messages,
+        [Message::User {
+            content: "before the marker".into()
+        }]
+    );
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(first));
+    assert!(tree.entries.iter().any(|node| node.entry.id() == later));
+    assert!(tree.entries.iter().any(|node| node.entry.id() == old_leaf));
+    assert_eq!(
+        harness
+            .session_tree(&harness.session_entries_start(root).unwrap())
+            .unwrap()
+            .leaf_id,
+        Some(old_leaf)
+    );
+
+    let (mut state, version) = harness.load(child).unwrap();
+    state.messages.push(Message::User {
+        content: "new branch".into(),
+    });
+    harness.save(&state, Expected::Version(version)).unwrap();
+    let tree = harness
+        .session_tree(&harness.session_entries_start(child).unwrap())
+        .unwrap();
+    let leaf = tree
+        .entries
+        .iter()
+        .find(|node| Some(node.entry.id()) == tree.leaf_id)
+        .unwrap();
+    assert_eq!(leaf.parent_id, Some(first));
+}
+
+#[test]
 fn custom_session_entries_survive_reopen_and_respect_display_fork_cuts() {
     use std::num::NonZeroUsize;
 
@@ -1138,6 +1232,137 @@ fn session_tree_keeps_writes_from_coalesced_text_resets() {
 }
 
 #[test]
+fn session_checkout_retains_both_paths_and_reopens_at_the_selected_leaf() {
+    use std::num::NonZeroUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let append = |h: &mut Harness, content: &str| {
+        let (mut state, version) = h.load(id).unwrap();
+        state.messages.push(Message::User {
+            content: content.into(),
+        });
+        h.save(&state, Expected::Version(version)).unwrap();
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+            .leaf_id
+            .unwrap()
+    };
+    let shared = append(&mut h, "shared");
+    let original = append(&mut h, "original");
+    let before_checkout = h.session_entries_start(id).unwrap();
+    h.checkout_session_entry(id, shared).unwrap();
+    assert_eq!(
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+            .leaf_id,
+        Some(shared)
+    );
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 1);
+    let alternate = append(&mut h, "alternate");
+    h.checkout_session_entry(id, original).unwrap();
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let current = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(current.leaf_id, Some(original));
+    assert_eq!(
+        current
+            .entries
+            .iter()
+            .map(|node| (node.entry.id(), node.parent_id))
+            .collect::<Vec<_>>(),
+        [
+            (shared, None),
+            (original, Some(shared)),
+            (alternate, Some(shared))
+        ]
+    );
+    assert_eq!(h.session_tree(&before_checkout).unwrap().entries.len(), 2);
+    assert!(
+        matches!(h.conversation(id).unwrap().messages.last(), Some(Message::User { content }) if content == "original")
+    );
+    let fork = h.fork_by_entry_id(id, alternate).unwrap();
+    assert!(
+        matches!(h.conversation(fork).unwrap().messages.last(), Some(Message::User { content }) if content == "alternate")
+    );
+    h.checkout_session_entry(fork, shared).unwrap();
+    assert_eq!(h.conversation(fork).unwrap().messages.len(), 1);
+    h.checkout_session_entry(id, alternate).unwrap();
+    assert_eq!(
+        h.session_entries(
+            &h.session_entries_start(id).unwrap(),
+            NonZeroUsize::new(9).unwrap()
+        )
+        .unwrap()
+        .entries
+        .len(),
+        3
+    );
+    assert!(
+        matches!(h.conversation(id).unwrap().messages.last(), Some(Message::User { content }) if content == "alternate")
+    );
+}
+
+#[test]
+fn session_checkout_keeps_ordered_content_blocks_and_rejects_pending_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let blocks = vec![
+        serde_json::json!({"type":"text","text":"older content"}),
+        serde_json::json!({"type":"text","text":"with two blocks"}),
+    ];
+    let (_, original) = h
+        .reset_with_blocks(id, Some("older".into()), vec![blocks.clone()])
+        .unwrap();
+    h.reset(id, Some("next context".into())).unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "text at the old block position".into(),
+    });
+    h.save(&state, Expected::Version(version)).unwrap();
+    let later = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap()
+        .leaf_id
+        .unwrap();
+    h.checkout_session_entry(id, original[0]).unwrap();
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let state = h.conversation(id).unwrap();
+    let block = state.content_blocks.values().next().unwrap();
+    assert_eq!(block.message_id, original[0]);
+    assert_eq!(block.blocks, blocks);
+    h.checkout_session_entry(id, later).unwrap();
+    let pending = h.submit(id, None, "queued".into()).unwrap();
+    assert!(matches!(
+        h.checkout_session_entry(id, original[0]),
+        Err(Error::Fork(crate::fork::Error::Unsettled))
+    ));
+    let state = h.conversation(id).unwrap();
+    assert!(state.submissions.iter().any(|input| input.id == pending));
+}
+
+#[test]
 fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound() {
     let text = |id: u128, call: &str, with_blocks: bool| SessionMessageEntry {
         history: MessageHistory {
@@ -1155,6 +1380,8 @@ fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound()
         blocks: with_blocks.then(Vec::new),
         context_replacement: false,
         compaction: None,
+        branch_summary: None,
+        input_entry: None,
     };
     let earlier = serde_json::json!({"call_id":"shared","operation_id":"old","is_error":true});
     let messages = [
@@ -1174,6 +1401,835 @@ fn history_tool_errors_use_occurrences_and_leave_unknown_legacy_status_unbound()
         session_observation_tool_errors(&messages, &[earlier], &current),
         HashMap::from([(Uuid::from_u128(1), false), (Uuid::from_u128(2), true)]),
     );
+}
+
+#[test]
+fn session_navigation_reedits_user_input_and_keeps_the_original_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let append = |h: &mut Harness, message: Message| {
+        let (mut state, version) = h.load(id).unwrap();
+        state.messages.push(message);
+        h.save(&state, Expected::Version(version)).unwrap();
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+            .leaf_id
+            .unwrap()
+    };
+    let user = append(
+        &mut h,
+        Message::User {
+            content: "first prompt".into(),
+        },
+    );
+    let answer = append(
+        &mut h,
+        Message::Assistant {
+            content: "answer".into(),
+            calls: Vec::new(),
+            replay: None,
+        },
+    );
+    let (mut state, version) = h.load(id).unwrap();
+    let blocks = vec![
+        serde_json::json!({"type":"text","text":"image question"}),
+        serde_json::json!({"type":"image","mimeType":"image/png","data":"aW1hZ2U="}),
+    ];
+    let with_image = Uuid::new_v4();
+    state.content_blocks.insert(
+        state.messages.len(),
+        crate::transcript::MessageContentBlocks {
+            message_id: with_image,
+            blocks: blocks.clone(),
+        },
+    );
+    state.messages.push(Message::User {
+        content: String::new(),
+    });
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let draft = h.navigate_session_entry(id, with_image).unwrap().unwrap();
+    assert_eq!(draft.blocks, Some(blocks));
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
+    assert_eq!(
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+            .leaf_id,
+        Some(answer)
+    );
+
+    let draft = h.navigate_session_entry(id, user).unwrap().unwrap();
+    assert_eq!(
+        draft.message,
+        Message::User {
+            content: "first prompt".into()
+        }
+    );
+    drop(h);
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    assert!(h.conversation(id).unwrap().messages.is_empty());
+    let archived = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(archived.leaf_id, None);
+    assert_eq!(archived.entries.len(), 3);
+    let replacement = append(
+        &mut h,
+        Message::User {
+            content: "edited prompt".into(),
+        },
+    );
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(replacement));
+    assert_eq!(tree.entries[3].parent_id, None);
+    h.checkout_session_entry(id, answer).unwrap();
+    assert!(
+        matches!(&h.conversation(id).unwrap().messages[0], Message::User { content } if content == "first prompt")
+    );
+}
+
+#[test]
+fn branch_summary_source_round_trips_legacy_uuid_and_root_strings() {
+    use serde_json::json;
+
+    let entry = Uuid::new_v4();
+    for (stored, source) in [
+        (json!(entry), SessionBranchSummarySource::Entry(entry)),
+        (
+            json!(Uuid::nil()),
+            SessionBranchSummarySource::Entry(Uuid::nil()),
+        ),
+        (json!("root"), SessionBranchSummarySource::Root),
+    ] {
+        let mut summary_record = json!({
+            "id": Uuid::new_v4(),
+            "from_id": stored,
+            "summary": "Saved summary",
+        });
+        let summary: SessionBranchSummary = serde_json::from_value(summary_record.clone()).unwrap();
+        assert_eq!(summary.from_id, source);
+        assert_eq!(serde_json::to_value(summary).unwrap(), summary_record);
+
+        summary_record["usage"] = json!({"input_tokens": 19, "output_tokens": 4});
+        let summary: SessionBranchSummary = serde_json::from_value(summary_record.clone()).unwrap();
+        assert_eq!(summary.usage.unwrap().input_tokens, 19);
+        assert!(summary.usage_metadata.is_none());
+        assert_eq!(serde_json::to_value(summary).unwrap(), summary_record);
+    }
+
+    for invalid in [
+        json!("ROOT"),
+        json!(" root"),
+        json!("not-a-uuid"),
+        json!({"Entry": entry}),
+        json!([entry]),
+        json!(0),
+        serde_json::Value::Null,
+    ] {
+        assert!(serde_json::from_value::<SessionBranchSummarySource>(invalid).is_err());
+    }
+}
+
+#[tokio::test]
+async fn branch_summary_hook_report_survives_cancelling_the_next_hook() {
+    use crate::extension::{BranchSummaryRequest, Extension, Hook, Report};
+    use pi_rs_core::TreeDecision;
+
+    struct Failing;
+    #[async_trait::async_trait]
+    impl Hook for Failing {
+        async fn before_branch_summary(
+            &self,
+            _: &BranchSummaryRequest<'_>,
+            _: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            Err("summary source unavailable".into())
+        }
+    }
+
+    struct Waiting(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Hook for Waiting {
+        async fn before_branch_summary(
+            &self,
+            _: &BranchSummaryRequest<'_>,
+            _: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            self.0.store(true, Ordering::Release);
+            std::future::pending().await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "abandoned".into(),
+    });
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let waiting = Arc::new(AtomicBool::new(false));
+    h.install_extension(Extension {
+        name: "summary-extension".into(),
+        hooks: vec![Arc::new(Failing), Arc::new(Waiting(waiting.clone()))],
+        ..Default::default()
+    })
+    .unwrap();
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
+    let position = h.session_entries_start(id).unwrap();
+    let original = h.session_tree(&position).unwrap();
+    let plan = h
+        .plan_session_branch_summary(id, original.leaf_id.unwrap())
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut attempt = Box::pin(plan.before_summary(None, false, &cancel));
+    assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+    assert!(waiting.load(Ordering::Acquire));
+    let before_cancel = h
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 10)
+        .unwrap();
+    assert_eq!(before_cancel.len(), 1);
+
+    // The RPC abort drops the pending task without waiting for another poll.
+    cancel.cancel();
+    drop(attempt);
+    drop(h);
+
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let batches = h
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 10)
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0].batch;
+    assert_eq!(batch, &before_cancel[0].batch);
+    assert_eq!(batch.conversation_id, id);
+    assert_eq!(batch.phase, "before_branch_summary");
+    assert_eq!(
+        batch.reports,
+        [Report {
+            extension: "summary-extension".into(),
+            operation: "before_branch_summary".into(),
+            error: "summary source unavailable".into(),
+        }]
+    );
+    let reopened = h.session_entries_start(id).unwrap();
+    assert_eq!(reopened, position);
+    assert_eq!(h.session_tree(&reopened).unwrap(), original);
+}
+
+#[tokio::test(start_paused = true)]
+async fn extension_branch_summary_fences_replacement_and_persists_label() {
+    use crate::extension::{BranchSummaryRequest, Extension, Hook};
+    use pi_rs_core::{TreeDecision, TreeSummary, Usage};
+
+    fn nested_details(depth: usize, abandoned: Option<Uuid>) -> Value {
+        (1..depth).fold(
+            serde_json::json!({"abandoned": abandoned}),
+            |value, layer| {
+                if layer % 2 == 0 {
+                    Value::Array(vec![value])
+                } else {
+                    Value::Object([("nested".into(), value)].into_iter().collect())
+                }
+            },
+        )
+    }
+
+    struct Summarizer {
+        shared: Uuid,
+    }
+    #[async_trait::async_trait]
+    impl Hook for Summarizer {
+        async fn before_branch_summary(
+            &self,
+            request: &BranchSummaryRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            if request.instructions == Some("cancel") {
+                return Ok(Some(TreeDecision {
+                    cancel: true,
+                    ..Default::default()
+                }));
+            }
+            if request.instructions == Some("timeout") {
+                return std::future::pending().await;
+            }
+            let depth = match request.instructions {
+                Some("keep the decision") => 80,
+                Some("deep details") => 8_192,
+                other => panic!("unexpected instructions: {other:?}"),
+            };
+            assert!(!request.replace_instructions);
+            assert_eq!(request.common_ancestor, Some(self.shared));
+            let [target, abandoned] = request.messages else {
+                panic!("expected the reedited input and the rest of the abandoned branch");
+            };
+            assert_eq!(target.history.id, request.target);
+            assert_eq!(request.old_leaf, Some(abandoned.history.id));
+            Ok(Some(TreeDecision {
+                summary: Some(TreeSummary {
+                    summary: "Extension chose this summary".into(),
+                    details: Some(nested_details(depth, request.old_leaf)),
+                    usage: Some(Usage {
+                        input_tokens: 19,
+                        output_tokens: 4,
+                    }),
+                }),
+                label: Some("decision".into()),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.extend(
+        ["shared", "edit me", "abandoned"].map(|content| Message::User {
+            content: content.into(),
+        }),
+    );
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let shared = tree.entries[0].entry.id();
+    let target = tree.entries[1].entry.id();
+    let original = tree.leaf_id.unwrap();
+    let install = |h: &Harness| {
+        h.install_extension(Extension {
+            name: "summary-extension".into(),
+            hooks: vec![Arc::new(Summarizer { shared })],
+            ..Default::default()
+        })
+        .unwrap();
+    };
+    install(&h);
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
+    let token = CancellationToken::new();
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(plan.before_summary(None, false, &cancelled).await.is_err());
+    assert!(matches!(
+        plan.before_summary(Some("cancel"), false, &token).await,
+        Err(reason) if reason == "Branch summary cancelled"
+    ));
+    assert!(matches!(
+        plan.before_summary(Some("timeout"), false, &token).await,
+        Err(reason) if reason == "summary-extension branch summary hook timed out"
+    ));
+    assert!(matches!(
+        plan.before_summary(Some("deep details"), false, &token).await,
+        Err(reason) if reason == "Branch summary details are too deeply nested"
+    ));
+    assert!(h.extension_reports().unwrap().is_empty());
+
+    let before = h.session_entries_start(id).unwrap();
+    let too_deep = TreeDecision {
+        summary: Some(TreeSummary {
+            summary: "Do not move the leaf".into(),
+            details: Some(nested_details(81, Some(original))),
+            usage: None,
+        }),
+        label: Some("Do not save the label".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.finish_session_branch_summary_with_decision(plan, None, too_deep),
+        Err(Error::Invalid(reason)) if reason == "Branch summary details are too deeply nested"
+    ));
+    let after = h.session_entries_start(id).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(h.session_tree(&after).unwrap(), tree);
+
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let decision = plan
+        .before_summary(Some("keep the decision"), false, &token)
+        .await
+        .unwrap();
+    h.uninstall_extension("summary-extension").unwrap();
+    install(&h);
+    assert!(matches!(
+        h.finish_session_branch_summary_with_decision(plan, None, decision),
+        Err(Error::Invalid(reason)) if reason == "Extensions changed during branch summarization"
+    ));
+    assert_eq!(
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+            .leaf_id,
+        Some(original)
+    );
+
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let decision = plan
+        .before_summary(Some("keep the decision"), false, &token)
+        .await
+        .unwrap();
+    let draft = h
+        .finish_session_branch_summary_with_decision(plan, None, decision)
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, target);
+    drop(h);
+
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let history = h.session_entries_start(id).unwrap();
+    let tree = h.session_tree(&history).unwrap();
+    let head = tree
+        .entries
+        .iter()
+        .find(|node| Some(node.entry.id()) == tree.leaf_id)
+        .unwrap();
+    let SessionEntry::Label { entry: label, .. } = &head.entry else {
+        panic!("expected the extension's label after the summary");
+    };
+    assert_eq!(head.parent_id, Some(label.target_id));
+    let summary_node = tree
+        .entries
+        .iter()
+        .find(|node| node.entry.id() == label.target_id)
+        .unwrap();
+    assert_eq!(summary_node.parent_id, Some(shared));
+    let SessionEntry::Message(entry) = &summary_node.entry else {
+        panic!("expected the label to point to the summary message");
+    };
+    let summary = entry.branch_summary.as_deref().unwrap();
+    assert_eq!(summary.from_id, SessionBranchSummarySource::Entry(original));
+    let record = h
+        .session_observation(entry.history.origin, entry.history.commit)
+        .unwrap();
+    assert_eq!(
+        record.value["session_branch_summary"]["from_id"],
+        serde_json::json!(original)
+    );
+    assert!(summary.from_extension);
+    assert_eq!(summary.summary, "Extension chose this summary");
+    assert_eq!(summary.details, Some(nested_details(80, Some(original))));
+    assert_eq!(summary.usage.unwrap().output_tokens, 4);
+    assert_eq!(
+        h.conversation(id).unwrap().messages,
+        [
+            Message::User {
+                content: "shared".into(),
+            },
+            summary.message(),
+        ]
+    );
+    let labels = h.session_labels(&history).unwrap();
+    assert_eq!(labels.len(), 1);
+    assert_eq!(labels[0].target_id, summary.id);
+    assert_eq!(labels[0].label.as_deref(), Some("decision"));
+}
+
+#[test]
+fn interior_append_distinguishes_earlier_document_writes_from_atomic_writes() {
+    for atomic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let config = Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        };
+        let id = h.create_conversation(config.clone()).unwrap();
+        let other = h.create_conversation(config).unwrap();
+        let address = crate::document::Address {
+            scope: if atomic { id } else { other }.to_string(),
+            name: "checkout".into(),
+            key: "during-history".into(),
+        };
+        let key = address.storage_key().unwrap();
+        let documents = crate::task_store::OwnedBatch {
+            checks: vec![Check {
+                key: key.clone(),
+                expected: Expected::Missing,
+            }],
+            mutations: vec![Mutation::Put {
+                key,
+                value: br#"{"value":"separate"}"#.to_vec(),
+            }],
+        };
+        if !atomic {
+            h.owner
+                .store()
+                .commit(&documents.checks, &documents.mutations)
+                .unwrap();
+        }
+        let (mut state, version) = h.load(id).unwrap();
+        let retained = Uuid::new_v4();
+        let discarded = Uuid::new_v4();
+        for (message_id, text) in [(retained, "retained"), (discarded, "later")] {
+            state.content_blocks.insert(
+                state.messages.len(),
+                crate::transcript::MessageContentBlocks {
+                    message_id,
+                    blocks: vec![serde_json::json!({"type":"text","text":text})],
+                },
+            );
+            state.messages.push(Message::User {
+                content: String::new(),
+            });
+        }
+        h.save_composed_locked(
+            &state,
+            Expected::Version(version),
+            None,
+            &[],
+            &[],
+            atomic.then_some(&documents),
+        )
+        .unwrap();
+
+        let fork = h.fork_by_entry_id(id, retained);
+        let checkout = h.checkout_session_entry(id, retained);
+        if atomic {
+            assert!(matches!(
+                fork,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert!(matches!(
+                checkout,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
+        } else {
+            let fork = fork.unwrap();
+            checkout.unwrap();
+            drop(h);
+            let h = Harness::open_paused(&path, options()).unwrap();
+            for conversation in [id, fork] {
+                let state = h.conversation(conversation).unwrap();
+                assert_eq!(state.messages.len(), 1);
+                assert_eq!(state.content_blocks[&0].message_id, retained);
+                let entries = h.session_entries_start(conversation).unwrap();
+                assert_eq!(h.session_tree(&entries).unwrap().leaf_id, Some(retained));
+            }
+            assert_eq!(
+                h.document(&address).unwrap().unwrap().value["value"],
+                "separate"
+            );
+        }
+    }
+}
+
+#[test]
+fn interior_reset_checkout_rejects_document_revision_change() {
+    for write_document in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let id = h
+            .create_conversation(Config {
+                model: "test".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 10,
+            })
+            .unwrap();
+        if write_document {
+            let address = crate::document::Address {
+                scope: id.to_string(),
+                name: "checkout".into(),
+                key: "before-reset".into(),
+            };
+            let mut document = crate::document::Transaction::new();
+            document
+                .put(
+                    &address,
+                    Expected::Missing,
+                    serde_json::json!({"version":1}).as_object().unwrap(),
+                )
+                .unwrap();
+            document.commit(h.owner.store()).unwrap();
+        }
+
+        let (_, entries) = h
+            .reset_with_blocks(
+                id,
+                None,
+                vec![
+                    vec![serde_json::json!({"type":"text","text":"first"})],
+                    vec![serde_json::json!({"type":"text","text":"second"})],
+                ],
+            )
+            .unwrap();
+        let before = h.session_entries_start(id).unwrap();
+        let checkout = h.checkout_session_entry(id, entries[0]);
+        if write_document {
+            assert!(matches!(
+                checkout,
+                Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+            ));
+            assert_eq!(h.session_entries_start(id).unwrap(), before);
+        } else {
+            checkout.unwrap();
+            drop(h);
+            let h = Harness::open_paused(&path, options()).unwrap();
+            let cursor = h.session_entries_start(id).unwrap();
+            assert_eq!(h.session_tree(&cursor).unwrap().leaf_id, Some(entries[0]));
+        }
+    }
+}
+
+#[test]
+fn session_branch_summary_reopens_at_proven_interior_cut_and_fences_stale_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.extend(
+        ["shared", "edit me", "abandoned"].map(|content| Message::User {
+            content: content.into(),
+        }),
+    );
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let [shared, target, original] = tree
+        .entries
+        .iter()
+        .map(|node| node.entry.id())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    assert_eq!(
+        plan.messages()
+            .iter()
+            .map(|message| message.history.id)
+            .collect::<Vec<_>>(),
+        [target, original]
+    );
+    let renamed = h.set_session_name(id, "new name").unwrap();
+    assert!(
+        h.finish_session_branch_summary(plan, Some("stale".into()))
+            .is_err()
+    );
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 3);
+
+    let position = h.session_entries_start(id).unwrap();
+    let before = h.session_tree(&position).unwrap();
+    assert_eq!(before.leaf_id, Some(renamed));
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let too_large = pi_rs_core::TreeSummary {
+        summary: "no partial move".into(),
+        details: Some(serde_json::json!({"readFiles":["\n".repeat(132*1024)]})),
+        usage: None,
+    };
+    assert!(matches!(
+        h.finish_session_branch_summary_with_metadata(plan,Some(too_large),Default::default()),
+        Err(Error::Invalid(reason)) if reason=="Branch summary details are too large"
+    ));
+    let after = h.session_entries_start(id).unwrap();
+    assert_eq!(after, position);
+    assert_eq!(h.session_tree(&after).unwrap(), before);
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
+    let draft = h
+        .finish_session_branch_summary(plan, Some("Useful details".into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(draft.history.id, target);
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    let summary_node = tree
+        .entries
+        .iter()
+        .find(|node| Some(node.entry.id()) == tree.leaf_id)
+        .unwrap();
+    let SessionEntry::Message(entry) = &summary_node.entry else {
+        panic!("expected a summary message");
+    };
+    let summary = entry.branch_summary.as_ref().unwrap();
+    let summary_id = summary.id;
+    assert_eq!(summary_node.parent_id, Some(shared));
+    assert_eq!(summary.summary, "Useful details");
+    assert_eq!(
+        h.conversation(id).unwrap().messages,
+        [
+            Message::User {
+                content: "shared".into()
+            },
+            summary.message(),
+        ]
+    );
+    h.checkout_session_entry(id, original).unwrap();
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 3);
+    let fork = h.fork_by_entry_id(id, summary_id).unwrap();
+    assert_eq!(
+        h.conversation(fork).unwrap().messages.last(),
+        Some(&summary.message())
+    );
+    assert!(h.navigate_session_entry(id, summary_id).unwrap().is_none());
+    assert_eq!(h.conversation(id).unwrap().messages.len(), 2);
+}
+
+#[tokio::test]
+async fn session_branch_summary_from_a_user_leaf_keeps_the_parent_context() {
+    use crate::extension::{BranchSummaryRequest, Extension, Hook};
+    use pi_rs_core::{TreeDecision, TreeSummary};
+
+    struct Summarizer;
+    #[async_trait::async_trait]
+    impl Hook for Summarizer {
+        async fn before_branch_summary(
+            &self,
+            _request: &BranchSummaryRequest<'_>,
+            _cancel: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            Ok(Some(TreeDecision {
+                summary: Some(TreeSummary {
+                    summary: "Pending work".into(),
+                    details: None,
+                    usage: None,
+                }),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = Harness::open_paused(dir.path().join("db"), options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    h.install_extension(Extension {
+        name: "summary-extension".into(),
+        hooks: vec![Arc::new(Summarizer)],
+        ..Default::default()
+    })
+    .unwrap();
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
+    let token = CancellationToken::new();
+    let tree = |h: &Harness| {
+        h.session_tree(&h.session_entries_start(id).unwrap())
+            .unwrap()
+    };
+    let retained = [
+        Message::User {
+            content: "earlier prompt".into(),
+        },
+        Message::Assistant {
+            content: "retained reply".into(),
+            calls: Vec::new(),
+            replay: None,
+        },
+    ];
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.extend(retained.clone());
+    h.save(&state, Expected::Version(version)).unwrap();
+    let before = tree(&h);
+    let assistant = before.leaf_id.unwrap();
+    let position = h.session_entries_start(id).unwrap();
+
+    let plan = h.plan_session_branch_summary(id, assistant).unwrap();
+    assert!(plan.messages().is_empty());
+    let decision = plan.before_summary(None, false, &token).await.unwrap();
+    assert!(decision.summary.is_none());
+    let supplied = TreeDecision {
+        summary: Some(TreeSummary {
+            summary: "Unexpected summary".into(),
+            details: None,
+            usage: None,
+        }),
+        label: Some("Unexpected label".into()),
+        ..Default::default()
+    };
+    assert!(
+        h.finish_session_branch_summary_with_decision(plan, None, supplied)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(h.session_entries_start(id).unwrap(), position);
+    assert_eq!(tree(&h), before);
+    assert_eq!(h.conversation(id).unwrap().messages, retained);
+
+    let user = Message::User {
+        content: "pending prompt".into(),
+    };
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(user.clone());
+    h.save(&state, Expected::Version(version)).unwrap();
+    let user_id = tree(&h).leaf_id.unwrap();
+
+    for target in [user_id, assistant] {
+        h.checkout_session_entry(id, user_id).unwrap();
+        assert_eq!(tree(&h).leaf_id, Some(user_id));
+
+        let plan = h.plan_session_branch_summary(id, target).unwrap();
+        let [abandoned] = plan.messages() else {
+            panic!("expected the user leaf to be the only abandoned message");
+        };
+        assert_eq!(abandoned.history.id, user_id);
+        let decision = plan.before_summary(None, false, &token).await.unwrap();
+        assert_eq!(decision.summary.as_ref().unwrap().summary, "Pending work");
+        let draft = h
+            .finish_session_branch_summary_with_decision(plan, None, decision)
+            .unwrap();
+        assert_eq!(
+            draft.map(|draft| draft.message),
+            (target == user_id).then(|| user.clone())
+        );
+
+        let tree = tree(&h);
+        let summary = tree.entries.last().unwrap();
+        assert_eq!(tree.leaf_id, Some(summary.entry.id()));
+        assert_eq!(summary.parent_id, Some(assistant));
+        let state = h.conversation(id).unwrap();
+        assert_eq!(state.messages.len(), 3);
+        assert_eq!(&state.messages[..2], &retained);
+    }
 }
 
 #[test]
@@ -1558,6 +2614,7 @@ fn idle_queue_staging_and_withdrawal_merge_with_stale_worker_commits() {
             },
             true,
             &mut |_| Ok(()),
+            None,
             None,
             None,
         )
@@ -5495,6 +6552,76 @@ fn entry_id_fork_rejects_incomplete_snapshot_settings() {
 }
 
 #[test]
+fn session_checkout_projects_an_interior_append_and_keeps_the_old_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 10,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    let blocks = ["retained", "draft"].map(|text| crate::transcript::MessageContentBlocks {
+        message_id: Uuid::new_v4(),
+        blocks: vec![serde_json::json!({"type":"text","text":text})],
+    });
+    for block in &blocks {
+        state
+            .content_blocks
+            .insert(state.messages.len(), block.clone());
+        state.messages.push(Message::User {
+            content: String::new(),
+        });
+    }
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let [retained, original] = blocks.map(|block| block.message_id);
+    let draft = h.navigate_session_entry(id, original).unwrap().unwrap();
+    assert_eq!(
+        draft.blocks,
+        Some(vec![serde_json::json!({"type":"text","text":"draft"})])
+    );
+    drop(h);
+
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let current = h.conversation(id).unwrap();
+    assert_eq!(current.messages.len(), 1);
+    assert_eq!(current.content_blocks[&0].message_id, retained);
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(tree.leaf_id, Some(retained));
+    assert_eq!(tree.entries.len(), 2);
+
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "edited".into(),
+    });
+    h.save(&state, Expected::Version(version)).unwrap();
+    let tree = h
+        .session_tree(&h.session_entries_start(id).unwrap())
+        .unwrap();
+    assert_eq!(tree.entries.last().unwrap().parent_id, Some(retained));
+    assert_eq!(tree.entries[1].entry.id(), original);
+    let edited = tree.leaf_id.unwrap();
+    h.checkout_session_entry(id, original).unwrap();
+    assert_eq!(
+        h.conversation(id).unwrap().content_blocks[&1].message_id,
+        original
+    );
+    h.checkout_session_entry(id, edited).unwrap();
+    assert_eq!(h.conversation(id).unwrap().content_blocks.len(), 1);
+    let fork = h.fork_by_entry_id(id, edited).unwrap();
+    assert_eq!(
+        h.conversation(fork).unwrap().content_blocks[&0].message_id,
+        retained
+    );
+}
+
+#[test]
 fn interior_entry_fork_requires_proven_stable_state_and_valid_context() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("db");
@@ -5568,6 +6695,13 @@ fn interior_entry_fork_requires_proven_stable_state_and_valid_context() {
     let call = entries[2].history.as_ref().unwrap().id;
     let result = entries[1].history.as_ref().unwrap().id;
     let before = h.conversation(id).unwrap();
+    let cursor = h.session_entries_start(id).unwrap();
+    // No configuration change masks the unfinished call at this cut.
+    assert!(matches!(
+        h.checkout_session_entry(id, call),
+        Err(Error::Fork(crate::fork::Error::InvalidTranscript))
+    ));
+    assert_eq!(h.session_entries_start(id).unwrap(), cursor);
     assert!(h.fork_by_entry_id(id, call).is_err());
     assert_eq!(
         serde_json::to_value(&before).unwrap(),
@@ -5779,6 +6913,12 @@ fn config_change_does_not_authorize_interior_tool_batch_cut() {
             .is_err()
     );
     assert!(h.fork_at_position(id, entries[1].position.clone()).is_err());
+    let before = h.session_entries_start(id).unwrap();
+    assert!(matches!(
+        h.checkout_session_entry(id, entries[2].history.as_ref().unwrap().id),
+        Err(Error::Fork(crate::fork::Error::InvalidSnapshot))
+    ));
+    assert_eq!(h.session_entries_start(id).unwrap(), before);
     assert!(
         h.fork_by_entry_id(id, entries[0].history.as_ref().unwrap().id)
             .is_ok()

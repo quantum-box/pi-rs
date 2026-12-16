@@ -2,7 +2,8 @@
 use super::Cli;
 use pi_rs::{Error, Result, Session, SessionShutdownReason, SessionStartReason};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
@@ -166,23 +167,34 @@ fn shutdown_reason(reason: SessionStartReason) -> SessionShutdownReason {
 
 const RPC_PHASE_ENV: &str = "PI_RS_RPC_WORKER_PHASE";
 
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+pub(super) struct RpcModelRun {
+    pub(super) generation: u64,
+    pub(super) started: bool,
+}
+
 /// Shared state lets the controller observe the worker's lifecycle
 /// boundary without waiting for its stdout reader to deliver an event.
 /// The first word stores the current operation and its phase. The second
-/// allocates unique IDs independently of the order operations start.
+/// allocates unique operation and model run IDs. The third identifies the
+/// model run accepting commands and whether the host has accepted its start.
+/// The fourth publishes the immutable command names written after the mapped prefix.
 pub(super) struct RpcPhase {
     mapping: memmap2::MmapMut,
     _file: Option<tempfile::NamedTempFile>,
 }
 
 impl RpcPhase {
-    fn create() -> Result<Self> {
+    const LENGTH: usize = 4 * std::mem::size_of::<u64>();
+
+    pub(super) fn create() -> Result<Self> {
         let file = tempfile::NamedTempFile::new()?;
-        file.as_file().set_len(16)?;
-        // The file remains open and is never resized while either process maps it.
+        file.as_file().set_len(Self::LENGTH as u64)?;
+        // Neither process truncates the file. The worker appends the catalog
+        // outside the mapped prefix.
         let mapping = unsafe {
             memmap2::MmapOptions::new()
-                .len(16)
+                .len(Self::LENGTH)
                 .map_mut(file.as_file())?
         };
         Ok(Self {
@@ -191,49 +203,69 @@ impl RpcPhase {
         })
     }
 
-    pub(super) fn open() -> Result<Option<Self>> {
-        let Some(path) = std::env::var_os(RPC_PHASE_ENV) else {
-            return Ok(None);
-        };
-        let file = std::fs::OpenOptions::new()
+    pub(super) fn open(commands: &[String]) -> Result<Option<Self>> {
+        std::env::var_os(RPC_PHASE_ENV)
+            .map(|path| Self::open_with_commands(path.as_ref(), commands))
+            .transpose()
+    }
+
+    fn open_with_commands(path: &std::path::Path, commands: &[String]) -> Result<Self> {
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)?;
-        if file.metadata()?.len() != 16 {
+        if file.metadata()?.len() != Self::LENGTH as u64 {
             return Err(Error::Config("invalid RPC worker phase file".into()));
         }
-        // The controller owns the file and does not resize it during this worker's lifetime.
-        let mapping = unsafe { memmap2::MmapOptions::new().len(16).map_mut(&file)? };
-        Ok(Some(Self {
+        file.seek(SeekFrom::Start(Self::LENGTH as u64))?;
+        serde_json::to_writer(&mut file, commands)?;
+        // The controller maps only the fixed prefix. Both processes access
+        // that prefix through atomics and the catalog is written only once.
+        let mapping = unsafe {
+            memmap2::MmapOptions::new()
+                .len(Self::LENGTH)
+                .map_mut(&file)?
+        };
+        let phase = Self {
             mapping,
             _file: None,
-        }))
+        };
+        phase.word(3).store(1, std::sync::atomic::Ordering::Release);
+        Ok(phase)
     }
 
-    fn state(&self) -> &std::sync::atomic::AtomicU64 {
-        // The mapping is page-aligned, initialized to zero, and both
-        // processes access it exclusively through AtomicU64.
-        unsafe { &*self.mapping.as_ptr().cast::<std::sync::atomic::AtomicU64>() }
+    fn extension_commands(&self) -> Result<Option<BTreeSet<String>>> {
+        if self.word(3).load(std::sync::atomic::Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        // The temporary path may disappear while the worker is still running.
+        let mut file = self._file.as_ref().expect("owned phase file").as_file();
+        file.seek(SeekFrom::Start(Self::LENGTH as u64))?;
+        Ok(Some(serde_json::from_reader(BufReader::new(file))?))
     }
 
-    fn counter(&self) -> &std::sync::atomic::AtomicU64 {
-        // Both mapped words are aligned and accessed atomically.
+    fn word(&self, index: usize) -> &std::sync::atomic::AtomicU64 {
+        // These words are aligned, zero-initialized, and both processes
+        // access them exclusively through AtomicU64.
         unsafe {
             &*self
                 .mapping
                 .as_ptr()
-                .add(8)
                 .cast::<std::sync::atomic::AtomicU64>()
+                .add(index)
         }
     }
 
-    pub(super) fn reserve(&self) -> u64 {
-        let operation = self
-            .counter()
+    fn next_id(&self) -> u64 {
+        self.word(1)
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+            + 1
+    }
+
+    pub(super) fn reserve(&self) -> u64 {
+        let operation = self.next_id();
         // A concurrently starting automatic run must keep its own active state.
-        let _ = self.state().fetch_update(
+        let _ = self.word(0).fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |state| ((state & 3) == 0).then_some((operation << 2) | 1),
@@ -242,23 +274,20 @@ impl RpcPhase {
     }
 
     pub(super) fn begin(&self) -> u64 {
-        let operation = self
-            .counter()
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
+        let operation = self.next_id();
         self.activate(operation);
         operation
     }
 
     pub(super) fn activate(&self, operation: u64) {
-        self.counter()
+        self.word(1)
             .fetch_max(operation, std::sync::atomic::Ordering::SeqCst);
-        self.state()
+        self.word(0)
             .store((operation << 2) | 1, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn set_phase(&self, operation: u64, phase: u64) {
-        let _ = self.state().fetch_update(
+        let _ = self.word(0).fetch_update(
             std::sync::atomic::Ordering::SeqCst,
             std::sync::atomic::Ordering::SeqCst,
             |state| ((state >> 2) == operation).then_some((operation << 2) | phase),
@@ -266,8 +295,32 @@ impl RpcPhase {
     }
 
     pub(super) fn snapshot(&self) -> (u64, u64) {
-        let state = self.state().load(std::sync::atomic::Ordering::SeqCst);
+        let state = self.word(0).load(std::sync::atomic::Ordering::SeqCst);
         (state >> 2, state & 3)
+    }
+
+    pub(super) fn begin_model_run(&self) -> u64 {
+        let generation = self.next_id();
+        self.word(2)
+            .store(generation << 1, std::sync::atomic::Ordering::SeqCst);
+        generation
+    }
+
+    pub(super) fn mark_model_run_started(&self, generation: u64) {
+        self.word(2)
+            .store((generation << 1) | 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn clear_model_run(&self) {
+        self.word(2).store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn model_run(&self) -> RpcModelRun {
+        let word = self.word(2).load(std::sync::atomic::Ordering::SeqCst);
+        RpcModelRun {
+            generation: word >> 1,
+            started: word & 1 != 0,
+        }
     }
 }
 
@@ -296,6 +349,7 @@ pub(super) struct Worker {
     pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
     pub(super) pending_theme_requests: std::collections::BTreeSet<Uuid>,
     extension_sources: std::collections::BTreeMap<String, Value>,
+    extension_commands: Option<BTreeSet<String>>,
     pub(super) message_renderer_types: std::collections::BTreeSet<String>,
     pub(super) entry_renderer_types: std::collections::BTreeSet<String>,
     pub(super) tool_rendering: bool,
@@ -654,6 +708,7 @@ impl Worker {
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
+            extension_commands: Default::default(),
             message_renderer_types: Default::default(),
             markdown_transformers: false,
             custom_markdown_transformers: false,
@@ -1098,7 +1153,14 @@ impl Worker {
         let mut pending_events = active.take_events_for_replacement();
         let extension_sources = std::mem::take(&mut active.extension_sources);
         let fallback = Self::settings_for(slot, args).cloned();
-        drop(slot.take());
+        let mut retiring = slot.take().expect("active worker");
+        if replacing_session && args.mode == Some(super::OutputMode::Rpc) {
+            // Publish the outgoing session's entries in commit order.
+            for event in rpc_replacement_entries(&mut pending_events, retiring.finish()) {
+                super::rpc::emit(event)?;
+            }
+        }
+        drop(retiring);
         let mut next = Self::start_with_transition(
             args,
             &["serve"],
@@ -1138,6 +1200,29 @@ impl Worker {
 
     pub(super) fn operation_busy(&self) -> bool {
         self.busy || self.rpc_phase().1 != 0 || self.rpc_pending_submission.is_some()
+    }
+
+    pub(super) fn active_extension_command(&mut self, input: &str) -> Result<Option<RpcModelRun>> {
+        let Some((name, _)) = pi_rs::split_extension_command(input) else {
+            return Ok(None);
+        };
+        let Some(phase) = self.rpc_phase.as_ref().filter(|_| self.operation_busy()) else {
+            return Ok(None);
+        };
+        let submitted = phase.model_run();
+        if self.extension_commands.is_none() {
+            self.extension_commands = phase.extension_commands()?;
+        }
+        Ok(self
+            .extension_commands
+            .as_ref()
+            .is_some_and(|commands| commands.contains(name))
+            .then_some(submitted))
+    }
+
+    pub(super) fn send_active_prompt(&mut self, args: &Cli, mut request: Value) -> Result<()> {
+        prepare_images(args, &mut request)?;
+        self.send(request)
     }
 
     pub(super) fn rpc_pending_submission(&self) -> Option<u64> {
@@ -1215,12 +1300,23 @@ pub(super) fn session_queue_mode(args: &Cli, kind: pi_rs::InputKind) -> Result<p
         },
     )
 }
+
+fn rpc_replacement_entries<'a>(
+    pending: &'a mut Vec<Value>,
+    shutdown: impl Iterator<Item = Value> + 'a,
+) -> impl Iterator<Item = Value> + 'a {
+    let is_entry = |event: &Value| event["type"] == "entry_appended";
+    pending
+        .extract_if(.., move |event| is_entry(event))
+        .chain(shutdown.filter(is_entry))
+}
+
 fn prepare_images(args: &Cli, request: &mut Value) -> Result<()> {
     let Some(profile) = args.model_image_resize() else {
         return Ok(());
     };
     let images = match request["type"].as_str() {
-        Some("prompt" | "steer" | "followup") => request.get_mut("images"),
+        Some("prompt" | "active_prompt" | "steer" | "followup") => request.get_mut("images"),
         Some("queue_input") => request
             .get_mut("message")
             .and_then(|message| message.get_mut("images")),
@@ -1276,16 +1372,12 @@ fn configuration(args: &Cli) -> Value {
 
 impl Worker {
     pub(super) fn shutdown_responses(mut self, command: &str) -> Vec<Value> {
-        let mut responses = Vec::new();
-        self.finish(|event| {
-            if event["type"] == "response" && event["command"] == command {
-                responses.push(event);
-            }
-        });
-        responses
+        self.finish()
+            .filter(|event| event["type"] == "response" && event["command"] == command)
+            .collect()
     }
 
-    fn finish(&mut self, mut observe: impl FnMut(Value)) {
+    pub(super) fn stop(&mut self) {
         if self.child.try_wait().ok().flatten().is_none() {
             let force = self.prompt_shutdown
                 || TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1310,24 +1402,31 @@ impl Worker {
             terminate_after_grace(&mut self.child, self.refresh_barrier.as_file(), deadline);
         }
         let _ = self.child.wait();
+    }
+
+    fn finish(&mut self) -> impl Iterator<Item = Value> + '_ {
+        self.stop();
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        for event in self.pending_events.drain(..).chain(self.events.try_iter()) {
-            if event["type"] == "selection_shutdown_warning"
-                && let Some(message) = event["message"].as_str()
-            {
-                eprintln!("Extension selection notifications: {message}");
-            } else {
-                observe(event);
-            }
-        }
+        self.pending_events
+            .drain(..)
+            .chain(self.events.try_iter())
+            .filter(|event| {
+                if event["type"] == "selection_shutdown_warning"
+                    && let Some(message) = event["message"].as_str()
+                {
+                    eprintln!("Extension selection notifications: {message}");
+                    return false;
+                }
+                true
+            })
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.finish(drop);
+        self.finish().for_each(drop);
     }
 }
 
@@ -1365,6 +1464,22 @@ fn terminate_after_grace(child: &mut Child, barrier: &std::fs::File, deadline: I
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn rpc_replacement_preserves_buffered_entry_commit_order() {
+        use super::{json, rpc_replacement_entries};
+
+        let custom = json!({"type":"entry_appended","entry":{"type":"custom","id":"1"}});
+        let usage = json!({"type":"entry_appended","entry":{"type":"usage","id":"2"}});
+        let shutdown_usage = json!({"type":"entry_appended","entry":{"type":"usage","id":"3"}});
+        let buffered_warning = json!({"type":"warning","message":"transition warning"});
+        let mut pending = vec![custom.clone(), buffered_warning.clone(), usage.clone()];
+        let outgoing: Vec<_> =
+            rpc_replacement_entries(&mut pending, [shutdown_usage.clone()].into_iter()).collect();
+
+        assert_eq!(outgoing, [custom, usage, shutdown_usage]);
+        assert_eq!(pending, [buffered_warning]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn worker_theme_identity_preserves_distinct_non_utf8_arguments() {
@@ -1406,6 +1521,41 @@ mod tests {
         phase.set_phase(automatic, 0);
         assert_eq!(phase.snapshot(), (3, 1));
         assert_eq!(phase.begin(), 5);
+    }
+
+    #[test]
+    fn rpc_command_catalog_is_available_before_stdout_events() {
+        let controller = super::RpcPhase::create().unwrap();
+        assert!(controller.extension_commands().unwrap().is_none());
+
+        let path = controller._file.as_ref().unwrap().path();
+        let worker = super::RpcPhase::open_with_commands(path, &["send".into()]).unwrap();
+        let generation = worker.begin_model_run();
+
+        let run = controller.model_run();
+        assert_eq!(run.generation, generation);
+        assert!(!run.started);
+        let commands = controller.extension_commands().unwrap().unwrap();
+        assert!(commands.contains("send"));
+        assert!(!commands.contains("unregistered"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rpc_command_catalog_survives_unlink_after_worker_open() {
+        let controller = super::RpcPhase::create().unwrap();
+        let path = controller._file.as_ref().unwrap().path();
+        let worker = super::RpcPhase::open_with_commands(path, &["send".into()]).unwrap();
+
+        std::fs::remove_file(path).unwrap();
+        let generation = worker.begin_model_run();
+
+        assert_eq!(controller.model_run().generation, generation);
+        let commands = controller.extension_commands().unwrap().unwrap();
+        assert_eq!(
+            commands,
+            std::collections::BTreeSet::from(["send".to_owned()])
+        );
     }
 
     #[test]
@@ -1461,6 +1611,7 @@ mod tests {
             pending_chrome_renders: [None; 2],
             pending_theme_requests: Default::default(),
             extension_sources: Default::default(),
+            extension_commands: Default::default(),
             message_renderer_types: Default::default(),
             markdown_transformers: false,
             custom_markdown_transformers: false,

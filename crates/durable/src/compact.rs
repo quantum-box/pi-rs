@@ -633,13 +633,18 @@ impl Preparation {
         self.context_generation = Some(generation);
         self
     }
+    pub(crate) fn summarized_range(&self) -> std::ops::Range<usize> {
+        self.system_end..self.first_kept
+    }
+
     pub(crate) fn hook_input(
         &self,
         reason: crate::extension::CompactionReason,
     ) -> crate::extension::CompactionInput {
         crate::extension::CompactionInput {
             reason,
-            messages: self.source[self.system_end..self.first_kept].to_vec(),
+            messages: self.source[self.summarized_range()].to_vec(),
+            input_entries: Default::default(),
             content_blocks: self
                 .source_blocks
                 .as_ref()

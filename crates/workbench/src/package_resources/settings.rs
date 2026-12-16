@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::path::{Path, PathBuf};
 
-use pi_rs::{Error, Result};
+use pi_rs::{Error, Result, trim_ecmascript_whitespace};
 use serde_json::Value;
 
 use super::{MAX_PATHS, PackageReadGrant, PackageResourceFilters, validate_directory_path};
@@ -189,7 +189,7 @@ fn declaration_source(
     declaration
         .as_str()
         .or_else(|| declaration.get("source").and_then(Value::as_str))
-        .filter(|source| !source.trim().is_empty())
+        .filter(|source| !trim_ecmascript_whitespace(source).is_empty())
         .ok_or_else(|| Error::Config(format!("{scope:?} package {index} needs a source")))
 }
 
@@ -199,13 +199,18 @@ enum SourcePath {
 }
 
 fn local_source_path(source: &str, base: &Path, home: Option<&Path>) -> Result<SourcePath> {
-    let trimmed = source.trim();
+    let trimmed = trim_ecmascript_whitespace(source);
     #[cfg(windows)]
-    let trimmed = if windows_namespace(Path::new(source.trim_start())) {
-        // Trailing spaces can be part of a verbatim name.
-        source.trim_start()
-    } else {
-        trimmed
+    let trimmed = {
+        let leading_trimmed = source.trim_start_matches(|character: char| {
+            trim_ecmascript_whitespace(character.encode_utf8(&mut [0; 4])).is_empty()
+        });
+        if windows_namespace(Path::new(leading_trimmed)) {
+            // Trailing spaces can be part of a verbatim name.
+            leading_trimmed
+        } else {
+            trimmed
+        }
     };
     #[cfg(windows)]
     let windows_source = crate::coding_paths::windows_shell_path(trimmed);

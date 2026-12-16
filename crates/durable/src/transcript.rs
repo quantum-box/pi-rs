@@ -202,6 +202,45 @@ impl<'a> Transcript<'a> {
         Ok(checks)
     }
 
+    /// Move an active head to an authenticated host-selected snapshot. Old
+    /// entries and captured cursors remain readable. The caller commits this
+    /// with the new runtime state and the source evidence.
+    pub(crate) fn prepare_checkout(
+        &self,
+        previous: &Cursor,
+        source: &Cursor,
+    ) -> Result<(Batch, Cursor), Error> {
+        if previous.transcript != self.id {
+            return Err(Error::WrongTranscript);
+        }
+        let (head, version) = self.load_head()?;
+        let key = head_key(self.id);
+        if head.tip != previous.next {
+            return Err(durable_store::Error::Conflict { key }.into());
+        }
+        let tip = source.next.ok_or(Error::Corrupt)?;
+        let checkout = Cursor {
+            transcript: self.id,
+            next: Some(tip),
+        };
+        Ok((
+            Batch {
+                checks: vec![Check {
+                    key: key.clone(),
+                    expected: Expected::Version(version),
+                }],
+                mutations: vec![Mutation::Put {
+                    key,
+                    value: encode(&Head {
+                        format: 1,
+                        tip: Some(tip),
+                    })?,
+                }],
+            },
+            checkout,
+        ))
+    }
+
     /// Create an empty transcript, failing atomically if its ID already exists.
     pub fn prepare_create(&self) -> Result<Batch, Error> {
         let key = head_key(self.id);
@@ -266,10 +305,55 @@ impl<'a> Transcript<'a> {
         self.prepare_writes(records, false)
     }
 
+    /// Create a transcript and its ordered initial entries atomically.
+    pub(crate) fn prepare_create_batch(
+        &self,
+        records: &[(Value, Option<Vec<MessageContentBlocks>>)],
+    ) -> Result<(Batch, Vec<Cursor>), Error> {
+        self.prepare_writes(records, true)
+    }
+
     fn prepare_writes(
         &self,
         records: &[(Value, Option<Vec<MessageContentBlocks>>)],
         create: bool,
+    ) -> Result<(Batch, Vec<Cursor>), Error> {
+        let (tip, expected) = if create {
+            (None, Expected::Missing)
+        } else {
+            let (head, version) = self.load_head()?;
+            (head.tip, Expected::Version(version))
+        };
+        self.prepare_writes_at(tip, expected, records)
+    }
+
+    pub(crate) fn prepare_checkout_append(
+        &self,
+        previous: &Cursor,
+        source: &Cursor,
+        records: &[(Value, Option<Vec<MessageContentBlocks>>)],
+    ) -> Result<(Batch, Cursor), Error> {
+        if previous.transcript != self.id {
+            return Err(Error::WrongTranscript);
+        }
+        let (head, version) = self.load_head()?;
+        if head.tip != previous.next {
+            return Err(durable_store::Error::Conflict {
+                key: head_key(self.id),
+            }
+            .into());
+        }
+        let tip = source.next.ok_or(Error::Corrupt)?;
+        let (batch, mut positions) =
+            self.prepare_writes_at(Some(tip), Expected::Version(version), records)?;
+        Ok((batch, positions.pop().expect("nonempty entry batch")))
+    }
+
+    fn prepare_writes_at(
+        &self,
+        mut previous: Option<Link>,
+        expected: Expected,
+        records: &[(Value, Option<Vec<MessageContentBlocks>>)],
     ) -> Result<(Batch, Vec<Cursor>), Error> {
         if records.is_empty()
             || records.iter().any(|(value, blocks)| {
@@ -280,19 +364,7 @@ impl<'a> Transcript<'a> {
         {
             return Err(Error::Corrupt);
         }
-        let (head, expected) = if create {
-            (
-                Head {
-                    format: 1,
-                    tip: None,
-                },
-                Expected::Missing,
-            )
-        } else {
-            let (head, version) = self.load_head()?;
-            (head, Expected::Version(version))
-        };
-        if let Some(tip) = head.tip {
+        if let Some(tip) = previous {
             self.load_entry(tip)?;
         }
         let head_key = head_key(self.id);
@@ -302,7 +374,6 @@ impl<'a> Transcript<'a> {
         }];
         let mut mutations = Vec::with_capacity(records.len() + 1);
         let mut positions = Vec::with_capacity(records.len());
-        let mut previous = head.tip;
         let mut keys = std::collections::HashSet::new();
         for (value, blocks) in records {
             let sequence = previous
@@ -546,6 +617,38 @@ impl<'a> Transcript<'a> {
         if child == self.id {
             return Err(Error::SelfFork);
         }
+        self.prepare_projection(cursor, child, Expected::Missing, value, blocks)
+    }
+
+    /// Move an existing head to a projection of an authenticated source batch.
+    pub(crate) fn prepare_checkout_projection(
+        &self,
+        previous: &Cursor,
+        source: &Cursor,
+        value: &Value,
+        blocks: Vec<MessageContentBlocks>,
+    ) -> Result<(Batch, Cursor), Error> {
+        if previous.transcript != self.id {
+            return Err(Error::WrongTranscript);
+        }
+        let (head, version) = self.load_head()?;
+        if head.tip != previous.next {
+            return Err(durable_store::Error::Conflict {
+                key: head_key(self.id),
+            }
+            .into());
+        }
+        self.prepare_projection(source, self.id, Expected::Version(version), value, blocks)
+    }
+
+    fn prepare_projection(
+        &self,
+        cursor: &Cursor,
+        target: Uuid,
+        expected: Expected,
+        value: &Value,
+        blocks: Vec<MessageContentBlocks>,
+    ) -> Result<(Batch, Cursor), Error> {
         if value.get("ForkCut").is_none()
             || (!blocks.is_empty() && !valid_block_bindings(value, &blocks))
         {
@@ -572,14 +675,14 @@ impl<'a> Transcript<'a> {
                 Some(blocks)
             },
         };
-        let head_key = head_key(child);
+        let head_key = head_key(target);
         let entry_key = entry_key(tip.id);
         Ok((
             Batch {
                 checks: vec![
                     Check {
                         key: head_key.clone(),
-                        expected: Expected::Missing,
+                        expected,
                     },
                     Check {
                         key: entry_key.clone(),
@@ -601,7 +704,7 @@ impl<'a> Transcript<'a> {
                 ],
             },
             Cursor {
-                transcript: child,
+                transcript: target,
                 next: Some(tip),
             },
         ))
@@ -730,21 +833,26 @@ fn valid_block_bindings(value: &Value, blocks: &[MessageContentBlocks]) -> bool 
     let Some(messages) = data.get("messages").and_then(Value::as_array) else {
         return false;
     };
-    let ids: Vec<&Value> = if kind == "ForkCut" {
+    let numbered = if kind == "ForkCut" {
         let Some(histories) = data.get("histories").and_then(Value::as_array) else {
             return false;
         };
-        if histories.len() != messages.len() {
+        if histories.len() != messages.len() || histories.last().is_none_or(Value::is_null) {
             return false;
         }
-        let Some(ids) = histories
-            .iter()
-            .map(|history| history.get("id"))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        ids
+        // A legacy position can lack a history ID, but it cannot own blocks.
+        // Skip only explicit null histories and preserve each numbered position.
+        let mut occurrences = Vec::new();
+        for (history, message) in histories.iter().zip(messages) {
+            if history.is_null() {
+                continue;
+            }
+            let Some(id) = history.get("id") else {
+                return false;
+            };
+            occurrences.push((id, message));
+        }
+        occurrences
     } else {
         if !matches!(
             kind.as_str(),
@@ -758,10 +866,10 @@ fn valid_block_bindings(value: &Value, blocks: &[MessageContentBlocks]) -> bool 
         if ids.len() != messages.len() {
             return false;
         }
-        ids.iter().collect()
+        ids.iter().zip(messages).collect()
     };
     let mut occurrences = std::collections::HashMap::new();
-    for (id, message) in ids.into_iter().zip(messages) {
+    for (id, message) in numbered {
         let Some(id) = id.as_str().and_then(|id| Uuid::parse_str(id).ok()) else {
             return false;
         };
@@ -1411,6 +1519,41 @@ mod tests {
             transcript.prepare_fork_at(&cursor, Uuid::new_v4()),
             Err(Error::Corrupt)
         ));
+    }
+
+    #[test]
+    fn fork_cut_blocks_require_their_numbered_occurrence_after_a_legacy_position() {
+        let retained = Uuid::new_v4();
+        let excluded = Uuid::new_v4();
+        let binding = MessageContentBlocks {
+            message_id: retained,
+            blocks: vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})],
+        };
+        let projection = json!({"ForkCut": {
+            "messages": [{"role":"user","content":""}, {"role":"user","content":""}],
+            "histories": [null, {"id":retained}],
+        }});
+        assert!(valid_block_bindings(
+            &projection,
+            std::slice::from_ref(&binding)
+        ));
+
+        let excluded_binding = MessageContentBlocks {
+            message_id: excluded,
+            ..binding.clone()
+        };
+        assert!(!valid_block_bindings(&projection, &[excluded_binding]));
+        for invalid_history in [json!({}), json!({"id":retained}), json!({"id":Uuid::nil()})] {
+            let mut invalid = projection.clone();
+            invalid["ForkCut"]["histories"][0] = invalid_history;
+            assert!(!valid_block_bindings(
+                &invalid,
+                std::slice::from_ref(&binding)
+            ));
+        }
+        let mut invalid = projection;
+        invalid["ForkCut"]["histories"] = json!([{"id":retained}, null]);
+        assert!(!valid_block_bindings(&invalid, &[binding]));
     }
 
     #[test]

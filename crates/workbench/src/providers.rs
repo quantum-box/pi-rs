@@ -324,7 +324,7 @@ impl Provider {
                 _ => format!("configure an API key for {}", self.id()),
             })
         };
-        match adapter {
+        let client: Result<Client> = match adapter {
             Adapter::CodexResponses => {
                 let token = token.ok_or_else(|| {
                     Error::Config("no Pi Codex OAuth credential for this endpoint".into())
@@ -453,7 +453,8 @@ impl Provider {
                     token.ok_or_else(missing_key)?,
                 )?))
             }
-        }
+        };
+        client?.with_cli_identity()
     }
 }
 
@@ -578,7 +579,8 @@ impl Deferred {
     ) -> Result<(Client, HeaderMap)> {
         let (client, headers) = match &self.credential {
             Some(Credential::AnthropicFederation(federation)) => {
-                self.connect_anthropic_federation(federation).await?
+                let (client, headers) = self.connect_anthropic_federation(federation).await?;
+                (client.with_cli_identity()?, headers)
             }
             _ => self.connect_at(auth_path).await?,
         };
@@ -813,6 +815,22 @@ fn llama_template_thinking(
 }
 
 impl Client {
+    fn with_cli_identity(self) -> Result<Self> {
+        let identity = pi_rs::ClientIdentity {
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            client: Some("pi-rs-cli".into()),
+            ..Default::default()
+        };
+        Ok(match self {
+            Self::Ollama(client) => Self::Ollama(client.with_client_identity(&identity)?),
+            Self::Anthropic(client) => Self::Anthropic(client.with_client_identity(&identity)?),
+            Self::Google(client) => Self::Google(client.with_client_identity(&identity)?),
+            Self::OpenAi(client) => Self::OpenAi(client.with_client_identity(&identity)?),
+            Self::Bedrock(client) => Self::Bedrock(client.with_client_identity(&identity)?),
+            other => other,
+        })
+    }
+
     pub(super) fn uses_final_strict_policy(&self) -> bool {
         match self {
             Self::OpenAi(_) | Self::Ollama(_) | Self::Bedrock(_) => true,
@@ -2594,6 +2612,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let workbench = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),
@@ -2738,6 +2757,7 @@ mod contention_tests {
         assert!(legacy.context_identity().is_some());
         assert_eq!(current.context_identity(), legacy.context_identity());
         let wrap = |client| super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -2885,6 +2905,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -3087,6 +3108,7 @@ mod contention_tests {
                 client
             };
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: client.clone(),
@@ -3252,6 +3274,7 @@ mod contention_tests {
                     .unwrap()
                     .with_context_probes(false);
                     let model = super::super::image_policy::WorkbenchModel {
+                        mcp_catalog: None,
                         prompt_models: None,
                         strict_policy: None,
                         client,
@@ -3401,6 +3424,7 @@ mod contention_tests {
                 .unwrap()
                 .with_context_probes(false);
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -3647,6 +3671,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -3824,6 +3849,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4013,6 +4039,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4238,6 +4265,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4482,6 +4510,7 @@ mod contention_tests {
                 .is_none()
         );
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -5383,12 +5412,19 @@ mod estimation_tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base = format!("http://{}/relay", listener.local_addr().unwrap());
             let headers = if override_session {
-                json!({"X-OpenCode-Session": "explicit"})
+                json!({"X-OpenCode-Session": "explicit", "User-Agent": "provider-fixture/1"})
+            } else {
+                json!({})
+            };
+            let overrides = if override_session {
+                json!({(model): {"headers": {"uSeR-aGeNt": "model-fixture/1"}}})
             } else {
                 json!({})
             };
             args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
-                "providers":{provider:{"baseUrl":base,"apiKey":"fixture","headers":headers}}
+                "providers":{provider:{
+                    "baseUrl":base,"apiKey":"fixture","headers":headers,"modelOverrides":overrides
+                }}
             }))
             .unwrap();
             args.provider = args.model_profiles.provider(provider).unwrap();
@@ -5403,6 +5439,7 @@ mod estimation_tests {
                 .with_model_options(&args, false)
                 .unwrap();
             let routed = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -5480,6 +5517,21 @@ mod estimation_tests {
                 dispatched.lines().any(|line| line == auth_header),
                 "{dispatched}"
             );
+            let expected_user_agent = if override_session {
+                "model-fixture/1".to_owned()
+            } else {
+                format!(
+                    "pi-rs/{} ({}; rust; {}) pi-rs-cli",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )
+            };
+            let user_agents: Vec<_> = dispatched
+                .lines()
+                .filter_map(|line| line.strip_prefix("user-agent: "))
+                .collect();
+            assert_eq!(user_agents, [expected_user_agent.as_str()]);
             let session_header = if override_session {
                 "x-opencode-session: explicit"
             } else {
@@ -5576,6 +5628,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -5730,6 +5783,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6197,6 +6251,7 @@ mod estimation_tests {
             };
             let model = MeasuredFixture {
                 wrapped: super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -6339,6 +6394,7 @@ mod estimation_tests {
                 .with_headers(headers),
         );
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6482,6 +6538,7 @@ mod estimation_tests {
         )
         .with_context_probes(false);
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6749,6 +6806,7 @@ mod bedrock_tests {
                     pi_rs::Registry::default()
                 };
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client: client.clone(),
@@ -6860,6 +6918,20 @@ mod bedrock_tests {
                 assert!(
                     headers.starts_with("POST /model/anthropic.claude-opus-4-8/converse-stream ")
                 );
+                let user_agents: Vec<_> = headers
+                    .lines()
+                    .filter_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("user-agent").then(|| value.trim())
+                    })
+                    .collect();
+                assert_eq!(user_agents.len(), 1);
+                assert!(user_agents[0].starts_with("aws-sdk-rust/"));
+                assert!(user_agents[0].ends_with(concat!(
+                    " pi-rs/",
+                    env!("CARGO_PKG_VERSION"),
+                    " pi-rs-cli",
+                )));
                 assert_eq!(request["messages"][0]["content"][0]["text"], "first");
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -7305,6 +7377,7 @@ mod final_model_strict_tests {
                                 .with_model_options(&args, false)
                                 .unwrap();
                                 let model = super::super::image_policy::WorkbenchModel {
+                                    mcp_catalog: None,
                                     prompt_models: None,
                                     strict_policy: Some(Arc::new(
                                         super::super::image_policy::FinalStrictPolicy {
@@ -7598,6 +7671,7 @@ mod final_model_hook_tests {
         .with_model_options(&args, false)
         .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                 profiles: args.model_profiles.clone(),
@@ -7778,6 +7852,7 @@ mod final_model_hook_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                     profiles: args.model_profiles.clone(),

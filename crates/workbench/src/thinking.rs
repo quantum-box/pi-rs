@@ -36,11 +36,22 @@ fn llama_levels(args: &Cli) -> Vec<String> {
 }
 
 pub(super) fn available(args: &mut Cli) -> Vec<String> {
+    available_levels(args, true).expect("thinking discovery is enabled")
+}
+
+pub(super) fn available_without_discovery(args: &mut Cli) -> Option<Vec<String>> {
+    available_levels(args, false)
+}
+
+fn available_levels(args: &mut Cli, discover: bool) -> Option<Vec<String>> {
     if args.uses_llama_chat_router() {
+        if !discover {
+            return None;
+        }
         args.refresh_selected_llama_chat_catalog(
             super::operation_models::LlamaCachePolicy::ReadOnly,
         );
-        return llama_levels(args);
+        return Some(llama_levels(args));
     }
     let adapter = args
         .model_profiles
@@ -61,7 +72,7 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
         levels
     };
     if adapter == super::providers::Adapter::GoogleInteractions {
-        return metadata
+        let levels = metadata
             .as_ref()
             .and_then(|model| model.levels(adapter))
             .unwrap_or_else(|| {
@@ -71,9 +82,10 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
                     .map(|level| (*level).into())
                     .collect()
             });
+        return Some(levels);
     }
     if let Some(levels) = reported(args) {
-        return filter_levels(levels.to_vec());
+        return Some(filter_levels(levels.to_vec()));
     }
     let configured = metadata.as_ref().and_then(|model| model.levels(adapter));
     let discover_first = adapter == super::providers::Adapter::Anthropic
@@ -91,7 +103,7 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
             levels.clone(),
             metadata.as_ref().and_then(|model| model.reasoning),
         ));
-        return levels;
+        return Some(levels);
     }
     let fallback = || match adapter {
         super::providers::Adapter::ChatCompletions
@@ -142,10 +154,13 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
             model == &args.model && levels.is_empty() && reasoning.is_some()
         })
     {
-        return filter_levels(configured.unwrap_or_else(fallback));
+        return Some(filter_levels(configured.unwrap_or_else(fallback)));
     }
     if !args.allow_model_probes() {
-        return filter_levels(fallback());
+        return Some(filter_levels(fallback()));
+    }
+    if !discover {
+        return None;
     }
     let connection = args.clone();
     let discovered = std::thread::spawn(move || {
@@ -173,9 +188,9 @@ pub(super) fn available(args: &mut Cli) -> Vec<String> {
             known_levels.unwrap_or_default(),
             reasoning,
         ));
-        levels
+        Some(levels)
     } else {
-        filter_levels(configured.unwrap_or_else(fallback))
+        Some(filter_levels(configured.unwrap_or_else(fallback)))
     }
 }
 

@@ -157,6 +157,35 @@ fn context(token: CancellationToken) -> ToolContext {
     }
 }
 #[tokio::test]
+async fn remote_write_preserves_the_requested_spelling() {
+    let root = tempfile::tempdir().unwrap();
+    for name in [
+        "会議\u{3000}資料/my\u{a0}notes.md",
+        "screens/Screen 10.00 AM.png",
+    ] {
+        let backend = Arc::new(Remote::default());
+        let tool = create_write_tool(root.path(), backend.clone()).unwrap();
+        let result = tool
+            .invoke(
+                json!({"path":name, "content":"written"}),
+                context(CancellationToken::new()),
+            )
+            .await;
+        let written = root.path().join(name);
+        assert!(
+            matches!(result, Outcome::Succeeded(text) if text == format!("Successfully wrote to {name}"))
+        );
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![
+                ("mkdir".into(), written.parent().unwrap().to_owned()),
+                ("written".into(), written)
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn cancelled_inflight_write_retains_lock_until_backend_settles() {
     let root = tempfile::tempdir().unwrap();
     let backend = Arc::new(Blocking {

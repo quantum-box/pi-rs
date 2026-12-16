@@ -2,6 +2,7 @@ mod content_order;
 mod display_layout;
 mod tool_items;
 use crate::runtime::time as platform_time;
+use crate::types::ModelResourceReaderOrigins;
 use crate::virtual_model::{self, RoutePlan};
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
@@ -13,11 +14,12 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use crate::before_agent_start::{ImagePromptSource, Plan, prepared_image_prompt};
 use crate::extension::{RegisteredTool, hook};
 use crate::journal::{OVERFLOW_COMPACTION_HOOKS_STARTED, conversation_entries, ensure_settled};
 use crate::{
@@ -56,6 +58,402 @@ enum CommandInvocation {
     Trigger,
     Rpc,
     Submit { rpc: bool },
+}
+
+/// Validated on the session owner before an active RPC command can change its run.
+#[doc(hidden)]
+pub struct ActiveExtensionCommand {
+    admission: ActiveExtensionCommandAdmission,
+    payload: ActiveCommandPayload,
+}
+
+enum ActiveCommandPayload {
+    Effects {
+        extension_id: String,
+        previous: Option<crate::ExtensionState>,
+        effects: crate::ExtensionCommandEffects,
+    },
+    UserInputs {
+        messages: Vec<QueuedMessage>,
+        reserved_slots: Vec<mpsc::OwnedPermit<AgentInput>>,
+    },
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ActiveExtensionCommandScope {
+    cancellation: CancellationToken,
+    compaction: CompactionStatus,
+}
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct ActiveExtensionCommandAdmission {
+    scope: ActiveExtensionCommandScope,
+    run_id: Uuid,
+    compaction_revision: usize,
+    cancellation: CancellationToken,
+}
+
+impl Session {
+    #[doc(hidden)]
+    pub fn active_extension_command_scope(
+        &self,
+        cancellation: CancellationToken,
+    ) -> ActiveExtensionCommandScope {
+        ActiveExtensionCommandScope {
+            cancellation,
+            compaction: self.compaction_status.clone(),
+        }
+    }
+}
+
+impl ActiveExtensionCommandScope {
+    #[doc(hidden)]
+    pub fn admit(&self, run_id: Uuid) -> Result<ActiveExtensionCommandAdmission> {
+        let admission = ActiveExtensionCommandAdmission {
+            scope: self.clone(),
+            run_id,
+            compaction_revision: self.compaction.revision(),
+            cancellation: self.cancellation.child_token(),
+        };
+        admission.check()?;
+        Ok(admission)
+    }
+}
+
+impl ActiveExtensionCommandAdmission {
+    #[doc(hidden)]
+    pub fn cancellation(&self) -> &CancellationToken {
+        &self.cancellation
+    }
+
+    #[doc(hidden)]
+    pub fn check(&self) -> Result<()> {
+        if self.cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let compaction = &self.scope.compaction;
+        if compaction.is_compacting() || compaction.revision() != self.compaction_revision {
+            return Err(Error::Session(
+                "extension command cannot apply across session compaction".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_session(&self, session: &Session) -> Result<()> {
+        if session.current_run_id() != Some(self.run_id)
+            || !self
+                .scope
+                .compaction
+                .same_session(&session.compaction_status)
+        {
+            return Err(Error::Session(
+                "extension command's model run has settled".into(),
+            ));
+        }
+        self.check()
+    }
+
+    /// Hand off a nonempty batch with one journal reply and one channel slot per message.
+    #[doc(hidden)]
+    pub fn try_enqueue_user_inputs(
+        self,
+        inputs: &mpsc::Sender<AgentInput>,
+        messages: Vec<QueuedMessage>,
+    ) -> Option<oneshot::Receiver<Result<()>>> {
+        let permit = inputs.try_reserve().ok()?;
+        let reserved_slots = (1..messages.len())
+            .map(|_| inputs.clone().try_reserve_owned().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let (reply, response) = oneshot::channel();
+        permit.send(AgentInput::ApplyExtensionCommand {
+            command: ActiveExtensionCommand {
+                admission: self,
+                payload: ActiveCommandPayload::UserInputs {
+                    messages,
+                    reserved_slots,
+                },
+            },
+            reply,
+        });
+        Some(response)
+    }
+}
+
+#[doc(hidden)]
+pub fn split_extension_command(input: &str) -> Option<(&str, &str)> {
+    let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
+    Some((name.strip_prefix('/')?, arguments.trim_start()))
+}
+
+impl Registry {
+    /// Run the callback against a snapshot without owning or opening its journal.
+    #[doc(hidden)]
+    pub fn active_extension_command(
+        &self,
+        command: &crate::RegisteredCommand,
+        arguments: &str,
+        admission: ActiveExtensionCommandAdmission,
+        previous: Option<crate::ExtensionState>,
+        run_is_active: impl Fn() -> bool,
+    ) -> std::result::Result<Option<ActiveExtensionCommand>, CommandDispatchError> {
+        let check = || {
+            // Inspect cancellation after the host's run lookup. It may have
+            // waited for an abort to finish while acquiring the worker lock.
+            let active = run_is_active();
+            admission.check()?;
+            if !active {
+                return Err(Error::Session(
+                    "extension command's model run has settled".into(),
+                ));
+            }
+            Ok(())
+        };
+        check()?;
+        let extension = command_extension(self, &command.extension_id, &command.name)?;
+        let migrated =
+            extension.migrate_with_cancellation(previous.as_ref(), admission.cancellation());
+        // Migration can block while the command's run is cancelled or settles.
+        check()?;
+        let migrated = hook(extension, migrated)?;
+        let mut effects = command_effects_for_host(
+            extension,
+            &command.name,
+            arguments,
+            migrated.as_ref().or(previous.as_ref()),
+            true,
+            None,
+            Some(admission.cancellation()),
+        )?;
+        effects.state = effects.state.or(migrated);
+        if effects.state.is_none() && effects.actions.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(ActiveExtensionCommand {
+            admission,
+            payload: ActiveCommandPayload::Effects {
+                extension_id: command.extension_id.clone(),
+                previous,
+                effects,
+            },
+        }))
+    }
+}
+
+fn refresh_extension_states(session: &Session, from: &mut usize, states: &mut ExtensionStates) {
+    let records = session.records();
+    if records[*from..]
+        .iter()
+        .any(|record| matches!(record.event, Event::ExtensionStates { .. }))
+    {
+        *states = session.extension_states();
+    }
+    *from = records.len();
+}
+
+fn command_extension<'a>(
+    registry: &'a Registry,
+    id: &str,
+    name: &str,
+) -> Result<&'a dyn crate::Extension> {
+    registry
+        .extensions
+        .iter()
+        .find(|extension| extension.id() == id && extension.command_names().contains(&name))
+        .map(AsRef::as_ref)
+        .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))
+}
+
+pub(crate) fn command_effects_for_host(
+    extension: &dyn crate::Extension,
+    name: &str,
+    arguments: &str,
+    state: Option<&crate::ExtensionState>,
+    rpc: bool,
+    registration: Option<crate::extension::RegistrationScope>,
+    cancellation: Option<&CancellationToken>,
+) -> std::result::Result<crate::ExtensionCommandEffects, CommandDispatchError> {
+    let result = if let Some(cancellation) = cancellation {
+        let result = extension.command_effects_classified_with_cancellation(
+            name,
+            arguments,
+            state,
+            Some(cancellation),
+        );
+        // Synchronous callbacks may finish after the run was aborted. Discard
+        // their result before classifying it or accepting even an empty reply.
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled.into());
+        }
+        result
+    } else if let Some(registration) = registration {
+        extension.command_effects_with_tool_registration(
+            name,
+            arguments,
+            state,
+            registration.host(None),
+        )
+    } else if rpc {
+        extension.command_effects_classified(name, arguments, state)
+    } else {
+        return hook(extension, extension.command_effects(name, arguments, state))
+            .map_err(Into::into);
+    };
+    result.map_err(|error| match error {
+        crate::CommandCallbackFailure::Callback(message) if rpc => CommandDispatchError::Callback {
+            id: extension.id().into(),
+            message,
+        },
+        crate::CommandCallbackFailure::Callback(message)
+        | crate::CommandCallbackFailure::Transport(message) => {
+            CommandDispatchError::Other(Error::Extension {
+                id: extension.id().into(),
+                message,
+            })
+        }
+    })
+}
+
+fn validate_command_effects(
+    effects: &crate::ExtensionCommandEffects,
+    invocation: CommandInvocation,
+) -> Result<crate::ExtensionCommandSubmission> {
+    use crate::{ExtensionCommandAction::*, ExtensionCommandSubmission as Submission};
+
+    let mut trigger = false;
+    let mut user_message = None;
+    for action in &effects.actions {
+        match action {
+            Usage { .. } => {}
+            Entry { entry } => crate::journal::validate_custom_entry(entry)?,
+            Message { message } | TriggerMessage { message } => {
+                crate::journal::validate_custom_message(message)?;
+                trigger |= matches!(action, TriggerMessage { .. });
+            }
+            SendUserMessage { .. } if !matches!(invocation, CommandInvocation::Submit { .. }) => {
+                return Err(Error::Config(
+                    "extension command requires a host that supports user input submission".into(),
+                ));
+            }
+            SendUserMessage { message } => {
+                if user_message.is_some() {
+                    return Err(Error::Config(
+                        "extension command can submit one initial user message".into(),
+                    ));
+                }
+                user_message = Some(message.clone().into_input(false)?);
+            }
+        }
+    }
+    if trigger && user_message.is_some() {
+        return Err(Error::Config(
+            "a command cannot combine custom and user turn triggers".into(),
+        ));
+    }
+    if trigger && matches!(invocation, CommandInvocation::Host) {
+        return Err(Error::Config(
+            "extension command requires a host that supports triggering a model turn".into(),
+        ));
+    }
+    Ok(match user_message {
+        Some(input) => Submission::UserMessage(input),
+        None if trigger => Submission::TriggerCustomMessage,
+        None => Submission::Handled,
+    })
+}
+
+fn apply_command_effects(
+    session: &mut Session,
+    extension_id: String,
+    effects: crate::ExtensionCommandEffects,
+    observer: &mut Observer<'_>,
+    active: bool,
+) -> Result<()> {
+    use crate::ExtensionCommandAction::*;
+
+    let mut events =
+        Vec::with_capacity(effects.actions.len() + usize::from(effects.state.is_some()));
+    if let Some(state) = effects.state {
+        events.push(Event::ExtensionStates {
+            states: [(extension_id, state)].into(),
+        });
+    }
+    for action in effects.actions {
+        let delivery = match &action {
+            Message { .. } if active => Some(crate::CustomMessageDelivery::AfterTurn),
+            TriggerMessage { .. } if active => Some(crate::CustomMessageDelivery::Steer),
+            _ => None,
+        };
+        let event = match action {
+            Usage { record } => Event::UsageRecorded { record },
+            Entry { entry } => Event::CustomEntry { entry },
+            Message { message } | TriggerMessage { message } => match delivery {
+                Some(delivery) => Event::CustomMessageQueued {
+                    input: crate::QueuedCustomMessage {
+                        id: Uuid::new_v4(),
+                        delivery,
+                        message,
+                    },
+                },
+                None => Event::CustomMessage { message },
+            },
+            SendUserMessage { .. } => continue,
+        };
+        events.push(event);
+    }
+    // An invalid usage record must leave every command effect unapplied.
+    session.preflight_usage_command(&events)?;
+    for event in events {
+        commit(session, event, observer)?;
+    }
+    Ok(())
+}
+
+impl ActiveExtensionCommand {
+    fn apply(self, session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
+        let Self { admission, payload } = self;
+        admission.check_session(session)?;
+        let (extension_id, previous, effects) = match payload {
+            ActiveCommandPayload::Effects {
+                extension_id,
+                previous,
+                effects,
+            } => (extension_id, previous, effects),
+            ActiveCommandPayload::UserInputs {
+                messages,
+                reserved_slots,
+            } => {
+                // Once admitted, record all inputs even if an abort arrives
+                // while the journal owner is writing them.
+                for message in messages {
+                    queue_message(session, message, true, observer)?;
+                }
+                drop(reserved_slots);
+                return Ok(());
+            }
+        };
+        validate_command_effects(&effects, CommandInvocation::Rpc)?;
+        if effects.state.is_some() {
+            // A running tool can still commit state computed from an earlier
+            // snapshot. Keep the existing settlement requirement for state writes.
+            ensure_settled(session.operations()).map_err(|_| {
+                Error::Session(
+                    "extension command cannot change state while tools are unsettled".into(),
+                )
+            })?;
+            if session.extension_states().get(&extension_id) != previous.as_ref() {
+                return Err(Error::Session(
+                    "extension command state changed during execution".into(),
+                ));
+            }
+        }
+        // The input can be drained after cancellation or after a compaction
+        // that finished while the callback was running.
+        admission.check()?;
+        apply_command_effects(session, extension_id, effects, observer, true)
+    }
 }
 
 // Provider replay may contain private thinking and opaque signatures. Hooks and
@@ -172,6 +570,7 @@ impl AutoCompactionControl {
 #[derive(Default)]
 struct CompactionState {
     activities: AtomicUsize,
+    revision: AtomicUsize,
     cancellation: Mutex<Option<CancellationToken>>,
 }
 
@@ -187,8 +586,13 @@ impl CompactionStatus {
         self.0.activities.load(Ordering::Acquire) != 0
     }
 
+    fn revision(&self) -> usize {
+        self.0.revision.load(Ordering::Acquire)
+    }
+
     pub(crate) fn begin(&self) -> CompactionActivity {
         self.0.activities.fetch_add(1, Ordering::AcqRel);
+        self.0.revision.fetch_add(1, Ordering::AcqRel);
         CompactionActivity(self.0.clone())
     }
 
@@ -274,6 +678,42 @@ pub struct Limits {
     /// Per-run compaction settings, used for a recovered model handoff.
     /// None follows the session's live compaction control.
     pub compaction_tokens: Option<CompactionTokens>,
+}
+
+impl Limits {
+    fn request_limit(&self, active: &Self) -> usize {
+        self.model_requests.min(active.model_requests)
+    }
+
+    fn remaining_output(&self, active: &Self, remaining: u32) -> u32 {
+        remaining.saturating_sub(
+            self.output_tokens_per_run
+                .saturating_sub(active.output_tokens_per_run),
+        )
+    }
+
+    fn request_allowance(&self, active: &Self, used: usize, remaining: u32) -> Result<u32> {
+        let output = self
+            .remaining_output(active, remaining)
+            .min(active.output_tokens_per_request);
+        if used >= self.request_limit(active) || output == 0 {
+            return Err(Error::Budget);
+        }
+        Ok(output)
+    }
+
+    fn run_budget(
+        &self,
+        branch: &[&Record],
+        run_id: Uuid,
+        excluded: [Option<Uuid>; 2],
+    ) -> (usize, u32) {
+        let (requests_used, output_used) = recovered_request_usage(branch, run_id, &excluded);
+        let budget = self
+            .output_tokens_per_run
+            .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
+        (requests_used, budget)
+    }
 }
 
 impl Default for Limits {
@@ -371,8 +811,108 @@ pub enum Notification<'a> {
     },
 }
 
+#[doc(hidden)]
+pub enum UserImagePreparation {
+    Initial(Option<Arc<crate::LiveModelSelection>>),
+    Queued,
+}
+
+type PreparedImages = (String, Vec<crate::ImageContent>);
+type ImagePreparer = dyn Fn(
+        String,
+        Vec<crate::ImageContent>,
+        UserImagePreparation,
+    ) -> BoxFuture<'static, Result<PreparedImages>>
+    + Send
+    + Sync;
+
+#[doc(hidden)]
+pub enum AgentRunActivity {
+    Active,
+    StartHooksCompleted(Uuid),
+    Settled,
+}
+
 tokio::task_local! {
-    static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(bool) + Send + Sync>;
+    static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(AgentRunActivity) + Send + Sync>;
+    static BEFORE_SETTLE_ERROR_CALLBACK: Box<dyn Fn(&Error) + Send + Sync>;
+    static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
+}
+
+/// Prepare marked Workbench queue attachments before user message hooks and journaling.
+#[doc(hidden)]
+pub async fn with_queue_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>) -> P + Send + Sync + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    with_user_image_preparer(
+        move |text, images, delivery| match delivery {
+            UserImagePreparation::Initial(_) => {
+                futures_util::future::Either::Left(std::future::ready(Ok((text, images))))
+            }
+            UserImagePreparation::Queued => {
+                futures_util::future::Either::Right(prepare(text, images))
+            }
+        },
+        operation,
+    )
+    .await
+}
+
+/// Prepare initial extension images after preflight and marked queue images at delivery.
+#[doc(hidden)]
+pub async fn with_user_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>, UserImagePreparation) -> P
+    + Send
+    + Sync
+    + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    USER_IMAGE_PREPARER
+        .scope(
+            Arc::new(move |text, images, delivery| Box::pin(prepare(text, images, delivery))),
+            operation,
+        )
+        .await
+}
+
+pub(crate) async fn prepare_starting_images(
+    session: &mut Session,
+    prompt: crate::before_agent_start::ImagePrompt,
+    observer: &mut Observer<'_>,
+) -> Result<crate::before_agent_start::ImagePrompt> {
+    let Ok(prepare) = USER_IMAGE_PREPARER.try_with(Arc::clone) else {
+        return Ok(prompt);
+    };
+    let selection = if let Some(control) = session.live_model.clone() {
+        control.commit_pending(session, observer);
+        if let Some(next) = control.selection() {
+            if !next.journaled {
+                // Save the route before saving a prompt prepared for it.
+                session.apply_live_model_selection(&next.selection, observer)?;
+            }
+            Some(next.selection)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (text, images) = prepare(
+        prompt.text,
+        prompt.images,
+        UserImagePreparation::Initial(selection),
+    )
+    .await?;
+    Ok(crate::before_agent_start::ImagePrompt { text, images })
 }
 
 /// Observe an agent run becoming active and entering its settled lifecycle hook.
@@ -380,7 +920,34 @@ pub async fn with_agent_activity_callback<F: std::future::Future>(
     callback: impl Fn(bool) + Send + Sync + 'static,
     operation: F,
 ) -> F::Output {
+    with_agent_run_activity_callback(
+        move |activity| match activity {
+            AgentRunActivity::Active => callback(true),
+            AgentRunActivity::StartHooksCompleted(_) => {}
+            AgentRunActivity::Settled => callback(false),
+        },
+        operation,
+    )
+    .await
+}
+
+#[doc(hidden)]
+pub async fn with_agent_run_activity_callback<F: std::future::Future>(
+    callback: impl Fn(AgentRunActivity) + Send + Sync + 'static,
+    operation: F,
+) -> F::Output {
     AGENT_ACTIVITY_CALLBACK
+        .scope(Box::new(callback), operation)
+        .await
+}
+
+/// Observe a failed activity before its end hooks and before-settle boundary.
+#[doc(hidden)]
+pub async fn with_before_settle_error_callback<F: std::future::Future>(
+    callback: impl Fn(&Error) + Send + Sync + 'static,
+    operation: F,
+) -> F::Output {
+    BEFORE_SETTLE_ERROR_CALLBACK
         .scope(Box::new(callback), operation)
         .await
 }
@@ -531,10 +1098,52 @@ fn dispatch_legacy_event(event: Notification<'_>, observer: &mut Observer<'_>) {
 enum DriveReply {
     Saved(String),
     Advanced(String),
+    RetryWaitCancelled,
 }
 
-struct DriveStart {
-    input: Option<(Uuid, String)>,
+type InitialInput = (String, Vec<crate::ImageContent>);
+
+enum InitialPrompt {
+    Gated(InitialInput),
+    OriginalImages(InitialInput),
+}
+
+impl InitialPrompt {
+    fn with_original_images(input: InitialInput) -> Self {
+        if input.1.is_empty() {
+            Self::Gated(input)
+        } else {
+            Self::OriginalImages(input)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RunOwner<'a> {
+    Caller,
+    Workbench,
+    Sdk(&'a crate::sdk::RunEventSinks),
+}
+
+impl<'a> RunOwner<'a> {
+    fn event_sinks(self) -> Option<&'a crate::sdk::RunEventSinks> {
+        match self {
+            Self::Sdk(events) => Some(events),
+            Self::Caller | Self::Workbench => None,
+        }
+    }
+}
+
+enum PreflightMessageDelivery {
+    Normal,
+    RetainAdmitted,
+}
+
+struct DriveStart<'a> {
+    migration_complete: &'a mut bool,
+    input: Option<InitialInput>,
+    input_finalized: bool,
+    retain_interrupted_delivery: bool,
     force_request: bool,
     settled_previous_pass: bool,
     in_process_continuation: bool,
@@ -554,6 +1163,16 @@ impl RunCompletion {
         self.settlement
             .filter(|_| !self.suppress_replay_publication)
     }
+}
+
+fn has_committed_starting_user_message(branch: &[&Record], run_id: Uuid) -> bool {
+    branch.iter().any(|record| {
+        matches!(
+            record.event,
+            Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                if id == run_id
+        )
+    })
 }
 
 fn run_state(result: &Result<String>) -> RunState {
@@ -1001,6 +1620,21 @@ impl<'agent> Agent<'agent> {
             .await
     }
 
+    fn check_next_request_budget(&self, session: &Session, run_id: Option<Uuid>) -> Result<()> {
+        let selection = session
+            .live_model
+            .as_ref()
+            .and_then(crate::LiveModelControl::selection);
+        let active = selection
+            .as_ref()
+            .map_or(&self.limits, |next| &next.selection.limits);
+        let (used, remaining) = run_id.map_or((0, self.limits.output_tokens_per_run), |id| {
+            self.limits.run_budget(&session.branch(), id, [None; 2])
+        });
+        self.limits.request_allowance(active, used, remaining)?;
+        Ok(())
+    }
+
     /// Move queued input into a settled session synchronously.
     /// Use [Self::apply_queued_inputs_with_lifecycle] to run asynchronous message hooks.
     pub fn apply_queued_inputs(
@@ -1009,6 +1643,9 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
         ensure_queued_inputs_can_apply(session)?;
+        if crate::extension_boundary::has_activity_queue(session) {
+            self.check_next_request_budget(session, None)?;
+        }
         apply_inputs(session, true, observer)
     }
 
@@ -1019,7 +1656,39 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
+        self.apply_queued_input_batch(session, false, cancel, observer)
+            .await
+    }
+
+    /// Deliver the first queued batch for an RPC continuation, prioritizing steering.
+    pub async fn apply_rpc_queued_inputs(
+        &self,
+        session: &mut Session,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
+        self.apply_queued_input_batch(session, true, cancel, observer)
+            .await
+    }
+
+    async fn apply_queued_input_batch(
+        &self,
+        session: &mut Session,
+        prefer_steering: bool,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
         ensure_queued_inputs_can_apply(session)?;
+        if !cancel.is_cancelled() && crate::extension_boundary::has_activity_queue(session) {
+            self.check_next_request_budget(session, None)?;
+        }
+        if prefer_steering
+            && self
+                .deliver_inputs(session, false, cancel, observer)
+                .await?
+        {
+            return Ok(true);
+        }
         self.deliver_inputs(session, true, cancel, observer).await
     }
 
@@ -1055,6 +1724,17 @@ impl<'agent> Agent<'agent> {
         event: Event,
         observer: &mut Observer<'_>,
     ) -> Event {
+        self.edit_input_event_with_cancellation(session, event, None, observer)
+            .await
+    }
+
+    async fn edit_input_event_with_cancellation(
+        &self,
+        session: &mut Session,
+        event: Event,
+        cancel: Option<&CancellationToken>,
+        observer: &mut Observer<'_>,
+    ) -> Event {
         use crate::message_hooks::MessageHooks;
         let hooks = if matches!(&event, Event::CustomMessageDelivered { .. }) {
             MessageHooks::for_custom_session(self.registry, session, self.limits.model_timeout)
@@ -1062,7 +1742,8 @@ impl<'agent> Agent<'agent> {
             MessageHooks::for_session(self.registry, session, self.limits.model_timeout)
         };
         match hooks {
-            Some(mut hooks) => {
+            Some(hooks) => {
+                let mut hooks = hooks.with_cancellation(cancel);
                 let event = session
                     .wait_with_live_model(observer, async {
                         match event {
@@ -1081,6 +1762,160 @@ impl<'agent> Agent<'agent> {
             }
             None => event,
         }
+    }
+
+    async fn edit_admitted_start_message(
+        &self,
+        session: &mut Session,
+        event: Event,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Event {
+        // Cancel each pending hook so earlier completed edits remain in the message.
+        self.edit_input_event_with_cancellation(session, event, Some(cancel), observer)
+            .await
+    }
+
+    pub(crate) async fn commit_starting_image_prompt(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        source: Option<ImagePromptSource<'_>>,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        if let Some(source) = source
+            && !session.branch().iter().any(|record| matches!(
+                record.event,
+                Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. }
+                    if id == run_id
+            ))
+        {
+            let event = match source {
+                ImagePromptSource::Original {
+                    prompt,
+                    edit_unless_cancelled,
+                } => {
+                    let prompt = prepare_starting_images(session, prompt, observer).await?;
+                    let event = Session::user_input_event(prompt.text, prompt.images, Some(run_id))?;
+                    if let Some(cancel) = edit_unless_cancelled {
+                        self.edit_admitted_start_message(session, event, cancel, observer)
+                            .await
+                    } else {
+                        event
+                    }
+                }
+                ImagePromptSource::Prepared { record, cancel } => {
+                    let event = prepared_image_prompt(session, run_id, record)?;
+                    self.edit_admitted_start_message(session, event, cancel, observer)
+                        .await
+                }
+            };
+            commit(session, event, observer)?;
+        }
+        Ok(())
+    }
+
+    async fn retain_admitted_start_after_migration_failure(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let plan = crate::before_agent_start::plan(session, run_id)?;
+        let branch = session.branch();
+        let source = match plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record) {
+            Some(record) => Some(ImagePromptSource::Prepared { record, cancel }),
+            None => {
+                // Pre-start compaction can fail before there is a prepared plan.
+                crate::before_agent_start::original_image_prompt(session, &branch, run_id)?.map(
+                    |prompt| ImagePromptSource::Original {
+                        prompt,
+                        edit_unless_cancelled: Some(cancel),
+                    },
+                )
+            }
+        };
+        if source.is_none() && !has_committed_starting_user_message(&branch, run_id) {
+            return Ok(());
+        }
+        // A resumed run can already have its user message in the transcript
+        // while some of its preflight messages still need delivery.
+        self.commit_starting_image_prompt(session, run_id, source, observer)
+            .await?;
+        self.retain_admitted_preflight_messages(session, plan, cancel, observer)
+            .await
+    }
+
+    async fn retain_admitted_preflight_messages(
+        &self,
+        session: &mut Session,
+        plan: Option<(u64, Plan)>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        if let Some((queue_cutoff, plan)) = plan {
+            self.commit_preflight_messages(
+                session,
+                queue_cutoff,
+                plan,
+                PreflightMessageDelivery::RetainAdmitted,
+                cancel,
+                observer,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_preflight_messages(
+        &self,
+        session: &mut Session,
+        queue_cutoff: u64,
+        plan: Plan,
+        delivery: PreflightMessageDelivery,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let next_turn = if plan.captures_next_turn {
+            session.queued_custom_messages()
+        } else {
+            Vec::new()
+        };
+        let next_turn = next_turn
+            .into_iter()
+            .filter(|(queued_at, input)| {
+                *queued_at < queue_cutoff
+                    && input.delivery == crate::CustomMessageDelivery::NextTurn
+            })
+            .map(|(_, input)| (input.id, input.message));
+        let mut delivered: HashSet<_> = session
+            .branch()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::CustomMessageDelivered { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        for (id, message) in next_turn.chain(plan.messages) {
+            if !delivered.insert(id) {
+                continue;
+            }
+            match delivery {
+                PreflightMessageDelivery::Normal => {
+                    self.commit_custom_message(session, id, message, cancel, observer)
+                        .await?;
+                }
+                PreflightMessageDelivery::RetainAdmitted => {
+                    let event = Event::CustomMessageDelivered { id, message };
+                    let event = self
+                        .edit_admitted_start_message(session, event, cancel, observer)
+                        .await;
+                    commit(session, event, observer)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn commit_turn_custom_message(
@@ -1121,12 +1956,78 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<bool> {
+        let events = pending_input_events(session, include_followups, None).map(|(_, event)| event);
+        self.deliver_input_events(session, events, cancel, observer)
+            .await
+    }
+
+    async fn deliver_retry_inputs(
+        &self,
+        session: &mut Session,
+        recovered_batch: Option<RetryInputBatch>,
+        retry_attempt: u32,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let entries = recovered_batch.as_ref().map(|batch| &batch.entries);
+        let batch: Vec<_> = pending_input_events(session, false, entries).collect();
+        if recovered_batch.is_none() {
+            // Checkpoint the selected queue entries before any delivery hook.
+            // Recovery looks up only these entries in the remaining queue.
+            let queue_entries: Vec<_> = batch.iter().map(|(id, _)| *id).collect();
+            commit(
+                session,
+                Event::SourceEntry {
+                    format: RETRY_INPUT_BATCH_FORMAT.into(),
+                    entry: serde_json::json!({
+                        "queueEntries": queue_entries,
+                        "attempt": retry_attempt,
+                    }),
+                },
+                observer,
+            )?;
+        }
+        let events = batch.into_iter().map(|(_, event)| event);
+        self.deliver_input_events(session, events, cancel, observer)
+            .await?;
+        Ok(())
+    }
+
+    async fn deliver_input_events(
+        &self,
+        session: &mut Session,
+        events: impl Iterator<Item = Result<(Event, bool)>>,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<bool> {
         let mut accepted = false;
-        for event in pending_input_events(session, include_followups) {
+        for event in events {
             if cancel.is_cancelled() {
                 break;
             }
-            let event = self.edit_input_event(session, event?, observer).await;
+            let (event, prepare_images) = event?;
+            let event = match (event, USER_IMAGE_PREPARER.try_with(Arc::clone)) {
+                (
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id,
+                    },
+                    Ok(prepare),
+                ) if prepare_images => {
+                    let (content, images) = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = prepare(content, images, UserImagePreparation::Queued) => result?,
+                    };
+                    Session::user_input_event(content, images, input_id)?
+                }
+                (event, _) => event,
+            };
+            if cancel.is_cancelled() {
+                break;
+            }
+            let event = self.edit_input_event(session, event, observer).await;
             commit(session, event, observer)?;
             accepted = true;
         }
@@ -1189,6 +2090,98 @@ impl<'agent> Agent<'agent> {
         on_started: &mut (dyn FnMut(Uuid) + Send),
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
+        self.run_correlated_with_prompt_start(
+            session,
+            run_id,
+            input.map(|text| (text, Vec::new())),
+            followups,
+            cancel,
+            &mut |run_id| {
+                on_started(run_id);
+                Ok(())
+            },
+            observer,
+        )
+        .await
+    }
+
+    /// Prepare a text or multimodal prompt, then ask the host to accept the start
+    /// before delivering the message to the conversation. Image prompts whose
+    /// edits are checkpointed are accepted before the agent-start lifecycle hook.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_prompt_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input.map(InitialPrompt::Gated),
+            followups,
+            cancel,
+            on_started,
+            &mut adapter,
+            RunOwner::Caller,
+        )
+        .await
+    }
+
+    /// Start a Workbench extension prompt whose original images must reach preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_start_and_images<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<String>,
+        images: Vec<crate::ImageContent>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = if images.is_empty() {
+            input.map(|text| (text, images))
+        } else {
+            Some((input.unwrap_or_default(), images))
+        };
+        self.run_correlated_with_extension_prompt_start(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            &mut |run_id| {
+                on_started(run_id);
+                Ok(())
+            },
+            observer,
+        )
+        .await
+    }
+
+    /// Start an already admitted extension prompt and notify its host at the
+    /// start boundary. Original attachments are recoverable during preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_with_extension_prompt_start<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = input.map(InitialPrompt::with_original_images);
         let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
         self.run_correlated_inner(
             session,
@@ -1198,7 +2191,41 @@ impl<'agent> Agent<'agent> {
             cancel,
             on_started,
             &mut adapter,
-            None,
+            RunOwner::Caller,
+        )
+        .await
+    }
+
+    /// Run a Workbench prompt with automatic queue continuation after retry cancellation.
+    /// Set `original_images` for extension attachments that must reach preflight.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_for_worker<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        original_images: bool,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
+        let input = if original_images {
+            input.map(InitialPrompt::with_original_images)
+        } else {
+            input.map(InitialPrompt::Gated)
+        };
+        let mut adapter = |event: Notification<'_>| dispatch_agent_event(event, observer);
+        self.run_correlated_inner(
+            session,
+            run_id,
+            input,
+            followups,
+            cancel,
+            on_started,
+            &mut adapter,
+            RunOwner::Workbench,
         )
         .await
     }
@@ -1218,12 +2245,12 @@ impl<'agent> Agent<'agent> {
         self.run_correlated_inner(
             session,
             run_id,
-            input,
+            input.map(|text| InitialPrompt::Gated((text, Vec::new()))),
             followups,
             cancel,
-            &mut |_| {},
+            &mut |_| Ok(()),
             &mut adapter,
-            Some(events),
+            RunOwner::Sdk(events),
         )
         .await
     }
@@ -1241,12 +2268,12 @@ impl<'agent> Agent<'agent> {
         self.run_correlated_inner(
             session,
             run_id,
-            input,
+            input.map(|text| InitialPrompt::Gated((text, Vec::new()))),
             followups,
             cancel,
-            &mut |_| {},
+            &mut |_| Ok(()),
             &mut adapter,
-            None,
+            RunOwner::Caller,
         )
         .await
     }
@@ -1256,15 +2283,27 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<String>,
+        input: Option<InitialPrompt>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
-        on_started: &mut (dyn FnMut(Uuid) + Send),
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
-        run_events: Option<&crate::sdk::RunEventSinks>,
+        owner: RunOwner<'_>,
     ) -> Result<String> {
-        if input.as_ref().is_some_and(|text| text.trim().is_empty()) {
-            return Err(Error::Config("empty user input".into()));
+        let run_events = owner.event_sinks();
+        let has_input = input.is_some();
+        if let Some(prompt) = &input {
+            let (text, images) = match prompt {
+                InitialPrompt::Gated(input) | InitialPrompt::OriginalImages(input) => input,
+            };
+            if images.is_empty() {
+                if text.trim().is_empty() {
+                    return Err(Error::Config("empty user input".into()));
+                }
+            } else {
+                ensure_settled(session.operations())?;
+                Session::user_input_event(text.clone(), images.clone(), Some(run_id))?;
+            }
         }
         let pending_boundary = session.pending_extension_boundary_run();
         if pending_boundary.is_some_and(|pending| pending != run_id) {
@@ -1287,7 +2326,7 @@ impl<'agent> Agent<'agent> {
             None
         };
         if branch_recovery.is_some_and(|pending| pending != run_id)
-            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || input.is_some())
+            || handoff_recovery.is_some_and(|(pending, _)| pending != run_id || has_input)
         {
             return Err(Error::Session(
                 "pending compaction recovery must be resumed before starting another run".into(),
@@ -1306,7 +2345,7 @@ impl<'agent> Agent<'agent> {
         }
         let selected_provider = session.model_provider().map(str::to_owned);
         let selected_cycle = session.cycled_model_at(session.head())?;
-        let handoff = if input.is_none() {
+        let handoff = if !has_input {
             let target = handoff_recovery.map(|(_, target)| target);
             match begin_tree_handoff(session, followups, run_id, target, observer, run_events) {
                 Ok(handoff) => handoff,
@@ -1334,10 +2373,11 @@ impl<'agent> Agent<'agent> {
                 Event::Run { state, .. } => Some((record.run_id?, state)),
                 _ => None,
             });
-            let invalid = input.is_some()
+            let invalid = has_input
                 || session.delivered_on_handoff_descendant(run_id)
                 || !branch.iter().any(|record| record.run_id == Some(run_id))
                 || (latest_run.map(|(id, _)| id) != Some(run_id)
+                    && pending_preflight != Some(run_id)
                     && session.pending_custom_trigger() != Some(run_id));
             if invalid {
                 if let Some(return_to) = handoff {
@@ -1400,8 +2440,7 @@ impl<'agent> Agent<'agent> {
                 .and_then(|(_, limits)| limits.clone())
                 .unwrap_or_else(|| self.limits.clone()),
         };
-        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
-        let tool_call_sink = run_events.map(|events| &events.model_tool_calls);
+        let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Active));
         let checked_out_handoff_recovery = run_events.is_some()
             && handoff.is_none()
             && branch_recovery == Some(run_id)
@@ -1416,7 +2455,7 @@ impl<'agent> Agent<'agent> {
                 cancel,
                 on_started,
                 observer,
-                tool_call_sink,
+                owner,
                 &mut completion,
                 run_events.is_some() && (handoff.is_some() || checked_out_handoff_recovery),
             )
@@ -1541,7 +2580,7 @@ impl<'agent> Agent<'agent> {
                     .and_then(|(_, limits)| limits.clone())
                     .unwrap_or_else(|| self.limits.clone()),
             };
-            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(true));
+            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Active));
             let mut completion = RunCompletion::default();
             let trigger_start = session.records().len();
             let trigger_result = branch_agent
@@ -1553,7 +2592,7 @@ impl<'agent> Agent<'agent> {
                     cancel,
                     on_started,
                     observer,
-                    tool_call_sink,
+                    owner,
                     &mut completion,
                     handoff.is_some() && run_events.is_some(),
                 )
@@ -1621,12 +2660,12 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        input: Option<String>,
+        input: Option<InitialPrompt>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
-        on_started: &mut (dyn FnMut(Uuid) + Send),
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut Observer<'_>,
-        tool_call_sink: Option<&crate::sdk::ModelToolCallSink>,
+        owner: RunOwner<'_>,
         completion: &mut RunCompletion,
         recover_handoff_compaction: bool,
     ) -> Result<String> {
@@ -1635,6 +2674,9 @@ impl<'agent> Agent<'agent> {
             dispatch_agent_before_settle, has_activity_queue, recover_agent_before_settle,
         };
 
+        let tool_call_sink = owner.event_sinks().map(|events| &events.model_tool_calls);
+        // SDK cancellation during ordinary supplement delivery leaves it uncommitted.
+        let retain_interrupted_delivery = !matches!(owner, RunOwner::Sdk(_));
         let recovered_handoff_compaction =
             recover_handoff_compaction
                 && Box::pin(self.prepare_handoff_compaction_recovery(
@@ -1647,7 +2689,11 @@ impl<'agent> Agent<'agent> {
             None
         };
         let lifecycle = crate::lifecycle::enabled(self.registry);
-        if let Some(RecoveredBoundary::Stop(result)) = recovered {
+        if let Some(RecoveredBoundary::Stop {
+            result,
+            retry_wait_cancelled,
+        }) = recovered
+        {
             completion.settlement = self
                 .finish_run(
                     session,
@@ -1655,7 +2701,8 @@ impl<'agent> Agent<'agent> {
                     &result,
                     lifecycle,
                     true,
-                    None,
+                    retry_wait_cancelled.then_some(cancel),
+                    retry_wait_cancelled,
                     observer,
                     &mut completion.settled_triggers,
                 )
@@ -1672,29 +2719,80 @@ impl<'agent> Agent<'agent> {
             && recovered.is_none()
             && Box::pin(self.settle_interrupted_prestart_compaction(session, run_id, observer))
                 .await?;
-        let branch = session.branch();
-        let accepted = branch.iter().any(
-            |record| matches!(record.event, Event::User { input_id: Some(id), .. } | Event::UserWithImages { input_id: Some(id), .. } if id == run_id),
-        );
-        let pending_initial = if accepted {
-            None
-        } else {
-            branch.iter().find_map(|record| match &record.event {
-                Event::Run { initial, .. } if record.run_id == Some(run_id) => initial.clone(),
-                _ => None,
-            })
+        let (input, image_prompt) = match input {
+            Some(InitialPrompt::Gated(input)) => (Some(input), None),
+            Some(InitialPrompt::OriginalImages(input)) => (None, Some(input)),
+            None => (None, None),
         };
-        let mut effective_input = input
-            .clone()
-            .or(pending_initial)
-            .map(|content| (run_id, content));
+        // Only recovery can inherit a starting message from a previous attempt.
+        // A new text prompt may commit before its message hooks have finished.
+        let mut resumed_user_input = false;
+        let (initial, mut effective_input, input_finalized) = match input {
+            Some((content, images)) if !images.is_empty() => {
+                self.resolve_prior_turn_end(session, run_id, cancel, observer)
+                    .await?;
+                session.set_run_id(Some(run_id));
+                // Finalize the image prompt before saving its preflight checkpoint.
+                // Delivery to the conversation still waits for host admission.
+                let event = Event::UserWithImages {
+                    content,
+                    images,
+                    input_id: Some(run_id),
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    event = Box::pin(self.edit_input_event(session, event, observer)) => event,
+                };
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                let Event::UserWithImages {
+                    content, images, ..
+                } = event
+                else {
+                    unreachable!("image prompt hooks preserve the user role and attachments");
+                };
+                commit(
+                    session,
+                    Event::SourceEntry {
+                        format: crate::before_agent_start::FINALIZED_INITIAL_IMAGES_FORMAT.into(),
+                        entry: serde_json::to_value(&images)?,
+                    },
+                    observer,
+                )?;
+                (Some(content.clone()), Some((content, images)), true)
+            }
+            Some(input) => (Some(input.0.clone()), Some(input), false),
+            None => {
+                let branch = session.branch();
+                resumed_user_input = has_committed_starting_user_message(&branch, run_id);
+                if !resumed_user_input
+                    && let Some(text) = branch.iter().find_map(|record| match &record.event {
+                        Event::Run { initial, .. } if record.run_id == Some(run_id) => {
+                            initial.clone()
+                        }
+                        _ => None,
+                    })
+                {
+                    let (images, finalized) =
+                        crate::before_agent_start::initial_images(&branch, run_id)?;
+                    (None, Some((text, images)), finalized)
+                } else {
+                    (None, None, false)
+                }
+            }
+        };
+        let prior_turn_resolved = initial.is_some() && input_finalized;
         // Use the boundary after the last answer, not the incoming ID.
         // An interrupted replay adds a Running marker to an already finished
         // turn. Conversely, resume() can finish a saved turn with a fresh ID.
-        let can_replay = effective_input.is_none()
+        let can_replay = image_prompt.is_none()
+            && effective_input.is_none()
             && recovered.is_none()
             && !recovered_handoff_compaction
-            && branch
+            && session
+                .branch()
                 .iter()
                 .rev()
                 .find_map(|record| match record.event {
@@ -1708,20 +2806,27 @@ impl<'agent> Agent<'agent> {
                 })
                 .unwrap_or(false);
         let run_start = session.records().len();
-        commit(
-            session,
-            Event::Run {
-                state: RunState::Running,
-                initial: input,
-            },
-            observer,
-        )?;
+        if let Some((text, images)) = image_prompt {
+            crate::before_agent_start::append_image_run(session, text, images, observer)?;
+        } else {
+            commit(
+                session,
+                Event::Run {
+                    state: RunState::Running,
+                    initial,
+                },
+                observer,
+            )?;
+        }
         let mut prior_result = if recovered_summary_overrun {
             Err(Error::Budget)
+        } else if prior_turn_resolved {
+            Ok(())
         } else {
             self.resolve_prior_turn_end(session, run_id, cancel, observer)
                 .await
         };
+        let cancelled_during_turn_recovery = matches!(prior_result, Err(Error::Cancelled));
         session.set_run_id(Some(run_id));
         if prior_result.is_ok() && recovered.is_none() {
             prior_result = crate::before_agent_start::prepare(
@@ -1730,7 +2835,7 @@ impl<'agent> Agent<'agent> {
                 run_id,
                 effective_input
                     .as_ref()
-                    .map(|(_, content)| content.as_str()),
+                    .map(|(text, images)| (text.as_str(), images.as_slice())),
                 followups,
                 cancel,
                 observer,
@@ -1740,7 +2845,16 @@ impl<'agent> Agent<'agent> {
         if prior_result.is_ok() && cancel.is_cancelled() {
             prior_result = Err(Error::Cancelled);
         }
+        let admit_image_before_hook = recovered.is_none()
+            && input_finalized
+            && effective_input
+                .as_ref()
+                .is_some_and(|(_, images)| !images.is_empty());
+        if admit_image_before_hook {
+            prior_result = prior_result.and_then(|()| on_started(run_id));
+        }
         let preflight_failed = prior_result.is_err();
+        let image_admitted = admit_image_before_hook && !preflight_failed;
         let mut check_turn_continuation =
             matches!(recovered, Some(RecoveredBoundary::TurnContinue));
         let mut force_request = matches!(recovered, Some(RecoveredBoundary::Continue { .. }));
@@ -1756,11 +2870,16 @@ impl<'agent> Agent<'agent> {
         };
         let mut settled_previous_pass = false;
         let mut in_process_continuation = false;
+        let mut migration_complete = false;
+        let mut activity_head = session.head();
         loop {
+            let continuing_activity = in_process_continuation && !start_new_activity;
             if start_new_activity {
                 commit(session, activity_marker(), observer)?;
             }
-            let activity_head = session.head();
+            if !continuing_activity {
+                activity_head = session.head();
+            }
             let resuming_failed_activity = recovered_failure.is_some();
             let start = if let Some(error) = recovered_failure.take() {
                 let records = durable_recovery_usage(session, run_id);
@@ -1768,7 +2887,7 @@ impl<'agent> Agent<'agent> {
                     .wait_with_live_model(observer, self.settle_recorded_recovery(session, records))
                     .await
                     .and(Err(error))
-            } else if prior_result.is_ok() && lifecycle {
+            } else if prior_result.is_ok() && lifecycle && !continuing_activity {
                 let states = session.extension_states();
                 self.observe_active_lifecycle_with_inputs(
                     session,
@@ -1795,15 +2914,24 @@ impl<'agent> Agent<'agent> {
                 start
             };
 
+            // A direct image prompt may already have been acknowledged. Normal
+            // commands become eligible only after the start hooks have completed.
+            if start.is_ok() && !in_process_continuation {
+                let _ = AGENT_ACTIVITY_CALLBACK
+                    .try_with(|callback| callback(AgentRunActivity::StartHooksCompleted(run_id)));
+            }
+            let start = if in_process_continuation || image_admitted {
+                start
+            } else {
+                start.and_then(|()| on_started(run_id))
+            };
             let started = resuming_failed_activity || start.is_ok();
             let mut retry_attempt = 0;
+            let mut retry_wait_cancelled = false;
             let mut replayed_reply = false;
             let mut reply_failed = false;
             let mut result = match start {
                 Ok(()) => {
-                    if !in_process_continuation {
-                        on_started(run_id);
-                    }
                     let mut retry_observer = |event: Notification<'_>| {
                         match &event {
                             Notification::Retry(crate::RetryEvent::Start { attempt, .. }) => {
@@ -1820,7 +2948,10 @@ impl<'agent> Agent<'agent> {
                             session,
                             run_id,
                             DriveStart {
+                                migration_complete: &mut migration_complete,
                                 input: effective_input.take(),
+                                input_finalized,
+                                retain_interrupted_delivery,
                                 force_request,
                                 settled_previous_pass,
                                 in_process_continuation,
@@ -1836,7 +2967,7 @@ impl<'agent> Agent<'agent> {
                         ))
                         .await;
                     ui_events.finish(&mut retry_observer).await;
-                    result.map(|reply| match reply {
+                    result.and_then(|reply| match reply {
                         // Start hooks may append entries for a future turn.
                         // Only the driver knows whether it reused an answer.
                         DriveReply::Saved(answer) => {
@@ -1845,13 +2976,73 @@ impl<'agent> Agent<'agent> {
                                 && !session.records()[run_start..].iter().any(|record| {
                                     matches!(record.event, Event::TurnEndBoundaryApplied { .. })
                                 });
-                            answer
+                            Ok(answer)
                         }
-                        DriveReply::Advanced(answer) => answer,
+                        DriveReply::Advanced(answer) => Ok(answer),
+                        DriveReply::RetryWaitCancelled => {
+                            retry_wait_cancelled = true;
+                            Err(Error::Cancelled)
+                        }
                     })
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    // Admission succeeded before the hook. Deliver the saved edit
+                    // even if the hook was interrupted before drive could run.
+                    if image_admitted && let Some((content, images)) = effective_input.take() {
+                        commit(
+                            session,
+                            Event::UserWithImages {
+                                content,
+                                images,
+                                input_id: Some(run_id),
+                            },
+                            observer,
+                        )?;
+                    }
+                    Err(error)
+                }
             };
+            if matches!(result, Err(Error::Cancelled)) && !in_process_continuation {
+                let preserve_prompt = async {
+                    let plan = crate::before_agent_start::plan(session, run_id)?;
+                    let prepared_image =
+                        plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record);
+                    let source =
+                        prepared_image.map(|record| ImagePromptSource::Prepared { record, cancel });
+                    // Prior turn recovery can stop before preflight prepares the admitted image.
+                    let source = if source.is_none() && cancelled_during_turn_recovery {
+                        crate::before_agent_start::original_image_prompt(
+                            session,
+                            &session.branch(),
+                            run_id,
+                        )?
+                        .map(|prompt| ImagePromptSource::Original {
+                            prompt,
+                            edit_unless_cancelled: None,
+                        })
+                    } else {
+                        source
+                    };
+                    self.commit_starting_image_prompt(session, run_id, source, observer)
+                        .await?;
+                    let admitted_user = retain_interrupted_delivery
+                        && started
+                        && cancel.is_cancelled()
+                        && has_committed_starting_user_message(&session.branch(), run_id);
+                    if image_admitted
+                        || prepared_image.is_some()
+                        || resumed_user_input
+                        || admitted_user
+                    {
+                        self.retain_admitted_preflight_messages(session, plan, cancel, observer)
+                            .await?;
+                    }
+                    Ok(())
+                };
+                if let Err(error) = preserve_prompt.await {
+                    result = Err(error);
+                }
+            }
             if retry_attempt > 0 {
                 observer(Notification::Retry(crate::RetryEvent::End {
                     success: result.is_ok(),
@@ -1865,6 +3056,7 @@ impl<'agent> Agent<'agent> {
                     }),
                 }));
             }
+            let before_drain = session.records().len();
             if let Err(error) = queue_inputs(session, followups, observer)
                 && result.is_ok()
             {
@@ -1877,23 +3069,70 @@ impl<'agent> Agent<'agent> {
             {
                 return Err(error);
             }
+            // The final turn can finish its last queue poll before a command
+            // returns. Continue for newly accepted steering only when this
+            // run can still issue a request with a nonempty output budget.
+            if result.is_ok()
+                && settled
+                && !cancel.is_cancelled()
+                && session.records().len() > before_drain
+                && (session.queued_input_records().any(|record| {
+                    record.id > before_drain as u64
+                        && matches!(
+                            &record.event,
+                            Event::InputQueued { input }
+                                | Event::InputQueuedWithImages {
+                                    input: QueuedMessage { input, .. },
+                                } if input.kind == InputKind::Steer
+                        )
+                }) || session
+                    .queued_custom_messages()
+                    .iter()
+                    .any(|(record, input)| {
+                        *record > before_drain as u64
+                            && input.delivery == crate::CustomMessageDelivery::Steer
+                    }))
+            {
+                if let Err(error) = self.check_next_request_budget(session, Some(run_id)) {
+                    result = Err(error);
+                } else {
+                    force_request = true;
+                    start_new_activity = false;
+                    in_process_continuation = true;
+                    settled_previous_pass = true;
+                    continue;
+                }
+            }
             let mut ended = false;
-            if boundary
+            // Owned sessions start a new activity for queued input after abort_retry.
+            let settle_boundary = if retry_wait_cancelled && has_activity_queue(session) {
+                matches!(owner, RunOwner::Workbench | RunOwner::Sdk(_))
+            } else {
+                boundary
+            };
+            if settle_boundary
                 && started
                 && settled
                 && !cancel.is_cancelled()
                 && (!in_process_continuation
+                    || retry_wait_cancelled
                     || session.records()[activity_head as usize..]
                         .iter()
                         .any(|record| matches!(record.event, Event::ModelRequested { .. })))
-                && !matches!(
-                    result,
-                    Err(Error::Cancelled
-                        | Error::Budget
-                        | Error::PendingOperation(_)
-                        | Error::Reconciliation(_))
-                )
+                && (retry_wait_cancelled
+                    || !matches!(
+                        result,
+                        Err(Error::Cancelled
+                            | Error::Budget
+                            | Error::PendingOperation(_)
+                            | Error::Reconciliation(_))
+                    ))
             {
+                if let Err(error) = &result
+                    && !matches!(error, Error::Cancelled)
+                {
+                    let _ = BEFORE_SETTLE_ERROR_CALLBACK.try_with(|callback| callback(error));
+                }
                 if lifecycle {
                     let event = self.agent_end_event(session, run_id, run_state(&result));
                     let states = session.extension_states();
@@ -1931,11 +3170,15 @@ impl<'agent> Agent<'agent> {
                 } else if has_activity_queue(session)
                     || continuation_is_runnable(session, should_continue, observer)
                 {
-                    force_request = true;
-                    start_new_activity = true;
-                    in_process_continuation = true;
-                    settled_previous_pass = result.is_ok();
-                    continue;
+                    if let Err(error) = self.check_next_request_budget(session, Some(run_id)) {
+                        result = Err(error);
+                    } else {
+                        force_request = true;
+                        start_new_activity = true;
+                        in_process_continuation = true;
+                        settled_previous_pass = result.is_ok();
+                        continue;
+                    }
                 }
             }
             let finish = self
@@ -1946,6 +3189,7 @@ impl<'agent> Agent<'agent> {
                     lifecycle && !preflight_failed,
                     ended,
                     Some(cancel),
+                    retry_wait_cancelled,
                     observer,
                     &mut completion.settled_triggers,
                 )
@@ -1977,6 +3221,7 @@ impl<'agent> Agent<'agent> {
         lifecycle: bool,
         ended: bool,
         run_cancellation: Option<&CancellationToken>,
+        retry_wait_cancelled: bool,
         observer: &mut Observer<'_>,
         settled_triggers: &mut Vec<Uuid>,
     ) -> Result<Option<crate::RunSettlement>> {
@@ -1986,13 +3231,34 @@ impl<'agent> Agent<'agent> {
             RunState::Completed | RunState::Cancelled | RunState::Failed
         );
         let cancelled = state == RunState::Cancelled;
+        let retry_wait_cancelled =
+            retry_wait_cancelled && run_cancellation.is_some_and(|token| !token.is_cancelled());
         commit(
             session,
             Event::Run {
                 state,
                 initial: None,
             },
-            observer,
+            &mut |event| {
+                if let Notification::Committed(record) = &event
+                    && retry_wait_cancelled
+                    && matches!(
+                        record.event,
+                        Event::Run {
+                            state: RunState::Cancelled,
+                            ..
+                        }
+                    )
+                {
+                    with_record_event_metadata(
+                        record.id,
+                        Some(serde_json::json!({"retryWaitCancelled": true})),
+                        || observer(event),
+                    );
+                } else {
+                    observer(event);
+                }
+            },
         )?;
         if lifecycle && !ended {
             self.notify_agent_end(session, run_id, state, observer)
@@ -2003,14 +3269,15 @@ impl<'agent> Agent<'agent> {
         let aborted = run_cancellation.map_or(cancelled, CancellationToken::is_cancelled);
         if terminal {
             session.run_status.settle();
-            let _ = AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(false));
+            let _ =
+                AGENT_ACTIVITY_CALLBACK.try_with(|callback| callback(AgentRunActivity::Settled));
         }
         if lifecycle && terminal {
             let before_hooks = session.records().len();
             crate::lifecycle::notify_idle_with_host(
                 self.registry,
                 session,
-                crate::LifecycleEvent::AgentSettled { aborted: cancelled },
+                crate::LifecycleEvent::AgentSettled { aborted },
                 self.limits.model_timeout,
                 observer,
             )
@@ -2472,7 +3739,7 @@ impl<'agent> Agent<'agent> {
         &'run self,
         session: &'run mut Session,
         run_id: Uuid,
-        start: DriveStart,
+        start: DriveStart<'run>,
         followups: &'run mut mpsc::Receiver<T>,
         cancel: &'run CancellationToken,
         observer: &'run mut Observer<'run>,
@@ -2496,7 +3763,7 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        start: DriveStart,
+        start: DriveStart<'_>,
         followups: &mut mpsc::Receiver<T>,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
@@ -2504,16 +3771,53 @@ impl<'agent> Agent<'agent> {
         provider_reply_failed: &mut bool,
     ) -> Result<DriveReply> {
         let DriveStart {
+            migration_complete,
             input,
+            input_finalized,
+            retain_interrupted_delivery,
             force_request,
             settled_previous_pass,
             in_process_continuation,
             mut check_turn_continuation,
         } = start;
+        let first_migrated_pass = !*migration_complete;
         let recovery = recover(session, observer);
         let mut states = match recovery {
-            Ok(()) if in_process_continuation => session.extension_states(),
-            Ok(()) => self.migrate(session, observer)?,
+            // An error boundary can request another activity after migration
+            // failed. Only reuse state we have actually finished migrating.
+            Ok(()) if *migration_complete => session.extension_states(),
+            Ok(()) => match self.migrate(session, observer) {
+                Ok(states) => states,
+                Err(error @ Error::Extension { .. }) => {
+                    if input.is_none()
+                        && !in_process_continuation
+                        && resumable_compaction_run(session).is_none_or(|(id, _, _)| id != run_id)
+                    {
+                        self.retain_admitted_start_after_migration_failure(
+                            session, run_id, cancel, observer,
+                        )
+                        .await?;
+                    } else if let Some((content, images)) = input {
+                        let has_images = !images.is_empty();
+                        if has_images || cancel.is_cancelled() {
+                            let event = Session::user_input_event(content, images, Some(run_id))?;
+                            let event = if input_finalized {
+                                event
+                            } else {
+                                self.edit_input_event(session, event, observer).await
+                            };
+                            commit(session, event, observer)?;
+                            let plan = crate::before_agent_start::plan(session, run_id)?;
+                            self.retain_admitted_preflight_messages(
+                                session, plan, cancel, observer,
+                            )
+                            .await?;
+                        }
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            },
             Err(Error::PendingOperation(_)) => {
                 if let Some((invocation, _)) =
                     session
@@ -2537,6 +3841,8 @@ impl<'agent> Agent<'agent> {
             }
             Err(error) => return Err(error),
         };
+        *migration_complete = true;
+        let mut state_record_count = session.records().len();
         if let Some((assistant_record, version)) =
             session.branch().iter().rev().find_map(|record| {
                 (record.run_id == Some(run_id) && matches!(record.event, Event::Assistant { .. }))
@@ -2560,7 +3866,7 @@ impl<'agent> Agent<'agent> {
                 ));
         let recovering_compaction =
             resumable_compaction_run(session).is_some_and(|(id, _, _)| id == run_id);
-        let plan = if !in_process_continuation && !recovering_compaction {
+        let plan = if (!in_process_continuation || first_migrated_pass) && !recovering_compaction {
             crate::before_agent_start::plan(session, run_id)?
         } else {
             None
@@ -2568,6 +3874,7 @@ impl<'agent> Agent<'agent> {
         let captures_next_turn = plan
             .as_ref()
             .is_some_and(|(_, plan)| plan.captures_next_turn);
+        let resuming = input.is_none();
         if !recovering_compaction {
             // The trigger UUID is its run ID, so a restart resumes the same run.
             if let Some((_, message)) =
@@ -2623,16 +3930,46 @@ impl<'agent> Agent<'agent> {
                     )?;
                 }
             }
-            if let Some((id, content)) = input {
-                if cancel.is_cancelled() {
+            if let Some((content, images)) = input {
+                // A text prompt whose migration overlapped cancellation still
+                // goes through its message edits when migration returns.
+                let cancelled_before_delivery = cancel.is_cancelled();
+                let cancelled_text = images.is_empty() && cancelled_before_delivery;
+                let event = if images.is_empty() {
+                    Event::User {
+                        content,
+                        input_id: Some(run_id),
+                    }
+                } else {
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id: Some(run_id),
+                    }
+                };
+                let event = if input_finalized {
+                    event
+                } else if retain_interrupted_delivery && !cancelled_before_delivery {
+                    self.edit_admitted_start_message(session, event, cancel, observer)
+                        .await
+                } else {
+                    self.edit_input_event(session, event, observer).await
+                };
+                commit(session, event, observer)?;
+                if cancelled_text || (retain_interrupted_delivery && cancel.is_cancelled()) {
+                    if !retain_interrupted_delivery {
+                        self.retain_admitted_preflight_messages(session, plan, cancel, observer)
+                            .await?;
+                    }
                     return Err(Error::Cancelled);
                 }
-                let event = Event::User {
-                    content,
-                    input_id: Some(id),
-                };
-                let event = self.edit_input_event(session, event, observer).await;
-                commit(session, event, observer)?;
+            } else {
+                let source = plan
+                    .as_ref()
+                    .and_then(|(_, plan)| plan.image_prompt_record)
+                    .map(|record| ImagePromptSource::Prepared { record, cancel });
+                self.commit_starting_image_prompt(session, run_id, source, observer)
+                    .await?;
             }
             // Only messages queued before this run's initial user entry belong to it.
             // This also covers image prompts and avoids consuming newly queued next-turn
@@ -2663,52 +4000,71 @@ impl<'agent> Agent<'agent> {
                 }
             }
         }
-        if let Some((plan_id, plan)) = plan {
-            if captures_next_turn {
-                for (queued_at, input) in session.queued_custom_messages() {
-                    if queued_at < plan_id
-                        && input.delivery == crate::CustomMessageDelivery::NextTurn
-                    {
-                        self.commit_turn_custom_message(session, input, cancel, observer)
-                            .await?;
-                    }
-                }
-            }
-            let delivered: HashSet<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match record.event {
-                    Event::CustomMessageDelivered { id, .. } => Some(id),
-                    _ => None,
-                })
-                .collect();
-            for (id, message) in plan.messages {
-                if delivered.contains(&id) {
-                    continue;
-                }
-                self.commit_custom_message(session, id, message, cancel, observer)
-                    .await?;
+        if let Some((queue_cutoff, plan)) = plan {
+            let delivery = if retain_interrupted_delivery
+                && has_committed_starting_user_message(&session.branch(), run_id)
+            {
+                PreflightMessageDelivery::RetainAdmitted
+            } else {
+                PreflightMessageDelivery::Normal
+            };
+            self.commit_preflight_messages(session, queue_cutoff, plan, delivery, cancel, observer)
+                .await?;
+            if retain_interrupted_delivery && cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
         }
         let mut pending = pending_reply(session, run_id);
         let scheduled_retry =
             pending_scheduled_retry(session).filter(|retry| retry.run_id == run_id);
         queue_inputs(session, followups, observer)?;
-        // A restored response retry polls steering at the request boundary,
-        // where the uninterrupted retry polls it too.
-        if pending.is_none() && !recovering_compaction && scheduled_retry.is_none() {
-            let accepted = self
-                .deliver_inputs(session, false, cancel, observer)
-                .await?;
-            if force_request && !accepted {
-                self.deliver_inputs(session, true, cancel, observer).await?;
-            }
-        }
+        refresh_extension_states(session, &mut state_record_count, &mut states);
         let current_entries: std::collections::HashSet<_> = session
             .current_message_entries()
             .into_iter()
             .map(|(id, _)| id)
             .collect();
+        let preparation_retry = pending_preparation_retry(session, run_id);
+        let retry_marker = scheduled_retry
+            .as_ref()
+            .map_or(0, |retry| retry.marker_id)
+            .max(preparation_retry.map_or(0, |(marker, _)| marker));
+        let retry_scheduled = retry_marker != 0;
+        let queue_boundary = retry_marker.max(retry_batch_reset(&session.branch(), run_id));
+        let mut recovered_batch = if resuming {
+            pending_retry_input_batch(session, run_id, queue_boundary, retry_scheduled)
+                .map(RetryInputBatch::from_checkpoint)
+                .transpose()?
+        } else {
+            None
+        };
+        let mut inputs_delivered = resuming
+            && recovered_batch.is_none()
+            && has_unanswered_queue_delivery(
+                session,
+                &current_entries,
+                if retry_scheduled {
+                    queue_boundary
+                } else {
+                    // Inputs delivered to the ended activity remain in context.
+                    // This activity still needs to select its own queued input.
+                    crate::extension_boundary::activity_marker_id(session, run_id).unwrap_or(0)
+                },
+            );
+        let mut allow_followups = !retry_scheduled
+            && recovered_batch.is_none()
+            && (force_request
+                || (!recovering_compaction
+                    && !session.branch().iter().any(|record| {
+                        current_entries.contains(&record.id)
+                            && matches!(
+                                record.event,
+                                Event::User { .. }
+                                    | Event::UserWithImages { .. }
+                                    | Event::CustomMessage { .. }
+                                    | Event::CustomMessageDelivered { .. }
+                            )
+                    })));
         let failed_assistants = crate::journal::failed_assistant_records(&session.branch());
         let trigger_unanswered = has_trigger_message(session, run_id)
             && !session.branch().iter().any(|record| {
@@ -2741,7 +4097,13 @@ impl<'agent> Agent<'agent> {
                 _ => None,
             })
             .flatten()
-            .filter(|_| !trigger_unanswered && !force_request && scheduled_retry.is_none())
+            .filter(|_| {
+                pending.is_none()
+                    && !trigger_unanswered
+                    && !force_request
+                    && !retry_scheduled
+                    && recovered_batch.is_none()
+            })
         {
             // A saved answer can still require a summary or reconciliation of
             // an interrupted one. Observe writes here, excluding start hooks
@@ -2750,7 +4112,7 @@ impl<'agent> Agent<'agent> {
             if recovering_compaction {
                 self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
             }
-            if !self.deliver_inputs(session, true, cancel, observer).await? {
+            if !crate::extension_boundary::has_activity_queue(session) {
                 if !recovering_compaction {
                     self.compact_silent_overflow(session, run_id, &states, cancel, observer, followups).await?;
                 }
@@ -2760,19 +4122,7 @@ impl<'agent> Agent<'agent> {
                     DriveReply::Advanced(answer)
                 });
             }
-        } else if !recovering_compaction
-            && scheduled_retry.is_none()
-            && !session.branch().iter().any(|record| {
-                matches!(
-                    record.event,
-                    Event::User { .. }
-                        | Event::UserWithImages { .. }
-                        | Event::CustomMessage { .. }
-                        | Event::CustomMessageDelivered { .. }
-                ) && current_entries.contains(&record.id)
-            })
-        {
-            self.deliver_inputs(session, true, cancel, observer).await?;
+            allow_followups = true;
         }
 
         let mut runtime_registry = self.registry.clone();
@@ -2833,11 +4183,7 @@ impl<'agent> Agent<'agent> {
         let saved_summary_id = saved_summary.as_ref().map(|saved| saved.request_id);
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
-        let (requests_used, output_used) = recovered_request_usage(&branch, run_id, &excluded);
-        let mut budget = self
-            .limits
-            .output_tokens_per_run
-            .saturating_sub(output_used.min(u64::from(u32::MAX)) as u32);
+        let (requests_used, mut budget) = self.limits.run_budget(&branch, run_id, excluded);
         // An interrupted pre-start attempt also spends this run's bounded
         // pre-request compaction attempt. It may already have called a provider.
         let (threshold_aborted, mut threshold_route) = recovered_threshold_abort(&branch, run_id);
@@ -2846,8 +4192,14 @@ impl<'agent> Agent<'agent> {
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
-        let mut retry_attempt = scheduled_retry.as_ref().map_or(0, |retry| retry.attempt);
+        let mut retry_attempt = recovered_batch
+            .as_ref()
+            .and_then(|batch| batch.attempt)
+            .or(preparation_retry.map(|(_, attempt)| attempt))
+            .or_else(|| scheduled_retry.as_ref().map(|retry| retry.attempt))
+            .unwrap_or(0);
         let mut failed_route = scheduled_retry
+            .as_ref()
             .and_then(|retry| virtual_model::retry_target(session, retry.request_id));
         if retry_attempt > 0 {
             reported_attempt.set(retry_attempt);
@@ -2855,7 +4207,12 @@ impl<'agent> Agent<'agent> {
                 attempt: retry_attempt,
                 max_attempts: retry_control.settings().max_retries.max(retry_attempt),
                 delay_ms: 0,
-                error_message: "Retrying a recorded provider failure".into(),
+                error_message: if preparation_retry.is_some() || scheduled_retry.is_none() {
+                    "Resuming a recorded model preparation retry"
+                } else {
+                    "Retrying a recorded provider failure"
+                }
+                .into(),
             }));
         }
         let mut route_after_compaction = None;
@@ -2864,6 +4221,7 @@ impl<'agent> Agent<'agent> {
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
         let mut selected = None;
+        let mut queued_continuation = None;
         // A saved length reply without tool calls can finish the turn without
         // another model request. Keep charging its output against this run.
         while next_request_index < self.limits.model_requests
@@ -2894,6 +4252,7 @@ impl<'agent> Agent<'agent> {
             if let Some(control) = session.live_model.clone() {
                 control.commit_pending(session, observer);
             }
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             let length_recovery = pending_length_recovery.take();
             let recovery = length_recovery
                 .map(OverflowRecoveryState::unstarted)
@@ -2933,6 +4292,20 @@ impl<'agent> Agent<'agent> {
                 model_name,
                 limits: limits.clone(),
             };
+            // Recheck the queue because a clear can withdraw the next turn's input.
+            if let Some((answer, requested)) = queued_continuation.take()
+                && !crate::extension_boundary::has_activity_queue(session)
+                && !crate::extension_boundary::turn_continuation_is_runnable(
+                    session, requested, observer,
+                )
+            {
+                active
+                    .compact_silent_overflow(session, run_id, &states, cancel, observer, followups)
+                    .await?;
+                return Ok(DriveReply::Advanced(answer));
+            }
+            let request_limit = self.limits.request_limit(&active.limits);
+            let remaining_output = self.limits.remaining_output(&active.limits, budget);
             // A recorded provider overflow survives process interruption. The
             // marker is committed before compaction so recovery is attempted at
             // most once, including after reopening the journal.
@@ -3021,12 +4394,12 @@ impl<'agent> Agent<'agent> {
                         observer,
                     )?;
                 }
-                let summary_limit = if next_request_index < active.limits.model_requests {
+                let summary_limit = if next_request_index < request_limit {
                     active
                         .limits
                         .output_tokens_per_request
                         .min(512)
-                        .min(budget / 2)
+                        .min(remaining_output / 2)
                 } else {
                     0
                 };
@@ -3040,11 +4413,8 @@ impl<'agent> Agent<'agent> {
                             instructions: None,
                             output_limit: summary_limit,
                             retry_budget: (
-                                active
-                                    .limits
-                                    .model_requests
-                                    .saturating_sub(next_request_index.saturating_add(1)),
-                                budget
+                                request_limit.saturating_sub(next_request_index.saturating_add(1)),
+                                remaining_output
                                     .saturating_sub(summary_limit)
                                     .saturating_sub(active.model.minimum_output_tokens().max(1)),
                             ),
@@ -3136,12 +4506,31 @@ impl<'agent> Agent<'agent> {
                     output_ceiling,
                 )
             } else {
-                active
-                    .deliver_inputs(session, false, cancel, observer)
-                    .await?;
-                let max_output_tokens = active.limits.output_tokens_per_request.min(budget);
-                if max_output_tokens == 0 {
-                    return Err(Error::Budget);
+                let max_output_tokens =
+                    self.limits
+                        .request_allowance(&active.limits, request_index, budget)?;
+                if !inputs_delivered && (retry_attempt > 0 || recovered_batch.is_some()) {
+                    active
+                        .deliver_retry_inputs(
+                            session,
+                            recovered_batch.take(),
+                            retry_attempt,
+                            cancel,
+                            observer,
+                        )
+                        .await?;
+                    inputs_delivered = true;
+                } else if !inputs_delivered {
+                    // Select one batch from the current journal after preparation
+                    // and budget checks. Steering takes precedence over follow-ups.
+                    inputs_delivered = active
+                        .deliver_inputs(session, false, cancel, observer)
+                        .await?;
+                    if allow_followups && !inputs_delivered {
+                        inputs_delivered = active
+                            .deliver_inputs(session, true, cancel, observer)
+                            .await?;
+                    }
                 }
                 observer(Notification::ModelContext {
                     system_prompt: active.system_prompt,
@@ -3152,17 +4541,18 @@ impl<'agent> Agent<'agent> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript, model_prompt_update) = active
-                    .request(
-                        session,
-                        &states,
-                        max_output_tokens,
-                        None,
-                        RequestPurpose::Turn,
-                        cancel,
-                        observer,
-                    )
-                    .await?;
+                let (mut request, transformed, transcript, model_prompt_update, reader_origins) =
+                    active
+                        .request(
+                            session,
+                            &states,
+                            max_output_tokens,
+                            None,
+                            RequestPurpose::Turn,
+                            cancel,
+                            observer,
+                        )
+                        .await?;
                 let selected_agent = &active;
                 let previous_route: Option<RoutePlan> = route_after_compaction.take();
                 let route = if let Some(model) = selected_agent.virtual_model() {
@@ -3217,7 +4607,7 @@ impl<'agent> Agent<'agent> {
                     && active.model.uses_tool_transcript(&request.model)
                 {
                     let branch = session.branch();
-                    let conversation = model_conversation_entries(&branch, session.operations());
+                    let conversation = model_conversation_entries(session, &branch);
                     let sources: Vec<_> = conversation.iter().map(|(source, _)| *source).collect();
                     let inserted = transcript
                         .as_ref()
@@ -3260,9 +4650,10 @@ impl<'agent> Agent<'agent> {
                     _ = cancel.cancelled() => Err(Error::Cancelled),
                     result = platform_time::timeout(
                         active.limits.model_timeout,
-                        crate::provider_hooks::ProviderHooks::scope(
-                            header_hooks.clone(), active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
-                        ),
+                        reader_origins.scope(crate::provider_hooks::ProviderHooks::scope(
+                            header_hooks.clone(),
+                            active.model.prepare_context_with_tool_transcript(&request, &tool_transcript),
+                        )),
                     ) => result.unwrap_or_else(|_| Err(Error::RetryableModel("model preparation timed out".into()))),
                 } }).await;
                 if let Some(hooks) = header_hooks {
@@ -3273,7 +4664,7 @@ impl<'agent> Agent<'agent> {
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
                             && retry_attempt < retry_control.settings().max_retries
-                            && request_index + 1 < active.limits.model_requests =>
+                            && request_index + 1 < request_limit =>
                     {
                         failed_route = route
                             .as_ref()
@@ -3293,6 +4684,7 @@ impl<'agent> Agent<'agent> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        record_preparation_retry(session, retry_attempt, observer)?;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
@@ -3309,7 +4701,7 @@ impl<'agent> Agent<'agent> {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
-                                _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                                _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                                 _ = &mut sleep => break Ok(()),
                                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                     control.commit_pending(session, observer);
@@ -3321,6 +4713,8 @@ impl<'agent> Agent<'agent> {
                         };
                         drop(retry_wait);
                         waited?;
+                        inputs_delivered = false;
+                        allow_followups = false;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -3337,23 +4731,23 @@ impl<'agent> Agent<'agent> {
                 };
                 let projected_system = transcript
                     .is_some_and(|transcript| transcript.finish(active.model, &mut request));
-                let mut attempt = match active
-                    .prepare_attempt(
+                let mut attempt = match reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request,
                         true,
-                        transformed,
+                        transformed || projected_system,
                         cancel,
                         observer,
                         Some(followups),
-                    )
+                    ))
                     .await
                 {
                     Ok(attempt) => attempt,
                     Err(Error::RetryableModel(message))
                         if session.retry_control().settings().enabled
                             && retry_attempt < retry_control.settings().max_retries
-                            && request_index + 1 < active.limits.model_requests =>
+                            && request_index + 1 < request_limit =>
                     {
                         failed_route = route
                             .as_ref()
@@ -3373,6 +4767,7 @@ impl<'agent> Agent<'agent> {
                         let control = session.retry_control();
                         let settings = control.settings();
                         retry_attempt += 1;
+                        record_preparation_retry(session, retry_attempt, observer)?;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
@@ -3389,7 +4784,7 @@ impl<'agent> Agent<'agent> {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => break Err(Error::Cancelled),
-                                _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                                _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                                 _ = &mut sleep => break Ok(()),
                                 control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                     control.commit_pending(session, observer);
@@ -3401,11 +4796,13 @@ impl<'agent> Agent<'agent> {
                         };
                         drop(retry_wait);
                         waited?;
+                        inputs_delivered = false;
+                        allow_followups = false;
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
-                attempt.transformed |= projected_system;
+                attempt.known_loadout = !transformed;
                 attempt.model_prompt_update = model_prompt_update;
                 let budget_request = attempt.reservation_request();
                 let capacity = session
@@ -3413,13 +4810,18 @@ impl<'agent> Agent<'agent> {
                     .await?;
                 let input_tokens = capacity.map_or(0, |_| {
                     let estimate = session.context_budget_estimate();
-                    active.request_budget_tokens(
-                        session,
-                        budget_request,
-                        estimate,
-                        attempt.transformed,
-                        attempt.configuration.as_deref(),
-                    )
+                    reader_origins.sync_scope(|| {
+                        active
+                            .measured_request_budget_tokens(
+                                session,
+                                &attempt.request,
+                                attempt.prepared.as_deref(),
+                                estimate,
+                                attempt.transformed,
+                                attempt.configuration.as_deref(),
+                            )
+                            .unwrap_or_else(|| attempt.estimate_input_tokens(active.model))
+                    })
                 });
                 let exceeds = capacity.is_some_and(|window| {
                     input_tokens.saturating_add(u64::from(attempt.request.max_output_tokens))
@@ -3443,14 +4845,14 @@ impl<'agent> Agent<'agent> {
                     .extensions
                     .iter()
                     .any(|extension| extension.handles_before_summary_compaction());
-                let summary_budget = max_output_tokens.min(512).min(budget / 2);
+                let summary_budget = max_output_tokens.min(512).min(remaining_output / 2);
                 let summary_minimum = if route.is_some() {
                     selected_agent.model.minimum_output_tokens()
                 } else {
                     active.model.minimum_output_tokens()
                 };
-                let model_summary_available = summary_budget >= summary_minimum
-                    && request_index + 1 < active.limits.model_requests;
+                let model_summary_available =
+                    summary_budget >= summary_minimum && request_index + 1 < request_limit;
                 if exceeds
                     || (control.enabled()
                         && !compacted
@@ -3497,13 +4899,13 @@ impl<'agent> Agent<'agent> {
                                 instructions: None,
                                 output_limit: summary_limit,
                                 retry_budget: (
-                                    active
-                                        .limits
-                                        .model_requests
+                                    request_limit
                                         .saturating_sub(next_request_index.saturating_add(1)),
-                                    budget.saturating_sub(summary_limit).saturating_sub(
-                                        active.model.minimum_output_tokens().max(1),
-                                    ),
+                                    remaining_output
+                                        .saturating_sub(summary_limit)
+                                        .saturating_sub(
+                                            active.model.minimum_output_tokens().max(1),
+                                        ),
                                 ),
                                 cancellation: cancel,
                                 reason: crate::CompactionTrigger::Threshold,
@@ -3559,6 +4961,9 @@ impl<'agent> Agent<'agent> {
                                 budget =
                                     budget.saturating_sub(spent.min(u64::from(u32::MAX)) as u32);
                                 states = session.extension_states();
+                                if retry_attempt > 0 {
+                                    inputs_delivered = false;
+                                }
                                 route_after_compaction = route.clone();
                                 continue;
                             }
@@ -3600,8 +5005,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     outcome: result,
                     request_id,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         true,
@@ -3609,7 +5014,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         Some(followups),
                         tool_call_sink,
-                    )
+                    ))
                     .await?;
                 failed_route = route.as_ref().and_then(|plan| match &result {
                     Err(Error::Model(message)) => Some(plan.failed(message, ModelFailure::Failed)),
@@ -3621,7 +5026,7 @@ impl<'agent> Agent<'agent> {
                 if let Err(Error::Model(message) | Error::RetryableModel(message)) = &result
                     && crate::retry::context_overflow_error(message)
                     && session.auto_compaction_control().enabled()
-                    && request_index + 1 < active.limits.model_requests
+                    && request_index + 1 < request_limit
                     && !overflow_recovery_attempted(session, run_id)
                     && configured_retention(
                         session,
@@ -3649,7 +5054,7 @@ impl<'agent> Agent<'agent> {
                     && !crate::retry::context_overflow_error(message)
                     && settings.enabled
                     && retry_attempt < settings.max_retries
-                    && request_index + 1 < active.limits.model_requests
+                    && request_index + 1 < request_limit
                 {
                     retry_attempt += 1;
                     // Persist the retry before backoff, even if the provider
@@ -3681,7 +5086,7 @@ impl<'agent> Agent<'agent> {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => break Err(Error::Cancelled),
-                            _ = retry_wait.cancel.cancelled() => break Err(Error::Cancelled),
+                            _ = retry_wait.cancel.cancelled() => return Ok(DriveReply::RetryWaitCancelled),
                             _ = &mut sleep => break Ok(()),
                             control = crate::LiveModelControl::ready(live_model.as_ref()) => {
                                 control.commit_pending(session, observer);
@@ -3693,6 +5098,8 @@ impl<'agent> Agent<'agent> {
                     };
                     drop(retry_wait);
                     waited?;
+                    inputs_delivered = false;
+                    allow_followups = false;
                     continue;
                 }
                 let reply = result.inspect_err(|error| {
@@ -3728,8 +5135,14 @@ impl<'agent> Agent<'agent> {
                 && reply.usage.is_some()
                 && output_tokens < u64::from(output_ceiling);
             if recoverable_length
+                && next_request_index < request_limit
                 && active
-                    .length_recovery_retention(session, run_id, next_request_index, budget)
+                    .length_recovery_retention(
+                        session,
+                        run_id,
+                        next_request_index,
+                        self.limits.remaining_output(&active.limits, budget),
+                    )
                     .is_some()
             {
                 // ModelFinished preserves the truncated reply for replay. The
@@ -3750,6 +5163,8 @@ impl<'agent> Agent<'agent> {
                     "Truncated response recovery failed after one compact-and-retry attempt.",
                 );
             }
+            // Active commands can update state while the provider is streaming.
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             let finished = reply.invocations.is_empty();
             let answer = finished.then(|| reply.content.clone());
             let invocations = reply.invocations.clone();
@@ -3829,6 +5244,7 @@ impl<'agent> Agent<'agent> {
                 return Err(err);
             }
 
+            refresh_extension_states(session, &mut state_record_count, &mut states);
             let turn_messages =
                 lifecycle.then(|| crate::lifecycle::messages(session, |id| id >= assistant_record));
             let requested = crate::extension_boundary::dispatch_turn_end(
@@ -3884,11 +5300,20 @@ impl<'agent> Agent<'agent> {
                 }
             }
 
-            if let Some(answer) = answer {
+            if answer.is_some() {
                 commit(session, Event::TurnFinished { assistant_record }, observer)?;
-                queue_inputs(session, followups, observer)?;
-                if cancel.is_cancelled() {
-                    return Err(Error::Cancelled);
+            }
+            queue_inputs(session, followups, observer)?;
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            inputs_delivered = false;
+            allow_followups = answer.is_some();
+
+            if let Some(answer) = answer {
+                if crate::extension_boundary::has_activity_queue(session) {
+                    queued_continuation = Some((answer, requested));
+                    continue;
                 }
                 let current_agent = Agent {
                     registry: &runtime_registry,
@@ -3897,19 +5322,9 @@ impl<'agent> Agent<'agent> {
                     model_name,
                     limits,
                 };
-                if current_agent
-                    .deliver_inputs(session, false, cancel, observer)
-                    .await?
-                {
-                    continue;
-                }
-                if !current_agent
-                    .deliver_inputs(session, true, cancel, observer)
-                    .await?
-                    && !crate::extension_boundary::turn_continuation_is_runnable(
-                        session, requested, observer,
-                    )
-                {
+                if !crate::extension_boundary::turn_continuation_is_runnable(
+                    session, requested, observer,
+                ) {
                     current_agent
                         .compact_silent_overflow(
                             session, run_id, &states, cancel, observer, followups,
@@ -4080,7 +5495,17 @@ impl<'agent> Agent<'agent> {
         }
 
         let prefix = retention.prepare_summary(session)?;
-        let states = self.migrate(session, observer)?;
+        let states = match self.migrate(session, observer) {
+            Ok(states) => states,
+            Err(error @ Error::Extension { .. }) => {
+                self.retain_admitted_start_after_migration_failure(
+                    session, run_id, cancel, observer,
+                )
+                .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         commit(
             session,
             Event::SourceEntry {
@@ -4481,7 +5906,7 @@ impl<'agent> Agent<'agent> {
                 .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
         if (aborted || cancelled_handoff)
             && let Err(error) = abandon_request_callback(session, RequestPurpose::Summary, observer)
-                .and_then(|()| recovery.record(session, &[summary_id], observer))
+                .and_then(|()| recovery.record(session, &[summary_id], true, observer))
         {
             result = Err(error);
             aborted = false;
@@ -4575,6 +6000,7 @@ impl<'agent> Agent<'agent> {
         bool,
         Option<crate::journal::SystemTranscriptFallback>,
         Option<String>,
+        ModelResourceReaderOrigins,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -4634,7 +6060,7 @@ impl<'agent> Agent<'agent> {
             system_prompt.set_model_section(text.clone());
         }
         let conversation_start = 1 + usize::from(summary.is_some());
-        let mut conversation = model_conversation_entries(&branch, session.operations());
+        let mut conversation = model_conversation_entries(session, &branch);
         if let Some(boundary) = before {
             let mut keep_group = false;
             conversation.retain(|(source, message)| {
@@ -4682,6 +6108,8 @@ impl<'agent> Agent<'agent> {
                 content: format!("Prior conversation summary (context only):\n{summary}"),
             });
         }
+        let reader_origins = ModelResourceReaderOrigins::from_entries(session, &conversation);
+        let mut tool_context_accessed = false;
         messages.extend(conversation.into_iter().map(|(_, message)| message));
         if messages.len() == 1 {
             return Err(Error::Session("there is no conversation to resume".into()));
@@ -4770,6 +6198,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access
@@ -4873,6 +6302,7 @@ impl<'agent> Agent<'agent> {
                 }
             };
             let unsafe_access = access.assistant_accessed();
+            tool_context_accessed |= unsafe_access;
             hook(extension.as_ref(), result)?;
             empty_leading_append_only = empty_leading_append_only
                 && access.system_content_append_only(request.messages.first(), guarded.first());
@@ -4919,23 +6349,33 @@ impl<'agent> Agent<'agent> {
         if let Some(transcript) = &mut transcript {
             transcript.empty_leading_append_only = empty_leading_append_only;
         }
-        Ok((request, transformed, transcript, model_prompt_update))
+        let reader_origins = if tool_context_accessed {
+            reader_origins.after_context_hooks(&original.messages, &request.messages)
+        } else {
+            reader_origins
+        };
+        Ok((
+            request,
+            transformed,
+            transcript,
+            model_prompt_update,
+            reader_origins,
+        ))
     }
 
-    fn request_budget_tokens(
+    fn measured_request_budget_tokens(
         &self,
         session: &Session,
         request: &ModelRequest,
+        prepared: Option<&dyn crate::PreparedToolDispatch>,
         estimate: crate::ContextUsageEstimate,
         transformed: bool,
         configuration: Option<&str>,
-    ) -> u64 {
-        let Some(anchor) = estimate
+    ) -> Option<u64> {
+        let reservation = prepared.map_or(request, |dispatch| dispatch.reservation_request());
+        let anchor = estimate
             .last_usage_record
-            .filter(|_| !transformed && self.model.can_reuse_measured_context(request))
-        else {
-            return self.model.estimate_request_tokens(request);
-        };
+            .filter(|_| !transformed && self.model.can_reuse_measured_context(reservation))?;
         let branch = session.branch();
         let (request_id, output_tokens) = branch
             .iter()
@@ -4954,9 +6394,31 @@ impl<'agent> Agent<'agent> {
                     if *request_id == id && previous == configuration)))
         });
         if !safe {
-            return self.model.estimate_request_tokens(request);
+            return None;
         }
-        let entries = model_conversation_entries(&branch, session.operations());
+        let entries = model_conversation_entries(session, &branch);
+        // The request may include a summary before the conversation and system
+        // messages between its entries. Pair the remaining messages in order so
+        // identical tool results still refer to their original occurrences.
+        let history_request = match prepared {
+            Some(dispatch) if dispatch.reservation_preserves_message_positions() => request,
+            _ => reservation,
+        };
+        let conversation = history_request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, message)| !matches!(message, Message::System { .. }));
+        let prefix = conversation.clone().count().checked_sub(entries.len())?;
+        let mut trailing_indices = Vec::new();
+        for ((source, saved), (index, message)) in entries.iter().zip(conversation.skip(prefix)) {
+            if saved != message {
+                return None;
+            }
+            if *source > anchor {
+                trailing_indices.push(index);
+            }
+        }
         // The measured output already includes generated reasoning on providers
         // such as Google. Only replay beyond that measurement is additional.
         let anchor_extra =
@@ -4965,18 +6427,23 @@ impl<'agent> Agent<'agent> {
                 .find(|(source, _)| *source == anchor)
                 .map_or(0, |(_, message)| {
                     self.model
-                        .estimate_message_tokens(request, message)
+                        .estimate_message_tokens(reservation, message)
                         .saturating_sub(crate::estimate_message_tokens(message).max(output_tokens))
                 });
-        let trailing = entries
-            .into_iter()
-            .filter(|(source, _)| *source > anchor)
-            .map(|(_, message)| self.model.estimate_message_tokens(request, &message))
-            .fold(0_u64, u64::saturating_add);
-        estimate
-            .usage_tokens
-            .saturating_add(anchor_extra)
-            .saturating_add(trailing)
+        let trailing = match prepared {
+            Some(dispatch) => {
+                dispatch.estimate_reservation_tokens(self.model, Some(&trailing_indices))
+            }
+            None => self
+                .model
+                .estimate_selected_message_tokens(request, &trailing_indices),
+        };
+        Some(
+            estimate
+                .usage_tokens
+                .saturating_add(anchor_extra)
+                .saturating_add(trailing),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4990,28 +6457,11 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
-        if self.model.fit_output_to_context(&request.model)
-            && let Some(window) = self.context_capacity(&request, cancel).await?
-        {
-            let estimated = self.model.estimate_request_tokens(&request);
-            let input = if retain_reply {
-                let configuration = request_configuration_hash(self.model, &request);
-                estimated.max(self.request_budget_tokens(
-                    session,
-                    &request,
-                    session.context_budget_estimate(),
-                    transformed,
-                    configuration.as_deref(),
-                ))
-            } else {
-                estimated
-            };
-            let remaining = u64::from(window).saturating_sub(input) as u32;
-            // A request with no generation room takes the usual compaction path.
-            if remaining >= self.model.minimum_output_tokens().max(1) {
-                request.max_output_tokens = request.max_output_tokens.min(remaining);
-            }
-        }
+        let mut fit_window = if self.model.fit_output_to_context(&request.model) {
+            self.context_capacity(&request, cancel).await?
+        } else {
+            None
+        };
         let declarations = self.registry.declarations_for_request(&request);
         let request_id = Uuid::new_v4();
         let dispatch_context = crate::ToolDispatchContext {
@@ -5026,40 +6476,78 @@ impl<'agent> Agent<'agent> {
                 .as_ref()
                 .is_some_and(|constraint| !matches!(constraint, crate::ToolConstraint::Disabled))
         });
-        let prepared = if constrained {
-            let preparing = platform_time::timeout(
-                self.limits.model_timeout,
-                self.model
-                    .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
-            );
-            tokio::pin!(preparing);
-            let live_model = session.live_model.clone();
-            let prepared = loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
-                    control = crate::LiveModelControl::ready(live_model.as_ref()) => {
-                        control.commit_pending(session, observer);
+        let (prepared, configuration) = loop {
+            let prepared = if constrained {
+                let preparing = platform_time::timeout(
+                    self.limits.model_timeout,
+                    self.model
+                        .prepare_tool_dispatch(&request, &declarations, &dispatch_context),
+                );
+                tokio::pin!(preparing);
+                let live_model = session.live_model.clone();
+                let prepared = loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = &mut preparing => break result.map_err(|_| Error::RetryableModel("tool dispatch preparation timed out".into()))??,
+                        control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                            control.commit_pending(session, observer);
+                        }
+                        Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
                     }
-                    Some(input) = receive_input(&mut inputs) => queue_input(session, input.into(), observer)?,
+                };
+                if let Some(prepared) = &prepared {
+                    crate::validate_prepared_tool_dispatch(
+                        prepared.as_ref(),
+                        &dispatch_context,
+                        &request,
+                        &declarations,
+                    )?;
+                } else {
+                    crate::validate_legacy_tool_declarations(&request, &declarations)?;
                 }
-            };
-            if let Some(prepared) = &prepared {
-                crate::validate_prepared_tool_dispatch(
-                    prepared.as_ref(),
-                    &dispatch_context,
-                    &request,
-                    &declarations,
-                )?;
+                prepared
             } else {
-                crate::validate_legacy_tool_declarations(&request, &declarations)?;
+                None
+            };
+            let configuration =
+                prepared_configuration_hash(self.model, &request, prepared.as_deref());
+            if let Some(window) = fit_window.take() {
+                let measured = if retain_reply {
+                    self.measured_request_budget_tokens(
+                        session,
+                        &request,
+                        prepared.as_deref(),
+                        session.context_budget_estimate(),
+                        transformed,
+                        configuration.as_deref(),
+                    )
+                } else {
+                    None
+                };
+                let input = match prepared.as_deref() {
+                    Some(dispatch) => measured
+                        .unwrap_or_else(|| dispatch.estimate_reservation_tokens(self.model, None)),
+                    None => self
+                        .model
+                        .estimate_request_tokens(&request)
+                        .max(measured.unwrap_or(0)),
+                };
+                let remaining = u64::from(window).saturating_sub(input) as u32;
+                // Leave requests without generation room to the usual compaction path.
+                if remaining < request.max_output_tokens
+                    && remaining >= self.model.minimum_output_tokens().max(1)
+                {
+                    request.max_output_tokens = remaining;
+                    if prepared.is_some() {
+                        // The dispatch snapshot binds the output allowance. Rebuild it once;
+                        // the regular budget check will use the new reservation and configuration.
+                        continue;
+                    }
+                }
             }
-            prepared
-        } else {
-            None
+            break (prepared, configuration);
         };
-        let configuration = prepared_configuration_hash(self.model, &request, prepared.as_deref());
         Ok(PreparedAttempt {
             request,
             declarations,
@@ -6123,6 +7611,7 @@ impl<'agent> Agent<'agent> {
                 })
                 .flatten();
             let max_output_bytes = self.tool_output_limit(session, &invocation);
+            let origin = ToolResultOrigin::for_tool(prepared.0.tool.as_ref());
             let mut errors = Vec::new();
             let mut collect = |event: Notification<'_>| {
                 if let Notification::ExtensionLifecycleError {
@@ -6159,12 +7648,12 @@ impl<'agent> Agent<'agent> {
                         Some(result_host),
                     )
                     .await;
-                    reply.outcome = bound_tool_outcome(reply.outcome, max_output_bytes)?;
+                    let mut reply = BoundedToolReply::new(reply, max_output_bytes, origin)?;
                     if let Some(mut hooks) = message_hooks
                         && !cancel.is_cancelled()
                     {
-                        reply.outcome = hooks
-                            .tool(&invocation.call.id, reply.outcome, max_output_bytes)
+                        reply.reply.outcome = hooks
+                            .tool(&invocation.call.id, reply.reply.outcome, max_output_bytes)
                             .await;
                         hooks.report_errors(&mut collect);
                     }
@@ -6243,17 +7732,18 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         invocation: &Invocation,
-        reply: ToolReply,
+        bounded: BoundedToolReply,
         states: &mut ExtensionStates,
         observer: &mut Observer<'_>,
         replies: Option<&HashMap<Uuid, ReplySnapshot>>,
         allow_event_metadata: bool,
         duration_ms: Option<u64>,
     ) -> Result<()> {
+        let metadata = bounded.record_metadata(&invocation.call.name, duration_ms);
         let ToolReply {
             outcome,
             state: update,
-        } = reply;
+        } = bounded.reply;
         let max_output_bytes = self.tool_output_limit(session, invocation);
         let operation_id = invocation.operation_id;
         let event_metadata = if allow_event_metadata {
@@ -6283,7 +7773,7 @@ impl<'agent> Agent<'agent> {
                 },
                 observer,
                 replies,
-                duration_ms,
+                metadata,
             )
         })?;
         if let Some(error) = waiting {
@@ -6535,130 +8025,31 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         invocation: CommandInvocation,
     ) -> std::result::Result<crate::ExtensionCommandSubmission, CommandDispatchError> {
-        use crate::{ExtensionCommandAction as Action, ExtensionCommandSubmission as Submission};
         ensure_settled(session.operations())?;
-        let extension = self
-            .registry
-            .extensions
-            .iter()
-            .find(|extension| {
-                extension.id() == extension_id && extension.command_names().contains(&command)
-            })
-            .ok_or_else(|| Error::Config("unknown or disabled extension command".into()))?;
+        let extension = command_extension(self.registry, extension_id, command)?;
         let states = self.migrate(session, observer)?;
         let rpc = matches!(
             invocation,
             CommandInvocation::Rpc | CommandInvocation::Submit { rpc: true }
         );
-        let classified = |error| match error {
-            crate::CommandCallbackFailure::Callback(message) if rpc => {
-                CommandDispatchError::Callback {
-                    id: extension_id.into(),
-                    message,
-                }
-            }
-            crate::CommandCallbackFailure::Callback(message)
-            | crate::CommandCallbackFailure::Transport(message) => {
-                CommandDispatchError::Other(Error::Extension {
-                    id: extension_id.into(),
-                    message,
-                })
-            }
-        };
-        let previous = states.get(extension_id);
+        // Only idle extension commands receive a tool registrar. A command
+        // dispatched while the model is active must keep its snapshot.
         let registration = extension
             .supports_dynamic_tool_commands()
             .then(|| crate::extension::RegistrationScope::new(self.registry, extension_id))
             .flatten();
-        let result = if let Some(registration) = registration {
-            extension
-                .command_effects_with_tool_registration(
-                    command,
-                    arguments,
-                    previous,
-                    registration.host(None),
-                )
-                .map_err(classified)?
-        } else if rpc {
-            extension
-                .command_effects_classified(command, arguments, previous)
-                .map_err(classified)?
-        } else {
-            hook(
-                extension.as_ref(),
-                extension.command_effects(command, arguments, previous),
-            )?
-        };
-        // Validate every action before committing any of the command's effects.
-        let mut trigger = false;
-        let mut user_message = None;
-        for action in &result.actions {
-            match action {
-                Action::Usage { .. } => {}
-                Action::Entry { entry } => crate::journal::validate_custom_entry(entry)?,
-                Action::Message { message } | Action::TriggerMessage { message } => {
-                    crate::journal::validate_custom_message(message)?;
-                    trigger |= matches!(action, Action::TriggerMessage { .. });
-                }
-                Action::SendUserMessage { .. }
-                    if !matches!(invocation, CommandInvocation::Submit { .. }) =>
-                {
-                    return Err(Error::Config(
-                        "extension command requires a host that supports user input submission"
-                            .into(),
-                    )
-                    .into());
-                }
-                Action::SendUserMessage { message } => {
-                    if user_message.is_some() {
-                        return Err(Error::Config(
-                            "extension command can submit one initial user message".into(),
-                        )
-                        .into());
-                    }
-                    user_message = Some(message.clone().into_input(false)?);
-                }
-            }
-        }
-        if trigger && user_message.is_some() {
-            return Err(Error::Config(
-                "a command cannot combine custom and user turn triggers".into(),
-            )
-            .into());
-        }
-        if trigger && matches!(invocation, CommandInvocation::Host) {
-            return Err(Error::Config(
-                "extension command requires a host that supports triggering a model turn".into(),
-            )
-            .into());
-        }
-        let mut events =
-            Vec::with_capacity(result.actions.len() + usize::from(result.state.is_some()));
-        if let Some(state) = result.state {
-            events.push(Event::ExtensionStates {
-                states: [(extension_id.to_string(), state)].into(),
-            });
-        }
-        for action in result.actions {
-            let event = match action {
-                Action::Usage { record } => Event::UsageRecorded { record },
-                Action::Entry { entry } => Event::CustomEntry { entry },
-                Action::Message { message } | Action::TriggerMessage { message } => {
-                    Event::CustomMessage { message }
-                }
-                Action::SendUserMessage { .. } => continue,
-            };
-            events.push(event);
-        }
-        session.preflight_usage_command(&events)?;
-        for event in events {
-            commit(session, event, observer)?;
-        }
-        Ok(match user_message {
-            Some(input) => Submission::UserMessage(input),
-            None if trigger => Submission::TriggerCustomMessage,
-            None => Submission::Handled,
-        })
+        let effects = command_effects_for_host(
+            extension,
+            command,
+            arguments,
+            states.get(extension_id),
+            rpc,
+            registration,
+            None,
+        )?;
+        let submission = validate_command_effects(&effects, invocation)?;
+        apply_command_effects(session, extension_id.into(), effects, observer, false)?;
+        Ok(submission)
     }
 
     /// Replace older context with a supplied summary, preserving the original journal.
@@ -7596,6 +8987,15 @@ impl<'agent> Agent<'agent> {
             .then(|| session.compaction_status.begin());
         let will_retry = scope.will_retry;
         let abort_checkpoint = scope.abort_checkpoint;
+        let run_id = session.current_run_id();
+        let turn_callback = run_id
+            .filter(|_| {
+                matches!(
+                    abort_checkpoint,
+                    Some(CompactionAbort::OptionalThreshold(_))
+                )
+            })
+            .and_then(|id| open_request_callback(session, id, RequestPurpose::Turn));
         let before_summary = session.records().len();
         let parent = scope.cancellation;
         let token = cancellation.token.clone();
@@ -7647,7 +9047,12 @@ impl<'agent> Agent<'agent> {
                             _ => None,
                         })
                         .collect();
-                    recovery.record(session, &summary_ids, observer)
+                    let rebuild_turn = !summary_ids.is_empty()
+                        || (matches!(recovery, CompactionAbort::OptionalThreshold(_))
+                            && run_id.and_then(|id| {
+                                open_request_callback(session, id, RequestPurpose::Turn)
+                            }) != turn_callback);
+                    recovery.record(session, &summary_ids, rebuild_turn, observer)
                 });
             if let Err(error) = resolution {
                 progress.failure = SummaryFailure::Checkpoint;
@@ -7931,7 +9336,7 @@ impl<'agent> Agent<'agent> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _, _) = self
+        let (mut request, transformed, _, _, reader_origins) = self
             .request(
                 session,
                 states,
@@ -7994,7 +9399,10 @@ impl<'agent> Agent<'agent> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
-                    result = platform_time::timeout(active.limits.model_timeout, active.model.prepare_context(&request)) =>
+                    result = platform_time::timeout(
+                        active.limits.model_timeout,
+                        reader_origins.scope(active.model.prepare_context(&request)),
+                    ) =>
                         result.unwrap_or_else(|_| Err(Error::Config("model preparation timed out".into()))),
                 }
             })
@@ -8018,8 +9426,8 @@ impl<'agent> Agent<'agent> {
         let outcome = async {
             loop {
                 request.max_output_tokens = request.max_output_tokens.min(remaining);
-                let mut attempt = active
-                    .prepare_attempt(
+                let mut attempt = reader_origins
+                    .scope(active.prepare_attempt(
                         session,
                         request.clone(),
                         false,
@@ -8027,18 +9435,24 @@ impl<'agent> Agent<'agent> {
                         cancel,
                         observer,
                         inputs.as_deref_mut(),
-                    )
+                    ))
                     .await?;
                 if let Some(plan) = &route {
                     attempt.set_route(plan);
                 }
-                if session
+                let reservation = attempt.reservation_request();
+                let capacity = session
                     .wait_with_live_model(
                         observer,
-                        active.exceeds_context(attempt.reservation_request(), cancel),
+                        reader_origins.scope(active.context_capacity(reservation, cancel)),
                     )
-                    .await?
-                {
+                    .await?;
+                if capacity.is_some_and(|window| {
+                    reader_origins
+                        .sync_scope(|| attempt.estimate_input_tokens(active.model))
+                        .saturating_add(u64::from(reservation.max_output_tokens))
+                        > u64::from(window)
+                }) {
                     return Err(Error::Model(
                         "older context does not fit the summary request".into(),
                     ));
@@ -8066,8 +9480,8 @@ impl<'agent> Agent<'agent> {
                 let ReplyAttempt {
                     request_id,
                     outcome: reply,
-                } = active
-                    .reply(
+                } = reader_origins
+                    .scope(active.reply(
                         session,
                         attempt,
                         false,
@@ -8075,7 +9489,7 @@ impl<'agent> Agent<'agent> {
                         observer,
                         inputs.as_deref_mut(),
                         None,
-                    )
+                    ))
                     .await
                     .inspect_err(|_| progress.failure = SummaryFailure::Checkpoint)?;
                 // An observer can abort at ModelFinished, before settlement.
@@ -8251,21 +9665,6 @@ impl<'agent> Agent<'agent> {
             },
         };
         Ok(window)
-    }
-
-    async fn exceeds_context(
-        &self,
-        request: &ModelRequest,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let Some(window) = self.context_capacity(request, cancel).await? else {
-            return Ok(false);
-        };
-        Ok(self
-            .model
-            .estimate_request_tokens(request)
-            .saturating_add(u64::from(request.max_output_tokens))
-            > u64::from(window))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8508,12 +9907,9 @@ impl<'agent> Agent<'agent> {
     }
 }
 
-fn model_conversation_entries(
-    path: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<(u64, Message)> {
+fn model_conversation_entries(session: &Session, path: &[&Record]) -> Vec<(u64, Message)> {
     let excluded = crate::journal::failed_assistant_records(path);
-    conversation_entries(path, operations)
+    conversation_entries(path, session.operations())
         .into_iter()
         .filter(|(source, _)| !excluded.contains(source))
         .collect()
@@ -8600,6 +9996,7 @@ impl CompactionAbort<'_> {
         self,
         session: &mut Session,
         summary_ids: &[Uuid],
+        rebuild_turn: bool,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         let summary_id = summary_ids.last().copied();
@@ -8619,7 +10016,11 @@ impl CompactionAbort<'_> {
                 session,
                 Event::SourceEntry {
                     format: OPTIONAL_THRESHOLD_ABORTED_FORMAT.into(),
-                    entry: serde_json::json!({ "route": route, "summaryRequestIds": summary_ids }),
+                    entry: serde_json::json!({
+                        "route": route,
+                        "summaryRequestIds": summary_ids,
+                        "rebuildTurn": rebuild_turn,
+                    }),
                 },
                 observer,
             ),
@@ -10474,6 +11875,8 @@ struct NestedHost {
     requests: mpsc::Sender<Vec<NestedRequest>>,
     specs: Arc<Vec<ToolSpec>>,
     script_output_schemas: Arc<BTreeMap<String, Arc<serde_json::Value>>>,
+    script_tool_namespaces: Arc<BTreeMap<String, String>>,
+    script_tool_original_names: Arc<BTreeMap<String, String>>,
     parent_operation: Uuid,
     cancellation: CancellationToken,
     depth: usize,
@@ -10701,6 +12104,12 @@ impl ToolHost for NestedHost {
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<serde_json::Value>> {
         self.script_output_schemas.as_ref().clone()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.script_tool_namespaces.as_ref().clone()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.script_tool_original_names.as_ref().clone()
+    }
     fn supports_custom_messages(&self) -> bool {
         self.progress.is_some()
     }
@@ -10858,6 +12267,13 @@ impl PreparedAttempt<'_> {
             .as_ref()
             .map_or(&self.request, |prepared| prepared.reservation_request())
     }
+
+    fn estimate_input_tokens(&self, model: &dyn Model) -> u64 {
+        match &self.prepared {
+            Some(dispatch) => dispatch.estimate_reservation_tokens(model, None),
+            None => model.estimate_request_tokens(&self.request),
+        }
+    }
 }
 
 struct ReplyAttempt {
@@ -10887,10 +12303,20 @@ struct ScheduledRetry {
     run_id: Uuid,
     request_id: Uuid,
     attempt: u32,
+    marker_id: u64,
 }
 
 pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
-    pending_scheduled_retry(session).map(|retry| retry.run_id)
+    pending_scheduled_retry(session)
+        .map(|retry| retry.run_id)
+        .or_else(|| {
+            let branch = session.branch();
+            let run_id = latest_running_run(&branch)?;
+            let boundary = retry_batch_reset(&branch, run_id);
+            (pending_preparation_retry(session, run_id).is_some()
+                || pending_retry_input_batch(session, run_id, boundary, false).is_some())
+            .then_some(run_id)
+        })
 }
 
 fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSet<u64> {
@@ -10973,6 +12399,9 @@ fn legacy_physical_threshold_summary(branch: &[&Record], run_id: Uuid) -> Option
                 | Event::InputQueueCleared { .. }
                 | Event::QueueModeSelected { .. }
                 | Event::SessionInfo { .. } => false,
+                Event::SourceEntry { ref format, .. } if format == RETRY_INPUT_BATCH_FORMAT => {
+                    false
+                }
                 Event::User { .. } | Event::UserWithImages { .. } => {
                     !is_delivered_retry_steering(branch, *index, run_id)
                 }
@@ -11026,20 +12455,49 @@ fn is_delivered_retry_steering(branch: &[&Record], index: usize, run_id: Uuid) -
         })
 }
 
-fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
-    let branch = session.branch();
-    let latest_run = branch
+fn latest_running_run(branch: &[&Record]) -> Option<Uuid> {
+    let latest = branch
         .iter()
         .rev()
         .find(|record| matches!(record.event, Event::Run { .. }))?;
-    let Event::Run {
-        state: RunState::Running,
-        ..
-    } = latest_run.event
-    else {
-        return None;
-    };
-    let run_id = latest_run.run_id?;
+    match latest.event {
+        Event::Run {
+            state: RunState::Running,
+            ..
+        } => latest.run_id,
+        _ => None,
+    }
+}
+
+fn retry_checkpoint_is_open(
+    session: &Session,
+    run_id: Uuid,
+    checkpoint: u64,
+    summary_records: &HashSet<u64>,
+) -> bool {
+    // Check the whole journal because a checkout can hide dispatch or settlement.
+    !session.records()[checkpoint as usize..]
+        .iter()
+        .any(|record| {
+            record.run_id == Some(run_id)
+                && !summary_records.contains(&record.id)
+                && match &record.event {
+                    Event::Run {
+                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
+                        ..
+                    }
+                    | Event::ModelRequested { .. } => true,
+                    Event::SourceEntry { format, .. } => {
+                        format == crate::extension_boundary::ACTIVITY_FORMAT
+                    }
+                    _ => false,
+                }
+        })
+}
+
+fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
+    let branch = session.branch();
+    let run_id = latest_running_run(&branch)?;
     let summary_records = aborted_threshold_summary_records(&branch, run_id);
     let (index, marker) = branch
         .iter()
@@ -11065,22 +12523,7 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
             _ => false,
         })?;
     let request_id = scheduled_retry_request(&branch, index, run_id)?;
-    // A checkout can expose a retry that was dispatched or whose run ended
-    // on another branch of this journal.
-    if session.records()[marker.id as usize..]
-        .iter()
-        .any(|record| {
-            record.run_id == Some(run_id)
-                && !summary_records.contains(&record.id)
-                && matches!(
-                    record.event,
-                    Event::Run {
-                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
-                        ..
-                    } | Event::ModelRequested { .. }
-                )
-        })
-    {
+    if !retry_checkpoint_is_open(session, run_id, marker.id, &summary_records) {
         return None;
     }
     let Event::SourceEntry { entry, .. } = &marker.event else {
@@ -11146,6 +12589,7 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
         run_id,
         request_id,
         attempt,
+        marker_id: marker.id,
     })
 }
 
@@ -11401,7 +12845,7 @@ pub fn record_event_metadata(record_id: u64) -> Option<serde_json::Value> {
     })
 }
 
-fn with_record_event_metadata<T>(
+pub(crate) fn with_record_event_metadata<T>(
     id: u64,
     value: Option<serde_json::Value>,
     f: impl FnOnce() -> T,
@@ -11676,6 +13120,56 @@ fn is_programmatic_tool(session: &Session, invocation: &Invocation) -> bool {
     })
 }
 
+/// Origin of the tool instance selected for dispatch, independent of its reply.
+#[derive(Clone, Copy, Default)]
+enum ToolResultOrigin {
+    #[default]
+    Application,
+    McpTool,
+    McpResourceReader,
+}
+
+impl ToolResultOrigin {
+    fn for_tool(tool: &dyn crate::Tool) -> Self {
+        if tool.is_mcp_resource_reader() {
+            Self::McpResourceReader
+        } else if tool.is_mcp_tool() {
+            Self::McpTool
+        } else {
+            Self::Application
+        }
+    }
+}
+
+struct BoundedToolReply {
+    reply: ToolReply,
+    origin: ToolResultOrigin,
+}
+
+impl BoundedToolReply {
+    fn new(mut reply: ToolReply, limit: usize, origin: ToolResultOrigin) -> Result<Self> {
+        reply.outcome = bound_tool_outcome(reply.outcome, limit)?;
+        Ok(Self { reply, origin })
+    }
+
+    fn record_metadata(&self, name: &str, duration_ms: Option<u64>) -> Option<serde_json::Value> {
+        let mut metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
+        if name.starts_with("mcp__") && self.reply.outcome.is_structured() {
+            let reader = match self.origin {
+                ToolResultOrigin::McpResourceReader => Some(serde_json::json!(name)),
+                ToolResultOrigin::Application => Some(serde_json::Value::Bool(false)),
+                // These calls can carry embedded resources, but never resources/read provenance.
+                ToolResultOrigin::McpTool => None,
+            };
+            if let Some(reader) = reader {
+                metadata.get_or_insert_with(|| serde_json::json!({}))
+                    [crate::types::MCP_RESOURCE_READER] = reader;
+            }
+        }
+        metadata
+    }
+}
+
 fn bound_tool_outcome(outcome: Outcome, max_output_bytes: usize) -> Result<Outcome> {
     Ok(match outcome {
         Outcome::Succeeded(output) if output.len() > max_output_bytes => Outcome::Truncated {
@@ -11737,7 +13231,7 @@ fn commit_with_reply(
     event: Event,
     observer: &mut Observer<'_>,
     replies: Option<&HashMap<Uuid, ReplySnapshot>>,
-    duration_ms: Option<u64>,
+    metadata: Option<serde_json::Value>,
 ) -> Result<()> {
     let reply = match &event {
         Event::ToolFinished {
@@ -11754,7 +13248,6 @@ fn commit_with_reply(
             }),
         _ => None,
     };
-    let metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
     let record = if metadata.is_some() {
         session.append_with_advisory_metadata(event, metadata.clone())?
     } else {
@@ -11887,9 +13380,22 @@ pub(crate) fn queue_input(
             }
             return Ok(());
         }
-        AgentInput::Enqueue { message, reply }
-        | AgentInput::EnqueueAndContinue { message, reply } => {
-            return reply_to_control(queue_message(session, message, observer), reply);
+        AgentInput::Enqueue { message, reply } => {
+            return reply_to_control(queue_message(session, message, false, observer), reply);
+        }
+        AgentInput::EnqueueAndContinue { message, reply } => {
+            return reply_to_control(queue_message(session, message, true, observer), reply);
+        }
+        AgentInput::EnqueueExtensionInput {
+            admission,
+            message,
+            reply,
+        } => {
+            let result = admission
+                .check_session(session)
+                .and_then(|()| queue_message(session, message, true, observer));
+            let _ = reply.send(result);
+            return Ok(());
         }
         AgentInput::AppendUsage {
             record,
@@ -11927,7 +13433,17 @@ pub(crate) fn queue_input(
             }
             return reply_to_control(queue_custom_message(session, message, observer), reply);
         }
+        AgentInput::ApplyExtensionCommand { command, reply } => {
+            // A command failure belongs to its RPC request, not the run that
+            // happened to be streaming while the command was submitted.
+            let _ = reply.send(command.apply(session, observer));
+            return Ok(());
+        }
         AgentInput::ClearQueue { reply } => {
+            return reply_to_control(clear_queued_inputs(session, observer), reply);
+        }
+        AgentInput::ClearQueueWithRead { read, reply } => {
+            read(session);
             return reply_to_control(clear_queued_inputs(session, observer), reply);
         }
         AgentInput::SetQueueMode { kind, mode, reply } => {
@@ -11964,7 +13480,7 @@ pub(crate) fn queue_input(
             return reply_to_control(result, reply);
         }
     };
-    queue_message(session, input, observer)
+    queue_message(session, input, false, observer)
 }
 
 pub(crate) fn clear_queued_inputs(
@@ -11990,9 +13506,12 @@ fn notify_queue(session: &Session, observer: &mut Observer<'_>) {
     });
 }
 
-fn queue_message(
+const PREPARE_QUEUED_IMAGES: &str = "prepareImagesOnDelivery";
+
+pub(crate) fn queue_message(
     session: &mut Session,
     input: QueuedMessage,
+    prepare_images: bool,
     observer: &mut Observer<'_>,
 ) -> Result<()> {
     if input.input.content.trim().is_empty() && input.images.is_empty() {
@@ -12029,12 +13548,20 @@ fn queue_message(
         }
         None => {}
     }
-    let event = if input.images.is_empty() {
-        Event::InputQueued { input: input.input }
+    if input.images.is_empty() {
+        commit(session, Event::InputQueued { input: input.input }, observer)?;
     } else {
-        Event::InputQueuedWithImages { input }
-    };
-    commit(session, event, observer)?;
+        let event = Event::InputQueuedWithImages { input };
+        if prepare_images && session.supports_record_metadata() {
+            let metadata = serde_json::json!({(PREPARE_QUEUED_IMAGES): true});
+            let record = session.append_with_record_metadata(event, metadata.clone())?;
+            with_record_event_metadata(record.id, Some(metadata), || {
+                observer(Notification::Committed(record));
+            });
+        } else {
+            commit(session, event, observer)?;
+        }
+    }
     notify_queue(session, observer);
     Ok(())
 }
@@ -12099,32 +13626,180 @@ fn ensure_queued_inputs_can_apply(session: &Session) -> Result<()> {
     ensure_settled(session.operations())
 }
 
+fn has_unanswered_queue_delivery(
+    session: &Session,
+    current_entries: &HashSet<u64>,
+    queue_boundary: u64,
+) -> bool {
+    let branch = session.branch();
+    let delivered: HashSet<_> = branch
+        .iter()
+        .rev()
+        .take_while(|record| {
+            record.id > queue_boundary && !matches!(record.event, Event::Assistant { .. })
+        })
+        .filter(|record| current_entries.contains(&record.id))
+        .filter_map(|record| match record.event {
+            Event::User { input_id, .. } | Event::UserWithImages { input_id, .. } => input_id,
+            Event::CustomMessageDelivered { id, .. } => Some(id),
+            _ => None,
+        })
+        .collect();
+    if delivered.is_empty() {
+        return false;
+    }
+
+    branch.iter().any(|record| match &record.event {
+        Event::InputQueued { input } => delivered.contains(&input.id),
+        Event::InputQueuedWithImages { input } => delivered.contains(&input.input.id),
+        Event::CustomMessageQueued { input }
+            if matches!(
+                input.delivery,
+                crate::CustomMessageDelivery::Steer | crate::CustomMessageDelivery::FollowUp
+            ) =>
+        {
+            delivered.contains(&input.id)
+        }
+        _ => false,
+    })
+}
+
+const RETRY_INPUT_BATCH_FORMAT: &str = "pi-rs:retry-input-batch-v1";
+const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
+
+fn record_preparation_retry(
+    session: &mut Session,
+    attempt: u32,
+    observer: &mut Observer<'_>,
+) -> Result<()> {
+    // Scheduling a new attempt closes the previous attempt's input selection.
+    commit(
+        session,
+        Event::SourceEntry {
+            format: PREPARATION_RETRY_FORMAT.into(),
+            entry: serde_json::json!({ "attempt": attempt }),
+        },
+        observer,
+    )
+}
+
+fn pending_preparation_retry(session: &Session, run_id: Uuid) -> Option<(u64, u32)> {
+    let branch = session.branch();
+    let (marker_id, entry) = branch.iter().rev().find_map(|record| match &record.event {
+        Event::SourceEntry { format, entry }
+            if record.run_id == Some(run_id) && format == PREPARATION_RETRY_FORMAT =>
+        {
+            Some((record.id, entry))
+        }
+        _ => None,
+    })?;
+    let attempt = u32::try_from(entry["attempt"].as_u64()?).ok()?;
+    let summaries = aborted_threshold_summary_records(&branch, run_id);
+    (attempt > 0 && retry_checkpoint_is_open(session, run_id, marker_id, &summaries))
+        .then_some((marker_id, attempt))
+}
+
+struct RetryInputBatch {
+    entries: HashSet<u64>,
+    attempt: Option<u32>,
+}
+
+impl RetryInputBatch {
+    fn from_checkpoint(entry: &serde_json::Value) -> Result<Self> {
+        Ok(Self {
+            entries: serde_json::from_value(entry["queueEntries"].clone())?,
+            // Older checkpoints have no retry count but still define the batch.
+            attempt: entry["attempt"]
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0),
+        })
+    }
+}
+
+fn retry_batch_reset(branch: &[&Record], run_id: Uuid) -> u64 {
+    threshold_abort_checkpoint(branch, run_id)
+        .filter(|abort| {
+            matches!(&abort.event, Event::SourceEntry { entry, .. }
+                if entry["rebuildTurn"] != false)
+        })
+        .map_or(0, |abort| abort.id)
+}
+
+fn pending_retry_input_batch(
+    session: &Session,
+    run_id: Uuid,
+    boundary: u64,
+    scheduled: bool,
+) -> Option<&serde_json::Value> {
+    let branch = session.branch();
+    let (checkpoint, batch) = branch
+        .iter()
+        .rev()
+        .take_while(|record| record.id > boundary)
+        .find_map(|&record| match &record.event {
+            Event::SourceEntry { format, entry }
+                if record.run_id == Some(run_id) && format == RETRY_INPUT_BATCH_FORMAT =>
+            {
+                Some((record.id, entry))
+            }
+            _ => None,
+        })?;
+    let summaries = aborted_threshold_summary_records(&branch, run_id);
+    // An unmarked preparation retry can explain a saved selection before
+    // dispatch. It cannot turn an ambiguous provider failure into a new
+    // preparation retry just because steering was selected afterwards.
+    if !scheduled
+        && let Some(last) = branch.iter().rev().find(|record| {
+            record.run_id == Some(run_id)
+                && !summaries.contains(&record.id)
+                && matches!(
+                    record.event,
+                    Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                )
+        })
+        && !matches!(last.event, Event::ModelFinished { reply: Some(_), .. })
+    {
+        return None;
+    }
+    retry_checkpoint_is_open(session, run_id, checkpoint, &summaries).then_some(batch)
+}
+
 fn pending_input_events(
     session: &Session,
     include_followups: bool,
-) -> impl Iterator<Item = Result<Event>> + use<> {
+    batch: Option<&HashSet<u64>>,
+) -> impl Iterator<Item = (u64, Result<(Event, bool)>)> + use<> {
     enum Pending {
-        User(QueuedMessage),
+        User(QueuedMessage, bool),
         Custom(crate::QueuedCustomMessage),
     }
     let users = session.queued_inputs();
     let customs = session.queued_custom_messages();
     let mut pending = Vec::new();
     for record in session.branch() {
+        if batch.is_some_and(|entries| !entries.contains(&record.id)) {
+            continue;
+        }
         match &record.event {
             Event::InputQueued { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    pending.push((record.id, Pending::User(message.clone(), false)));
                 }
             }
             Event::InputQueuedWithImages { input } => {
                 if let Some(message) = users.iter().find(|m| m.input.id == input.input.id) {
-                    pending.push(Pending::User(message.clone()));
+                    let prepare_images = session
+                        .record_metadata(record.id)
+                        .and_then(|metadata| metadata.get(PREPARE_QUEUED_IMAGES))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    pending.push((record.id, Pending::User(message.clone(), prepare_images)));
                 }
             }
             Event::CustomMessageQueued { input } => {
                 if let Some((_, message)) = customs.iter().find(|(_, m)| m.id == input.id) {
-                    pending.push(Pending::Custom(message.clone()));
+                    pending.push((record.id, Pending::Custom(message.clone())));
                 }
             }
             _ => {}
@@ -12133,9 +13808,11 @@ fn pending_input_events(
     let steer_mode = session.queue_mode(InputKind::Steer);
     let followup_mode = session.queue_mode(InputKind::FollowUp);
     let mut seen = HashSet::new();
-    pending.into_iter().filter_map(move |message| {
+    let select_batch = batch.is_none();
+    let pending = pending.into_iter();
+    pending.filter_map(move |(queue_entry, message)| {
         let kind = match &message {
-            Pending::User(message) => message.input.kind,
+            Pending::User(message, _) => message.input.kind,
             Pending::Custom(message) => match message.delivery {
                 crate::CustomMessageDelivery::Steer => InputKind::Steer,
                 crate::CustomMessageDelivery::FollowUp => InputKind::FollowUp,
@@ -12147,19 +13824,22 @@ fn pending_input_events(
         }
         let steering = kind == InputKind::Steer;
         let mode = if steering { steer_mode } else { followup_mode };
-        if mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
+        if select_batch && mode == crate::QueueMode::OneAtATime && !seen.insert(steering) {
             return None;
         }
-        let event = match message {
-            Pending::Custom(input) => Event::CustomMessageDelivered {
-                id: input.id,
-                message: input.message,
-            },
-            Pending::User(message) => {
+        let (event, prepare_images) = match message {
+            Pending::Custom(input) => (
+                Event::CustomMessageDelivered {
+                    id: input.id,
+                    message: input.message,
+                },
+                false,
+            ),
+            Pending::User(message, prepare_images) => {
                 if let Err(error) = message.validate() {
-                    return Some(Err(error));
+                    return Some((queue_entry, Err(error)));
                 }
-                if message.images.is_empty() {
+                let event = if message.images.is_empty() {
                     Event::User {
                         content: message.input.content,
                         input_id: Some(message.input.id),
@@ -12170,10 +13850,11 @@ fn pending_input_events(
                         input_id: Some(message.input.id),
                         images: message.images,
                     }
-                }
+                };
+                (event, prepare_images)
             }
         };
-        Some(Ok(event))
+        Some((queue_entry, Ok((event, prepare_images))))
     })
 }
 
@@ -12183,8 +13864,8 @@ fn apply_inputs(
     observer: &mut Observer<'_>,
 ) -> Result<bool> {
     let mut accepted = false;
-    for event in pending_input_events(session, include_followups) {
-        commit(session, event?, observer)?;
+    for (_, event) in pending_input_events(session, include_followups, None) {
+        commit(session, event?.0, observer)?;
         accepted = true;
     }
     if accepted {
@@ -12230,13 +13911,13 @@ fn recover(session: &mut Session, observer: &mut Observer<'_>) -> Result<()> {
     ensure_settled(session.operations())
 }
 
-fn bound_structured_tool_outcome(outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
-    let size = if matches!(&outcome, Outcome::StructuredWithDetails { .. }) {
-        serde_json::to_vec(&outcome)?.len()
-    } else {
-        outcome.tool_content().len()
-    };
+fn bound_structured_tool_outcome(mut outcome: Outcome, max_bytes: usize) -> Result<Outcome> {
+    let size = encoded_tool_output_bytes(&outcome)?;
     if size <= max_bytes {
+        return Ok(outcome);
+    }
+    // Drop only a recognized adapter origin and remeasure the retained payload and details.
+    if outcome.drop_embedded_mcp_projection() && encoded_tool_output_bytes(&outcome)? <= max_bytes {
         return Ok(outcome);
     }
     if outcome.is_error() {
@@ -12351,16 +14032,16 @@ mod retention_estimate_tests {
                 system_prompt: "",
                 limits: Limits::default(),
             };
-            let actual = agent.request_budget_tokens(
+            let actual = agent.measured_request_budget_tokens(
                 &session,
                 &request,
+                None,
                 session.context_budget_estimate(),
                 false,
                 Some("same configuration"),
             );
-            let projected = model.estimate_request_tokens(&request);
-            assert!(projected < 9000);
-            assert_eq!(actual, if reuse { 9000 } else { projected });
+            assert!(model.estimate_request_tokens(&request) < 9000);
+            assert_eq!(actual, reuse.then_some(9000));
         }
     }
 
@@ -12649,7 +14330,7 @@ mod tree_tests {
             })
             .unwrap();
         assert_eq!(session.current_message_entries().len(), 2);
-        let messages = model_conversation_entries(&session.branch(), session.operations());
+        let messages = model_conversation_entries(&session, &session.branch());
         assert!(
             matches!(messages.as_slice(), [(_, Message::User { content })] if content == "question")
         );
@@ -17719,7 +19400,18 @@ mod tree_tests {
         }
     }
 
-    struct CommandWritesState;
+    #[derive(Default)]
+    struct CompactionCommandGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[derive(Default)]
+    struct CommandWritesState {
+        compaction: Option<Arc<CompactionCommandGate>>,
+        request_states: std::sync::Mutex<Vec<Option<crate::ExtensionState>>>,
+    }
+
     #[async_trait::async_trait]
     impl crate::Extension for CommandWritesState {
         fn id(&self) -> &str {
@@ -17742,12 +19434,41 @@ mod tree_tests {
                 actions: Vec::new(),
             })
         }
+
+        async fn before_request(
+            &self,
+            _: &mut crate::ContextRequest<'_>,
+            _: crate::RequestPurpose,
+            state: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::ContextChange> {
+            self.request_states.lock().unwrap().push(state.cloned());
+            Ok(crate::ContextChange::Unchanged)
+        }
+
+        async fn after_compaction_with_host(
+            &self,
+            _: &Compaction,
+            _: Option<&crate::ExtensionState>,
+            _: Arc<dyn ToolHost>,
+        ) -> crate::ExtensionResult<Option<crate::ExtensionState>> {
+            let Some(gate) = &self.compaction else {
+                return Ok(None);
+            };
+            gate.entered.notify_one();
+            gate.release.notified().await;
+            Ok(Some(crate::ExtensionState {
+                version: 1,
+                data: serde_json::json!("compacted"),
+            }))
+        }
     }
 
     #[test]
     fn rpc_command_does_not_classify_journal_failure_as_callback() {
         let mut registry = Registry::default();
-        registry.register(Arc::new(CommandWritesState)).unwrap();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
         let agent = Agent {
             model: &NoModel,
             model_name: "fixture",
@@ -17955,6 +19676,1863 @@ mod tree_tests {
                 .filter(|record| matches!(record.event, Event::ExtensionStates { .. }))
                 .count(),
             1
+        );
+    }
+
+    fn buffer_extension_command(
+        sender: &mpsc::Sender<AgentInput>,
+        command: ActiveExtensionCommand,
+    ) -> oneshot::Receiver<Result<()>> {
+        let (reply, receiver) = oneshot::channel();
+        assert!(
+            sender
+                .try_send(AgentInput::ApplyExtensionCommand { command, reply })
+                .is_ok()
+        );
+        receiver
+    }
+
+    #[derive(Default)]
+    struct LateCommandModel {
+        requests: std::sync::Mutex<Vec<ModelRequest>>,
+        hold_first_response: bool,
+        first_tool: Option<crate::ToolCall>,
+        first_response_started: tokio::sync::Notify,
+        release_first_response: tokio::sync::Notify,
+        hold_capacity: std::sync::atomic::AtomicBool,
+        capacity_started: tokio::sync::Notify,
+        release_capacity: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl Model for LateCommandModel {
+        async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+            let first = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len() == 1
+            };
+            if first && self.hold_first_response {
+                self.first_response_started.notify_one();
+                self.release_first_response.notified().await;
+            }
+            Ok(Box::pin(futures_util::stream::iter([
+                Ok(ModelEvent::Text("answer".into())),
+                Ok(ModelEvent::Complete {
+                    calls: if first {
+                        self.first_tool.iter().cloned().collect()
+                    } else {
+                        vec![]
+                    },
+                    usage: Some(Usage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                    }),
+                }),
+            ])))
+        }
+
+        async fn context_window(&self, _: &str) -> Option<u32> {
+            if self.hold_capacity.swap(false, Ordering::SeqCst) {
+                self.capacity_started.notify_one();
+                self.release_capacity.notified().await;
+            }
+            Some(100_000)
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_command_state_accepted_at_start_is_visible_to_first_request_hook() {
+        let model = LateCommandModel::default();
+        let extension = Arc::new(CommandWritesState::default());
+        let mut registry = Registry::default();
+        registry.register(extension.clone()).unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut acknowledgement = None;
+
+        let answer = agent
+            .run_correlated_with_start(
+                &mut session,
+                run_id,
+                Some("initial prompt".into()),
+                &mut inputs,
+                &cancel,
+                &mut |started_run| {
+                    let command = registry
+                        .active_extension_command(
+                            &registered,
+                            arguments,
+                            scope.admit(started_run).unwrap(),
+                            None,
+                            || true,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    acknowledgement = Some(buffer_extension_command(&sender, command));
+                },
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(answer, "answer");
+        acknowledgement.unwrap().try_recv().unwrap().unwrap();
+        assert_eq!(
+            extension.request_states.lock().unwrap().as_slice(),
+            &[Some(crate::ExtensionState {
+                version: 1,
+                data: serde_json::json!({}),
+            })]
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_followup_during_catalog_refresh_skips_the_queued_turn() {
+        #[derive(Default)]
+        struct RefreshGate {
+            calls: AtomicUsize,
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for RefreshGate {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                Ok(None)
+            }
+        }
+
+        let followup = |content: &str| {
+            QueuedMessage::from(crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: content.into(),
+            })
+        };
+        for replacement in [None, Some("replacement follow-up")] {
+            let gate = Arc::new(RefreshGate::default());
+            let mut registry = Registry::default();
+            registry.set_refresher(gate.clone());
+            let model = LateCommandModel {
+                hold_first_response: true,
+                ..Default::default()
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let cancel = CancellationToken::new();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let withdrawn = followup("withdrawn follow-up");
+            let mut observer = |_: Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        Uuid::new_v4(),
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        model.first_response_started.notified().await;
+                        sender
+                            .send(AgentInput::Message(withdrawn.clone()))
+                            .await
+                            .unwrap();
+                        model.release_first_response.notify_one();
+
+                        gate.entered.notified().await;
+                        let (reply, cleared) = oneshot::channel();
+                        sender.send(AgentInput::ClearQueue { reply }).await.unwrap();
+                        if let Some(text) = replacement {
+                            sender
+                                .send(AgentInput::Message(followup(text)))
+                                .await
+                                .unwrap();
+                        }
+                        // The owner drains the submitted controls after the refresh.
+                        gate.release.notify_one();
+                        assert_eq!(cleared.await.unwrap().unwrap(), [withdrawn]);
+                    }
+                )
+            })
+            .await
+            .expect("the run should settle after the catalog refresh");
+
+            assert_eq!(result.unwrap(), "answer");
+            assert!(session.queued_inputs().is_empty());
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), if replacement.is_some() { 2 } else { 1 });
+            if let Some(text) = replacement {
+                assert!(requests[1].messages.contains(&Message::User {
+                    content: text.into(),
+                }));
+                assert!(!requests[1].messages.contains(&Message::User {
+                    content: "withdrawn follow-up".into(),
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_post_response_queue_poll_preserves_accepted_input_when_budget_is_spent() {
+        use crate::CustomMessageDelivery;
+
+        for (kind, delivery) in [
+            (InputKind::Steer, CustomMessageDelivery::Steer),
+            (InputKind::FollowUp, CustomMessageDelivery::FollowUp),
+        ] {
+            for (model_requests, output_tokens_per_run) in [(1, 4), (2, 2), (2, 4)] {
+                let model = LateCommandModel {
+                    hold_first_response: true,
+                    ..Default::default()
+                };
+                let mut registry = Registry::default();
+                registry
+                    .register(Arc::new(CommandWritesState::default()))
+                    .unwrap();
+                let agent = Agent {
+                    model: &model,
+                    model_name: "fixture",
+                    registry: &registry,
+                    system_prompt: "",
+                    limits: Limits {
+                        model_requests,
+                        output_tokens_per_run,
+                        ..Limits::default()
+                    },
+                };
+                let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+                let run_id = Uuid::new_v4();
+                let cancel = CancellationToken::new();
+                let scope = session.active_extension_command_scope(cancel.clone());
+                let (sender, mut inputs) = mpsc::channel(1);
+                let images = vec![crate::ImageContent {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                    mime_type: "image/png".into(),
+                }];
+                let users = [("queued text", vec![]), ("queued image", images.clone())].map(
+                    |(content, images)| QueuedMessage {
+                        input: crate::QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind,
+                            content: content.into(),
+                        },
+                        images,
+                    },
+                );
+                let custom_text = "queued custom";
+                let custom = crate::CustomMessage {
+                    custom_type: "queue-budget-fixture".into(),
+                    content: crate::ContextContent::Text(custom_text.into()),
+                    display: false,
+                    details: None,
+                };
+
+                let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut observer = |_: crate::Notification<'_>| {};
+                    tokio::join!(
+                        agent.run_correlated(
+                            &mut session,
+                            run_id,
+                            Some("initial prompt".into()),
+                            &mut inputs,
+                            &cancel,
+                            &mut observer,
+                        ),
+                        async {
+                            model.first_response_started.notified().await;
+                            for message in &users {
+                                let (reply, acknowledgement) = oneshot::channel();
+                                sender
+                                    .send(AgentInput::Enqueue {
+                                        message: message.clone(),
+                                        reply,
+                                    })
+                                    .await
+                                    .unwrap();
+                                acknowledgement.await.unwrap().unwrap();
+                            }
+                            let acknowledgement = if kind == InputKind::Steer {
+                                let (registered, arguments) =
+                                    registry.resolve_extension_command("/write").unwrap();
+                                let mut command = registry
+                                    .active_extension_command(
+                                        &registered,
+                                        arguments,
+                                        scope.admit(run_id).unwrap(),
+                                        None,
+                                        || true,
+                                    )
+                                    .unwrap()
+                                    .unwrap();
+                                let ActiveCommandPayload::Effects { effects, .. } =
+                                    &mut command.payload
+                                else {
+                                    panic!("expected ordinary command effects");
+                                };
+                                effects.actions.push(
+                                    crate::ExtensionCommandAction::TriggerMessage {
+                                        message: custom.clone(),
+                                    },
+                                );
+                                buffer_extension_command(&sender, command)
+                            } else {
+                                let (reply, acknowledgement) = oneshot::channel();
+                                sender
+                                    .send(AgentInput::EnqueueCustom {
+                                        message: crate::QueuedCustomMessage {
+                                            id: Uuid::new_v4(),
+                                            delivery,
+                                            message: custom.clone(),
+                                        },
+                                        reply,
+                                    })
+                                    .await
+                                    .unwrap();
+                                acknowledgement
+                            };
+                            // All inputs were acknowledged before the normal queue poll.
+                            acknowledgement.await.unwrap().unwrap();
+                            model.release_first_response.notify_one();
+                        }
+                    )
+                })
+                .await
+                .unwrap();
+
+                let delivery_run = if model_requests == 1 || output_tokens_per_run == 2 {
+                    assert!(matches!(result, Err(Error::Budget)));
+                    assert_eq!(model.requests.lock().unwrap().len(), 1);
+                    session = Session::from_records(session.records().to_vec()).unwrap();
+                    assert_eq!(session.queued_inputs(), users);
+                    let queued = session.queued_custom_messages();
+                    assert_eq!(queued.len(), 1);
+                    assert_eq!(queued[0].1.delivery, delivery);
+                    assert_eq!(queued[0].1.message.custom_type, custom.custom_type);
+                    assert_eq!(queued[0].1.message.content, custom.content);
+
+                    let next_run = Uuid::new_v4();
+                    let next_agent = Agent {
+                        limits: Limits::default(),
+                        ..agent
+                    };
+                    assert_eq!(
+                        next_agent
+                            .run_correlated(
+                                &mut session,
+                                next_run,
+                                None,
+                                &mut inputs,
+                                &cancel,
+                                &mut |_| {},
+                            )
+                            .await
+                            .unwrap(),
+                        "answer"
+                    );
+                    next_run
+                } else {
+                    assert_eq!(result.unwrap(), "answer");
+                    run_id
+                };
+                assert!(session.queued_inputs().is_empty());
+                assert!(session.queued_custom_messages().is_empty());
+                let expected = [
+                    Message::User {
+                        content: users[0].input.content.clone(),
+                    },
+                    Message::UserWithImages {
+                        content: users[1].input.content.clone(),
+                        images,
+                    },
+                    Message::User {
+                        content: custom_text.into(),
+                    },
+                ];
+                let requests = model.requests.lock().unwrap();
+                assert_eq!(requests.len(), 2);
+                assert_eq!(
+                    requests[1]
+                        .messages
+                        .iter()
+                        .filter(|message| expected.contains(message))
+                        .collect::<Vec<_>>(),
+                    expected.iter().collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    session
+                        .records()
+                        .iter()
+                        .rfind(|record| matches!(record.event, Event::ModelRequested { .. }))
+                        .unwrap()
+                        .run_id,
+                    Some(delivery_run)
+                );
+            }
+        }
+    }
+
+    fn queue_fixture_image() -> crate::ImageContent {
+        crate::ImageContent {
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[derive(Default)]
+    struct SettleQueueGate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        seen: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Extension for SettleQueueGate {
+        fn id(&self) -> &str {
+            "settle-queue-gate"
+        }
+
+        fn handles_agent_before_settle(&self) -> bool {
+            true
+        }
+
+        async fn agent_before_settle(
+            &self,
+            _: &crate::AgentBeforeSettle,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::BoundaryDecision> {
+            if !self.seen.swap(true, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(crate::BoundaryDecision::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_before_settle_delivers_followup_only_with_budget_for_a_continuation() {
+        for (model_requests, output_tokens_per_run) in [(1, 6), (3, 2), (3, 6)] {
+            let gate = Arc::new(SettleQueueGate::default());
+            let mut registry = Registry::default();
+            registry.register(gate.clone()).unwrap();
+            let model = LateCommandModel::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests,
+                    output_tokens_per_run,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session
+                .set_queue_mode(InputKind::FollowUp, crate::QueueMode::OneAtATime)
+                .unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let message = QueuedMessage {
+                input: crate::QueuedInput {
+                    id: Uuid::new_v4(),
+                    kind: InputKind::FollowUp,
+                    content: "image follow-up during settlement".into(),
+                },
+                images: vec![queue_fixture_image()],
+            };
+            let later = QueuedMessage::from(crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::FollowUp,
+                content: "text follow-up during settlement".into(),
+            });
+            let mut observer = |_: Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        gate.entered.notified().await;
+                        let mut acknowledgements = Vec::new();
+                        for input in [&message, &later] {
+                            let (reply, acknowledged) = oneshot::channel();
+                            sender
+                                .send(AgentInput::Enqueue {
+                                    message: input.clone(),
+                                    reply,
+                                })
+                                .await
+                                .unwrap();
+                            acknowledgements.push(acknowledged);
+                        }
+                        // The owner drains these submissions after the hook returns.
+                        gate.release.notify_one();
+                        for acknowledged in acknowledgements {
+                            acknowledged.await.unwrap().unwrap();
+                        }
+                    }
+                )
+            })
+            .await
+            .unwrap();
+
+            if model_requests == 1 || output_tokens_per_run == 2 {
+                assert!(matches!(result, Err(Error::Budget)));
+                let mut reopened = Session::from_records(session.records().to_vec()).unwrap();
+                // A resume with the original run ID must still account for the first request.
+                let resumed = agent
+                    .run_correlated(
+                        &mut reopened,
+                        run_id,
+                        None,
+                        &mut inputs,
+                        &cancel,
+                        &mut |_| {},
+                    )
+                    .await;
+                assert!(matches!(resumed, Err(Error::Budget)));
+                assert_eq!(model.requests.lock().unwrap().len(), 1);
+                assert_eq!(
+                    reopened.clear_queued_inputs().unwrap(),
+                    [message.clone(), later.clone()]
+                );
+                assert!(!reopened.records().iter().any(|record| matches!(
+                    record.event,
+                    Event::User { input_id: Some(id), .. }
+                        | Event::UserWithImages { input_id: Some(id), .. }
+                        if id == message.input.id || id == later.input.id
+                )));
+                continue;
+            }
+
+            assert_eq!(result.unwrap(), "answer");
+            assert!(session.queued_inputs().is_empty());
+            let requests = model.requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(requests[1].messages.contains(&Message::UserWithImages {
+                content: message.input.content,
+                images: message.images,
+            }));
+            let later = Message::User {
+                content: later.input.content,
+            };
+            assert!(!requests[1].messages.contains(&later));
+            assert!(requests[2].messages.contains(&later));
+            assert!(session.records().iter().all(|record| {
+                !matches!(record.event, Event::ModelRequested { .. })
+                    || record.run_id == Some(run_id)
+            }));
+        }
+    }
+
+    struct RpcSteeringCommand(crate::ImageContent);
+
+    #[async_trait::async_trait]
+    impl crate::Extension for RpcSteeringCommand {
+        fn id(&self) -> &str {
+            "rpc-steering-command"
+        }
+
+        fn command_names(&self) -> Vec<&str> {
+            vec!["steer-twice"]
+        }
+
+        fn command_accepts_active_input(&self, name: &str) -> bool {
+            name == "steer-twice"
+        }
+
+        fn command_effects(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+            let image = &self.0;
+            let actions = [
+                crate::ContextContent::Blocks(vec![
+                    crate::ContentBlock::Text {
+                        text: "image steering".into(),
+                        text_signature: None,
+                    },
+                    crate::ContentBlock::Image {
+                        data: image.data.clone(),
+                        mime_type: image.mime_type.clone(),
+                    },
+                ]),
+                crate::ContextContent::Text("text steering".into()),
+            ]
+            .into_iter()
+            .map(|content| crate::ExtensionCommandAction::SendUserMessage {
+                message: crate::ExtensionUserMessage {
+                    content,
+                    deliver_as: Some(crate::UserMessageDelivery::Steer),
+                },
+            })
+            .collect();
+            Ok(crate::ExtensionCommandEffects {
+                state: None,
+                actions,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_extension_steering_uses_one_batch_per_turn_with_or_without_tools() {
+        for (with_tool, model_requests, output_tokens_per_run) in
+            [(false, 3, 6), (true, 3, 6), (true, 1, 6), (true, 3, 2)]
+        {
+            let image = queue_fixture_image();
+            let mut registry = Registry::default();
+            registry
+                .register(Arc::new(RpcSteeringCommand(image.clone())))
+                .unwrap();
+            if with_tool {
+                registry.register(Arc::new(ArgumentHook("first"))).unwrap();
+            }
+            let model = LateCommandModel {
+                hold_first_response: true,
+                first_tool: with_tool.then(|| crate::ToolCall {
+                    id: "fixture-call".into(),
+                    name: "fixture".into(),
+                    arguments: r#"{"path":"original"}"#.into(),
+                }),
+                ..Default::default()
+            };
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    model_requests,
+                    output_tokens_per_run,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session
+                .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+                .unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let (sender, mut inputs) = mpsc::channel(2);
+            let mut observer = |_: Notification<'_>| {};
+            let (result, messages) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        model.first_response_started.notified().await;
+                        let (command, args) =
+                            registry.resolve_extension_command("/steer-twice").unwrap();
+                        let admission = scope.admit(run_id).unwrap();
+                        let messages: Vec<_> = registry
+                            .dispatch_active_input_command(
+                                &command,
+                                args,
+                                &ExtensionStates::new(),
+                                true,
+                                Some(admission.cancellation()),
+                            )
+                            .unwrap()
+                            .unwrap()
+                            .into_iter()
+                            .map(|event| QueuedMessage {
+                                input: crate::QueuedInput {
+                                    id: Uuid::new_v4(),
+                                    kind: event.streaming_behavior.unwrap(),
+                                    content: event.text,
+                                },
+                                images: event.images,
+                            })
+                            .collect();
+                        admission
+                            .try_enqueue_user_inputs(&sender, messages.clone())
+                            .unwrap()
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        model.release_first_response.notify_one();
+                        messages
+                    }
+                )
+            })
+            .await
+            .unwrap();
+
+            let requests = model.requests.lock().unwrap();
+            if model_requests == 1 || output_tokens_per_run == 2 {
+                assert!(matches!(result, Err(Error::Budget)));
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), messages);
+                assert!(session.operations().iter().any(|(_, state)| {
+                    matches!(state, OperationState::Finished(Outcome::Succeeded(_)))
+                }));
+                continue;
+            }
+
+            assert_eq!(result.unwrap(), "answer");
+            assert_eq!(requests.len(), 3);
+            assert!(session.queued_inputs().is_empty());
+            let first = Message::UserWithImages {
+                content: "image steering".into(),
+                images: vec![image],
+            };
+            let second = Message::User {
+                content: "text steering".into(),
+            };
+            let delivered = requests
+                .iter()
+                .map(|request| {
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| **m == first || **m == second)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(delivered, [vec![], vec![&first], vec![&first, &second]]);
+            if with_tool {
+                let messages = &requests[1].messages;
+                let tool = messages
+                    .iter()
+                    .position(|m| matches!(m, Message::Tool { .. }));
+                let steering = messages.iter().position(|m| m == &first);
+                assert!(tool.unwrap() < steering.unwrap());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_delivers_one_new_steering_batch_before_resending() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum FailureAt {
+            Context,
+            ToolDispatch,
+            Response,
+        }
+
+        struct RetryModel {
+            failure_at: FailureAt,
+            attempts: Mutex<Vec<Vec<String>>>,
+            model: LateCommandModel,
+        }
+
+        impl RetryModel {
+            fn attempt(&self, stage: FailureAt, request: &ModelRequest) -> Result<()> {
+                if stage == self.failure_at {
+                    let mut attempts = self.attempts.lock().unwrap();
+                    attempts.push(
+                        request
+                            .messages
+                            .iter()
+                            .filter_map(|message| match message {
+                                Message::User { content } => Some(content.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                    );
+                    if attempts.len() == 1 {
+                        return Err(Error::RetryableModel(format!("fixture failure: {stage:?}")));
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Model for RetryModel {
+            async fn prepare_context_with_tool_transcript<'a>(
+                &'a self,
+                request: &ModelRequest,
+                _: &[crate::ToolTranscriptChange],
+            ) -> Result<Option<Arc<dyn Model + 'a>>> {
+                self.attempt(FailureAt::Context, request)?;
+                Ok(None)
+            }
+
+            async fn prepare_tool_dispatch<'a>(
+                &'a self,
+                request: &ModelRequest,
+                _: &[crate::ToolDeclaration],
+                _: &crate::ToolDispatchContext,
+            ) -> Result<Option<Box<dyn crate::PreparedToolDispatch + 'a>>> {
+                self.attempt(FailureAt::ToolDispatch, request)?;
+                Ok(None)
+            }
+
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                self.attempt(FailureAt::Response, &request)?;
+                self.model.stream(request).await
+            }
+        }
+
+        struct PreferredConstraint;
+        impl crate::Extension for PreferredConstraint {
+            fn id(&self) -> &str {
+                "preferred-constraint"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(Self)]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for PreferredConstraint {
+            fn spec(&self) -> crate::ToolSpec {
+                crate::Tool::spec(&ArgumentTool)
+            }
+
+            fn constrained_sampling(&self) -> Option<crate::ToolConstraint> {
+                Some(crate::ToolConstraint::JsonSchema {
+                    strict: crate::StrictToolPolicy::Prefer,
+                })
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("the fixture returns text")
+            }
+        }
+
+        for failure_at in [
+            FailureAt::Context,
+            FailureAt::ToolDispatch,
+            FailureAt::Response,
+        ] {
+            let model = RetryModel {
+                failure_at,
+                attempts: Default::default(),
+                model: LateCommandModel::default(),
+            };
+            let mut registry = Registry::default();
+            registry.register(Arc::new(PreferredConstraint)).unwrap();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            session.retry_control().configure(crate::RetrySettings {
+                max_retries: 1,
+                ..crate::RetrySettings::pi_defaults()
+            });
+            session
+                .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+                .unwrap();
+            queue_message(
+                &mut session,
+                crate::QueuedInput::from("first steering".to_owned()).into(),
+                false,
+                &mut |_| {},
+            )
+            .unwrap();
+            let (sender, mut inputs) = mpsc::channel(3);
+            let mut observe = |event: Notification<'_>| {
+                if matches!(
+                    event,
+                    Notification::Retry(crate::RetryEvent::Start { attempt: 1, .. })
+                ) {
+                    for (kind, content) in [
+                        (InputKind::FollowUp, "follow-up"),
+                        (InputKind::Steer, "second steering"),
+                        (InputKind::Steer, "third steering"),
+                    ] {
+                        let input = crate::QueuedInput {
+                            id: Uuid::new_v4(),
+                            kind,
+                            content: content.into(),
+                        };
+                        assert!(sender.try_send(AgentInput::Message(input.into())).is_ok());
+                    }
+                }
+            };
+            assert_eq!(
+                agent
+                    .run_correlated(
+                        &mut session,
+                        Uuid::new_v4(),
+                        Some("prompt".into()),
+                        &mut inputs,
+                        &CancellationToken::new(),
+                        &mut observe,
+                    )
+                    .await
+                    .unwrap(),
+                "answer",
+                "{failure_at:?}"
+            );
+
+            let attempts = model.attempts.lock().unwrap();
+            let messages: Vec<Vec<&str>> = attempts
+                .iter()
+                .map(|attempt| attempt.iter().map(String::as_str).collect())
+                .collect();
+            assert_eq!(
+                messages,
+                [
+                    vec!["prompt", "first steering"],
+                    vec!["prompt", "first steering", "second steering"],
+                    vec![
+                        "prompt",
+                        "first steering",
+                        "second steering",
+                        "third steering",
+                    ],
+                    vec![
+                        "prompt",
+                        "first steering",
+                        "second steering",
+                        "third steering",
+                        "follow-up",
+                    ],
+                ],
+                "{failure_at:?}"
+            );
+            assert!(session.queued_inputs().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_queued_resume_uses_the_batch_already_in_the_journal() {
+        let model = LateCommandModel::default();
+        let registry = Registry::default();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .set_queue_mode(InputKind::Steer, crate::QueueMode::OneAtATime)
+            .unwrap();
+        let first = QueuedMessage {
+            input: crate::QueuedInput {
+                id: Uuid::new_v4(),
+                kind: InputKind::Steer,
+                content: "queued image".into(),
+            },
+            images: vec![queue_fixture_image()],
+        };
+        let second = QueuedMessage::from(crate::QueuedInput {
+            id: Uuid::new_v4(),
+            kind: InputKind::Steer,
+            content: "queued text".into(),
+        });
+        let follow_up = QueuedMessage::from(crate::QueuedInput {
+            id: Uuid::new_v4(),
+            kind: InputKind::FollowUp,
+            content: "follow-up queued first".into(),
+        });
+        for message in [&follow_up, &first, &second] {
+            queue_message(&mut session, message.clone(), false, &mut |_| {}).unwrap();
+        }
+        let cancel = CancellationToken::new();
+
+        for limits in [
+            Limits {
+                model_requests: 0,
+                ..Limits::default()
+            },
+            Limits {
+                output_tokens_per_run: 0,
+                ..Limits::default()
+            },
+            Limits {
+                output_tokens_per_request: 0,
+                ..Limits::default()
+            },
+        ] {
+            let limited = Agent { limits, ..agent };
+            assert!(matches!(
+                limited.apply_queued_inputs(&mut session, &mut |_| {}),
+                Err(Error::Budget)
+            ));
+            assert!(matches!(
+                limited
+                    .apply_rpc_queued_inputs(&mut session, &cancel, &mut |_| {})
+                    .await,
+                Err(Error::Budget)
+            ));
+            assert_eq!(
+                session.queued_inputs(),
+                [follow_up.clone(), first.clone(), second.clone()]
+            );
+        }
+
+        let mut sdk = Session::from_records(session.records().to_vec()).unwrap();
+        assert!(
+            agent
+                .apply_queued_inputs_with_lifecycle(&mut sdk, &cancel, &mut |_| {})
+                .await
+                .unwrap()
+        );
+        assert_eq!(sdk.queued_inputs(), std::slice::from_ref(&second));
+
+        assert!(
+            agent
+                .apply_rpc_queued_inputs(&mut session, &cancel, &mut |_| {})
+                .await
+                .unwrap()
+        );
+        let mut session = Session::from_records(session.records().to_vec()).unwrap();
+        assert_eq!(session.queued_inputs(), [follow_up.clone(), second.clone()]);
+        let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+        assert_eq!(
+            agent
+                .run_correlated(
+                    &mut session,
+                    Uuid::new_v4(),
+                    None,
+                    &mut inputs,
+                    &cancel,
+                    &mut |_| {}
+                )
+                .await
+                .unwrap(),
+            "answer"
+        );
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = Message::UserWithImages {
+            content: first.input.content,
+            images: first.images,
+        };
+        let second = Message::User {
+            content: second.input.content,
+        };
+        let follow_up = Message::User {
+            content: follow_up.input.content,
+        };
+        assert!(requests[0].messages.contains(&first));
+        assert!(!requests[0].messages.contains(&second));
+        assert!(!requests[0].messages.contains(&follow_up));
+        assert!(requests[1].messages.contains(&second));
+        assert!(!requests[1].messages.contains(&follow_up));
+        assert!(requests[2].messages.contains(&follow_up));
+        assert!(session.queued_inputs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_preserves_user_steering_at_the_output_limit() {
+        assert_rpc_final_input_drain_for_user_steering(2, 2).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_preserves_extension_steering_at_the_output_limit() {
+        assert_rpc_late_extension_trigger(2, 2).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_late_extension_trigger_is_delivered_in_the_same_run() {
+        assert_rpc_late_extension_trigger(2, Limits::default().output_tokens_per_run).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_preserves_steering_at_the_request_limit() {
+        assert_rpc_late_extension_trigger(1, Limits::default().output_tokens_per_run).await;
+        assert_rpc_final_input_drain_for_user_steering(1, Limits::default().output_tokens_per_run)
+            .await;
+    }
+
+    async fn assert_rpc_late_extension_trigger(model_requests: usize, output_tokens_per_run: u32) {
+        let model = LateCommandModel::default();
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits {
+                context_window: None,
+                model_requests,
+                output_tokens_per_run,
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut first_turn_finished = false;
+        let mut observer = |event: Notification<'_>| {
+            if let Notification::Committed(record) = event
+                && matches!(record.event, Event::TurnFinished { .. })
+                && !first_turn_finished
+            {
+                first_turn_finished = true;
+                model.hold_capacity.store(true, Ordering::SeqCst);
+            }
+        };
+
+        let (result, acknowledgement) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                agent.run_correlated(
+                    &mut session,
+                    run_id,
+                    Some("initial prompt".into()),
+                    &mut inputs,
+                    &cancel,
+                    &mut observer,
+                ),
+                async {
+                    // The silent overflow check polls capacity after both input queues.
+                    model.capacity_started.notified().await;
+                    let (registered, arguments) =
+                        registry.resolve_extension_command("/write").unwrap();
+                    let mut command = registry
+                        .active_extension_command(
+                            &registered,
+                            arguments,
+                            scope.admit(run_id).unwrap(),
+                            None,
+                            || true,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+                        panic!("expected ordinary command effects");
+                    };
+                    effects
+                        .actions
+                        .push(crate::ExtensionCommandAction::TriggerMessage {
+                            message: crate::CustomMessage {
+                                custom_type: "late-command".into(),
+                                content: crate::ContextContent::Text(
+                                    "late steering sentinel".into(),
+                                ),
+                                display: false,
+                                details: None,
+                            },
+                        });
+                    let acknowledgement = buffer_extension_command(&sender, command);
+                    model.release_capacity.notify_one();
+                    acknowledgement.await.unwrap()
+                }
+            )
+        })
+        .await
+        .unwrap();
+        acknowledgement.unwrap();
+        let requests = model.requests.lock().unwrap();
+        if model_requests == 1 || output_tokens_per_run == 2 {
+            assert!(matches!(result, Err(Error::Budget)));
+            assert_eq!(requests.len(), 1);
+            let queued = session.queued_custom_messages();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].1.delivery, crate::CustomMessageDelivery::Steer);
+            assert_eq!(queued[0].1.message.custom_type, "late-command");
+            assert_eq!(
+                queued[0].1.message.content,
+                crate::ContextContent::Text("late steering sentinel".into())
+            );
+            return;
+        }
+
+        assert_eq!(result.unwrap(), "answer");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            serde_json::to_string(&requests[1].messages)
+                .unwrap()
+                .contains("late steering sentinel")
+        );
+        assert!(session.queued_custom_messages().is_empty());
+        assert_eq!(
+            session
+                .records()
+                .iter()
+                .filter(|record| {
+                    record.run_id == Some(run_id)
+                        && matches!(&record.event, Event::CustomMessageDelivered { message, .. }
+                    if message.custom_type == "late-command")
+                })
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_final_input_drain_continues_the_run_for_user_steering() {
+        assert_rpc_final_input_drain_for_user_steering(2, Limits::default().output_tokens_per_run)
+            .await;
+    }
+
+    async fn assert_rpc_final_input_drain_for_user_steering(
+        model_requests: usize,
+        output_tokens_per_run: u32,
+    ) {
+        for (kind, images) in [
+            (InputKind::Steer, Vec::new()),
+            (
+                InputKind::Steer,
+                vec![crate::ImageContent {
+                    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jV1sAAAAASUVORK5CYII=".into(),
+                    mime_type: "image/png".into(),
+                }],
+            ),
+            (InputKind::FollowUp, Vec::new()),
+        ] {
+            let model = LateCommandModel::default();
+            let registry = Registry::default();
+            let agent = Agent {
+                model: &model,
+                model_name: "fixture",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits {
+                    context_window: None,
+                    model_requests,
+                    output_tokens_per_run,
+                    ..Limits::default()
+                },
+            };
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let (sender, mut inputs) = mpsc::channel(1);
+            let message = QueuedMessage {
+                input: crate::QueuedInput {
+                    id: Uuid::new_v4(),
+                    kind,
+                    content: "late user input".into(),
+                },
+                images,
+            };
+            let mut first_turn_finished = false;
+            let mut observer = |event: Notification<'_>| {
+                if let Notification::Committed(record) = event
+                    && matches!(record.event, Event::TurnFinished { .. })
+                    && !first_turn_finished
+                {
+                    first_turn_finished = true;
+                    model.hold_capacity.store(true, Ordering::SeqCst);
+                }
+            };
+
+            let (result, acknowledgement) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    agent.run_correlated(
+                        &mut session,
+                        run_id,
+                        Some("initial prompt".into()),
+                        &mut inputs,
+                        &cancel,
+                        &mut observer,
+                    ),
+                    async {
+                        // Queue the input after the final turn polled both queues.
+                        model.capacity_started.notified().await;
+                        let acknowledgement = scope
+                            .admit(run_id)
+                            .unwrap()
+                            .try_enqueue_user_inputs(&sender, vec![message.clone()])
+                            .unwrap();
+                        model.release_capacity.notify_one();
+                        acknowledgement.await.unwrap()
+                    }
+                )
+            })
+            .await
+            .unwrap();
+            acknowledgement.unwrap();
+            let requests = model.requests.lock().unwrap();
+            if kind == InputKind::FollowUp {
+                assert_eq!(result.unwrap(), "answer");
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), [message]);
+                continue;
+            }
+            if model_requests == 1 || output_tokens_per_run == 2 {
+                assert!(matches!(result, Err(Error::Budget)));
+                assert_eq!(requests.len(), 1);
+                assert_eq!(session.queued_inputs(), [message]);
+                continue;
+            }
+
+            assert_eq!(result.unwrap(), "answer");
+            assert_eq!(requests.len(), 2, "steering must continue the active run");
+            assert!(requests[1].messages.iter().any(|entry| match entry {
+                Message::User { content } => {
+                    content == &message.input.content && message.images.is_empty()
+                }
+                Message::UserWithImages { content, images } => {
+                    content == &message.input.content && images == &message.images
+                }
+                _ => false,
+            }));
+            assert!(session.queued_inputs().is_empty());
+            let events: Vec<_> = session
+                .records()
+                .iter()
+                .filter(|record| record.run_id == Some(run_id))
+                .filter_map(|record| match record.event {
+                    Event::ModelRequested { .. } => Some("request"),
+                    Event::User { input_id, .. } | Event::UserWithImages { input_id, .. }
+                        if input_id == Some(message.input.id) =>
+                    {
+                        Some("steering delivered")
+                    }
+                    Event::Run {
+                        state: RunState::Completed,
+                        ..
+                    } => Some("completed"),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                events,
+                ["request", "steering delivered", "request", "completed"]
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_active_extension_command_discards_callback_results_after_abort() {
+        struct AbortInsideCommand(CancellationToken);
+
+        impl crate::Extension for AbortInsideCommand {
+            fn id(&self) -> &str {
+                "cancel-command"
+            }
+
+            fn commands(&self) -> &[&str] {
+                &["cancel-command"]
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                arguments: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                self.0.cancel();
+                if arguments == "error" {
+                    return Err("fixture callback error".into());
+                }
+                Ok(crate::ExtensionCommandEffects::default())
+            }
+        }
+
+        let session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        for input in ["/cancel-command empty", "/cancel-command error"] {
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let mut registry = Registry::default();
+            registry
+                .register(Arc::new(AbortInsideCommand(cancel)))
+                .unwrap();
+            let (command, arguments) = registry.resolve_extension_command(input).unwrap();
+            let result = registry.active_extension_command(
+                &command,
+                arguments,
+                scope.admit(Uuid::new_v4()).unwrap(),
+                None,
+                || true,
+            );
+            assert!(matches!(
+                result,
+                Err(CommandDispatchError::Other(Error::Cancelled))
+            ));
+        }
+    }
+
+    #[test]
+    fn rpc_active_extension_command_rejects_effects_buffered_before_abort() {
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        session.set_run_id(Some(run_id));
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        let mut command = registry
+            .active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(run_id).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects
+            .actions
+            .push(crate::ExtensionCommandAction::TriggerMessage {
+                message: crate::CustomMessage {
+                    custom_type: "command".into(),
+                    content: crate::ContextContent::Text("must not reach another turn".into()),
+                    display: false,
+                    details: None,
+                },
+            });
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut response = buffer_extension_command(&sender, command);
+        assert!(matches!(
+            response.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // The callback already returned and the owner still has the same run ID.
+        // A cancelled drive drains the input channel before clearing that ID.
+        cancel.cancel();
+        let records = session.records().len();
+        queue_inputs(&mut session, &mut inputs, &mut |_| {}).unwrap();
+        assert!(matches!(
+            response.try_recv().unwrap(),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(session.records().len(), records);
+        assert!(session.queued_custom_messages().is_empty());
+    }
+
+    #[test]
+    fn rpc_active_extension_command_observes_abort_during_run_lookup() {
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        // The same check guards entry into migration and the callback itself.
+        for abort_at in [1, 2] {
+            let cancel = CancellationToken::new();
+            let scope = session.active_extension_command_scope(cancel.clone());
+            let checks = std::cell::Cell::new(0);
+            let result = registry.active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(Uuid::new_v4()).unwrap(),
+                None,
+                || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == abort_at {
+                        cancel.cancel();
+                        return false;
+                    }
+                    true
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(CommandDispatchError::Other(Error::Cancelled))
+            ));
+            assert_eq!(checks.get(), abort_at);
+        }
+    }
+
+    #[test]
+    fn rpc_active_extension_command_preserves_commit_reply_on_late_abort() {
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState::default()))
+            .unwrap();
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        let run_id = Uuid::new_v4();
+        session.set_run_id(Some(run_id));
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        let mut command = registry
+            .active_extension_command(
+                &registered,
+                arguments,
+                scope.admit(run_id).unwrap(),
+                None,
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        let ActiveCommandPayload::Effects { effects, .. } = &mut command.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects.state = None;
+        for name in ["first", "second"] {
+            effects.actions.push(crate::ExtensionCommandAction::Entry {
+                entry: crate::CustomEntry {
+                    custom_type: name.into(),
+                    data: None,
+                },
+            });
+        }
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut reply = buffer_extension_command(&sender, command);
+        queue_inputs(&mut session, &mut inputs, &mut |event| {
+            if let Notification::Committed(record) = event
+                && matches!(&record.event, Event::CustomEntry { entry } if entry.custom_type == "first")
+            {
+                cancel.cancel();
+            }
+        }).unwrap();
+        assert!(cancel.is_cancelled());
+        reply.try_recv().unwrap().unwrap();
+        let entries: Vec<_> = session
+            .records()
+            .iter()
+            .filter_map(|record| match &record.event {
+                Event::CustomEntry { entry } => Some(entry.custom_type.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entries, ["first", "second"]);
+    }
+
+    #[test]
+    fn active_extension_user_inputs_are_admitted_together_on_abort() {
+        struct SendTwoInputs;
+
+        #[async_trait::async_trait]
+        impl crate::Extension for SendTwoInputs {
+            fn id(&self) -> &str {
+                "send-two-inputs"
+            }
+
+            fn command_names(&self) -> Vec<&str> {
+                vec!["send-two"]
+            }
+
+            fn command_accepts_active_input(&self, name: &str) -> bool {
+                name == "send-two"
+            }
+
+            fn command_effects(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<crate::ExtensionCommandEffects> {
+                let actions = [
+                    ("first", crate::UserMessageDelivery::Steer),
+                    ("second", crate::UserMessageDelivery::FollowUp),
+                ]
+                .into_iter()
+                .map(
+                    |(text, delivery)| crate::ExtensionCommandAction::SendUserMessage {
+                        message: crate::ExtensionUserMessage {
+                            content: crate::ContextContent::Text(text.into()),
+                            deliver_as: Some(delivery),
+                        },
+                    },
+                )
+                .collect();
+                Ok(crate::ExtensionCommandEffects {
+                    state: None,
+                    actions,
+                })
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry.register(Arc::new(SendTwoInputs)).unwrap();
+        let (command, arguments) = registry.resolve_extension_command("/send-two").unwrap();
+        for abort_before_apply in [true, false] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            let cancel = CancellationToken::new();
+            let admission = session
+                .active_extension_command_scope(cancel.clone())
+                .admit(run_id)
+                .unwrap();
+            let events = registry
+                .dispatch_active_input_command(
+                    &command,
+                    arguments,
+                    &session.extension_states(),
+                    true,
+                    Some(admission.cancellation()),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(events.len(), 2);
+            let messages: Vec<_> = events
+                .into_iter()
+                .map(|event| QueuedMessage {
+                    input: crate::QueuedInput {
+                        id: Uuid::new_v4(),
+                        kind: event.streaming_behavior.unwrap(),
+                        content: event.text,
+                    },
+                    images: event.images,
+                })
+                .collect();
+            let (sender, mut inputs) = mpsc::channel(2);
+            let occupied = sender.try_reserve().unwrap();
+            assert!(
+                admission
+                    .clone()
+                    .try_enqueue_user_inputs(&sender, messages.clone())
+                    .is_none()
+            );
+            assert_eq!(inputs.len(), 0);
+            assert_eq!(sender.capacity(), 1);
+            drop(occupied);
+
+            let mut reply = admission
+                .try_enqueue_user_inputs(&sender, messages.clone())
+                .unwrap();
+            assert_eq!(sender.capacity(), 0);
+            if abort_before_apply {
+                cancel.cancel();
+            }
+            queue_inputs(&mut session, &mut inputs, &mut |notification| {
+                if let Notification::Committed(record) = notification
+                    && matches!(&record.event, Event::InputQueued { input } if input.id == messages[0].input.id)
+                {
+                    cancel.cancel();
+                }
+            })
+            .unwrap();
+            assert!(cancel.is_cancelled());
+            assert_eq!(sender.capacity(), 2);
+            let result = reply.try_recv().unwrap();
+            if abort_before_apply {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(session.queued_inputs().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(session.queued_inputs(), messages);
+            }
+        }
+    }
+
+    #[test]
+    fn active_extension_user_input_cannot_commit_across_run_boundaries() {
+        for boundary in ["abort", "next run", "compaction", "session switch"] {
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let run_id = Uuid::new_v4();
+            session.set_run_id(Some(run_id));
+            let cancel = CancellationToken::new();
+            let admission = session
+                .active_extension_command_scope(cancel.clone())
+                .admit(run_id)
+                .unwrap();
+            let (sender, mut inputs) = mpsc::channel(1);
+            let (reply, mut response) = oneshot::channel();
+            sender
+                .try_send(AgentInput::EnqueueExtensionInput {
+                    admission,
+                    message: crate::QueuedInput {
+                        id: Uuid::new_v4(),
+                        content: "stale user input".into(),
+                        kind: InputKind::FollowUp,
+                    }
+                    .into(),
+                    reply,
+                })
+                .unwrap_or_else(|_| panic!("buffer the active extension input"));
+            match boundary {
+                "abort" => cancel.cancel(),
+                "next run" => session.set_run_id(Some(Uuid::new_v4())),
+                "compaction" => drop(session.compaction_status.begin()),
+                "session switch" => {
+                    session = Session::with_store(crate::MemoryStore::default()).unwrap();
+                    session.set_run_id(Some(run_id));
+                }
+                _ => unreachable!(),
+            }
+
+            let records = session.records().len();
+            queue_inputs(&mut session, &mut inputs, &mut |_| {}).unwrap();
+            let error = response.try_recv().unwrap().unwrap_err();
+            match boundary {
+                "abort" => assert!(matches!(error, Error::Cancelled)),
+                "compaction" => assert!(error.to_string().contains("session compaction")),
+                _ => assert!(error.to_string().contains("model run has settled")),
+            }
+            assert_eq!(session.records().len(), records, "{boundary}");
+            assert!(session.queued_inputs().is_empty(), "{boundary}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_active_extension_command_rejects_effects_during_and_after_compaction() {
+        let gate = Arc::new(CompactionCommandGate::default());
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(CommandWritesState {
+                compaction: Some(gate.clone()),
+                ..Default::default()
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(ProvidedCompaction {
+                cancel: false,
+                invalid: false,
+                events: Default::default(),
+            }))
+            .unwrap();
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &registry,
+            system_prompt: "",
+            limits: Limits::default(),
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append(Event::User {
+                content: "old".into(),
+                input_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::Assistant {
+                content: "old response".into(),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::User {
+                content: "recent".into(),
+                input_id: None,
+            })
+            .unwrap();
+        let retention = RetentionPlan::turns(&session, 1);
+        let run_id = Uuid::new_v4();
+        session.set_run_id(Some(run_id));
+        let cancel = CancellationToken::new();
+        let scope = session.active_extension_command_scope(cancel.clone());
+        let (registered, arguments) = registry.resolve_extension_command("/write").unwrap();
+        let prepare = |previous| {
+            registry
+                .active_extension_command(
+                    &registered,
+                    arguments,
+                    scope.admit(run_id).unwrap(),
+                    previous,
+                    || true,
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let during = prepare(None);
+        let mut after = prepare(None);
+        // A command that only appends an entry must still detect an intervening
+        // compaction once is_compacting is false again.
+        let ActiveCommandPayload::Effects { effects, .. } = &mut after.payload else {
+            panic!("expected ordinary command effects");
+        };
+        effects.state = None;
+        effects.actions.push(crate::ExtensionCommandAction::Entry {
+            entry: crate::CustomEntry {
+                custom_type: "stale-command".into(),
+                data: None,
+            },
+        });
+
+        let prefix = retention.prepare_summary(&session).unwrap();
+        let states = session.extension_states();
+        let (sender, mut inputs) = mpsc::channel(1);
+        let mut observer = |_: Notification<'_>| {};
+        let (compacted, result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                agent.summarize_prefix(
+                    &mut session,
+                    &states,
+                    SummaryScope {
+                        prestart: None,
+                        prefix,
+                        instructions: None,
+                        output_limit: 0,
+                        retry_budget: (0, 0),
+                        cancellation: &cancel,
+                        reason: crate::CompactionTrigger::Threshold,
+                        will_retry: false,
+                        abort_checkpoint: None,
+                        skip_without_model: false,
+                    },
+                    &mut observer,
+                    Some(&mut inputs),
+                ),
+                async {
+                    gate.entered.notified().await;
+                    let result = buffer_extension_command(&sender, during).await;
+                    gate.release.notify_one();
+                    result
+                }
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(compacted.unwrap(), SummaryOutcome::Completed(0, true, 0));
+        assert!(
+            matches!(result.unwrap(), Err(Error::Session(message)) if message.contains("session compaction"))
+        );
+        assert_eq!(
+            session.extension_states()["command-writer"].data,
+            "compacted"
+        );
+
+        let mut response = buffer_extension_command(&sender, after);
+        queue_inputs(&mut session, &mut inputs, &mut observer).unwrap();
+        assert!(
+            matches!(response.try_recv().unwrap(), Err(Error::Session(message)) if message.contains("session compaction"))
+        );
+        assert!(!session.records().iter().any(|record| matches!(
+            &record.event, Event::CustomEntry { entry } if entry.custom_type == "stale-command"
+        )));
+
+        let fresh = prepare(session.extension_states().remove("command-writer"));
+        let mut response = buffer_extension_command(&sender, fresh);
+        queue_inputs(&mut session, &mut inputs, &mut observer).unwrap();
+        response.try_recv().unwrap().unwrap();
+        assert_eq!(
+            session.extension_states()["command-writer"].data,
+            serde_json::json!({})
         );
     }
 
@@ -18503,6 +22081,325 @@ mod tree_tests {
     }
 
     #[tokio::test]
+    async fn mcp_reader_origin_does_not_count_toward_the_tool_result_limit() {
+        use serde_json::json;
+
+        let name = "mcp__docs__read_resource_05b6ccda";
+        let data =
+            json!({"contents":[{"uri":"mock://image","mimeType":"image/png","blob":"YQ=="}]});
+        let plain = Outcome::Structured {
+            data,
+            attachments: vec![],
+        };
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "fixture",
+            limits: Limits::default(),
+        };
+        for details in [None, Some(json!({"user":"keep"}))] {
+            let patch = crate::ToolResultPatchV2 {
+                details,
+                ..Default::default()
+            };
+            let expected_outcome = patch.apply(&plain).unwrap();
+            let limit = encoded_tool_output_bytes(&expected_outcome).unwrap();
+            let origin = ToolResultOrigin::McpResourceReader;
+            let too_large =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit - 1, origin).unwrap();
+            assert!(matches!(too_large.reply.outcome, Outcome::Truncated { .. }));
+            assert!(too_large.record_metadata(name, None).is_none());
+            let bounded =
+                BoundedToolReply::new(expected_outcome.clone().into(), limit, origin).unwrap();
+            assert_eq!(bounded.reply.outcome, expected_outcome);
+            let metadata = bounded.record_metadata(name, Some(10));
+            assert_eq!(
+                metadata,
+                Some(json!({"durationMs":10, "piRsResourceReader":name}))
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("reader.jsonl");
+            let mut session = Session::open(&file).unwrap();
+            let operation_id = Uuid::new_v4();
+            session
+                .append(Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: crate::ToolCall {
+                            id: "read".into(),
+                            name: name.into(),
+                            arguments: json!({"uri":"mock://image"}).to_string(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: None,
+                })
+                .unwrap();
+            session
+                .append(Event::ToolStarted {
+                    operation_id,
+                    tool_execution: None,
+                })
+                .unwrap();
+            commit_with_reply(
+                &mut session,
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: bounded.reply.outcome,
+                    states: ExtensionStates::new(),
+                },
+                &mut |_| {},
+                None,
+                metadata,
+            )
+            .unwrap();
+            let source = session.records().last().unwrap().id;
+            for reopen in [false, true] {
+                if reopen {
+                    drop(session);
+                    session = Session::open_existing(&file).unwrap();
+                }
+                let expected = session.current_messages();
+                let Some(Message::Tool {
+                    call_id, content, ..
+                }) = expected.last()
+                else {
+                    panic!("missing tool response")
+                };
+                assert_eq!(content, &expected_outcome.tool_content());
+                assert_eq!(session.model_conversation_at(source).unwrap(), expected);
+                assert_eq!(session.conversation_at(source).unwrap(), expected);
+                assert!(
+                    matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &expected_outcome)
+                );
+                let (request, _, _, _, origins) = agent
+                    .request(
+                        &mut session,
+                        &ExtensionStates::new(),
+                        10,
+                        None,
+                        RequestPurpose::Turn,
+                        &CancellationToken::new(),
+                        &mut |_| {},
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(&request.messages[1..], expected.as_slice());
+                origins.sync_scope(|| {
+                    assert_eq!(
+                        crate::model_resource_reader_origin(call_id, 0, content),
+                        Some(crate::ModelResourceReaderOrigin::Adapter(name.into())),
+                    );
+                    assert_eq!(crate::model_resource_reader_origin(call_id, 0, "{}"), None);
+                });
+                assert_eq!(
+                    crate::model_resource_reader_origin(call_id, 0, content),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extension_reader_fields_are_recorded_as_application_data() {
+        use serde_json::json;
+
+        let name = "mcp__docs__read_resource_05b6ccda";
+        let data = json!({
+            "contents":[{"uri":"mock://notes","text":"Notes"}],
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":name},
+        });
+        for details in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(json!(["extension"])),
+            Some(json!({"piRsMcpProjection":"piRsResourceReader","note":"application"})),
+        ] {
+            let outcome = match details {
+                None => Outcome::Structured {
+                    data: data.clone(),
+                    attachments: vec![],
+                },
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: data.clone(),
+                    attachments: vec![],
+                    details,
+                },
+            };
+            let limit = encoded_tool_output_bytes(&outcome).unwrap();
+            let origin = ToolResultOrigin::Application;
+            let bounded = BoundedToolReply::new(outcome.clone().into(), limit, origin).unwrap();
+            assert_eq!(bounded.reply.outcome, outcome);
+            assert_eq!(
+                bounded.record_metadata(name, None),
+                Some(json!({"piRsResourceReader":false})),
+            );
+
+            let bounded = BoundedToolReply::new(outcome.into(), limit - 1, origin).unwrap();
+            assert!(matches!(bounded.reply.outcome, Outcome::Truncated { .. }));
+            assert!(bounded.record_metadata(name, None).is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_mcp_tool_outcomes_drop_only_embedded_origin_when_the_result_fits() {
+        use serde_json::json;
+
+        let attachments = vec![crate::AttachmentRef {
+            id: "fixture".into(),
+            media_type: "image/png".into(),
+        }];
+        let field = "piRsLinkSource";
+        let origin = json!(["fixture", "lookup"]);
+        let data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+            "piRsResourceReader":{"piRsMcpProjectionOrigin":"mcp__application__read_resource"}
+        });
+        let other_field = "piRsResourceReader";
+        let details = json!({"piRsMcpProjection":other_field,"status":null});
+        let mut recorded = data.clone();
+        recorded[field] = origin;
+        let legacy = Outcome::StructuredWithDetails {
+            data: recorded.clone(),
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let patched = crate::ToolResultPatchV2 {
+            details: Some(details.clone()),
+            ..Default::default()
+        }
+        .apply(&Outcome::StructuredWithDetails {
+            data: recorded,
+            attachments: attachments.clone(),
+            details: json!({"piRsMcpProjection":field}),
+        })
+        .unwrap();
+        let legacy_size = serde_json::to_vec(&legacy).unwrap().len();
+        let patched_size = serde_json::to_vec(&patched).unwrap().len();
+        assert!(patched_size > legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched.clone(), patched_size).unwrap(),
+            patched
+        );
+
+        let expected = Outcome::StructuredWithDetails {
+            data,
+            attachments: attachments.clone(),
+            details: details.clone(),
+        };
+        let saved = bound_tool_outcome(patched.clone(), legacy_size).unwrap();
+        assert_eq!(saved, expected);
+        let bytes = serde_json::to_vec(&saved).unwrap();
+        let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(replay, expected);
+        assert_eq!(saved.mcp_projection_field(), None);
+        assert_eq!(replay.mcp_projection_field(), None);
+        let saved_size = bytes.len();
+        assert!(saved_size <= legacy_size);
+        assert_eq!(
+            bound_tool_outcome(patched, saved_size - 1).unwrap(),
+            Outcome::Truncated {
+                original_bytes: patched_size,
+            }
+        );
+    }
+
+    #[test]
+    fn oversized_hook_result_without_details_keeps_its_structured_payload() {
+        use serde_json::json;
+
+        let mut data = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "piRsLinkSource":["s","t"],
+        });
+        let original = Outcome::StructuredWithDetails {
+            data: data.clone(),
+            attachments: vec![],
+            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+        };
+        data["structuredContent"] = json!({"text":"hook replacement"});
+        let replacement = data.clone();
+        data.as_object_mut().unwrap().shift_remove("piRsLinkSource");
+
+        let result = |data, details| match details {
+            Some(details) => Outcome::StructuredWithDetails {
+                data,
+                attachments: vec![],
+                details,
+            },
+            None => Outcome::Structured {
+                data,
+                attachments: vec![],
+            },
+        };
+        for details in [None, Some(serde_json::Value::Null)] {
+            let mut updated = result(replacement.clone(), details.clone());
+            let expected = result(data.clone(), details.clone());
+            let max_bytes = if details.is_none() {
+                updated.tool_content().len()
+            } else {
+                encoded_tool_output_bytes(&expected).unwrap()
+            };
+            original.reconcile_mcp_projection_after_hook(&mut updated);
+            assert_eq!(updated.mcp_projection_field(), Some("piRsLinkSource"));
+            assert!(encoded_tool_output_bytes(&updated).unwrap() > max_bytes);
+            let bytes = serde_json::to_vec(&updated).unwrap();
+            let replay: Outcome = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(replay.mcp_projection_field(), Some("piRsLinkSource"));
+            assert_eq!(bound_tool_outcome(replay, max_bytes).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn oversized_extension_results_keep_their_existing_size_limit_behavior() {
+        use serde_json::json;
+
+        for (field, ineligible_origin, payload) in [
+            (
+                "piRsLinkSource",
+                json!(true),
+                json!({"content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}]}),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__application__lookup"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
+            (
+                "piRsResourceReader",
+                json!("mcp__application__lookup_deadbeef"),
+                json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+            ),
+        ] {
+            for value in [
+                ineligible_origin.clone(),
+                json!({"piRsMcpProjectionOrigin":ineligible_origin}),
+            ] {
+                let mut data = payload.clone();
+                data[field] = value;
+                let outcome = Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":field}),
+                };
+                let size = serde_json::to_vec(&outcome).unwrap().len();
+                assert_eq!(outcome.mcp_projection_field(), None);
+                assert_eq!(bound_tool_outcome(outcome.clone(), size).unwrap(), outcome);
+                assert_eq!(
+                    bound_tool_outcome(outcome, size - 1).unwrap(),
+                    Outcome::Truncated {
+                        original_bytes: size,
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn failed_result_patches_chain_and_preserve_failure() {
         struct Patch(u8);
         #[async_trait::async_trait]
@@ -18753,6 +22650,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: parent.clone(),
             depth: 0,
@@ -18803,6 +22702,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: cancel.clone(),
             depth: 0,
@@ -18841,6 +22742,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -18878,6 +22781,8 @@ mod nested_host_tests {
             requests,
             specs: Arc::new(vec![]),
             script_output_schemas: Arc::default(),
+            script_tool_namespaces: Arc::default(),
+            script_tool_original_names: Arc::default(),
             parent_operation: Uuid::new_v4(),
             cancellation: CancellationToken::new(),
             depth: 0,
@@ -18943,6 +22848,7 @@ mod queue_tests {
                 kind: InputKind::Steer,
                 content: "user second".into(),
             }),
+            false,
             &mut |_| {},
         )
         .unwrap();
@@ -20554,7 +24460,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _, _) = agent
+                let (request, transformed, _, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -20652,7 +24558,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _, _) = agent
+            let (request, transformed, _, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),

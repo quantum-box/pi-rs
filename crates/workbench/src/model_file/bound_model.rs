@@ -98,6 +98,11 @@ impl Model for BoundModel<'_> {
         self.client.estimate_message_tokens(request, message)
     }
 
+    fn estimate_selected_message_tokens(&self, request: &ModelRequest, indices: &[usize]) -> u64 {
+        self.client
+            .estimate_selected_message_tokens(request, indices)
+    }
+
     fn estimate_request_tokens(&self, request: &ModelRequest) -> u64 {
         self.client.estimate_request_tokens(request)
     }

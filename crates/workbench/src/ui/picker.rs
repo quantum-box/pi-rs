@@ -44,6 +44,8 @@ pub enum Selection {
     ConfirmLlamaStopDownload,
     Completion {
         range: std::ops::Range<usize>,
+        at_file: bool,
+        submits_command: bool,
         label: Option<String>,
         text: String,
         description: Option<String>,
@@ -289,6 +291,7 @@ impl Picker {
             model_presentation: None,
         }
     }
+    #[cfg(test)]
     pub fn completion(
         candidates: Vec<(String, Option<String>)>,
         range: std::ops::Range<usize>,
@@ -296,20 +299,22 @@ impl Picker {
     ) -> Self {
         let items = candidates
             .into_iter()
-            .map(|(text, description)| Item {
-                label: text.clone(),
-                selection: Selection::Completion {
-                    range: range.clone(),
-                    label: None,
-                    text,
-                    description,
-                },
+            .map(|(value, description)| pi_rs::UiAutocompleteItem {
+                value,
+                label: None,
+                description,
             })
             .collect();
-        Self {
-            completion_limit: Some(limit),
-            ..Self::new("Autocomplete", items)
-        }
+        Self::native_completion(items, range, limit, false)
+    }
+
+    pub(crate) fn native_completion(
+        candidates: Vec<pi_rs::UiAutocompleteItem>,
+        range: std::ops::Range<usize>,
+        limit: usize,
+        at_file: bool,
+    ) -> Self {
+        Self::completion_menu(candidates, range, limit, false, |_| (at_file, false))
     }
 
     pub fn extension_completion(
@@ -317,21 +322,54 @@ impl Picker {
         range: std::ops::Range<usize>,
         limit: usize,
     ) -> Self {
+        Self::completion_menu(candidates, range, limit, true, |_| (false, false))
+    }
+
+    pub(crate) fn extension_completion_with_rows(
+        candidates: Vec<pi_rs::UiAutocompleteItem>,
+        range: std::ops::Range<usize>,
+        limit: usize,
+        native_rows: &[bool],
+        command_rows: &[bool],
+    ) -> Self {
+        Self::completion_menu(candidates, range, limit, true, |index| {
+            (native_rows[index], command_rows[index])
+        })
+    }
+
+    fn completion_menu(
+        candidates: Vec<pi_rs::UiAutocompleteItem>,
+        range: std::ops::Range<usize>,
+        limit: usize,
+        extension_completion: bool,
+        row_kind: impl Fn(usize) -> (bool, bool),
+    ) -> Self {
         let items = candidates
             .into_iter()
-            .map(|item| Item {
-                label: item.label.clone().unwrap_or_else(|| item.value.clone()),
-                selection: Selection::Completion {
-                    range: range.clone(),
-                    label: item.label,
-                    text: item.value,
-                    description: item.description,
-                },
+            .enumerate()
+            .map(|(index, item)| {
+                let (at_file, submits_command) = row_kind(index);
+                let label = if extension_completion || at_file {
+                    item.label.clone().unwrap_or_else(|| item.value.clone())
+                } else {
+                    item.value.clone()
+                };
+                Item {
+                    label,
+                    selection: Selection::Completion {
+                        range: range.clone(),
+                        at_file,
+                        submits_command,
+                        label: item.label,
+                        text: item.value,
+                        description: item.description,
+                    },
+                }
             })
             .collect();
         Self {
             completion_limit: Some(limit),
-            extension_completion: true,
+            extension_completion,
             ..Self::new("Autocomplete", items)
         }
     }
@@ -1474,6 +1512,7 @@ impl Picker {
             ],
             background: selected.then(|| theme.color("selectedBg")),
             image: None,
+            edit_preview_frame: None,
         }
     }
 
@@ -1849,6 +1888,7 @@ impl Picker {
                     spans,
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -1893,6 +1933,7 @@ impl Picker {
                     ],
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -1933,6 +1974,7 @@ impl Picker {
                     spans,
                     background: selected.then(|| theme.color("selectedBg")),
                     image: None,
+                    edit_preview_frame: None,
                 });
                 continue;
             }
@@ -2857,6 +2899,7 @@ fn render_model_row(
         spans,
         background: selected.then(|| theme.color("selectedBg")),
         image: None,
+        edit_preview_frame: None,
     }
 }
 

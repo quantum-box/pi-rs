@@ -399,8 +399,10 @@ handling is unchanged.
 Native extensions can opt into a pre-summary compaction hook for manual,
 threshold, and supported overflow compaction. A supplied summary bypasses the summary model, carries
 optional details and usage into the journal, and emits the normal lifecycle
-notification; cancellation leaves the branch unchanged. Executable extensions
-negotiate this hook before receiving the new request. Existing post-summary
+notification; cancellation leaves the branch unchanged. The Durable Rust host
+exposes input kind and data on the selected user occurrences in
+`before_compact`. The default summary request uses the model-visible content.
+Executable extensions negotiate this hook before receiving the new request. Existing post-summary
 compaction hooks continue to run. The detailed compaction lifecycle callback and
 negotiated executable protocol carry the `overflow` trigger; legacy lifecycle
 callbacks receive `threshold` so their closed Rust enum remains source compatible.
@@ -780,20 +782,69 @@ remain prompt errors. Native in-process extensions report command callback error
 as strings and do not distinguish a transport error unless they override the
 classified callback.
 RPC validates images before command dispatch. An idle command that triggers a
-model turn reports `handled` before that turn completes, as in Pi. Commands
-submitted while a turn is active cannot yet execute immediately. A normal model turn returns
-`started` before completion. Wait for `agent_settled` to know the run is idle.
+model turn reports `handled` before that turn completes, as in Pi. During an
+active model run, including one resumed from the input queue after an abort,
+RPC `prompt` dispatches a registered extension command before input hooks and
+queue handling, with or without `streamingBehavior`. The response follows the
+callback and acceptance of its effects. Direct `steer` and `follow_up` reject
+registered commands. Commands that opt into active user input can submit literal
+user messages with explicit `Steer` or `FollowUp` delivery. The command's delivery
+choice governs each message, including when the RPC request supplies
+`streamingBehavior`. The input hooks receive the extension source before the
+session owner checks admission once for the command and records its prepared
+queue entries in order. Once the run is recorded, opted-in
+input commands can submit input while the start hooks are pending. Other
+commands become eligible after those hooks finish for both text and image
+prompts, even when RPC has already acknowledged the image prompt. A terminal
+run record closes command admission before the idle `agent_end` hook starts.
+Other commands can steer with an explicit custom message (`TriggerMessage`)
+or add context after tool results (`Message`). When a run would otherwise
+finish successfully, steering accepted by the final
+input drain can continue that run. Native binds each command to the model run
+active at submission, including when one RPC operation drives multiple runs.
+It rechecks the run and compaction state after migration, before invoking the
+command callback, and rejects unapplied effects when the originating run
+has ended or was cancelled, or when the command overlaps session compaction.
+Aborting the run cancels an executable command's process and causes its RPC
+prompt to fail even if the command returned no effects. Synchronous Rust
+callbacks may finish after abort, and their results are discarded.
+Once the session owner starts applying accepted effects, it finishes that
+batch and returns its actual result. An abort arriving during that write
+does not report a completed command as cancelled.
+State writes require settled tools and an unchanged extension state.
+Commands submitted during other busy operations retain the native admission
+rules. While manual compaction is pending, ordinary RPC prompts are rejected
+before input hooks, including prompts with `streamingBehavior`. A normal model
+turn returns `started` before completion. Wait for `agent_settled` to know the
+run is idle.
 RPC `get_state` keeps `isStreaming` true during an active run's automatic retry
 wait and clears it when the run settles. Manual compaction reports
 `isCompacting: true` and `isStreaming: false`.
 In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
-attempt emits its own `agent_start`. Each `agent_end` carries the messages
-from that attempt. Cancelling the retry wait settles the run after
-`auto_retry_end` without starting another attempt. pi-rs acknowledges
-`abort_retry` when the backend handles the command and marks the cancelled
-run with `agent_settled.aborted: true`. The interface emits native journal events
-alongside Pi-style
+attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
+messages from that attempt. When request preparation schedules a retry before
+dispatch, RPC closes any preceding tool turn and emits the preparation failure
+in its own turn. The failure response has empty text and zero usage. Its
+`turn_end` has no tool results, and `agent_end.messages` contains only that
+response. If request preparation fails without scheduling a retry, RPC emits
+the same failure response before `agent_end`, even when the preceding tool
+turn still needs to close. The tool turn retains its original assistant
+message and tool results. If an `agent_before_settle` boundary runs, the
+failure and its `agent_end` are published before the hook's entries. A
+continuation emits a fresh `agent_start`. A turn triggered from an
+`agent_settled` extension callback has its own `agent_start` and `agent_end`,
+with the result of that run. If an abort interrupts the next run before
+`agent_start`, the preceding run's `agent_end` keeps its own result and
+`agent_settled` reports the abort. RPC publishes `agent_settled` after the
+worker finishes the chain. Rejected prompts before
+`agent_start` do not start a turn. Further preparation failures while waiting
+emit `auto_retry_start` for each scheduled retry.
+pi-rs acknowledges `abort_retry` when the backend handles the command. The
+cancelled wait emits `auto_retry_end` and allows the usual settlement boundary
+to run. An explicit `abort` prevents
+continuation and publishes `agent_settled.aborted: true`. The interface emits
+native journal events alongside Pi-style
 message start, update and end events, including indexed text and reasoning
 blocks, tool calls, tool results and turn boundaries.
 JSON and RPC `tool_execution_end` events and tool result messages include
@@ -840,6 +891,21 @@ Set `includeNative: true` to include the native model projection in `nativeMessa
 can queue input before the next prompt without starting the model. The same
 queue accepts prompts with `streamingBehavior` during a turn, expands prompt
 templates and skills, and emits `queue_update` as inputs are saved or consumed.
+If the preceding model turn settles successfully while the new prompt's input
+hook is still running, the prepared prompt can start the next turn and reports
+`started` when it is delivered in that turn's first input batch and the turn
+begins. It reports `queued` if an earlier steering batch leaves it pending.
+A concurrent prompt accepted as `queued` during an RPC input hook can start a
+turn automatically if the hook handles the original prompt without starting
+the model, including when the concurrent hook finishes after the worker returns
+to idle. Clearing the inputs that scheduled a continuation cancels that
+continuation. A pending `clear_queue` applies before a later prompt can
+start a new turn, including when the preceding prompt settles while the
+clear is waiting behind an input hook or a queue mode change. Consecutive
+session snapshot reads, command catalog reads and thinking-level reads that
+need no model discovery can run between the mode application and the clear.
+Their replies keep request order and precede the clear response. A deferred
+`get_state` in that sequence sees the applied mode and the pre-clear queue.
 Successful RPC steering and follow-up mode changes omit `data`, matching Pi.
 Native applies mode changes in order and persists their settings in the same
 order. Unlike Pi's asynchronously queued settings save, native reports a mode
@@ -851,9 +917,11 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. Pi's JSONL reader
-dispatches lines without waiting for earlier command handlers; it does not
-promise FIFO ordering for all RPC responses.
+while abort and extension UI responses remain available. If pending input
+holds up mode application, the five-second input grace starts when RPC accepts
+shutdown or reaches stdin EOF. Pi's JSONL reader dispatches lines without
+waiting for earlier command handlers and does not promise FIFO ordering for
+all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this
@@ -865,14 +933,21 @@ leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
 
+The experimental Durable companion RPC accepts optional `durableInputEntry`
+metadata on `prompt`, `steer` and `follow_up`. Its `kind` is a nonempty
+string and may start with `pi.`, following Pi Durable's input admission rules.
+History returns the metadata on the user message entry. The model receives
+the user content.
+
 `get_commands` identifies discovered skills and prompt templates with their
 extension source, temporary scope, resolved file path, and executable base
 directory. Resource provenance in other surfaces remains in progress.
 Discovered resources identify inline and built-in extensions separately as
 `extension:inline:<id>` and `extension:builtin:<id>`.
-Extension-provided relative paths resolve from the session working directory;
-home-relative paths and local file URLs are accepted. A missing resource is
-reported without preventing other discovered resources from loading.
+Extension-provided relative paths resolve from the session working directory.
+The loader accepts home-relative paths and local file URLs and resolves dot
+segments before checking whether a resource exists. A missing resource is reported
+without preventing other discovered resources from loading.
 
 Completed tool arguments repair invalid string escapes and unescaped control
 characters as Pi does. For local coding tools, malformed JSON (including
@@ -896,12 +971,45 @@ may behave differently. Other JavaScript date parsing edge cases
 remain open. Entries whose parent is missing or points to themselves appear as
 roots.
 
+An image prompt acknowledged as started remains in the conversation if
+extension migration fails. If abort or shutdown arrives during extension
+migration after RPC acknowledges a prompt as started, the conversation retains
+one copy of the prompt with its input transformation and any completed message
+edits, followed by its saved startup supplements. If a message hook is
+interrupted after admission, RPC delivery keeps edits completed before the
+abort and saves the remaining admitted messages. `agent_end.messages` lists
+the input followed by its supplements. An admitted extension image retained
+after a preflight
+migration failure appears between `agent_start` and `agent_end`, followed by
+`agent_settled`. The migration diagnostic is preserved. Settlement reports
+`aborted: true` when a run abort overlaps the failure.
+
+When resuming queued prompts, RPC delivers one steering batch if steering
+is pending, or one follow-up batch otherwise. RPC emits each message's start
+and end in queue order after `agent_start`, with one `turn_start` for the
+batch. Text and image messages both appear in `agent_end`.
+If cancellation precedes the start of a resumed run, RPC delivers the
+messages already committed to the session before `agent_settled`.
+Steering accepted during the final input drain continues the current run
+while another model request has both a request slot and an output allowance.
+The usual post-response queue check also delivers follow-ups while both
+budgets permit another request. The agent rechecks pending inputs after the
+next tool catalog refresh, so `clear_queue` can still withdraw a follow-up
+before delivery. If either budget is exhausted, steering and follow-up input
+stay queued for the next run. Follow-ups accepted during the final input
+drain also stay queued for the next run.
+Cancelling a resume after its first message commits still lets the next
+queued input resume. An explicit abort during prompt preparation can resume
+newly accepted steering without retrying the interrupted prompt. Shutdown
+leaves that steering in the queue.
+
 RPC `abort` requests accepted during an active prompt wait for it to settle.
 Each success response preserves its request ID and omits `data`. Multiple
 waiting responses follow `agent_settled` in arrival order when the prompt
-started. A preflight failure can finish without an `agent_settled` event. An `abort` received
-during the `agent_settled` lifecycle hook responds immediately, before that
-event and before responses already waiting for settlement, matching Pi.
+started or an automatic resume committed a queued input. A preflight failure
+can finish without an `agent_settled` event. An `abort` received during the
+`agent_settled` lifecycle hook responds immediately, before that event and
+before responses already waiting for settlement, matching Pi.
 Once the worker becomes idle, an `abort` waits if its operation's settlement
 event has not yet reached the controller. The event and earlier waiting
 responses precede it. An `abort` after the event responds immediately. The controller reads
@@ -915,6 +1023,36 @@ responses are matched to the operation that produced them. Abort requests and
 cancellation commands identify the corresponding operation, so a prior settlement cannot
 acknowledge or cancel a later run. Native shutdown
 and stdin EOF wait for accepted abort responses before stopping the worker.
+An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
+commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
+requests the same grace period, including during `session_start` and while
+waiting for mode application. Shutdown
+interrupts an outstanding MCP catalog
+refresh during prompt preparation so queued inputs can reach the journal owner
+during that grace period. A pending input hook can still acknowledge a handled
+prompt. Shutdown during preparation cancels the prompt before RPC acknowledges
+it as started or emits `agent_start`. For image prompts, message hooks finalize the
+text before the initial run checkpoint. Pi edits the message during the run.
+Native needs the edited text earlier to avoid persisting the original in the
+recovery journal. Preflight and recovery use this edited prompt with its original
+attachments. A run interrupted before its first model request can resume from
+this checkpoint even without a saved preflight plan or compaction record.
+Resuming the checkpoint skips the completed edit. RPC acknowledges
+a prepared image prompt before the `agent_start` hook and emits the initial
+message after the `agent_start` notification. The edited image prompt stays in
+the session if the hook or extension state migration is interrupted. A trigger
+queued by a finishing run stays pending during the shutdown grace period. On
+shutdown or stdin EOF the worker cancels
+unfinished command callbacks and drains replies for commands already handed to
+the journal owner. Both exit paths forward committed usage entries from
+shutdown hooks, including when stdin closes with no input replies outstanding
+or shutdown cancels a pending session switch.
+RPC forwards buffered replies and reports missing replies as errors before
+acknowledging shutdown. This includes accepted `clear_queue` requests, even
+with duplicate or omitted request IDs. The normal worker shutdown deadline
+still applies. When replacing a session, RPC forwards the outgoing session's
+buffered `entry_appended` events in commit order, including usage recorded by
+its shutdown hook, before the successful transition reply.
 
 RPC manual compaction emits `compaction_start` and `compaction_end` before
 the command response. Failures use Pi's event diagnostic, and cancellation
@@ -1184,9 +1322,9 @@ fixtures can expose settlement through their own adapter.
 A run-wide `abort()` during `before_agent_start` publishes an aborted
 settlement for a recorded SDK run. Rust preserves cancellation of the pending
 hook and stops before dispatching a model request. Cancelling only the backoff
-with `abort_retry()` produces `aborted: false` on the SDK settlement stream.
-The prompt still returns `Error::Cancelled`, and the existing extension and
-RPC notifications keep their native cancellation reporting.
+with `abort_retry()` produces `aborted: false` on the SDK settlement stream,
+in the extension settled hook, and in RPC. When the settlement boundary does
+not start another activity, the SDK prompt returns `Error::Cancelled`.
 [Pi startup abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L1190-L1194),
 [Pi retry abort](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/core/agent-session.ts#L4054-L4059).
 
@@ -1827,6 +1965,20 @@ description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
 
+MCP tool names that exceed 64 characters after sanitization use Pi's
+eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
+the allowed ASCII characters with one underscore. For short names that
+normalize to the same spelling, pi-rs retains its original tool-only hash to
+keep existing scripts working. Across servers discovered during startup, literal
+short names take priority over generated aliases. If two servers produce the
+same literal name, the first in startup registration order keeps it. After
+startup, previously assigned owners keep their names across refreshes and
+reconnects, including when a newly connected server offers a conflicting short
+name. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary.
+The registered script namespace keeps the full normalized server name.
+[Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
+
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
 configuration files against concurrent pi-rs writers and rechecks the
@@ -2007,8 +2159,9 @@ Native hosts can inject asynchronous `ReadOperations` through
 model-facing tool with `create_read_tool`. Access, optional image detection,
 and file bytes come from the backend. Filename variants are probed in order
 only when access returns an `Error::Io` with `NotFound`; other failures stop
-resolution. Model read pagination, image conversion,
-output limits, and cancellation remain host-owned. Backends may provide a
+resolution. When the first selected line exceeds the output byte limit, the
+shell hint uses the selected candidate's spelling. Model read pagination, image
+conversion, output limits, and cancellation remain host-owned. Backends may provide a
 seekable reader through `open_file` to avoid buffering the complete file; the
 local operations adapter uses this path and checks image size before decoding.
 Backends that provide only `read_file` still return a complete in-memory buffer.
@@ -2069,9 +2222,17 @@ and preserves permissions, but cannot provide atomic comparison. The default
 built-in local edit retains its existing behavior.
 Local adapters bind operations to the canonical target used for their shared
 filesystem lock, so retargeting the original symlink while waiting cannot redirect
-the mutation. Remote edits and writes share a lock only when both trait objects use the same
-backend `Arc` allocation and resolve aliases to the same resource identity.
-Distinct backend objects have separate locks. Locks remain held until in-flight
+the mutation. For missing files, native also queues possible case aliases on local
+volumes and remote backends. Each path component is compared independently,
+so an opaque parent directory does not change filename matching. Case folding
+is only for scheduling. The backend still selects the actual file.
+Remote edits reserve candidate paths and any available resource
+identities before checking access. If identity lookup fails for an alternative
+spelling, the edit still reserves its path and checks backend access in turn.
+A later write to a reserved path or identity waits for the edit.
+The operations must use the same backend `Arc` allocation and map aliases to
+the same resource identity. Unrelated identities can proceed after the edit
+has registered its candidates. Distinct backend objects have separate queues. Locks remain held until in-flight
 operations settle, including after a caller drops its future. The backend must
 enforce its own access policy, and scoped profiles reject custom operations.
 
@@ -2098,8 +2259,9 @@ When both operations are installed on one `CodingTools`, its read tool can page
 the host-side full-output transcripts produced by its shell tool. Independent
 factories can share a session-scoped `ShellOutputStore` via
 `create_bash_tool_with_shell_outputs` and `create_read_tool_with_shell_outputs`.
-Only paths produced by that store bypass the read backend; do not share a store
-across trust boundaries. The transcript path is not a file on the remote machine.
+A candidate can bypass the read backend when it matches a published host path
+before the backend's lexical path resolution. Keep the store within one trust
+boundary.
 Shell progress checks that the spill name still identifies the open file and
 that its size matches the output received so far. Final results perform the
 same check after syncing the file. These checks describe the name at the time
@@ -2579,9 +2741,35 @@ a saved length-limited response before compaction. Measured and estimated
 usage still count. After a recorded optional threshold compaction skip,
 SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
-in the same run before the resend. Resume polls steering at the retry request
-boundary, preserving one-at-a-time delivery. Summary requests still count
-toward the run's request and output limits. An older physical-model skip
+in the same run before the resend. Each automatic retry of model preparation
+or a provider response can accept one steering batch and leaves follow-ups
+queued. Before delivery, the journal records the selected queue entries and
+retry attempt. SDK resume completes the saved batch from the entries still
+queued, including when model preparation failed before any provider request
+was recorded. Scheduling another preparation retry closes the previous batch
+before backoff begins. A resume during that backoff retains the new retry
+number and selects from the current steering queue. Older checkpoints without
+an attempt number still preserve which queue entries belong to the batch.
+Inputs accepted after selection remain queued until the next request boundary. Journals written without a
+batch checkpoint retain their legacy replay behavior. Summary requests still
+count toward the run's request and output limits. After `abort_retry`,
+`agent_before_settle` can request another activity. A host abort also stops
+any continuation proposed during that hook. If request preparation fails
+before the resend, RPC publishes already committed steering messages after
+`auto_retry_end`. If the resend itself fails, RPC emits that attempt's
+`agent_end` before `auto_retry_end`. A subsequent activity gets its own
+`agent_start` and `agent_end`. RPC publishes boundary drafts through
+`entry_appended`.
+Context-only messages sent through the host during the final drain or the
+settled hook emit `message_start` and `message_end`.
+
+A saved settlement plan can resume a continuation with an unanswered model
+request. The journal writes `ModelRequested` before calling the adapter, so
+recovery can issue the request again when there is no saved completion. A saved
+reply is replayed from the journal. See
+[journal recovery](extensions.md#persistence-and-recovery).
+
+An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary
 between a validated response retry marker and the skip. This covers a
 cancelled completion or a retryable completion with partial text and no
@@ -2654,6 +2842,47 @@ packages indexed by older versions gain their declared themes without a build.
 An explicit Pi `package.json` resource list contributes themes only and prevents
 previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
+Positive package prompt and theme path globs resolve parents in their literal
+prefix before matching. For theme filesystem paths containing an asterisk or
+question mark, bracket classes, brace alternatives and extglobs can also start
+the pattern portion. A parent component in that portion prevents theme
+discovery for that entry. Positive theme path globs also collapse dot
+components and repeated separators. On Windows, a path rooted without its own
+volume uses the package's drive or share. Theme matching expands home-relative
+paths and file URLs. For file URLs, glob detection and the parent check use the
+decoded path segments before URL normalization. The query and fragment do not
+participate in matching. An unusable positive file-URL glob is skipped on its
+own. Native filesystem-pattern validation still applies to other entries.
+A positive theme glob starting with `~/` uses a
+literal `~` directory at the package root when present and expands against
+the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+Cygwin, and WSL drive spellings before detecting volume-relative paths.
+Theme glob scans stay inside the package and honor its ignore rules. A positive
+theme glob skips files with a dot-prefixed component below the package root.
+An explicit file entry can name a hidden file, including a file named `.json`,
+or a file under a hidden path, subject to manifest exclusions and exact
+overrides. Directory discovery skips dot-prefixed descendants even when an
+ignore rule would re-include them. Name a hidden child directly to include it.
+An explicit directory can itself be hidden. For names containing literal
+bracket, brace or extglob punctuation, native discovery starts applying ignore
+rules at the named directory, so an ignore rule above it does not block the walk.
+In native and SDK theme manifests, source entries without an asterisk or
+question mark treat extglob, bracket and brace punctuation as part of the
+literal path, as in Pi. Literal delimiters may be unpaired. Manifest exclusions
+and settings filters still use glob matching.
+Explicit theme file paths resolve dot components against the package root before
+file lookup and override matching, without resolving symlink targets during
+normalization. Named theme directories also resolve dot components before
+discovery. Explicit directories with literal glob punctuation are enumerated
+using filesystem lookup. On Windows, a named directory selects only the
+directory resolved by filesystem lookup, including on case-sensitive volumes.
+Manifest overrides and package settings filters can match an explicitly listed
+external theme by its package-relative path on the same filesystem root. On
+Windows, the common ancestor is compared without case. UNC share comparison
+accepts both ordinary and verbatim prefixes and preserves the relative suffix.
+Across drives or shares, use an absolute path for a path-specific filter.
+Prompt path globs retain bounded traversal, and a parent after an unresolved
+glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination
 of its process group (or Windows job) while the direct child is still owned. The
 host retains the child identity until inherited output pipes close, including when
@@ -2814,8 +3043,28 @@ The CLI, TUI and RPC use the native default read/shell/edit/write selection.
 `--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools`, and
 `defaultTools` control advertised and executable tools. Allowlist patterns,
 exact `+name`/`-name` changes, MCP namespace selection and exclusions are
-supported. Existing legacy `read_text`/`count_lines` integrations remain
-available, and `count_lines` retains its explicit command-policy flag.
+supported. `--tools` and `--exclude-tools` match both the published MCP name and the
+unshortened name for tools over 64 characters, including server-wide patterns
+such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
+specified. For shorter names that collide across servers or extensions, only
+the published spelling selects the tool. If two overlength names coincide,
+select by published name. Exact and wildcard exclusions also match the shared
+unshortened name when tools on one server collide after normalization and need
+shortening. Published names and each owner's individual and shared exclusion
+keys survive catalog changes during the session. This includes names published
+before UTF-16 normalization and their earlier collision suffixes.
+`tool_search` ranks shortened names using their normalized unshortened names as
+additional search terms, including the shared spelling of colliding tools. Exact
+MCP name queries use Pi's UTF-16 normalization and return the registered name
+for the next model call. Codemode uses the same normalization for registered
+MCP tools in new runs. Durable Codemode saves the registered namespaces and
+search names at admission and reuses them on replay. Checkpointable
+registrations forward the original name supplied by the underlying tool.
+When a tool or external host provides only the published name, Codemode
+searches by that name and the other catalog text. Startup snapshots from
+earlier versions retain their original search behavior.
+Existing legacy `read_text`/`count_lines` integrations remain available, and
+`count_lines` retains its explicit command-policy flag.
 
 MCP resource discovery now includes parameterized URI templates. Servers can
 also expose prompt discovery and prompt expansion through namespaced tools.
@@ -3003,8 +3252,54 @@ declarations. Titled roots and titles with invalid identifier characters render
 inline. Request-time help and discovery signatures use the exact callable
 key, with bracket notation for names that cannot be written as a dot property.
 Signatures show the call syntax with TypeScript types for arguments and results.
+
+Codemode scripts can use the unique case- and punctuation-insensitive
+spelling of a tool or model helper. For example, `tools.WebSearch` calls
+`web-search` and `models.Classify` refers to `models.classify`. The host
+still receives the registered tool name. The same lookup works in nested
+namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
+Each namespace segment prefers the exact spelling even when a script mixes
+`.` and `__` in one access. If both `docs_v2` and
+`docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
+For example, `tools.mcp.docs_v2__Lookup()` uses the same server as
+`tools.mcp.docs_v2.Lookup()`. An exact flat key from `ALL_TOOLS` calls
+the tool registered under that key. Server selection includes registered
+servers whose tools all have shortened names. If the selected server has no
+published member at that path, use the exact key shown by its namespace
+declarations.
+Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
+membership checks. A missing or ambiguous member reports suggestions before
+dispatch. pi-rs retains exact registered keys and rejects an ambiguous
+underscore alias even when Pi would use the first registration. Three or
+more adjacent underscores can hide the boundary between server and tool.
+Use the exact flat key from `ALL_TOOLS` for such names. For example,
+`tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
+does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
+also carry the server name, so a server named `docs__v2` is never exposed
+as a child of `docs`. Use the exact flat key for names that cross such a
+server boundary, including matches that differ in case or punctuation.
+The exact flat key is also required for a server with a leading or trailing
+underscore. A unique flat alias such as `Web__Search` still resolves to
+`web-search` alongside `web__status`, but
+requires an exact name if `web__search` also exists. An exact namespace also
+takes precedence over a loosely matching tool here. For example,
+`tools.mcp.changes.update.preview()` stays under `update` even when
+`up_date` is callable in the same group.
+[Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
+
+Durable Code Mode retains the VM fingerprint for existing scripts. Startup
+records the discovery behavior for new runs. These runs use their saved
+namespace declarations on resume, including server names that contain `__`.
+Older snapshots without that setting retain their original namespace
+normalization and discovery answers even when the VM fingerprint is identical.
+Discovery on resume uses the saved tool catalog.
+
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP.
+with an explicit `mcp__` prefix stay within MCP. A selector such as
+`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
+`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
+MCP tools by their registered server namespace, including when the server name
+contains `__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds
@@ -3118,8 +3413,51 @@ The client's tool result omits the server's top-level `_meta`. Direct calls
 send text, embedded text resources, and resource links in the model-facing view.
 When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
-image policy. The model still receives distinct structured content alongside
-text blocks. When a local shell tool is available, embedded non-image binary
+image policy. Saved resource reads and tools with embedded image resources
+retain their images after a server is removed or a public name changes owner.
+The runtime records the published reader name in journal metadata for a
+structured result from the registered MCP resource reader, including short
+names and collision aliases. The result and hook details retain their ordinary
+byte limit. The MCP adapter discards server-supplied values in the reserved
+reader field. Extension results keep their application fields, including
+objects that resemble older reader origins. Public SDK messages and model
+requests keep the existing message format.
+
+Workbench uses recorded reader provenance in live requests, resumed sessions,
+and cache warming replays. Context hooks can reserialize equivalent arguments,
+including reordering JSON object keys, without losing the origin of an unchanged
+result. Call IDs, tool names, arguments, and results identify the matching
+occurrence. Identical pairs with conflicting origins retain their original
+payload. When the runtime reuses measured context usage, it projects trailing
+tool results in conversation order before estimating their tokens. Prepared tool
+dispatch matches the original conversation by position and counts the projected
+messages in the reservation request when preparation preserves their order.
+Context edits that invalidate measured usage trigger a fresh estimate of the
+effective request.
+
+Earlier journals with reader metadata still project their saved reads. A result
+that predates the structured flag can use its legacy reader name and matching
+response shape to restore its contents. For native structured results with no
+recorded reader provenance, Workbench retains the original resource payload,
+including any nested origin wrapper or bare reader field. For stores without
+record metadata, the origin is available until the session is reopened. A
+current tool's name may have belonged to an extension when the historical result
+was produced.
+
+For results containing resource links the native client reserves
+`piRsLinkSource` on the result envelope for the original server and member.
+It replaces any value supplied by the server and leaves `content` and
+`structuredContent` unchanged. The journal retains the link source for model
+projection. Codemode omits a link source identified by the adapter's recorded
+`piRsMcpProjection` marker or by the origin wrapper on the field itself.
+Omitting a link origin can remove a suggested reader. Codemode keeps fields
+without a valid marker, including application fields in namespaces beginning with
+`mcp__`. The model sees a read command only when the recorded pair matches
+the assignment of the public tool name and its reader is visible.
+Assignments survive removal during the current session. Older journals
+and reused names keep the link without suggesting a different reader.
+The model still receives distinct structured content
+alongside text blocks. When a local shell tool is available, embedded non-image binary
 resources can be saved to private temporary files. Text beyond 20 KiB shows
 its beginning and end with a link to the full text when an available local
 tool can read it. Output remains inline when a file cannot be used. Repeated
@@ -3363,7 +3701,16 @@ their declared resources, and filters remain limited to that declared set.
 Settings filter globs require an explicit leading dot to match a hidden path
 component. A visible basename can still match independently of its hidden
 parent path. Native manifest discovery and brace combinations outside the
-bounded expansion retain native glob matching.
+bounded expansion retain native glob matching. For a theme with a relative
+path outside its package, the relative path, absolute path and basename use
+the same bounded brace expansion and segment matching. Braces and commas in
+balanced dollar-prefixed groups are literal. Each expanded pattern resolves
+ordinary segments followed by `/..` before matching. Supported extglobs are
+matched within their own components, including after leading parent components
+and inside brace alternatives. Matching a hidden component requires a literal
+leading dot in the matching branch. A parent component can match `..` and its
+literal bracket or extglob spellings. Windows drive and UNC roots in absolute
+external globs are compared without case, including equivalent verbatim roots.
 Settings filters treat an unclosed character class as literal text and ignore
 ordinary glob patterns that start with `#`. Exact overrides can select a path
 containing `#`.
@@ -3375,10 +3722,31 @@ basenames, as in Pi.
 
 Native executable extensions are discovered in user and trusted-project
 extension directories, and configured files or directories resolve from their
-own settings directory. CLI resource paths resolve from the working directory.
-Skills, prompt templates and themes use the same scoped discovery. Explicit
-CLI paths take precedence, followed by project resources and user resources.
-Canonical paths prevent duplicate loading through aliases.
+own settings directory. Settings entries are trimmed before literal lookup.
+A configured skill path that exists after lexical resolution takes precedence
+over glob expansion, including when a missing component with brackets is
+removed by a parent segment. CLI and configured skill globs expand the
+pattern that remains after resolving parent segments.
+CLI and settings positive globs resolve parent segments in the literal prefix before
+walking the filesystem. This applies to relative and absolute paths, including
+Windows paths rooted on the base directory's volume. The suffix beginning at
+the first unresolved glob component keeps its spelling. During expansion a
+pattern component matches directory names even when a directory exists with
+the pattern's literal spelling. Glob expansion treats an expanded home
+directory as a literal prefix. If a path climbs above that directory,
+the remaining home components are still literal. On Windows, resource paths
+also accept absolute paths with a verbatim prefix.
+Explicit CLI skill globs use the literal-prefix precedence described below.
+Explicit CLI prompt globs resolve `..` lexically before
+following symlinks. Resolution can pass through missing literal directories
+and through existing directories whose names contain glob metacharacters.
+Surviving pattern components still match as globs. The first unresolved
+pattern and the rest of its suffix keep their original spelling.
+CLI resource paths resolve from the working directory and expand home-relative
+paths such as `~//path` from the home directory. Skills, prompt templates and
+themes use the same scoped discovery. Explicit CLI paths take precedence,
+followed by project resources and user resources. Canonical paths prevent
+duplicate loading through aliases.
 
 Resource exclusions and exact inclusion overrides apply to configured roots
 and discovered paths. Built-in extension overrides retain separate user and
@@ -3694,6 +4062,25 @@ and registry restart. A PTY fixture built two versions of a Rust executable,
 invoked each version's tool through a model round trip, and verified that the
 same saved notes reached both requests.
 
+### Literal paths in file tools
+
+Native `read`, `write`, `edit`, `ls`, `grep` and `find` preserve a leading
+`@` in path arguments. For example, `@types/global.d.ts` resolves under
+`@types`, distinct from `types/global.d.ts`. Injected remote operations
+receive the resolved literal path and continue to apply backend access
+policy. Scoped native tools keep their workspace and traversal checks.
+The opt-in Durable `read`, `write` and `edit` tools share the workbench
+implementations.
+
+In CLI arguments, the first `@` still marks a file attachment. Use
+`@@types/global.d.ts` to attach a file whose path starts with `@`.
+As in Pi, a bare `@` is an attachment with an empty path, even after
+the prompt. The native reader rejects the resulting workspace directory
+because attachments must be regular files.
+[Pi attachment argument parsing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/args.ts#L289-L292),
+[Pi attachment file processing](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/cli/file-processor.ts#L24-L32)
+and [Pi tool path normalization](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/path-utils.ts#L40-L54).
+
 ### Streaming search checkpoint
 
 Unrestricted local built-in tools coerce model arguments to their declared
@@ -3999,6 +4386,145 @@ derives from jsdiff 8.0.4; its BSD license is in
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
 
+The local built-in `edit` also shows a pre-execution preview in the interactive
+terminal using Pi's numbered diff and tool panel theme roles. Upstream computes
+its preview asynchronously when call arguments are complete. pi-rs computes the
+preview for a standalone edit after argument normalization and authorization,
+after preceding sequential tools have run. The live heading uses the authorized
+path, including any extension rewrite, and keeps it when the tool finishes.
+Custom call and result renderers receive the same normalized, authorized
+arguments used for execution. The result renderer receives the committed
+result, including any result hook changes. When the authorized preview arrives,
+the frontend drops earlier call rendering and uses the standard heading with
+the authorized path while waiting for the custom renderer. A worker with an
+edit renderer retains at most 64 recent calls and 8 MiB of encoded authorized
+arguments. If the arguments exceed the budget or leave the cache, the standard
+heading and result use the authorized path and committed output. A shell
+override applies independently of the argument cache. A declaration with
+`shell: "self"` alone uses the standard rows without panel background or
+padding during the authorized preview, after completion, and on redraw.
+Reopened history uses the recorded invocation.
+The preview reads the authorized target without write access and uses the same
+replacement and numbered diff logic as execution.
+[Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
+Arrays, single objects,
+JSON-encoded edits and legacy oldText/newText arguments use the same normalization
+as execution. A readable, read-only file can therefore show a diff before execution
+reports the permissions error. Fully formed calls with match errors show the
+diagnostic in the call panel. When local lookup selects an alternate spelling,
+the preview and execution report that spelling in their diagnostics.
+
+The bounded diff appears with either `expandTools` setting in regular and
+fullscreen terminal modes, including new edits in an OSC 7577-restored session.
+A standalone edit waits for the frontend to flush preview rows to the visible
+transcript or to regular terminal scrollback. Regular mode flushes a fresh
+preview even if its rows match rows already in scrollback. During normal
+fullscreen transcript display, the frame shifts to an awaiting preview if
+later planned calls would otherwise push it out of view. The frame reserves
+transcript rows for the authorized heading together with the diff, diagnostic,
+or omission notice. When a custom call renderer supplies the heading, the
+live frame skips leading spacers if needed to show the heading and makes
+room for both change markers
+when three or more rows fit. A live fullscreen frame uses the standard heading
+when the custom call renders only blank rows. Settled calls use the full custom
+rendering. In a short frame the standard heading can show just the end of the
+authorized path, and the diagnostic or notice can be clipped to the rows below
+it. The frontend acknowledges the frame when at least one nonblank heading or
+preview row remains visible. If the terminal dimensions change between layout
+and the post-flush check, the frontend schedules another frame and defers
+acknowledgement. With the transcript in focus, a one- or two-row fullscreen
+frame reserves its rows for input and leaves the edit waiting for a larger
+frame, timeout, or cancellation.
+If the diff exceeds the space beneath its heading, the live frame shows a
+numbered excerpt including both additions and deletions when present. If
+the wrapped rows would hide the first changed text of a replacement, the excerpt
+preserves the line numbers and shows the change within the available columns.
+This applies when a long word moves to a continuation row, including on the
+first removed and added rows of a multiline replacement. When a diff contains
+only additions or only deletions, the excerpt shows the start of the changed
+text beside its line number.
+The preview and execution result share the 50 KiB numbered diff limit and retain
+both kinds of changes when present. When one side uses less of the byte budget,
+the other side can use the remainder. If two clipped change rows share a long
+prefix that would hide their first difference, the excerpt starts near that
+difference. The user's scroll position is preserved. A picker,
+dialog, or active fullscreen transcript search lets a covered edit proceed
+after the frontend draws the current view. Fresh scrollback rows can still show
+the preview in regular mode. If the frontend does not respond within two seconds,
+the worker reports the preview as omitted and proceeds. Cancellation during the
+wait prevents dispatch.
+Nested edits use their execution result for the diff, so preview computation and
+drawing do not consume the parent script's deadline. Upstream Pi shows nested
+calls in their parent's row. The standard rows use a numbered diff supplied by a
+successful result. If a hook removes the diff, the rows retain a preview only
+when its full numbered diff matches execution before hooks for the same
+operation. A verified numbered diff can stand in for the unchanged built-in
+patch when the patch has no end-of-file newline markers. This also applies to
+a byte-limited patch when the numbered excerpt includes all the changed rows
+that survived in the patch. When reopening history, the standard renderer
+uses the completed edit's standard status to identify its executed path when
+available. It checks the first line of the result text or the first text block
+in a structured result, and falls back to the recorded path. It compares the
+patch headers, line positions, and row text with the saved numbered diff. It
+shows matching rows once, including when the patch ends at the output limit.
+It retains patches with extra or changed rows, different file headers, or end-of-file
+newline markers. During live execution it also retains any patch rewritten by a
+result hook. Result text stays visible alongside the numbered diff, including
+structured result content and text added by result hooks. The numbered panel
+replaces a standalone standard completion status when its heading already
+names the executed path. Use Ctrl+O to expand result text and retained patch
+lines hidden by the ordinary tool output limit.
+[Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
+An identical preview and execution error appears once with either a call-only
+or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
+the comparison joins all text blocks with newlines. The standard rows show
+an exact match once, keep the full result when it adds detail and preserve
+the image attachments. Directory
+edits and invalid UTF-8 use the same diagnostic before and after dispatch,
+so the standard rows show it once.
+A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic
+with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
+(including read-only plan mode), RPC, JSON and print modes, and resumed history
+do not compute live previews. Preview computation runs in a separate child process with a five-second
+deadline, independent of the pre-tool hook timeout. On timeout the worker can
+report the omission while the preview supervisor terminates and reaps the child.
+One preview process runs at a time per terminal worker. The child watches its
+input pipe so it exits when the worker dies. The slot is held until the child
+is reaped after timeout, cancellation, or a dropped request.
+Linux limits the child's address space to 2 GiB. Windows uses a job with a
+256 MiB process commit limit. On macOS the child samples peak resident memory
+every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
+between checks, and separate workers can still run previews concurrently.
+The terminal reports when a preview is omitted because the process is busy,
+exceeds the deadline, or cannot start or complete, including after completion
+and when a custom tool renderer is active. Unlike upstream, a slow
+preview may therefore be omitted. There is no additional file-size limit.
+Validation errors rejected before authorization appear as execution diagnostics.
+
+PTY checks cover all eight previews of a batch in short regular and fullscreen
+terminals, a preview reaching scrollback under the settings picker, and a single
+diagnostic for a directory edit in regular mode. They also cover fast
+sequential edits in regular and restored fullscreen sessions and edits
+redirected by an authorization hook with both standard and custom headings.
+These fixtures suppress the final diff to exercise the preview. A shell-only
+override fixture also checks that the matching diff remains visible on
+success in both terminal modes. The result-only renderer fixture observes the
+live error before releasing the result hook, then checks for a single settled
+diagnostic in both modes. Seven-row fullscreen fixtures keep a two-line draft and the
+filename visible during a failed match or a diagnostic that wraps at 28
+columns. They verify that the edit proceeds after the diagnostic frame.
+Another seven-row fixture checks that the redirected path and both sides of
+a replacement appear alongside the two-line draft.
+The fullscreen picker test serves a local model list
+while the fixture holds the tool calls, then verifies that both a standalone
+edit and a short-deadline Codemode edit finish with the picker open.
+A worker protocol check holds the frame acknowledgement to verify that the
+file has not changed and that cancellation prevents mutation. A PTY fixture
+holds the same acknowledgement to check long additions and long deletions
+before mutation, after execution, and after expanding output in both terminal
+modes. A short fullscreen fixture checks that both changed endings of a line
+with a long shared prefix appear before mutation.
+
 ### Terminal input and redraw checkpoint
 
 Prompt drafts and single-line editor inputs keep the newest 1,000 undo
@@ -4084,8 +4610,9 @@ line endings, unchanged lines and failure atomicity through real tool calls.
 
 ### Resource glob checkpoint
 
-Explicit skill, prompt, theme and executable-extension paths accept glob and
-brace patterns. Matching directories contribute their supported resources.
+Pi-rs extends Pi's explicit CLI resource paths with glob and brace patterns
+for skills, prompts, themes and executable extensions. Matching directories
+contribute their supported resources.
 Configured positive patterns expand from their settings directory and coexist
 with exact paths and exclusion overrides. Configured theme paths resolve dot
 components before following symlinks. Overrides match the resulting alias path,
@@ -4095,7 +4622,9 @@ automatic discovery is disabled.
 A CLI fixture combines a relative workspace, `--project`, explicit skill and
 native-extension globs, prompt brace expansion and settings-based patterns.
 Legacy named project skills remain distinct from explicit skill paths. Empty
-required patterns report an error before starting a model request.
+required patterns report an error before starting a model request. Missing
+literal CLI prompt templates, including local file URLs, report the resolved
+path as a warning and leave other templates available.
 
 ### Argument preparation checkpoint
 
@@ -4172,10 +4701,13 @@ The last registered callback wraps earlier callbacks and the native fallback.
 lines and cursor, force, item, or prefix, and `AfterDelegate` can repeat the
 lower call or replace its result. The terminal calculates built-in and catalog
 fallback for the forwarded snapshot and keeps a delegated null distinct from
-falling through on the original snapshot. Application of a callback's
-suggestions uses Pi's combined provider semantics on the supplied draft and
-cursor, including virtual prefixes. Built-in slash candidates passed to a callback carry bare command names,
-which the combined application prefixes with a slash. Quoted built-in directory
+falling through on the original snapshot. For a non-forced delegated lookup,
+the combined provider can return slash-command candidates on the cursor's
+current line. The editor opens its native slash menu on the first line.
+Application of a callback's suggestions uses Pi's combined provider semantics
+on the supplied draft and cursor, including virtual prefixes. Built-in slash
+candidates passed to a callback carry bare command names, which the combined
+application prefixes with a slash. Quoted built-in directory
 candidates carry slash-terminated labels, so forwarded application leaves the
 cursor inside the closing quote for continued completion. Unmodified native
 built-in and catalog results retain their native display and insertion behavior. Native UTF-8 drafts retain their
@@ -4728,6 +5260,24 @@ using an isolated replacement launcher, without opening a real browser. Form
 elicitation regressions, workspace tests and all-target Clippy also passed.
 
 ### MCP OAuth checkpoint
+
+Embedding hosts can pass the same `mcp::HttpClients` to
+`mcp_auth::login_configured_with_http_clients` and
+`mcp::McpExtension::connect_with_http_clients`. The optional factory creates
+separate reqwest builders for the resource, OAuth operations with checked
+redirects (registration), and OAuth requests that must stop at redirects. It covers explicit metadata,
+registration, code exchange and refresh, and survives reconnects and scope
+upgrades. MCP applies its own redirect and timeout settings, OAuth resolver
+and configured proxies after the host supplies each builder. Hosts should
+pass proxies and their host names in `HttpClients.options`. The OAuth
+resolver cannot infer proxy host names from a builder. A factory without
+explicit options uses the existing environment proxy rules. The previous
+options-only APIs keep their default builders.
+
+Pi's JavaScript embedding API accepts a fetch function. The Rust hook
+customizes reqwest builders and does not replace individual responses or
+the interactive sign-in flow. Loopback tests exercise both paths. Hosted
+sign-in still requires a test account.
 
 Native HTTP MCP connections now support public-client OAuth authorization.
 `pi mcp add NAME --url URL --oauth` configures a server, and `pi mcp login NAME`
@@ -5293,21 +5843,54 @@ Unrestricted local tools pass failures to the model and JSON/RPC clients
 as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
-The file tools share Pi-style input normalization for leading `@`, home-directory
-paths, file URLs and Unicode space variants. Windows input also accepts drive
-paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
-`cygdrive` prefixes as in Pi. Dot segments resolve before file
-lookup. Existing canonical-path checks and parent traversal restrictions remain
-in the workspace-scoped profile.
+The file tools preserve a leading `@`, spaces and the spelling of new names.
+They expand home-directory paths and file URLs. On Unix, local file tools use
+the home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset, using the same account lookup as package resolution.
+Windows input also accepts drive paths written in Git Bash, Cygwin and WSL form,
+with case-insensitive `mnt` and `cygdrive` prefixes as in Pi. Dot segments resolve
+before file lookup. The workspace-scoped profile retains its canonical-path and
+parent traversal checks.
 
-Only reads try the reference's filename alternatives when the exact path is
-missing: screenshot AM/PM spacing, NFD Unicode, curly apostrophes and the combined
-NFD/apostrophe variant. Writes and edits use the requested normalized name.
-CLI attachments share the read resolver, so early canonicalization no longer
-prevents these alternatives from working.
+As in [Pi's path resolver](https://github.com/earendil-works/pi/blob/ffb491c4f7041999b8d01fed3483b2e57d4e5835/packages/coding-agent/src/core/tools/path-utils.ts),
+`read`, `edit`, `ls`, `grep`, `find` and CLI attachments try the spelling as
+written first. The next candidates use screenshot AM/PM spacing, NFD accents,
+curly apostrophes and the combined NFD/apostrophe spelling. The same sequence
+with Unicode spaces changed to plain spaces comes last. Only the supplied name
+varies, including the path of a file URL. The home and workspace directories
+do not vary. Multiple spellings of the same resolved path are checked once.
+A missing entry permits a fallback. An inaccessible entry, an invalid parent
+or a dangling local symlink stops the search. The tool reports the selected
+name or the original spelling if none exists. `write` uses the supplied name.
+Local `edit` checks for cancellation during candidate registration and lookup.
+A filesystem probe already in progress can finish before the registration lock
+or mutation reservation is released. Cancellation stops further candidate probes.
+Local edits reserve all candidates before lookup. On Unix, edits to distinct
+existing names can check their exact candidates in parallel when only the
+folded keys for unresolved alternates overlap. Trying an alternate waits for
+the full reservation.
 
-Tests cover normalization, file URLs, Windows drive forms, read-alternative
-precedence, attachment resolution and the distinction between read and edit.
+Remote edits reserve candidate names before choosing a target. While a
+backend cannot yet supply a resource identity, case variants on that backend
+wait for each other. Aliases with different names require a shared identity.
+A published shell log is readable by its exact path. If the injected reader
+denies access to another spelling, the denial stops the search.
+
+Plain settings paths and configured package sources trim surrounding
+ECMAScript whitespace before resolving paths, including lexical parent segments.
+The CLI resolves local resource paths, including extension package paths, before
+trimming the resulting absolute paths. Leading whitespace in relative filenames
+is preserved, and trailing whitespace decoded from CLI file URLs is trimmed.
+Settings file URLs retain whitespace decoded from their path. Paths returned
+by extension resource discovery trim ECMAScript whitespace. Project checks and
+resource loading cover the same settings literal. Native resource globs
+preserve their spelling when no literal exists.
+Explicit SDK grants and significant trailing spaces in Windows verbatim SDK
+package sources retain their spelling. Resources and package manifests do
+not use the tools' fallback search.
+
+Tests cover exact and alternate names, file URLs, Windows drive forms,
+attachment resolution, injected operations and overlapping edits and writes.
 A five-call CLI tool round trip matched the pinned Pi read tool for the same
 mention, file URL, screenshot-spacing, apostrophe and NFD inputs. Workspace
 tests and all-target Clippy passed. Windows path conversion is unit-tested; interactive Windows acceptance remains
@@ -5326,8 +5909,15 @@ Each attempt stays within the existing model-request bound. Failed partial
 responses remain in diagnostic history and are omitted from the next request.
 Usage settlement failures remain outside the retryable provider outcome, for
 both completed and failed responses.
-Inputs received during backoff remain queued. Retry waits are cancellable and
-their control state is cleared when the waiting future is dropped.
+Inputs received during backoff remain queued. After cancelling a retry wait,
+low-level `Agent::run` and `Agent::run_correlated` callers control the next
+prompt. The owned SDK session and the shared RPC and terminal worker start a
+new activity for queued input within the current run. The first request of
+that activity selects queued input even if an earlier queued input was already
+delivered to the failed activity. RPC emits
+`auto_retry_end` before the next `agent_start` and emits `agent_settled` once
+after the final activity. Cancelling the entire run stops its active
+activities. Retry control state is cleared when the waiting future is dropped.
 
 RPC supports `set_auto_retry` and `abort_retry`, with `auto_retry_start` and
 `auto_retry_end` events. The terminal displays the retry wait, attempt count and
@@ -5936,8 +6526,11 @@ leaves global defaults to the host. Native RPC retains its host-managed
 capability and provider resolution.
 [Pi thinking-level change notification](https://github.com/earendil-works/pi/blob/9fc4b72cf86c6892f46a59965e93e4f67f563bfd/packages/coding-agent/src/core/agent-session.ts#L2858-L2879)
 
-Native RPC acknowledges a thinking change after queueing its extension
-notification, including during streaming. Native selection callbacks run in
+Native RPC clamps thinking to the selected model's supported levels. A
+non-reasoning model supports only `off`. If clamping leaves the effective
+level unchanged, no thinking selection callback is queued. Native RPC
+acknowledges an effective change after queueing its extension notification,
+including during streaming. Native selection callbacks run in
 mutation order, so a subsequent model callback waits for earlier thinking
 callbacks. The model notification's 15-second completion guard starts on
 dispatch, and the lifecycle runner's shorter callback budget still applies.
@@ -6756,6 +7349,53 @@ preferences. `compat.vercelGatewayRouting` sends the configured `only` and
 provider defaults for each routing field they specify. Local fixtures verify the request fields.
 Live gateway routing was unverified.
 
+### Native model request User-Agent
+
+Upstream `ad224e730` and the `identity.ts`, `client-identity.ts` and
+`pi-user-agent.ts` implementations at `f6ff88b3` append `ClientIdentity.client`
+in detailed and short mode. The Rust SDK uses `pi-rs/<version> (<os>; rust; <arch>)`
+or `pi-rs`, with the default trailing token `pi-rs-sdk`. The CLI uses its
+own package version and `pi-rs-cli`. Native Durable OpenAI, Anthropic, Gemini
+and Ollama adapters default to the Durable package version and
+`pi-rs-durable`. A custom value is sent as supplied. An empty client token
+omits the suffix in both generated forms.
+
+SDK callers configure the fallback with `with_client_identity` on the
+native Chat Completions, OpenAI/Azure Responses, Anthropic Messages and
+Google model adapters. This preserves existing request and model trait
+signatures. The existing case-insensitive headers, including model and
+caller values, take priority. An omitted header falls back to the adapter
+identity. Google AI Ultra uses its approved `app/version` value. Browser
+WASM leaves the User-Agent to the browser. Codex/ChatGPT subscription
+transports, Pi Messages, provider-specific fixed headers, and attribution
+retain their existing behavior. This does not add identity options to the
+separate image and classifier transports.
+
+Bedrock ConverseStream appends `pi-rs/<version>` or `pi-rs` and the optional
+client token to the AWS Rust SDK's `User-Agent`. `Bedrock::with_client_identity`
+also accepts a custom visible ASCII suffix. An empty custom value adds no
+suffix. Bedrock uses the SDK's existing platform metadata and leaves
+`x-amz-user-agent` and configured app names to the AWS SDK. It appends the
+suffix only when the request has a single `User-Agent` that matches the
+SDK-generated value. Headers passed to `Bedrock::with_headers` take precedence.
+A caller-configured SDK interceptor can also supply a different value. Upstream
+uses the AWS JavaScript SDK's `customUserAgent` setting, which escapes generated
+tokens.
+
+### Merging SDK request headers
+
+Upstream Pi at `219c7ed4` exports `mergeHeaders`. The Rust SDK exposes
+`pi_rs::merge_headers(base, overrides)` with optional borrowed
+`ProviderHeaders` maps. Each override replaces every case variant of its
+HTTP field name, in insertion order. The last spelling and value win.
+A `None` value is retained as JSON `null` so that the caller can suppress a
+default before building wire headers. Only two absent maps produce `None`.
+The helper does not mutate its inputs or send a request.
+Rust treats every valid HTTP field name as a map key. In particular, a
+`__proto__` override keeps its supplied value. This intentionally differs
+from assigning that property on an ordinary JavaScript object, where the
+assignment can drop the field.
+
 ### Session sharing destinations
 
 `/share` and `pi share` honor `sessionShareDestination`. The default
@@ -7032,22 +7672,84 @@ available in the owned Rust SDK, Workbench terminal, print and JSON modes, and
 RPC. The host normalizes text blocks with newlines, runs input hooks with
 `InputSource::Extension`, and journals the result as a user message.
 A handled input does not start a turn. An idle command can submit one initial
-user message.
+user message. For image-bearing input, Workbench saves the text and original
+images with the run marker in the native journal so an interrupted preflight
+can resume. The copy is retained in native JSONL and stays outside the
+transcript. Stores without record metadata write a separate recovery record
+before the run marker. That record is enough to resume the same pending run.
+Workbench passes the original images to `before_agent_start` and saves the
+hook results before preparing images. With `images.autoResize` enabled,
+Workbench uses the selected model's resize profile when available and Pi's
+defaults otherwise.
+The saved hook results and prepared input are reused on resume. If extension
+state migration fails during run startup, Workbench records the admitted
+image prompt with its message lifecycle edits. If migration fails before
+automatic pre-start compaction, Workbench prepares the saved original input
+with the current model's resize profile. The preflight hook has yet to run at
+that boundary, so queued next-turn messages remain pending. If a preflight
+plan was already saved for an accepted direct RPC image prompt or an
+extension image prompt, Workbench records that plan's queued next-turn messages
+and hook messages in that order after the image prompt. If abort interrupts
+delivery, Workbench retains any remaining admitted messages from the journal
+without running more message hooks. Edits already committed remain in place.
+Migration retries and session resume use the same IDs to deliver each message
+once. The messages remain in the conversation for `get_messages` and
+subsequent turns. RPC emits `message_start` and `message_end` for each newly
+delivered startup supplement after `agent_start` and `turn_start`. The
+`agent_end.messages` array follows delivery order for both text and image
+prompts. If a recovered preflight is aborted after the starting input was
+committed, RPC sends the run's start and settlement events before replying to
+`abort`, including any supplements delivered during recovery. Previously
+delivered messages stay in history and keep their original journal IDs.
+[Upstream initial message events](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/agent/src/agent-loop.ts#L119-L131)
+
+A later switch
+during `agent_start` can change the model used for the first request while the
+request and transcript keep the prepared images. When a run is cancelled during
+replay of a prior `turn_end`, automatic pre-start compaction, or
+`before_agent_start`, Workbench prepares the admitted images for the selected
+model and records the result. A run-wide abort during pre-start compaction
+still records the admitted input if a hard summary budget error takes
+precedence or extension migration fails. RPC publishes the aborted preflight
+after verifying that the admitted input was committed. Cancelling during image
+preparation takes effect after the prepared input is saved and before the first
+turn request. Cancelling during `agent_start` records the prepared extension
+input or retains the direct RPC attachment accepted at the start gate. For
+these cancelled image prompts, RPC emits `agent_start` and `turn_start` before
+the user message notifications, then sends
+`agent_end` and `agent_settled` before acknowledging the abort. Workbench omits
+each image that fails preparation and appends the reason to the user text.
+The terminal draws committed user text and images using the same content for
+live display and replay.
 
 A Workbench extension can opt specific commands into execution during an
 agent run through `command_accepts_active_input`. These commands read a
 snapshot of extension state and return user input effects with explicit
 `steer` or `followUp` delivery. The worker acknowledges them after the
-session owner records the queue entries. The same delivery modes are
-available to model-invoked tools through `ToolHost::send_user_message` on
-the native agent. The executable protocol advertises `active_input_commands`
+session owner records the queue entries or the input hooks handle the messages.
+For both RPC and interactive Workbench commands, the owner validates the
+originating run and compaction revision before recording each queue entry.
+The same delivery modes are available to model-invoked tools through
+`ToolHost::send_user_message` on the native agent. Workbench keeps the original
+queued attachments until delivery and applies `images.autoResize` using the
+delivery model's profile. It prepares the images once before the message-start
+hook. The transcript and request use those images even if the hook switches
+models. Terminal command lookup trims leading and trailing Pi whitespace.
+An unmatched draft keeps its original whitespace, including indentation and
+spaces within a path. The executable protocol advertises `active_input_commands`
 and negotiates the tool host call with `has_user_messages`. The browser SDK
 does not load native executable extensions.
 
-Extension input is literal. Pi also provides opt-in prompt-template,
+Extension input is literal. Pi lets any active command call `sendUserMessage`
+with explicit delivery. Rust requires the command to opt in and limits it to
+user input effects during a run. Pi also provides opt-in prompt-template,
 skill, and slash-command expansion, and supports user-input sends from
 additional lifecycle callbacks. Those surfaces remain open in Rust.
-[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652)
+[Pi sendUserMessage implementation](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2613-L2652) ·
+[Pi preflight image preparation](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/agent-session.ts#L2057-L2088) ·
+[Pi queued image delivery](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L1226-L1231) ·
+[Pi terminal submission](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3448-L3453) ·
+[Pi live user messages](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3760-L3767)
 
 ### Active-run native custom messages
 
@@ -7458,13 +8160,17 @@ prompts and imported journal checkpoints. A handler can also add sections to
 an opaque SDK prompt.
 Returned custom messages enter the run after the initial message and next-turn
 messages queued by the end of preflight, including arrivals during handlers.
+If a custom message hook is interrupted during a fresh text prompt, the user
+message remains in the journal. The interrupted hook's message is not marked
+as delivered. Recovery of an already accepted input and image admission
+retain the saved preflight messages.
 The final prompt override applies after request context transforms. A recorded
 preparation plan retains the run-local prompt edits and deduplicates its appended
 messages when the run resumes before its first turn request is journaled.
 
 Native checks the prior conversation for automatic threshold compaction before
 invoking the hook for a new user or custom trigger. This follows the order in
-[Pi's pinned `_prepareRun`](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L2005-L2020).
+[Pi's pinned `_prepareRun`](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/coding-agent/src/core/agent-session.ts#L2052-L2064).
 The new starting message and the hook's prompt override are excluded from the
 summary. The saved prior-history token estimate also excludes the incoming
 image prompt when the SDK has already journaled it. A prior assistant older than the latest
@@ -7474,10 +8180,14 @@ cancellation, an explicit adapter budget failure, or a summary that exceeds
 its allowance stops the run. If the cancelled summary was dispatched, usage
 settlement runs before preflight returns cancellation. Journal failures, including
 writes requested by the failed-compaction hook, and usage settlement failures
-also stop it. Cancelling preflight or the native agent-start hook stops the run
-before RPC emits `agent_start`. RPC reports a started prompt after compaction
-and the startup hooks complete,
-following [Pi's pinned run startup](https://github.com/earendil-works/pi/blob/b882d08f34f8a245c8d3ea8b057759e1b8b2054c/packages/coding-agent/src/core/agent-session.ts#L1958-L1984).
+also stop it. RPC acknowledges direct image prompts after compaction and
+`before_agent_start`, ahead of the native `agent_start` hook. Native text prompts
+wait for that hook before acknowledgement. An extension command acknowledges
+handling the prompt separately from starting its run. A cancelled startup
+can still publish the notifications for an admitted extension image input
+that the worker committed to the journal. Upstream reports startup after
+preparing the run and before calling the agent.
+[Pi's pinned run startup](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/coding-agent/src/core/agent-session.ts#L2003-L2033).
 If a run is interrupted during pre-start compaction, recovery settles the latest
 dispatched summary attempt using its recorded usage and metadata. It compares
 measured output with that attempt's recorded allowance and fails the run on a
@@ -7791,7 +8501,10 @@ Generated router models use discovered image support when no model profile
 supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
-space remaining after the prompt. When a worker switches models, it loads limits
+space remaining after the prompt. For prepared tool requests, this uses the
+effective reservation and matching measured usage when available. If the
+allowance shrinks, the runtime prepares the dispatch once more with that limit.
+When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
@@ -8435,14 +9148,121 @@ Tab opens a selectable list when more than one file or command matches. The
 selection replaces only the current word, preserving text to the right of
 the cursor. Enter and the configured `app.message.followUp` key submit the
 completed command from the slash command-name menu. Both keys insert a file
-completion and leave the draft in the editor. Tab inserts the selected
-completion, and Escape keeps the original draft.
+completion and leave the draft in the editor. A slash catalog can offer an
+absolute path, including a root-level file such as `/report.txt` or
+`/quit notes.txt`. The path keeps its leading slash through callback
+delegation and stays in the editor after confirmation. In a command-name
+lookup, catalog entries for known commands are passed to callbacks without
+the leading slash and keep supported arguments. Enter also runs known
+slash-led commands returned by a callback in this context. While a path
+from a filesystem search or a forced lookup remains in the menu, Enter keeps
+every row with the same slash-prefixed value editable, regardless of lookup
+order, row order, or label. Return the bare command name to make that row executable.
+`Next` discards the origins from that callback's earlier lookups. A fresh
+command lookup can restore its slash and run normally. Tab inserts the
+selected completion, and Escape keeps the original draft. A pending refresh
+of a menu with file candidates consumes Enter and the follow-up key.
+
+Command submission accepts Pi's leading whitespace, including a BOM.
+Ordinary prompts keep their draft whitespace. Explicitly submitting a
+slash-led draft checks the full normalized command name in the worker,
+including a name such as `ops/status`.
+When a draft starts with whitespace or a BOM and command lookup misses,
+ordinary prompt handling receives the original draft, including all leading
+and trailing whitespace. Unregistered `/skill:name` invocations also keep
+their original whitespace, even without leading padding. Other unregistered
+slash commands without leading whitespace report `Unknown command. Use /help.`,
+including multi-component names.
+[Pi's command lookup and prompt fallback](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/agent-session.ts#L2229-L2254).
+
+Selecting a built-in `@` file completion removes the search trigger from
+the draft and keeps any `@` that belongs to the name, such as `@types`.
+The menu shows file names with their paths. Windows paths use forward slashes.
+Unix backslashes retain their filename meaning. A query such as `@ty` can match
+`@types` in the current search directory by matching consecutive characters in the
+name. Like Pi, file completion scans the current line up to the cursor, so an
+unmatched quote on another line has no effect. A closing double quote ends
+the quoted file token. An equals sign can
+introduce a token such as `mode=@file`. Pi-rs also supports literal equals
+signs after an explicit file trigger, as in `mode=@cfg=value/child`, within
+the same token. Directory completions continue inside double quotes.
+Quoted Unix paths escape literal double quotes and backslashes.
+Relative path completion resolves parent segments lexically before listing the
+directory, including when a canceled component is missing. A shortened path
+that would start with a literal tilde component gains a leading `./` so it
+continues to refer to the workspace path. An explicit `~/` prefix lists the home
+directory and remains home-relative in the draft. On Unix, completion uses the
+home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset.
+A directory symlink keeps its link name and gains a trailing slash, so
+completion continues through it. File symlinks and links whose target cannot
+be resolved use file completion. A file adds a separating space. A path such as
+`!date` becomes `./!date`.
+Native `@` completion quotes slash-led
+absolute paths, including `/export` and `/tmp/report.txt`, so they reach the
+model even if an extension registers the same path as a command. The
+provider sees the trigger while completion
+continues. Leaving the token, submitting, replacing or recalling the draft,
+undoing, or changing providers clears that state. Extension-owned completion
+values continue to use the existing API, including a literal `@` in items
+returned directly by an extension. A wrapper can change `force` and retain
+native file behavior by delegating for the same text and cursor and keeping
+the native value and token prefix. The editor tracks the candidates actually
+returned by that fallback, including files that appear during the request
+and candidates kept across repeated delegation. Only calls on the original
+draft and caret can contribute built-in file candidates. When a callback
+returns `Next`, the next provider and its nested lookups can supply new
+native origins for the returned rows.
+For a tracked built-in file selection, the editor uses the native edit range
+when the reply produces the same text and keeps the caret from the reply.
+This works when `AfterDelegate` returns the edit or returns `null` to pass it
+through. A quoted file consumes the search marker even if the edit only adds
+a space after the closing quote. A quoted
+directory keeps its caret inside the closing quote without a separating
+space. Pi inserts a marker for a long paste and uses that line for
+completion. Pi-rs keeps the expanded draft in its extension API and uses
+collapsed pastes as boundaries for built-in and delegated fallback
+completion on the current draft. A removed `@` stops following the cursor
+across a paste marker, and a quote inside a collapsed paste stays in the
+payload. A visible closing quote still participates in completion.
+[Pi current-line completion](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L332-L353),
+[Pi file-token extraction](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L520-L535),
+[Pi paste storage](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L1249-L1266),
+[Pi completion view](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/components/editor.ts#L2314-L2344),
+[Pi quote handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L433-L447).
+
+Delegated edits that pass through a wrapper keep unchanged leading
+and trailing text outside the projected range. This preserves an unchanged
+collapsed paste even when an extension's own prefix spans it.
+Native rows match on value, label, and description first, consuming each
+source row once. For a decorated item, value alone can match when it occurs
+once in the returned menu and matches exactly one remaining native row. The
+existing protocol carries value, label, and description, so a single
+replacement with the same value is indistinguishable from a relabeling. If returned rows are
+identical, the first exact match consumes the native row. If several
+decorated rows have the same value and there is no exact match, their
+leading `@` stays literal. A wrapper
+can also insert only a suffix if the edit still produces the selected native
+token. The terminal withholds Enter and follow-up confirmation while a
+changed file menu is refreshing. This includes menus with a slash-prefixed
+path and refreshes requested with Tab. Superseded replies cannot complete the
+pending selection.
+[Pi file completion update](https://github.com/earendil-works/pi/commit/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596)
+and [path completion symlink handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/tui/src/autocomplete.ts#L675-L685).
+
 `autocompleteMaxVisible` sets the row limit. `enableSkillCommands` controls
 skill suggestions while preserving manual skill invocation and discovery.
 Both regular and fullscreen autocomplete list every upstream built-in slash
 command alongside the native commands, with descriptions and inline argument
 hints. Built-in command metadata takes precedence over a same-named prompt
-template. Native command-name matching uses prefixes.
+template. Slash command names use Pi's case-insensitive fuzzy score, with
+matches on bare skill names ordered before matches found through the full
+skill invocation. Equal scores preserve the native resource load order,
+including explicit path order and path-sorted directory scans. Native
+absolute paths with multiple components use file completion. An active `@`
+file token takes precedence over slash-name ranking, including after a tab
+or nonbreaking space.
+[Pinned Pi file and slash provider](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/tui/src/autocomplete.ts#L338-L385)
 [Pinned Pi command catalog](https://github.com/earendil-works/pi/blob/8d3d0b452c1f4fabe4bdd277df1a5dc616523fc2/packages/coding-agent/src/core/slash-commands.ts#L19-L43)
 [Pi follow-up autocomplete fix](https://github.com/earendil-works/pi/commit/27157503ed1d5150ac89843e3ba2227654c03f58)
 
@@ -8463,8 +9283,11 @@ files. A declared root takes precedence over nested skills. Name and
 description diagnostics preserve otherwise loadable skills. Malformed
 prompt templates report their path while other templates remain usable.
 Prompt descriptions without frontmatter use a bounded first-line preview.
-Missing explicit prompt template paths are silently skipped, while native glob
-patterns that match no files remain errors.
+A missing literal path supplied with `--prompt-template` produces a warning
+once per resolved path. Other templates remain available. In RPC mode, the
+host writes resource warnings to stderr and keeps them out of JSON responses.
+This includes paths reported by extension resource discovery at startup.
+Native glob patterns that match no files remain errors.
 
 Native `grep` now applies inclusion and exclusion globs with the same
 walker semantics as ripgrep, including workspace-relative patterns. Explicit
@@ -8788,6 +9611,14 @@ New RPC and TUI prompt images are prepared before the worker accepts
 them, using the active model. Loopback checks covered a raw RPC prompt,
 a follow-up queued during streaming, the journaled resized bytes, and
 rejection of invalid image data before any model request.
+
+A checkpointable tool can commit fitted image input and a new child in the
+same task step by awaiting `submit_fitted_user_blocks` before `start_child`.
+Staging a new child first yields `ReadAfterWrite` before image processing. If
+the tool propagates the error, the step discards the staged child. A tool can
+reattach to an existing keyed child after waking from a park, read its result,
+and then stage fitted input. The child's read checks still apply at commit.
+This ordering follows [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/durable/src/harness/submissions.ts#L76-L87).
 
 ### Chat Completions prompt cache keys
 
@@ -9255,10 +10086,14 @@ automatically. [Pinned Pi session reload](https://github.com/earendil-works/pi/b
 Native extensions can cancel new sessions, resumes, and forks through
 `session_before_switch` and `session_before_fork`. When native extensions
 are configured, the terminal and RPC start a worker for the first
-transition even before a model request. A veto keeps the active journal and skips creating
-the destination. Fork hooks distinguish the selected entry from the
-position immediately before it. The owned SDK exposes the fork hook through
-`AgentSession::fork_with_hooks` and checks `session_before_switch` through
+transition even before a model request. A veto keeps the active journal and
+skips creating the destination. RPC reports the veto as a successful response
+with `cancelled: true`. Executable switch hooks receive `targetSessionFile`
+in the v2 duplex request. The v1 request uses `target_session_file` unless
+the extension advertises `pi_lifecycle_fields`. Fork hooks distinguish the
+selected entry from the position immediately before it. The owned SDK exposes
+the fork hook through `AgentSession::fork_with_hooks` and checks
+`session_before_switch` through
 `new_session_with_hooks` and `switch_session_with_hooks`. A veto returns
 `Error::Cancelled` before destination journal I/O. After an accepted switch,
 `session_shutdown` on the source precedes `session_start` on the destination.
@@ -9849,8 +10684,15 @@ the remaining skills continue loading. The check uses the supplied filename
 before following symlinks, matching Pi.
 Missing explicit skill paths also warn and leave other resources available.
 Unmatched explicit glob patterns remain errors as a native extension.
-For missing paths, glob metacharacters outside the working-directory prefix are
-interpreted as patterns; this preserves native glob precedence for ambiguous paths.
+An explicit CLI skill path that exists after lexical resolution takes precedence
+over glob expansion, even if a canceled component with glob metacharacters
+is missing. When the resolved CLI skill path still contains a pattern,
+pi-rs expands it after resolving parent segments, before following symlinks.
+If a parent segment removes an unresolved pattern and the resolved path is
+missing, the original unmatched glob still produces a diagnostic. Glob expansion
+treats the working-directory prefix as literal. Existing leading directories
+take precedence. If they yield no skills, an explicit CLI skill glob expands the
+innermost patterned directory first and keeps the longest matching prefix.
 
 ### Google Generative AI constrained tools
 
@@ -10136,8 +10978,10 @@ A usage entry advances the branch, preserves provider, model, kind, usage and
 an optional note, and contributes to session statistics and the model
 breakdown across branches. It is excluded from model context and message
 counts. Pi-compatible entry streams expose its `usage` type and report the
-new entry through `entry_appended`. RPC dispatches startup hooks when its first
-worker-backed request starts the worker. Workbench input hooks can record usage
+new entry through `entry_appended`. RPC starts the extension worker before
+the first session read when extensions are configured. On a session switch,
+destination startup usage is published before the transition response.
+Workbench input hooks can record usage
 for queued inputs and inputs submitted by extensions. A queued input hook can
 record usage as its branch advances. The Workbench rejects a pending usage write
 when a checkout or another branch transition changes the selected branch, even

@@ -691,6 +691,103 @@ mod strict_argument_tests {
             Ok(Decision::Allow)
         }
     }
+    struct DelayedAuthorization {
+        deny: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Extension for DelayedAuthorization {
+        fn id(&self) -> &str {
+            "delay-policy"
+        }
+
+        async fn tool_call(
+            &self,
+            _: &str,
+            _: &mut serde_json::Value,
+            _: &ToolContext,
+            _: Option<&crate::ExtensionState>,
+        ) -> crate::ExtensionResult<Decision> {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(if self.deny {
+                Decision::Deny("read-only plan".into())
+            } else {
+                Decision::Allow
+            })
+        }
+    }
+
+    struct DelayedPreview(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl crate::AuthorizedToolPreview for DelayedPreview {
+        async fn preview(&self, _: &str, _: &str, args: &serde_json::Value, _: &ToolContext) {
+            assert_eq!(args["path"], "authorized");
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn authorized_preview_has_a_separate_deadline_and_respects_policy() {
+        for deny in [false, true] {
+            let tool = Arc::new(FixtureTool {
+                pollable: false,
+                pending: false,
+                identity: None,
+                seen: Arc::default(),
+                callbacks: Arc::default(),
+            });
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut registry = Registry::default();
+            registry.register(Arc::new(FixtureExtension(tool))).unwrap();
+            registry
+                .register(Arc::new(DelayedAuthorization { deny }))
+                .unwrap();
+            registry.set_authorized_tool_preview(Arc::new(DelayedPreview(calls.clone())));
+            let invocation = Invocation {
+                operation_id: Uuid::new_v4(),
+                call: crate::ToolCall {
+                    id: "call".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"file"}"#.into(),
+                },
+            };
+            let result = Agent::turn_prepare(
+                &registry,
+                Duration::from_secs(1),
+                &invocation,
+                &HashSet::from(["read".into()]),
+                &ExtensionStates::new(),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            match result {
+                TurnPreparation::Ready {
+                    tool,
+                    args,
+                    context,
+                    guard: _guard,
+                    ..
+                } => {
+                    assert!(!deny);
+                    assert!(!context.cancellation.is_cancelled());
+                    assert!(matches!(
+                        tool.tool.invoke(args, context).await,
+                        Outcome::Succeeded(_)
+                    ));
+                }
+                TurnPreparation::Skipped(_) => assert!(deny),
+                TurnPreparation::ArgumentRejected(reason) => panic!("arguments rejected: {reason}"),
+            }
+            assert_eq!(
+                calls.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(!deny)
+            );
+        }
+    }
+
     struct FixtureModel;
     #[async_trait::async_trait]
     impl Model for FixtureModel {
@@ -2160,6 +2257,7 @@ impl Agent<'_> {
         Ok(TurnNormalized::Ready { tool, args })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn turn_finish_preparation(
         registry: &Registry,
         tool_timeout: Duration,
@@ -2168,6 +2266,7 @@ impl Agent<'_> {
         states: &ExtensionStates,
         cancel: &CancellationToken,
         host: Option<Arc<dyn ToolHost>>,
+        nested: bool,
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
@@ -2189,6 +2288,20 @@ impl Agent<'_> {
             decision = platform_time::timeout(tool_timeout, Self::turn_authorize(registry, &call.name, &mut args, &context, states, host)) =>
                 decision.map_err(|_| Error::Config("pre-tool hooks timed out".into()))??,
         };
+        if decision == Decision::Allow
+            && let Some(preview) = &registry.authorized_tool_preview
+        {
+            let presentation = if nested {
+                preview.preview_nested(&tool.owner, &call.name, &args, &context)
+            } else {
+                preview.preview(&tool.owner, &call.name, &args, &context)
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = presentation => {}
+            }
+        }
         Ok(match decision {
             Decision::Allow => TurnPreparation::Ready {
                 state: states.get(&tool.owner).cloned(),
@@ -2221,6 +2334,7 @@ impl Agent<'_> {
             states,
             cancel,
             None,
+            false,
         )
         .await
     }
@@ -2416,6 +2530,7 @@ struct TurnCall {
     parallel: bool,
     polled: bool,
     argument_rejected: bool,
+    origin: ToolResultOrigin,
     phase: TurnPhase,
 }
 enum TurnPhase {
@@ -2457,7 +2572,7 @@ enum TurnEvent {
     ),
     Transformed(
         usize,
-        Result<ToolReply>,
+        Result<BoundedToolReply>,
         Option<u64>,
         Vec<(String, &'static str, String)>,
         bool,
@@ -2640,6 +2755,8 @@ impl Agent<'_> {
         let all_tools: HashSet<String> = self.registry.tool_snapshot().keys().cloned().collect();
         let specs = Arc::new(self.registry.tool_specs());
         let script_output_schemas = Arc::new(self.registry.script_output_schemas());
+        let script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
+        let script_tool_original_names = Arc::new(self.registry.script_tool_original_names());
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
@@ -2659,6 +2776,7 @@ impl Agent<'_> {
                     .is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead),
                 polled: false,
                 argument_rejected: false,
+                origin: ToolResultOrigin::default(),
                 phase: TurnPhase::Queued,
             });
             lanes.entry(None).or_default().calls.push_back(index);
@@ -3021,6 +3139,7 @@ impl Agent<'_> {
                     "recovered_tool_result",
                 );
                 let output_limit = self.tool_output_limit(session, &invocation);
+                let origin = calls[index].origin;
                 let message_hooks = if calls[index].lane.is_none() && !cancel.is_cancelled() {
                     crate::message_hooks::MessageHooks::for_states(
                         &registry,
@@ -3054,19 +3173,17 @@ impl Agent<'_> {
                             Some(hook_host),
                         )
                         .await;
-                    let result = match bound_tool_outcome(reply.outcome, output_limit) {
-                        Ok(mut outcome) => {
+                    let result = match BoundedToolReply::new(reply, output_limit, origin) {
+                        Ok(mut bounded) => {
                             if let Some(mut hooks) = message_hooks
                                 && !cancel.is_cancelled()
                             {
-                                outcome =
-                                    hooks.tool(&invocation.call.id, outcome, output_limit).await;
+                                bounded.reply.outcome = hooks
+                                    .tool(&invocation.call.id, bounded.reply.outcome, output_limit)
+                                    .await;
                                 hooks.report_errors(&mut collect);
                             }
-                            Ok(ToolReply {
-                                outcome,
-                                state: reply.state,
-                            })
+                            Ok(bounded)
                         }
                         Err(error) => Err(error),
                     };
@@ -3091,7 +3208,7 @@ impl Agent<'_> {
                         let index = calls.len();
                         positions.insert(invocation.operation_id, index);
                         snapshots.insert(invocation.operation_id, request.snapshot);
-                        calls.push(TurnCall { parallel: self.registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
+                        calls.push(TurnCall { parallel: self.registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, origin: ToolResultOrigin::default(), invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
                         lanes.entry(lane).or_default().calls.push_back(index);
                         group_indices.push(index);
                     }
@@ -3115,8 +3232,9 @@ impl Agent<'_> {
                                 let registry = self.registry.clone(); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
+                                let nested = calls[index].lane.is_some();
                                 let future = async move {
-                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host)).await;
+                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host), nested).await;
                                     TurnEvent::Prepared(index, result, Vec::new())
                                 }.boxed();
                                 let started = start_turn_future(future).await;
@@ -3151,6 +3269,7 @@ impl Agent<'_> {
                                 let ran = matches!(&prepared, TurnPreparation::Ready { .. });
                                 calls[index].argument_rejected = matches!(&prepared, TurnPreparation::ArgumentRejected(_));
                                 if let TurnPreparation::Ready { tool, args, .. } = &prepared {
+                                    calls[index].origin = ToolResultOrigin::for_tool(tool.tool.as_ref());
                                     let strict_decision = if calls[index].lane.is_none() {
                                         match turn_decision.as_ref() {
                                             Some(decision) if turn_is_strict(decision, &tool.spec.name)? => Some(decision),
@@ -3236,7 +3355,7 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), script_tool_namespaces: script_tool_namespaces.clone(), script_tool_original_names: script_tool_original_names.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
                                 let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
@@ -3346,6 +3465,7 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension,event,message }); }
                         match result {
                             Ok((tool, args)) => {
+                                calls[index].origin = ToolResultOrigin::for_tool(tool.tool.as_ref());
                                 let registry = self.registry.clone(); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();

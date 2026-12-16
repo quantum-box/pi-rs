@@ -5,7 +5,9 @@ use image::{
     DynamicImage, ImageDecoder, ImageFormat, ImageReader, codecs::jpeg::JpegEncoder,
     imageops::FilterType, metadata::Orientation,
 };
+use pi_rs_core::CancellationToken;
 use std::io::Cursor;
+use tokio::task::AbortHandle;
 
 const MAX_SOURCE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = 128 * 1024 * 1024;
@@ -13,6 +15,8 @@ const JPEG_QUALITIES: [u8; 4] = [80, 70, 55, 40];
 
 /// Decoder and resizer for PNG, JPEG, GIF, WebP and BMP, using image-rs codecs.
 /// Source data is limited to 20 MiB and decoded RGBA dimensions to 128 MiB.
+/// Dropping asynchronous preparation cancels queued work and asks a running
+/// worker to stop between stages. A codec call already in progress can finish.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BuiltinImageProcessor;
 
@@ -28,18 +32,53 @@ impl ImageProcessor for BuiltinImageProcessor {
             return Ok(None);
         }
         if tokio::runtime::Handle::try_current().is_err() {
-            return Ok(prepare(bytes, mime_type, limits));
+            return Ok(prepare(bytes, mime_type, limits, &CancellationToken::new()));
         }
         let bytes = bytes.to_vec();
         let mime = mime_type.to_owned();
-        tokio::task::spawn_blocking(move || prepare(&bytes, &mime, limits))
-            .await
-            .map_err(|error| format!("image worker failed: {error}"))
+        run_image_worker(move |cancel| prepare(&bytes, &mime, limits, cancel)).await
     }
 }
 
-fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImage> {
-    if limits.max_width == 0 || limits.max_height == 0 || limits.max_bytes == 0 {
+struct ImageWorkerCancellation {
+    cancel: CancellationToken,
+    abort: AbortHandle,
+}
+
+impl Drop for ImageWorkerCancellation {
+    fn drop(&mut self) {
+        // Aborting prevents a queued job from starting. Running blocking jobs
+        // observe the token at the next checkpoint.
+        self.cancel.cancel();
+        self.abort.abort();
+    }
+}
+
+async fn run_image_worker(
+    process: impl FnOnce(&CancellationToken) -> Option<PreparedImage> + Send + 'static,
+) -> Result<Option<PreparedImage>, String> {
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let job = tokio::task::spawn_blocking(move || process(&worker_cancel));
+    let _cancel_on_drop = ImageWorkerCancellation {
+        cancel,
+        abort: job.abort_handle(),
+    };
+    job.await
+        .map_err(|error| format!("image worker failed: {error}"))
+}
+
+fn prepare(
+    bytes: &[u8],
+    mime: &str,
+    limits: ImageLimits,
+    cancel: &CancellationToken,
+) -> Option<PreparedImage> {
+    if cancel.is_cancelled()
+        || limits.max_width == 0
+        || limits.max_height == 0
+        || limits.max_bytes == 0
+    {
         return None;
     }
     let format = image::guess_format(bytes).ok()?;
@@ -60,7 +99,8 @@ fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImag
     reader.limits(decoder_limits);
     let mut decoder = reader.into_decoder().ok()?;
     let (width, height) = decoder.dimensions();
-    if width == 0
+    if cancel.is_cancelled()
+        || width == 0
         || height == 0
         || u64::from(width)
             .checked_mul(u64::from(height))?
@@ -82,7 +122,13 @@ fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImag
         ImageFormat::Jpeg => decoder.orientation().unwrap_or(Orientation::NoTransforms),
         _ => Orientation::NoTransforms,
     };
+    if cancel.is_cancelled() {
+        return None;
+    }
     let image = DynamicImage::from_decoder(decoder).ok()?;
+    if cancel.is_cancelled() {
+        return None;
+    }
     if orientation == Orientation::NoTransforms
         && actual != "image/bmp"
         && width <= limits.max_width
@@ -99,6 +145,9 @@ fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImag
     // Photon prepares transformed images through an 8-bit RGBA buffer.
     // Preserve the original bytes above for images that need no transformation.
     let mut image = DynamicImage::ImageRgba8(image.into_rgba8());
+    if cancel.is_cancelled() {
+        return None;
+    }
     image.apply_orientation(orientation);
     let from = Dimensions {
         width: image.width(),
@@ -112,6 +161,9 @@ fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImag
         height: ((from.height as f64 * scale).round() as u32).max(1),
     };
     loop {
+        if cancel.is_cancelled() {
+            return None;
+        }
         // As upstream does, encode the original buffer directly when no resize
         // is needed; cloning it can double peak memory for a large image.
         let scaled =
@@ -120,7 +172,11 @@ fn prepare(bytes: &[u8], mime: &str, limits: ImageLimits) -> Option<PreparedImag
             scaled.as_ref().unwrap_or(&image),
             actual == "image/jpeg",
             limits.max_bytes,
+            cancel,
         ) {
+            if cancel.is_cancelled() {
+                return None;
+            }
             return Some(PreparedImage {
                 data: base64::engine::general_purpose::STANDARD.encode(output),
                 mime_type: output_mime.into(),
@@ -142,8 +198,12 @@ fn encode(
     image: &DynamicImage,
     jpeg_first: bool,
     max_bytes: usize,
+    cancel: &CancellationToken,
 ) -> Option<(Vec<u8>, &'static str)> {
     let png = || {
+        if cancel.is_cancelled() {
+            return None;
+        }
         let mut out = Cursor::new(Vec::new());
         image.write_to(&mut out, ImageFormat::Png).ok()?;
         let bytes = out.into_inner();
@@ -151,6 +211,9 @@ fn encode(
     };
     let jpeg = || {
         for quality in JPEG_QUALITIES {
+            if cancel.is_cancelled() {
+                return None;
+            }
             let mut out = Vec::new();
             if JpegEncoder::new_with_quality(&mut out, quality)
                 .encode_image(image)
@@ -166,5 +229,57 @@ fn encode(
         jpeg().or_else(png)
     } else {
         png().or_else(jpeg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn dropping_queued_image_worker_prevents_it_from_starting() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (started, running) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            running.await.unwrap();
+            let (ran, observed) = oneshot::channel();
+            let mut queued = Box::pin(run_image_worker(move |_| {
+                let _ = ran.send(());
+                None
+            }));
+            assert!(futures_util::poll!(&mut queued).is_pending());
+            drop(queued);
+            release.send(()).unwrap();
+            occupied.await.unwrap();
+            assert!(observed.await.is_err());
+        });
+    }
+
+    #[tokio::test]
+    async fn dropping_running_image_worker_signals_its_next_checkpoint() {
+        let (started, running) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let (checked, observed) = oneshot::channel();
+        let mut image = Box::pin(run_image_worker(move |cancel| {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            checked.send(cancel.is_cancelled()).unwrap();
+            None
+        }));
+        assert!(futures_util::poll!(&mut image).is_pending());
+        running.await.unwrap();
+        drop(image);
+        release.send(()).unwrap();
+        assert!(observed.await.unwrap());
     }
 }

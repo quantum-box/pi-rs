@@ -1020,9 +1020,30 @@ fn offline_package_update_is_a_noop_but_checks_requested_source() {
 fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     let root = tempfile::tempdir().unwrap();
     let prompts = root.path().join("custom");
+    let prompts_url = format!("{}%20", reqwest::Url::from_file_path(&prompts).unwrap());
+    #[cfg(unix)]
+    {
+        let decoy = root.path().join("custom ");
+        std::fs::create_dir(&decoy).unwrap();
+        std::fs::write(decoy.join("space-decoy.md"), "Wrong directory").unwrap();
+    }
     std::fs::create_dir_all(prompts.join("nested")).unwrap();
     std::fs::write(prompts.join("nested/deep.md"), "Nested").unwrap();
     std::fs::write(prompts.join("top.md"), "Top level").unwrap();
+    for (name, content) in [
+        ("review.md", "Explicit file"),
+        (" review.md", "Leading space"),
+        ("review[1].md", "Literal brackets"),
+        ("review1.md", "Glob decoy"),
+        ("url[1] notes.md", "File URL"),
+        ("missing1.md", "Missing URL decoy"),
+    ] {
+        std::fs::write(root.path().join(name), content).unwrap();
+    }
+    let prompt_url = reqwest::Url::from_file_path(root.path().join("url[1] notes.md")).unwrap();
+    let missing_url = reqwest::Url::from_file_path(root.path().join("missing[1].md")).unwrap();
+    let plain_missing_url =
+        reqwest::Url::from_file_path(root.path().join("missing url.md")).unwrap();
     std::fs::write(
         prompts.join("unicode-space.md"),
         "---\nother: value\n---\n\u{0085}\nvisible",
@@ -1068,8 +1089,27 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
             "--no-prompt-templates",
             "--prompt-template",
         ])
-        .arg(&prompts)
-        .args(["--mode", "rpc"])
+        .arg(&prompts_url)
+        .args([
+            "--prompt-template",
+            "review.md ",
+            "--prompt-template",
+            " review.md ",
+            "--prompt-template",
+            "review[1].md ",
+            "--prompt-template",
+            prompt_url.as_str(),
+            "--prompt-template",
+            missing_url.as_str(),
+            "--prompt-template",
+            "missing-parent/../missing.md",
+            "--prompt-template",
+            plain_missing_url.as_str(),
+            "--prompt-template",
+            "missing.md",
+            "--mode",
+            "rpc",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1095,6 +1135,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     input.flush().unwrap();
     let (wire, response) = loop {
         let (wire, event) = receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(
+            !event["message"]
+                .as_str()
+                .is_some_and(|message| message.ends_with(": prompt template path does not exist")),
+            "resource diagnostics belong on stderr, got {wire}"
+        );
         if event["id"] == "commands" {
             break (wire, event);
         }
@@ -1111,6 +1157,10 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         ("unicode-bom", "visible".to_owned()),
         ("unicode-cut", format!("{}�...", "x".repeat(59))),
         ("two-boms", "\u{feff}---".to_owned()),
+        ("review", "Explicit file".to_owned()),
+        (" review", "Leading space".to_owned()),
+        ("review[1]", "Literal brackets".to_owned()),
+        ("url[1] notes", "File URL".to_owned()),
     ] {
         let command = commands
             .iter()
@@ -1124,7 +1174,7 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         .expect("builtin plan command provenance");
     assert_eq!(builtin["sourceInfo"]["source"], "builtin");
     assert_eq!(builtin["sourceInfo"]["scope"], "user");
-    for name in ["top", ".hidden", "ignored"] {
+    for name in ["top", ".hidden", "ignored", "review"] {
         assert!(
             commands
                 .iter()
@@ -1133,7 +1183,12 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
         );
     }
     assert!(
-        !commands.iter().any(|command| command["name"] == "deep"),
+        !commands.iter().any(|command| {
+            matches!(
+                command["name"].as_str(),
+                Some("deep" | "review1" | "missing1" | "space-decoy")
+            )
+        }),
         "{response}"
     );
     #[cfg(unix)]
@@ -1147,11 +1202,20 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     drop(input);
     let result = child.wait_with_output().unwrap();
     reader.join().unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("missing-parent"), "{stderr}");
+    for name in ["missing.md", "missing url.md", "missing[1].md"] {
+        let warning = format!("{name}: prompt template path does not exist");
+        assert_eq!(
+            stderr
+                .lines()
+                .filter(|line| line.ends_with(&warning))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
 }
 
 fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStream>, String) {
@@ -1164,17 +1228,25 @@ fn accept_proxy_request(listener: TcpListener) -> (TcpStream, BufReader<TcpStrea
 // Keep the same receiver across all requests handled by the fixture.
 fn handle_proxy_requests<T>(
     listener: TcpListener,
+    handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
+) -> T {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    handle_proxy_requests_while(listener, || Instant::now() < deadline, handle)
+}
+
+fn handle_proxy_requests_while<T>(
+    listener: TcpListener,
+    keep_waiting: impl Fn() -> bool,
     mut handle: impl FnMut(TcpStream, BufReader<TcpStream>, String) -> Option<T>,
 ) -> T {
     // Windows duplicates may not retain the original listener’s nonblocking mode.
     // Without this, accept can block after a reader has received the request.
     listener.set_nonblocking(true).unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         assert!(
-            Instant::now() < deadline,
-            "proxy request not received before deadline"
+            keep_waiting(),
+            "proxy fixture stopped before receiving the expected request"
         );
         if let Ok((socket, reader, first)) = receiver.try_recv() {
             if let Some(result) = handle(socket, reader, first) {
@@ -1198,9 +1270,7 @@ fn handle_proxy_requests<T>(
                     }
                 });
             }
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-            {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => panic!("proxy request not received: {error}"),
@@ -1626,6 +1696,287 @@ fn malformed_settings_keep_other_scope_package_resources_in_rpc() {
             "{reply}"
         );
     }
+}
+
+#[test]
+fn configured_skills_load_existing_paths_after_resolving_parents() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home[12]");
+    for (base, name) in [
+        (root.path(), "settings-skill"),
+        (home.as_path(), "home-skill"),
+        (root.path(), "glob-skill"),
+        (root.path(), "surviving-skill"),
+        (home.as_path(), "home-surviving-skill"),
+    ] {
+        let directory = base.join(name);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(
+            directory.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: Skill fixture\n---\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "skills": [
+                "absent[1]/../settings-skill/SKILL.md",
+                "~//absent[1]/../home-skill/SKILL.md",
+                "glob-*/SKILL.md",
+                "absent[1]/../surviving-*/SKILL.md",
+                "~//absent[1]/../home-surviving-*/SKILL.md",
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut child = isolated_cli_command(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--no-extensions", "--no-context-files"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id": "commands", "type": "get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("absent[1]"), "{stderr}");
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    let commands = reply["data"]["commands"].as_array().unwrap();
+    for name in [
+        "skill:settings-skill",
+        "skill:home-skill",
+        "skill:glob-skill",
+        "skill:surviving-skill",
+        "skill:home-surviving-skill",
+    ] {
+        assert!(
+            commands.iter().any(|command| command["name"] == name),
+            "{name}: {reply}"
+        );
+    }
+}
+
+#[test]
+fn home_relative_resources_preserve_literal_home_components() {
+    let root = tempfile::tempdir().unwrap();
+    let home_parent = root.path().join("home[12]");
+    let home = home_parent.join("profile[34]");
+    std::fs::create_dir_all(home.join("literal[1]")).unwrap();
+    let missing = [
+        (home.join("missing-template.md"), "prompt template"),
+        (
+            home_parent.join("missing-parent-template.md"),
+            "prompt template",
+        ),
+        (home_parent.join("missing-skill.md"), "skill"),
+    ];
+    let skill = home_parent.join("leaving-home");
+    std::fs::create_dir(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: leaving-home\ndescription: Skill fixture\n---\n",
+    )
+    .unwrap();
+    let mut home_with_separator = home.as_os_str().to_owned();
+    home_with_separator.push(std::path::MAIN_SEPARATOR_STR);
+    let prompts = [
+        ("~/prompts/*.md", "prompts", "review"),
+        ("~//other/*.md", "other", "triage"),
+        ("~/dir//x*.md", "dir", "x-ray"),
+    ];
+    for (_, dir, name) in prompts {
+        let dir = home.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{name}.md")), "Prompt fixture").unwrap();
+    }
+    let unmatched = ["no-match-*/../valid.md", "~/no-match-*/../valid.md"];
+    for dir in [root.path(), home.as_path()] {
+        std::fs::write(dir.join("valid.md"), "Parent glob must stay unmatched").unwrap();
+    }
+
+    let cli = || {
+        let mut command = isolated_cli_command(root.path());
+        command
+            .env("HOME", &home_with_separator)
+            .env("USERPROFILE", &home_with_separator)
+            .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+            .args(["--no-extensions", "--no-context-files"]);
+        command
+    };
+    for pattern in unmatched {
+        let output = cli()
+            .args(["--print", "--prompt-template", pattern])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{pattern}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr
+                .replace("\\\\", "/")
+                .contains("no-match-*/../valid.md\" matched no files"),
+            "{pattern}: {stderr}"
+        );
+    }
+
+    for configured in [false, true] {
+        let mut command = cli();
+        command.args(["--mode", "rpc"]);
+        if configured {
+            let patterns: Vec<_> = prompts
+                .iter()
+                .map(|(pattern, _, _)| *pattern)
+                .chain(unmatched)
+                .collect();
+            std::fs::write(
+                root.path().join("settings.json"),
+                json!({"prompts": patterns}).to_string(),
+            )
+            .unwrap();
+        } else {
+            command.arg("--no-prompt-templates");
+            for (pattern, _, _) in prompts {
+                command.args(["--prompt-template", pattern]);
+            }
+            command.args([
+                "--prompt-template",
+                "~/literal[1]/../missing-template.md",
+                "--prompt-template",
+                "~/literal[1]/../../missing-parent-template.md",
+                "--skill",
+                "~/literal[1]/../../missing-skill.md",
+                "--skill",
+                "~//../leaving-*/SKILL.md",
+            ]);
+        }
+
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            "{}",
+            json!({"id": "commands", "type": "get_commands"})
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{configured}: {output:?}");
+        if !configured {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for (path, kind) in &missing {
+                let warning = format!("{}: {kind} path does not exist", path.display());
+                assert_eq!(
+                    stderr
+                        .lines()
+                        .filter(|line| line.ends_with(&warning))
+                        .count(),
+                    1,
+                    "Expected one warning for {}: {stderr}",
+                    path.display()
+                );
+                assert!(!stdout.contains(&format!("{kind} path does not exist")));
+            }
+        }
+        let reply = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|reply| reply["id"] == "commands")
+            .unwrap();
+        let commands = reply["data"]["commands"].as_array().unwrap();
+        for (pattern, _, name) in prompts {
+            assert!(
+                commands.iter().any(|command| command["name"] == name),
+                "{configured}: {pattern}: {reply}"
+            );
+        }
+        assert!(
+            commands.iter().all(|command| command["name"] != "valid"),
+            "{configured}: {reply}"
+        );
+        if !configured {
+            assert!(
+                commands
+                    .iter()
+                    .any(|command| command["name"] == "skill:leaving-home"),
+                "{reply}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_extension_package_resolves_doubled_home_separator() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let package_name = root.path().file_name().unwrap().to_str().unwrap();
+    let package = home.join(package_name);
+    std::fs::create_dir_all(package.join("prompts")).unwrap();
+    std::fs::write(
+        package.join("pi-package.json"),
+        r#"{"pi":{"prompts":["prompts"]}}"#,
+    )
+    .unwrap();
+    std::fs::write(package.join("prompts/home-package.md"), "Package prompt").unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PI_RS_HOME", root.path().join("agent"))
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-session"])
+        .args(["--mode", "rpc", "--extension"])
+        .arg(format!("~//{package_name}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"commands","type":"get_commands"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|reply| reply["id"] == "commands")
+        .unwrap();
+    assert!(
+        reply["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "home-package"),
+        "{reply}"
+    );
 }
 
 #[test]
@@ -5163,7 +5514,72 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
+    check_selection_usage_delivery(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_stdin_eof_forwards_selection_and_shutdown_usage() {
+    check_selection_usage_delivery(true);
+}
+
+#[cfg(unix)]
+fn write_selection_usage_extension(directory: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
+    let extension = directory.join("selection.py");
+    std::fs::write(&extension, r##"#!/usr/bin/env python3
+import json, os, socket, sys
+duplex = '--pi-rs-extension-v1' not in sys.argv
+frame = json.loads(sys.stdin.readline()) if duplex else None
+request = frame['request'] if duplex else json.load(sys.stdin)
+mixed_entries = os.environ.get('PI_RS_TEST_MIXED_TRANSITION_ENTRIES') == '1'
+
+def append_usage(note):
+    assert frame['has_usage_records']
+    usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
+             'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
+    record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
+    print(json.dumps({'type':'append_usage','record':record}),flush=True)
+    assert json.loads(sys.stdin.readline()) == {'Ok':None}
+
+if request['type'] == 'describe':
+    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True,
+              'lifecycle_host_calls':True, 'session_transition_hook':True,
+              'transition_hook_host_calls':mixed_entries}
+elif request['type'] == 'before_session_transition':
+    event = request['event']
+    target_key = 'targetSessionFile' if duplex else 'target_session_file'
+    target = event[target_key] if event['type'] == 'session_before_switch' else None
+    result = target is not None and os.path.basename(target) == 'blocked-switch.jsonl'
+    if mixed_entries and not result:
+        assert frame['has_custom_entries']
+        print(json.dumps({'type':'append_entry','entry':{'customType':'before-switch','data':{'marker':1}}}),flush=True)
+        assert json.loads(sys.stdin.readline()) == {'Ok':None}
+        append_usage('session_before_switch')
+elif request['type'] == 'lifecycle':
+    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
+        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
+            assert gate.recv(1) == b'R'
+    note = request['event']['type']
+    if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
+        usage_note = note
+        if note == 'session_shutdown' and request['event']['reason'] == 'resume':
+            usage_note = 'session_shutdown:resume'
+        append_usage(usage_note)
+        with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
+            log.write(json.dumps(request['event']) + '\n')
+    result = None
+else:
+    result = None
+print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
+"##).unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[cfg(unix)]
+fn check_selection_usage_delivery(stdin_eof: bool) {
     let directory = tempfile::tempdir().unwrap();
     let gate = TcpListener::bind("127.0.0.1:0").unwrap();
     gate.set_nonblocking(true).unwrap();
@@ -5176,34 +5592,7 @@ fn rpc_notifies_native_extensions_of_actual_model_and_thinking_changes() {
         .to_string(),
     )
     .unwrap();
-    let extension = directory.path().join("selection.py");
-    std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, socket, sys
-duplex = '--pi-rs-extension-v1' not in sys.argv
-frame = json.loads(sys.stdin.readline()) if duplex else None
-request = frame['request'] if duplex else json.load(sys.stdin)
-if request['type'] == 'describe':
-    result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[], 'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True, 'lifecycle_host_calls':True}
-elif request['type'] == 'lifecycle':
-    if request['event']['type'] == 'thinking_level_select' and request['event']['level'] == 'low':
-        with socket.create_connection(('127.0.0.1', int(os.environ['SELECTION_GATE_PORT'])), timeout=15) as gate:
-            assert gate.recv(1) == b'R'
-    note = request['event']['type']
-    if note in ('thinking_level_select', 'model_select', 'session_shutdown'):
-        assert frame['has_usage_records']
-        usage = {'input':1,'output':0,'cacheRead':0,'cacheWrite':0,'totalTokens':1,
-                 'cost':{'input':0,'output':0,'cacheRead':0,'cacheWrite':0,'total':0}}
-        record = {'kind':'lifecycle','provider':'fixture','model':'child','note':note,'usage':usage}
-        print(json.dumps({'type':'append_usage','record':record}),flush=True)
-        assert json.loads(sys.stdin.readline()) == {'Ok':None}
-        with open(os.path.join(os.environ['PI_RS_HOME'], 'events.jsonl'), 'a') as log:
-            log.write(json.dumps(request['event']) + '\n')
-    result = None
-else:
-    result = None
-print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'version':1,'response':{'Ok':result}}))
-"##).unwrap();
-    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let extension = write_selection_usage_extension(directory.path());
     let path = directory.path().join("session.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
@@ -5236,14 +5625,20 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
     let output = child.stdout.take().unwrap();
     let (sender, receive) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
+        let mut delivery = Vec::new();
         for line in BufReader::new(output).lines().map_while(Result::ok) {
-            if sender
-                .send(serde_json::from_str::<Value>(&line).unwrap())
-                .is_err()
-            {
+            let event = serde_json::from_str::<Value>(&line).unwrap();
+            if event["type"] == "entry_appended" && event["entry"]["type"] == "usage" {
+                delivery.push(event["entry"]["note"].as_str().unwrap().to_owned());
+            } else if event["type"] == "response" && event["command"] == "shutdown" {
+                assert_eq!(event["success"], true, "{event}");
+                delivery.push("shutdown acknowledged".to_owned());
+            }
+            if sender.send(event).is_err() {
                 break;
             }
         }
+        delivery
     });
     let mut thinking_hook: Option<TcpStream> = None;
     for request in [
@@ -5308,10 +5703,12 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             });
         }
     }
-    writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    if !stdin_eof {
+        writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
+    }
     drop(input);
     let result = child.wait_with_output().unwrap();
-    reader.join().unwrap();
+    let delivery = reader.join().unwrap();
     assert!(
         result.status.success(),
         "{}",
@@ -5359,6 +5756,11 @@ print(json.dumps({'type':'complete','response':{'Ok':result}} if duplex else {'v
             "session_shutdown",
         ]
     );
+    let mut expected = notes;
+    if !stdin_eof {
+        expected.push("shutdown acknowledged");
+    }
+    assert_eq!(delivery, expected, "forward every committed usage in order");
 }
 
 #[cfg(unix)]
@@ -6714,6 +7116,9 @@ async fn headless_streams_delimit_retried_model_attempts() {
             kinds, expected,
             "{mode}, {rejects} rejects, abort={abort_retry}"
         );
+        if abort_retry && !shutdown_during_retry {
+            assert_eq!(events.last().unwrap()["aborted"], false, "{events:?}");
+        }
         let failed = &events[5];
         assert_eq!(failed["willRetry"], true);
         assert_eq!(failed["success"], false);
@@ -7824,6 +8229,148 @@ fn rpc_workspace_switch_defers_thinking_levels_and_orders_session_commands() {
     server.join().unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn rpc_switch_session_forwards_outgoing_entries_in_commit_order_before_reply() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.jsonl");
+    let blocked = root.path().join("blocked-switch.jsonl");
+    let target = root.path().join("target.jsonl");
+    for path in [&blocked, &target] {
+        Session::open(path)
+            .unwrap()
+            .set_working_directory(root.path())
+            .unwrap();
+    }
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"ollama":{"models":[{"id":"alpha","reasoning":true}]}}}).to_string(),
+    )
+    .unwrap();
+    let extension = write_selection_usage_extension(root.path());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .env("PI_RS_TEST_MIXED_TRANSITION_ENTRIES", "1")
+        .arg("--session")
+        .arg(&source)
+        .args([
+            "--mode",
+            "rpc",
+            "--offline",
+            "--no-mcp",
+            "--no-trust",
+            "--provider",
+            "ollama",
+            "--model",
+            "alpha",
+            "--thinking",
+            "off",
+            "--extension",
+        ])
+        .arg(extension)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in [
+        json!({"id":"blocked","type":"switch_session","sessionPath":blocked}),
+        json!({"id":"after-veto","type":"get_state"}),
+        json!({"id":"switch","type":"switch_session","sessionPath":target}),
+        json!({"id":"entries","type":"get_entries"}),
+    ] {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reply = |id: &str| {
+        events
+            .iter()
+            .enumerate()
+            .find(|(_, event)| event["type"] == "response" && event["id"] == id)
+            .unwrap_or_else(|| panic!("missing reply to {id}: {events:?}"))
+    };
+    let (blocked_index, blocked_reply) = reply("blocked");
+    let (switch_index, switch_reply) = reply("switch");
+    assert_eq!(blocked_reply["success"], true, "{blocked_reply}");
+    assert_eq!(blocked_reply["data"]["cancelled"], true, "{blocked_reply}");
+    assert_eq!(switch_reply["success"], true, "{switch_reply}");
+    assert_eq!(switch_reply["data"]["cancelled"], false, "{switch_reply}");
+
+    let source_session = Session::open_existing(&source).unwrap();
+    let (state_index, state_reply) = reply("after-veto");
+    assert_eq!(state_reply["success"], true, "{state_reply}");
+    assert_eq!(
+        state_reply["data"]["sessionId"],
+        json!(source_session.external_session_id()),
+        "{state_reply}"
+    );
+    assert!(blocked_index < state_index && state_index < switch_index);
+
+    let source_entries = pi_rs::pi_session::entries::project_entries(&source_session)
+        .unwrap()
+        .0;
+    let is_transition_entry = |entry: &Value| {
+        (entry["type"] == "custom" && entry["customType"] == "before-switch")
+            || (entry["type"] == "usage"
+                && matches!(
+                    entry["note"].as_str(),
+                    Some("session_before_switch" | "session_shutdown:resume")
+                ))
+    };
+    let committed: Vec<_> = source_entries
+        .iter()
+        .filter(|entry| is_transition_entry(entry))
+        .collect();
+    assert_eq!(committed.len(), 3, "{source_entries:?}");
+    assert_eq!(committed[0]["customType"], "before-switch");
+    assert_eq!(committed[1]["note"], "session_before_switch");
+    assert_eq!(committed[2]["note"], "session_shutdown:resume");
+
+    let outgoing: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            event["type"] == "entry_appended" && is_transition_entry(&event["entry"])
+        })
+        .map(|(index, event)| (index, &event["entry"]))
+        .collect();
+    assert_eq!(
+        outgoing.iter().map(|(_, entry)| *entry).collect::<Vec<_>>(),
+        committed,
+        "{events:?}"
+    );
+    assert!(
+        outgoing
+            .iter()
+            .all(|(index, _)| blocked_index < *index && *index < switch_index),
+        "{events:?}"
+    );
+
+    let (_, target_reply) = reply("entries");
+    assert_eq!(target_reply["success"], true, "{target_reply}");
+    assert!(
+        target_reply["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| !is_transition_entry(entry)),
+        "{target_reply}"
+    );
+}
+
 #[test]
 fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
     for control in ["abort", "shutdown"] {
@@ -7873,7 +8420,15 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
             );
             let _ = socket.write_all(body);
         });
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        let watch_usage = cfg!(unix) && control == "shutdown";
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        #[cfg(unix)]
+        if watch_usage {
+            command
+                .arg("--extension")
+                .arg(write_selection_usage_extension(root.path()));
+        }
+        let mut child = command
             .env("PI_RS_HOME", &home)
             .arg("--workspace")
             .arg(&launch)
@@ -7916,14 +8471,26 @@ fn rpc_abort_and_shutdown_cancel_pending_switch_and_queued_prompt() {
         .unwrap();
         writeln!(input, "{}", json!({"id":"control","type":control})).unwrap();
         let mut replies = Vec::new();
+        let mut shutdown_entries = 0;
         while replies.len() < 3 {
             let event = receive
                 .recv_timeout(Duration::from_secs(3))
                 .expect("control blocked by discovery");
+            if event["type"] == "entry_appended"
+                && event["entry"]["type"] == "usage"
+                && event["entry"]["note"] == "session_shutdown"
+            {
+                shutdown_entries += 1;
+            }
             if event.get("id").is_some() {
                 replies.push(event);
             }
         }
+        assert_eq!(
+            shutdown_entries,
+            usize::from(watch_usage),
+            "forward usage before acknowledging a shutdown that cancels a switch"
+        );
         assert_eq!(replies[0]["id"], "switch");
         assert_eq!(replies[0]["data"]["cancelled"], true);
         assert_eq!(replies[1]["id"], "prompt");
@@ -9923,6 +10490,180 @@ async fn rpc_get_entries_cursor_errors_match_while_idle_and_streaming() {
     fixture.join().unwrap();
     for (phase, actual, expected) in responses {
         assert_eq!(actual, expected, "{phase}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_shutdown_and_eof_reply_to_clears_accepted_during_session_start() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for (close_stdin, release_startup) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let extension = root.path().join("startup.py");
+        let journal = root.path().join("session.jsonl");
+        let waiting = root.path().join("startup.waiting");
+        let release = root.path().join("startup.release");
+        pi_rs::AgentInput::from(pi_rs::QueuedInput {
+            id: uuid::Uuid::new_v4(),
+            kind: pi_rs::InputKind::FollowUp,
+            content: "queued before startup".into(),
+        })
+        .apply(&mut Session::open(&journal).unwrap(), &mut |_| {})
+        .unwrap();
+        std::fs::write(
+            &extension,
+            r#"#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+request = json.load(sys.stdin)
+result = None
+if request['type'] == 'describe':
+    result = {'id':'clear-startup-fixture', 'dependencies':[], 'commands':[], 'tools':[],
+              'lifecycle_hook':True, 'session_lifecycle_hook':True}
+elif request.get('event', {}).get('type') == 'session_start':
+    gate = pathlib.Path(os.environ['PI_TEST_CLEAR_STARTUP_GATE'])
+    # Outlast the five-second input grace when the test leaves the gate closed.
+    deadline = time.monotonic() + 12
+    gate.with_suffix('.waiting').touch()
+    while not gate.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+print(json.dumps({'version':1,'response':{'Ok':result}}))
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(root.path())
+            .env("PI_RS_HOME", root.path().join("home"))
+            .env("PI_TEST_CLEAR_STARTUP_GATE", &release)
+            .arg("--session")
+            .arg(&journal)
+            .args([
+                "--mode",
+                "rpc",
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--extension",
+            ])
+            .arg(&extension)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut group = CliFixtureGroup::new(&child);
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        input
+            .write_all(b"{\"type\":\"clear_queue\",\"id\":\"shared\"}\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !waiting.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("session_start did not reach the gate");
+        input
+            .write_all(
+                concat!(
+                    "{\"type\":\"clear_queue\"}\n",
+                    "{\"type\":\"clear_queue\",\"id\":\"shared\"}\n",
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        if close_stdin {
+            drop(input);
+            if release_startup {
+                std::fs::write(&release, "").unwrap();
+            }
+        } else {
+            input
+                .write_all(
+                    concat!(
+                        "{\"type\":\"shutdown\",\"id\":\"stop\"}\n",
+                        "{\"type\":\"get_state\",\"id\":\"after-shutdown\"}\n",
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // The unreleased callback can hold startup for ten seconds.
+        // Verify that shutdown and EOF finish before that timeout.
+        let replies = tokio::time::timeout(Duration::from_secs(9), async {
+            let mut replies = Vec::new();
+            // Keep stdin open in the explicit shutdown cases.
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let event: Value = serde_json::from_str(&line).unwrap();
+                if event["type"] != "response" {
+                    continue;
+                }
+                if event["id"] == "after-shutdown" {
+                    assert_eq!(event["success"], false, "{event}");
+                    assert_eq!(event["error"], "worker is shutting down");
+                    if release_startup {
+                        std::fs::write(&release, "").unwrap();
+                    }
+                } else {
+                    replies.push(event);
+                }
+            }
+            assert!(child.wait().await.unwrap().success());
+            replies
+        })
+        .await
+        .expect("RPC did not finish draining clears after shutdown or EOF");
+        group.disarm();
+
+        assert_eq!(
+            replies.len(),
+            if close_stdin { 3 } else { 4 },
+            "{replies:?}"
+        );
+        for (reply, id) in replies[..3]
+            .iter()
+            .zip([Some("shared"), None, Some("shared")])
+        {
+            assert_eq!(reply["command"], "clear_queue", "{replies:?}");
+            assert_eq!(reply.get("id"), id.map(Value::from).as_ref(), "{reply}");
+            assert_eq!(reply["success"], release_startup, "{reply}");
+            if !release_startup {
+                assert!(
+                    reply["error"]
+                        .as_str()
+                        .is_some_and(|error| !error.is_empty()),
+                    "{reply}"
+                );
+            }
+        }
+        if !close_stdin {
+            assert_eq!(
+                replies[3],
+                json!({"type":"response","command":"shutdown","id":"stop","success":true})
+            );
+        }
+        if release_startup {
+            assert_eq!(
+                replies[0]["data"]["followUp"],
+                json!(["queued before startup"])
+            );
+            assert_eq!(replies[1]["data"]["followUp"], json!([]));
+            assert_eq!(replies[2]["data"]["followUp"], json!([]));
+        }
+        assert_eq!(
+            Session::snapshot(&journal).unwrap().queued_inputs().len(),
+            usize::from(!release_startup)
+        );
     }
 }
 
@@ -12711,14 +13452,20 @@ fn rpc_discovered_prompt_reports_extension_source() {
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let extension = root.path().join("fixture.js");
-    let prompt = root.path().join("discovered.md");
+    let extension_path = "native\u{3000}extensions/fixture.js";
+    let extension = root.path().join(extension_path);
+    let prompt = root.path().join("my\u{3000}prompts/discovered.md");
+    let other_prompt = root.path().join("my prompts/discovered.md");
+    for path in [&extension, &prompt, &other_prompt] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
     std::fs::write(&prompt, "---\ndescription: discovered prompt\n---\nHello").unwrap();
+    std::fs::write(&other_prompt, "Different prompt").unwrap();
     std::fs::write(&extension, r##"#!/usr/bin/env python3
 import json, sys
 request=json.load(sys.stdin)
 if request['type']=='describe': result={'id':'fixture','dependencies':[],'commands':[],'tools':[],'resource_discovery_hook':True}
-elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['discovered.md'],'themePaths':[]}
+elif request['type']=='discover_resources': result={'skillPaths':[],'promptPaths':['missing/../my\u3000prompts/discovered.md'],'themePaths':['missing-theme.json']}
 else: result=None
 print(json.dumps({'version':1,'response':{'Ok':result}}))
 "##).unwrap();
@@ -12735,15 +13482,21 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
                 "--offline",
                 "--extension",
             ])
-            .arg(&extension)
+            .arg(extension_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap(),
     );
     let mut input = child.0.stdin.take().unwrap();
     let output = child.0.stdout.take().unwrap();
+    let mut stderr = child.0.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stderr.read_to_string(&mut text).unwrap();
+        text
+    });
     let (sender, receiver) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         for line in BufReader::new(output).lines().map_while(Result::ok) {
@@ -12761,6 +13514,10 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     let response = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let event = receiver.recv_timeout(remaining).unwrap();
+        assert!(
+            !event.to_string().contains("missing-theme.json"),
+            "resource warnings belong on stderr: {event}"
+        );
         if event["id"] == "commands" {
             break event;
         }
@@ -12775,7 +13532,8 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         command["sourceInfo"],
         json!({
             "path":prompt.canonicalize().unwrap(), "source":"extension:fixture",
-            "scope":"temporary", "origin":"top-level", "baseDir":root.path().canonicalize().unwrap()
+            "scope":"temporary", "origin":"top-level",
+            "baseDir":extension.parent().unwrap().canonicalize().unwrap()
         })
     );
     writeln!(input, "{{\"type\":\"shutdown\"}}").unwrap();
@@ -12789,7 +13547,19 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         std::thread::sleep(Duration::from_millis(10));
     };
     reader.join().unwrap();
-    assert!(status.success(), "RPC process exited with {status}");
+    let stderr = stderr_reader.join().unwrap();
+    assert!(
+        status.success(),
+        "RPC process exited with {status}: {stderr}"
+    );
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.ends_with("missing-theme.json was not found"))
+            .count(),
+        1,
+        "{stderr}"
+    );
 }
 
 // Workers inherit the CLI's process group. Executable extensions have their own

@@ -225,6 +225,242 @@ async fn paired_remote_read_can_page_only_its_shell_transcripts() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[derive(Default)]
+struct TranscriptReadBackend {
+    access_error: Option<std::io::ErrorKind>,
+    calls: Mutex<Vec<PathBuf>>,
+}
+
+#[async_trait::async_trait]
+impl ReadOperations for TranscriptReadBackend {
+    async fn access(&self, path: &Path) -> Result<()> {
+        self.calls.lock().unwrap().push(path.to_owned());
+        match self.access_error {
+            Some(kind) => Err(std::io::Error::from(kind).into()),
+            None => Ok(()),
+        }
+    }
+
+    async fn read_file(&self, _: &Path) -> Result<Vec<u8>> {
+        assert!(self.access_error.is_none());
+        Ok(b"backend content".to_vec())
+    }
+}
+
+fn run_with_shell_temp_dir(test: &str, root_variable: &str, root: &Path, logs: &Path) {
+    // Keep the spill directory override isolated from other tests.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(root_variable, root)
+        .env("TMPDIR", logs)
+        .env("TMP", logs)
+        .env("TEMP", logs)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&child.stderr),
+    );
+}
+
+#[tokio::test]
+async fn remote_read_tries_published_transcripts_in_filename_order() {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+
+    const CHILD_ROOT: &str = "PI_RS_TEST_REMOTE_SHELL_VARIANT_ROOT";
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        let root = tempfile::tempdir().unwrap();
+        let logs = root.path().join("pi logs");
+        std::fs::create_dir(&logs).unwrap();
+        run_with_shell_temp_dir(
+            "remote_read_tries_published_transcripts_in_filename_order",
+            CHILD_ROOT,
+            root.path(),
+            &logs,
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let store = ShellOutputStore::default();
+    let bash = create_bash_tool_with_shell_outputs(
+        &root,
+        ShellConfig::default(),
+        Arc::new(Lines),
+        store.clone(),
+    )
+    .unwrap();
+    let context = || ToolContext {
+        operation_id: uuid::Uuid::new_v4(),
+        cancellation: CancellationToken::new(),
+    };
+    let result = bash.invoke(json!({"command":"large"}), context()).await;
+    let Outcome::TextResultWithStructuredContent {
+        details: Some(details),
+        ..
+    } = result
+    else {
+        panic!("unexpected result: {result:?}");
+    };
+    let published = Path::new(details["fullOutputPath"].as_str().unwrap());
+    let logs = root.join("pi logs");
+    assert_eq!(
+        published.parent().unwrap().canonicalize().unwrap(),
+        logs.canonicalize().unwrap()
+    );
+    let variant_dir = Path::new("pi\u{a0}logs");
+    let written = variant_dir.join(published.file_name().unwrap());
+
+    let denied_read =
+        create_read_tool_with_shell_outputs(&root, Arc::new(DenyRead), store.clone()).unwrap();
+    let page = denied_read
+        .invoke(json!({"path":published, "offset":2, "limit":1}), context())
+        .await;
+    assert!(
+        matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")),
+        "{page:?}"
+    );
+    let denied = denied_read
+        .invoke(json!({"path":root.join(&written)}), context())
+        .await;
+    assert!(
+        matches!(&denied, Outcome::Failed(text) if text.contains("remote access denied")),
+        "{denied:?}"
+    );
+
+    let missing = Arc::new(TranscriptReadBackend {
+        access_error: Some(NotFound),
+        ..Default::default()
+    });
+    let read = create_read_tool_with_shell_outputs(&root, missing.clone(), store.clone()).unwrap();
+    let page = read
+        .invoke(json!({"path":written, "offset":2, "limit":1}), context())
+        .await;
+    assert!(
+        matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")),
+        "{page:?}"
+    );
+    assert_eq!(
+        std::mem::take(&mut *missing.calls.lock().unwrap()),
+        vec![root.join(&written)]
+    );
+
+    for access_error in [None, Some(PermissionDenied)] {
+        let backend = Arc::new(TranscriptReadBackend {
+            access_error,
+            ..Default::default()
+        });
+        let read =
+            create_read_tool_with_shell_outputs(&root, backend.clone(), store.clone()).unwrap();
+        let outcome = read.invoke(json!({"path":written}), context()).await;
+        match access_error {
+            None => {
+                assert!(matches!(&outcome, Outcome::Succeeded(text) if text == "backend content"));
+            }
+            Some(kind) => {
+                let error = std::io::Error::from(kind).to_string();
+                assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+            }
+        }
+        assert_eq!(*backend.calls.lock().unwrap(), vec![root.join(&written)]);
+    }
+
+    let unpublished = logs.join("unpublished.log");
+    std::fs::write(&unpublished, "host-only content").unwrap();
+    let written = variant_dir.join("unpublished.log");
+    let outcome = read.invoke(json!({"path":written}), context()).await;
+    let error = std::io::Error::from(NotFound).to_string();
+    assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+    assert_eq!(
+        *missing.calls.lock().unwrap(),
+        vec![root.join(written), unpublished]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_read_keeps_symlinked_spill_separate_from_backend_paths() {
+    use std::io::ErrorKind::PermissionDenied;
+
+    const CHILD_ROOT: &str = "PI_RS_TEST_REMOTE_SHELL_SYMLINK_ROOT";
+    let Some(root) = std::env::var_os(CHILD_ROOT) else {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("work/logs")).unwrap();
+        std::fs::create_dir_all(root.join("other/logs")).unwrap();
+        std::fs::create_dir(root.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("other/sub"), root.join("work/link")).unwrap();
+        run_with_shell_temp_dir(
+            "remote_read_keeps_symlinked_spill_separate_from_backend_paths",
+            CHILD_ROOT,
+            &root,
+            &root.join("work/link/../logs"),
+        );
+        return;
+    };
+    let root = PathBuf::from(root);
+    let work = root.join("work");
+    let store = ShellOutputStore::default();
+    let bash = create_bash_tool_with_shell_outputs(
+        &work,
+        ShellConfig::default(),
+        Arc::new(Lines),
+        store.clone(),
+    )
+    .unwrap();
+    let context = || ToolContext {
+        operation_id: uuid::Uuid::new_v4(),
+        cancellation: CancellationToken::new(),
+    };
+    let result = bash.invoke(json!({"command":"large"}), context()).await;
+    let Outcome::TextResultWithStructuredContent {
+        details: Some(details),
+        ..
+    } = result
+    else {
+        panic!("unexpected result: {result:?}");
+    };
+    let published = Path::new(details["fullOutputPath"].as_str().unwrap());
+    let filename = published.file_name().unwrap();
+    assert_eq!(published, root.join("other/logs").join(filename));
+
+    let collision = work.join("logs").join(filename);
+    let alias = root.join("other/sub/../logs").join(filename);
+    for access_error in [None, Some(PermissionDenied)] {
+        let backend = Arc::new(TranscriptReadBackend {
+            access_error,
+            ..Default::default()
+        });
+        let read =
+            create_read_tool_with_shell_outputs(&work, backend.clone(), store.clone()).unwrap();
+        let page = read
+            .invoke(json!({"path":published, "offset":2, "limit":1}), context())
+            .await;
+        assert!(matches!(&page, Outcome::Succeeded(text) if text.starts_with("hello\n")));
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        for path in [&collision, &alias] {
+            let outcome = read.invoke(json!({"path":path}), context()).await;
+            match access_error {
+                None => {
+                    assert!(
+                        matches!(&outcome, Outcome::Succeeded(text) if text == "backend content")
+                    );
+                }
+                Some(kind) => {
+                    let error = std::io::Error::from(kind).to_string();
+                    assert!(matches!(&outcome, Outcome::Failed(text) if text == &error));
+                }
+            }
+        }
+        assert_eq!(
+            *backend.calls.lock().unwrap(),
+            vec![collision.clone(), published.to_owned()]
+        );
+    }
+}
+
 #[tokio::test]
 async fn coding_tools_share_transcripts_between_injected_backends() {
     let root = tempfile::tempdir().unwrap();

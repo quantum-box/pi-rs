@@ -6,23 +6,35 @@ use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use pi_rs_core::{
-    Extension, ExtensionResult, ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint,
-    ToolContext, ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
+    CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart, Extension, ExtensionResult,
+    ExtensionState, Outcome, RequestPurpose, Tool, ToolConstraint, ToolContext,
+    ToolGrammarVariants, ToolHost, ToolReply, ToolSpec, json_syntax_diagnostic,
 };
 use rquickjs::{
-    AsyncContext, AsyncRuntime, Promise,
+    Array, AsyncContext, AsyncRuntime, Ctx, Exception, Function, Object, Promise,
     function::{Async, Func},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
-use crate::tool_search::{SearchDocument, rank};
+use crate::tool_search::{SearchDocument, rank_with_name_normalization};
 
 const ID: &str = "codemode";
+// Bump when the native Rust VM protocol or global host calling convention changes.
+const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
+// The admitted bootstrap is part of the on-disk VM fingerprint. Live tool
+// discovery can change independently of journalled executions.
+const BOOTSTRAP: &str = include_str!("codemode-replay-bootstrap.js");
+const LIVE_BOOTSTRAP: &str = include_str!("codemode-bootstrap.js");
+const REPLAY_CLOCK: &str = include_str!("codemode-replay-clock.js");
+const REPLAY_CALLS: &str = include_str!("codemode-replay-calls.js");
+const REPLAY_NAMESPACE_CALLS: &str = include_str!("codemode-replay-namespace-calls.js");
+const REPLAY_NAMESPACES: &str = include_str!("codemode-replay-namespaces.js");
 const SOURCE_GRAMMAR: &str = r#"
 start: options_source | plain_source
 options_source: OPTIONS_LINE NEWLINE SOURCE
@@ -32,7 +44,8 @@ OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
 NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 "#;
-const MODEL_OPERATION: &str = "pi_model_operation";
+const MODEL_OPERATION: &str = pi_rs_core::CODE_MODE_MODEL_OPERATION;
+const MODEL_QUEUE_NAMESPACE: &str = "\0pi-model-operation";
 const GENERATE_IMAGES: &str = "models.generateImages";
 const MAX_OUTPUT: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
@@ -67,31 +80,64 @@ struct CallProgress {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subject: Option<serde_json::Map<String, Value>>,
+    #[serde(skip)]
+    dropped_subject: Option<String>,
 }
 
 struct NestedProgress {
     operation: String,
     calls: Vec<CallProgress>,
     omitted: u64,
+    byte_omissions: u64,
 }
 
 impl NestedProgress {
-    fn snapshot(&self, settle: bool) -> Value {
-        let calls: Vec<_> = self
-            .calls
+    // Keep complete rows while leaving room for the Durable progress envelope.
+    const CALLS_BUDGET_BYTES: usize = 30 * 1024;
+
+    fn has_subject_metadata(&self) -> bool {
+        self.calls
             .iter()
-            .map(|call| {
-                let mut value = json!(call);
-                if settle && call.status == CallStatus::Running {
-                    value["status"] = json!(CallStatus::Cancelled);
-                }
-                value
-            })
-            .collect();
-        json!({"content":[],"details":{"calls":calls,"omittedCalls":self.omitted}})
+            .any(|call| call.subject.is_some() || call.dropped_subject.is_some())
     }
 
-    async fn publish(&self, host: &dyn ToolHost, settle: bool) {
+    fn snapshot(&self, settle: bool) -> Value {
+        let budget = if self.has_subject_metadata() {
+            Self::CALLS_BUDGET_BYTES
+        } else {
+            usize::MAX
+        };
+        json!({"content": [], "details": self.details(settle, budget)})
+    }
+
+    fn details(&self, settle: bool, mut remaining: usize) -> Value {
+        let mut calls = Vec::with_capacity(self.calls.len());
+        for call in &self.calls {
+            let mut value = json!(call);
+            if let Some(reason) = &call.dropped_subject {
+                value["diagnostics"] = json!([{
+                    "severity":"warn", "code":"subject_dropped", "message":reason
+                }]);
+            }
+            if settle && call.status == CallStatus::Running {
+                value["status"] = json!(CallStatus::Cancelled);
+            }
+            let size = value.to_string().len() + 1;
+            let Some(budget) = remaining.checked_sub(size) else {
+                break;
+            };
+            remaining = budget;
+            calls.push(value);
+        }
+        let omitted = self
+            .omitted
+            .saturating_add((self.calls.len() - calls.len()) as u64);
+        json!({"calls":calls,"omittedCalls":omitted})
+    }
+
+    async fn publish(&mut self, host: &dyn ToolHost, settle: bool) {
         let fallback = (!settle
             && (self.calls.len() == MAX_PROGRESS_CALLS
                 || self
@@ -101,9 +147,14 @@ impl NestedProgress {
         .then(|| self.snapshot(true));
         // Reporting is best effort. A slow embedder must not hold the script
         // or its shutdown window open.
+        let snapshot = self.snapshot(settle);
+        self.byte_omissions = fallback.as_ref().unwrap_or(&snapshot)["details"]["omittedCalls"]
+            .as_u64()
+            .unwrap_or_default()
+            .saturating_sub(self.omitted);
         let _ = tokio::time::timeout(
             PROGRESS_WAIT,
-            host.report_progress_with_settlement(self.snapshot(settle), fallback),
+            host.report_progress_with_settlement(snapshot, fallback),
         )
         .await;
     }
@@ -111,7 +162,7 @@ impl NestedProgress {
     async fn start(&mut self, host: &dyn ToolHost, name: &str, arguments: &str) -> Option<usize> {
         if self.calls.len() == MAX_PROGRESS_CALLS {
             self.omitted = self.omitted.saturating_add(1);
-            host.update_progress_omitted_calls(self.omitted);
+            host.update_progress_omitted_calls(self.omitted.saturating_add(self.byte_omissions));
             if self.omitted == 1 {
                 self.publish(host, false).await;
             }
@@ -125,6 +176,8 @@ impl NestedProgress {
             status: CallStatus::Running,
             duration_ms: None,
             error: None,
+            subject: None,
+            dropped_subject: None,
         });
         self.publish(host, false).await;
         Some(index)
@@ -136,12 +189,20 @@ impl NestedProgress {
         index: usize,
         started: Instant,
         outcome: &Outcome,
+        subject: Option<pi_rs_core::NestedToolSubject>,
         cancelled: bool,
     ) {
         if matches!(outcome, Outcome::Pending { .. }) {
             return;
         }
         let call = &mut self.calls[index];
+        match subject {
+            Some(Ok(subject)) => call.subject = Some(subject),
+            Some(Err(reason)) => {
+                call.dropped_subject = Some(progress_preview(&reason, ERROR_PREVIEW_UNITS));
+            }
+            None => {}
+        }
         call.duration_ms = Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64);
         if call.name == GENERATE_IMAGES
             && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
@@ -484,6 +545,17 @@ impl Tool for ScriptTool {
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         Outcome::Failed("codemode requires the native tool host".into())
     }
+    async fn invoke_with_host(
+        &self,
+        arguments: Value,
+        context: ToolContext,
+        previous: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> Outcome {
+        self.invoke_transaction(arguments, context, previous, host)
+            .await
+            .outcome
+    }
     async fn invoke_transaction(
         &self,
         arguments: Value,
@@ -503,6 +575,14 @@ impl Tool for ScriptTool {
         host_timeout: Option<Duration>,
     ) -> ToolReply {
         let started = Instant::now();
+        let replay_started = match host
+            .supports_code_mode_start()
+            .then(wall_time_millis)
+            .transpose()
+        {
+            Ok(started) => started,
+            Err(error) => return Outcome::Failed(error).into(),
+        };
         let Some(code) = arguments["code"].as_str() else {
             return Outcome::Failed("code must be a string".into()).into();
         };
@@ -510,20 +590,56 @@ impl Tool for ScriptTool {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let (options, source) = match options(code, maximum) {
+        let (mut options, source) = match options(code, maximum) {
             Ok(value) => value,
             Err(error) => return Outcome::Failed(error).into(),
         };
         if previous.is_some_and(|state| state.version != 1 || !state.data.is_object()) {
             return Outcome::Failed("invalid codemode store state".into()).into();
         }
-        let deadline = match options
-            .timeout
-            .map(|timeout| ScriptDeadline::new(started, timeout))
-            .transpose()
-        {
-            Ok(deadline) => deadline,
-            Err(error) => return Outcome::Failed(error).into(),
+        let store = previous
+            .map(|state| state.data.clone())
+            .unwrap_or_else(|| json!({}));
+        let (input, deadline) = if let Some(replay_started) = replay_started {
+            let model_tool = host
+                .tools()
+                .into_iter()
+                .find(|tool| tool.name == MODEL_OPERATION);
+            let rounds = host.supports_code_mode_rounds()
+                && (model_tool.is_none() || host.supports_code_mode_model_operations());
+            let restored = restore_script_start(
+                code,
+                &options,
+                &context,
+                host.as_ref(),
+                store,
+                replay_started,
+                (rounds, model_tool),
+            )
+            .await;
+            let (restored, deadline, rounds) = match restored {
+                Ok(restored) => restored,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            options.max_output_tokens = restored.max_output_tokens;
+            options.timeout = restored.timeout_millis.map(Duration::from_millis);
+            (
+                ScriptInput::Durable {
+                    start: Box::new(restored),
+                    rounds,
+                },
+                deadline,
+            )
+        } else {
+            let deadline = match options
+                .timeout
+                .map(|timeout| ScriptDeadline::new(started, timeout))
+                .transpose()
+            {
+                Ok(deadline) => deadline,
+                Err(error) => return Outcome::Failed(error).into(),
+            };
+            (ScriptInput::Live(store), deadline)
         };
         static WORKERS: OnceLock<Arc<WorkerPool>> = OnceLock::new();
         let workers = WORKERS.get_or_init(|| WorkerPool::new(worker_limit));
@@ -557,9 +673,6 @@ impl Tool for ScriptTool {
                 return error.reply(started.elapsed(), options.timeout, (workers.limit)());
             }
         };
-        let store = previous
-            .map(|state| state.data.clone())
-            .unwrap_or_else(|| json!({}));
         let sink = Arc::new(Mutex::new(Output::default()));
         let worker_sink = sink.clone();
         let worker_cancel = context.cancellation.child_token();
@@ -591,12 +704,13 @@ impl Tool for ScriptTool {
                         operation: worker_context.operation_id.to_string(),
                         calls: Vec::new(),
                         omitted: 0,
+                        byte_omissions: 0,
                     }))
                 });
                 let cancellation = worker_context.cancellation.clone();
                 let result = evaluate(
                     &source,
-                    store,
+                    input,
                     host.clone(),
                     worker_context,
                     deadline,
@@ -605,13 +719,13 @@ impl Tool for ScriptTool {
                 )
                 .await;
                 cancellation.cancel();
-                if let Some(progress) = progress {
-                    let progress = progress.lock().await;
-                    if !progress.calls.is_empty() {
+                if let Some(progress) = &progress {
+                    let mut progress = progress.lock().await;
+                    if !matches!(result, Ok(None)) && !progress.calls.is_empty() {
                         progress.publish(host.as_ref(), true).await;
                     }
                 }
-                result
+                (result, progress)
             });
             Ok::<_, &str>((result, permit))
         });
@@ -639,7 +753,7 @@ impl Tool for ScriptTool {
         if start.send(permit).is_err() {
             return Outcome::Failed("Codemode worker stopped before startup".into()).into();
         }
-        let (result, permit) = match worker.await {
+        let ((result, progress), permit) = match worker.await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return Outcome::Failed(error.into()).into(),
             Err(error) => {
@@ -654,7 +768,8 @@ impl Tool for ScriptTool {
                 json!({}),
                 Some("Script output limit exceeded".into()),
             ),
-            Ok(result) => (result.ok, result.changed, result.store, result.error),
+            Ok(None) => return Outcome::Skipped("Code Mode VM parked".into()).into(),
+            Ok(Some(result)) => (result.ok, result.changed, result.store, result.error),
             Err(error) => (false, false, json!({}), Some(error)),
         };
         let elapsed = started.elapsed();
@@ -689,9 +804,42 @@ impl Tool for ScriptTool {
         let content = output["content"].as_array().into_iter().flatten();
         let has_image = content.clone().any(|block| block["type"] == "image");
         let outcome = if success || has_image {
-            Outcome::Structured {
-                data: output,
-                attachments: vec![],
+            let mut details = None;
+            if let Some(progress) = progress {
+                let progress = progress.lock().await;
+                if progress.has_subject_metadata() {
+                    // The after-hook checkpoint retains the input and the outcome.
+                    // The settled after-hook result can retain the outcome twice, once as
+                    // structured output and once as its serialized text projection.
+                    let encoded = output.to_string();
+                    let escaped = encoded
+                        .bytes()
+                        .filter(|byte| matches!(byte, b'"' | b'\\'))
+                        .count();
+                    let after_result_bytes =
+                        encoded.len().saturating_mul(2).saturating_add(escaped);
+                    let checkpoint_bytes =
+                        arguments.to_string().len().saturating_add(encoded.len());
+                    let remaining =
+                        (54usize * 1024).saturating_sub(checkpoint_bytes.max(after_result_bytes));
+                    if remaining > 0 {
+                        details = Some(
+                            progress
+                                .details(true, remaining.min(NestedProgress::CALLS_BUDGET_BYTES)),
+                        );
+                    }
+                }
+            }
+            match details {
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: output,
+                    attachments: vec![],
+                    details,
+                },
+                None => Outcome::Structured {
+                    data: output,
+                    attachments: vec![],
+                },
             }
         } else {
             Outcome::Failed(
@@ -841,6 +989,18 @@ impl ScriptDeadline {
         Ok(Self { at, timeout })
     }
 
+    fn from_start(start: &CodeModeStart, now_millis: i64) -> Result<Option<Self>, String> {
+        let Some(deadline) = start.deadline_millis()? else {
+            return Ok(None);
+        };
+        let timeout = Duration::from_millis(start.timeout_millis.ok_or("Invalid script deadline")?);
+        let remaining = deadline.saturating_sub(now_millis).max(0) as u64;
+        let at = Instant::now()
+            .checked_add(Duration::from_millis(remaining))
+            .ok_or("Invalid script deadline")?;
+        Ok(Some(Self { at, timeout }))
+    }
+
     fn elapsed(self) -> bool {
         Instant::now() >= self.at
     }
@@ -853,15 +1013,214 @@ impl ScriptDeadline {
     }
 }
 
+fn wall_time_millis() -> Result<i64, String> {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Invalid Code Mode wall clock")?;
+    i64::try_from(elapsed.as_millis()).map_err(|_| "Invalid Code Mode wall clock".into())
+}
+
+fn visible_script_tools(host: &dyn ToolHost) -> Vec<ToolSpec> {
+    host.tools()
+        .into_iter()
+        .filter(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "codemode" | "tool_search" | MODEL_OPERATION
+            )
+        })
+        .collect()
+}
+
+fn script_fingerprint(code: &str, rounds: bool) -> String {
+    // Keep the original VM fingerprint. Discovery behavior is saved separately
+    // because it can affect the calls the script reconstructs during replay.
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(REPLAY_VM_PROTOCOL);
+    let source_files = [
+        BOOTSTRAP,
+        REPLAY_CLOCK,
+        if rounds { REPLAY_CALLS } else { "" },
+    ];
+    for source in source_files {
+        let normalized = source.replace("\r\n", "\n");
+        fingerprint.update((normalized.len() as u64).to_le_bytes());
+        fingerprint.update(normalized);
+    }
+    fingerprint.update(code);
+    format!("{:x}", fingerprint.finalize())
+}
+
+async fn restore_script_start(
+    code: &str,
+    options: &Options,
+    context: &ToolContext,
+    host: &dyn ToolHost,
+    store: Value,
+    started_at_millis: i64,
+    (rounds, model_tool): (bool, Option<ToolSpec>),
+) -> Result<(CodeModeStart, Option<ScriptDeadline>, bool), String> {
+    let has_models = model_tool.is_some();
+    let fingerprint = script_fingerprint(code, rounds);
+    let random_seed = u32::from_be_bytes(context.operation_id.as_bytes()[..4].try_into().unwrap());
+    let timeout_millis = options
+        .timeout
+        .map(|timeout| {
+            u64::try_from(timeout.as_millis().max(1)).map_err(|_| "Invalid script deadline")
+        })
+        .transpose()?;
+    let tools: Vec<_> = visible_script_tools(host)
+        .into_iter()
+        .chain(model_tool.filter(|_| rounds))
+        .collect();
+    let namespaces = if rounds {
+        host.code_mode_namespaces().to_vec()
+    } else {
+        Vec::new()
+    };
+    let direct: BTreeSet<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let declared = recorded_namespaces(&namespaces);
+    let mut registered = host.script_tool_namespaces();
+    registered.retain(|name, _| direct.contains(name.as_str()) || declared.contains_key(name));
+    for (name, namespace) in declared {
+        if !direct.contains(name.as_str()) {
+            registered.entry(name).or_insert(namespace);
+        }
+    }
+    let original_names = host.script_tool_original_names();
+    let mcp_search_names = registered
+        .iter()
+        .filter(|(_, namespace)| namespace.starts_with("mcp__"))
+        .map(|(name, _)| {
+            (
+                name.clone(),
+                original_names.get(name).unwrap_or(name).clone(),
+            )
+        })
+        .collect();
+    let candidate = CodeModeStart {
+        fingerprint: fingerprint.clone(),
+        registered_discovery: true,
+        mcp_search_names: Some(mcp_search_names),
+        script_tool_namespaces: Some(registered),
+        started_at_millis,
+        random_seed,
+        timeout_millis,
+        max_output_tokens: options.max_output_tokens,
+        tools,
+        namespaces,
+        output_schemas: host
+            .script_output_schemas()
+            .into_iter()
+            .map(|(name, schema)| (name, (*schema).clone()))
+            .collect(),
+        store,
+    };
+    let legacy_fingerprint = rounds.then(|| script_fingerprint(code, false));
+    let saved = tokio::select! {
+        biased;
+        _ = context.cancellation.cancelled() => return Err("Script cancelled during Code Mode startup".into()),
+        start = host.code_mode_start_compatible(candidate, legacy_fingerprint.clone()) => start?,
+    };
+    let rounds = if saved.fingerprint == fingerprint {
+        rounds
+    } else if rounds
+        && (has_models
+            || saved
+                .tools
+                .iter()
+                .any(|tool| tool.name == "foreground_subagent"))
+        && legacy_fingerprint.as_deref() == Some(saved.fingerprint.as_str())
+    {
+        // Older releases used live calls when a model operation or foreground
+        // subagent was configured. Reuse that protocol and its original calls.
+        false
+    } else {
+        return Err("Code Mode cannot resume a different script or VM".into());
+    };
+    let deadline = ScriptDeadline::from_start(&saved, wall_time_millis()?)?;
+    if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
+        return Err(deadline.error());
+    }
+    Ok((saved, deadline, rounds))
+}
+
+enum ScriptInput {
+    Live(Value),
+    Durable {
+        start: Box<CodeModeStart>,
+        rounds: bool,
+    },
+}
+
+#[derive(Clone)]
+struct ModelQueue {
+    namespace: String,
+    call: String,
+}
+
+impl ModelQueue {
+    fn from_start(start: &CodeModeStart) -> Self {
+        let mut namespace = MODEL_QUEUE_NAMESPACE.to_owned();
+        loop {
+            let call = format!("{namespace}__call");
+            let namespace_used = start.namespaces.iter().any(|entry| entry.name == namespace);
+            let call_used = start
+                .tools
+                .iter()
+                .chain(start.namespaces.iter().flat_map(|entry| entry.tools.iter()))
+                .any(|tool| tool.name == call);
+            if !namespace_used && !call_used {
+                return Self { namespace, call };
+            }
+            namespace.push('-');
+        }
+    }
+}
+
+enum ScriptCatalog {
+    Live(BTreeMap<String, String>),
+    Recorded(BTreeMap<String, String>),
+    Legacy,
+}
+
+struct ScriptEnvironment {
+    store: Value,
+    catalog: ScriptCatalog,
+    mcp_search_names: Option<BTreeMap<String, String>>,
+    output_schemas: BTreeMap<String, Arc<Value>>,
+    rounds: bool,
+    model_queue: Option<ModelQueue>,
+}
+
+fn recorded_namespaces(namespaces: &[pi_rs_core::CodeModeNamespace]) -> BTreeMap<String, String> {
+    let mut recorded = BTreeMap::new();
+    for namespace in namespaces {
+        for tool in &namespace.tools {
+            recorded
+                .entry(tool.name.clone())
+                .or_insert_with(|| namespace.name.clone());
+        }
+    }
+    recorded
+}
+
+struct RoundScriptContext<'a> {
+    cancellation: &'a pi_rs_core::CancellationToken,
+    deadline: Option<ScriptDeadline>,
+    output: &'a Mutex<Output>,
+    model_call: Option<&'a str>,
+}
+
 async fn evaluate(
     source: &str,
-    store: Value,
+    input: ScriptInput,
     host: Arc<dyn ToolHost>,
     context: ToolContext,
     deadline: Option<ScriptDeadline>,
     sink: Arc<Mutex<Output>>,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
-) -> Result<Completion, String> {
+) -> Result<Option<Completion>, String> {
     if context.cancellation.is_cancelled() {
         return Err("Script cancelled".into());
     }
@@ -880,40 +1239,133 @@ async fn evaluate(
     let javascript = AsyncContext::full(&runtime)
         .await
         .map_err(|error| error.to_string())?;
-    let documents: Arc<Vec<_>> = Arc::new(
-        host.tools()
-            .into_iter()
-            .filter(|tool| {
-                !matches!(
-                    tool.name.as_str(),
-                    "codemode" | "tool_search" | MODEL_OPERATION
+    let (tools, environment, clock, namespaces) = match input {
+        ScriptInput::Live(store) => (
+            visible_script_tools(host.as_ref()),
+            ScriptEnvironment {
+                store,
+                catalog: ScriptCatalog::Live(host.script_tool_namespaces()),
+                mcp_search_names: None,
+                output_schemas: host.script_output_schemas(),
+                rounds: false,
+                model_queue: None,
+            },
+            None,
+            Vec::new(),
+        ),
+        ScriptInput::Durable { start, rounds } => {
+            let model_queue = (rounds
+                && start.tools.iter().any(|tool| tool.name == MODEL_OPERATION))
+            .then(|| ModelQueue::from_start(&start));
+            let catalog = if start.registered_discovery {
+                ScriptCatalog::Recorded(
+                    start
+                        .script_tool_namespaces
+                        .unwrap_or_else(|| recorded_namespaces(&start.namespaces)),
                 )
-            })
-            .map(|tool| SearchDocument {
-                namespace: tool_namespace(&tool.name),
-                tool,
-            })
-            .collect(),
-    );
+            } else {
+                ScriptCatalog::Legacy
+            };
+            let tools = start
+                .tools
+                .into_iter()
+                .filter(|tool| tool.name != MODEL_OPERATION)
+                .collect();
+            (
+                tools,
+                ScriptEnvironment {
+                    store: start.store,
+                    catalog,
+                    mcp_search_names: start.mcp_search_names,
+                    output_schemas: start
+                        .output_schemas
+                        .into_iter()
+                        .map(|(name, schema)| (name, Arc::new(schema)))
+                        .collect(),
+                    rounds,
+                    model_queue,
+                },
+                Some((start.started_at_millis, start.random_seed)),
+                start.namespaces,
+            )
+        }
+    };
+    let mut names: BTreeSet<_> = tools.iter().map(|tool| tool.name.clone()).collect();
+    let namespaced = namespaces
+        .iter()
+        .flat_map(|namespace| namespace.tools.iter())
+        .filter(|tool| names.insert(tool.name.clone()))
+        .cloned()
+        .collect::<Vec<_>>();
+    let tools = tools.into_iter().chain(namespaced).collect();
     let code = format!("__run(async () => {{\n{source}\n}})");
     let output_cancellation = context.cancellation.clone();
     let startup_progress = progress
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
+    let rounds = environment.rounds;
+    let model_queue = environment.model_queue.clone();
     let operation = javascript.async_with(async move |ctx| {
-        let result: rquickjs::Result<String> = async {
+        let result: rquickjs::Result<Option<String>> = async {
+            let clock = if let Some((started_at, seed)) = clock {
+                ctx.globals()
+                    .set("__piReplayStartedAt", started_at as f64)?;
+                ctx.globals().set("__piReplaySeed", seed)?;
+                Some(ctx.eval::<Function, _>(REPLAY_CLOCK)?)
+            } else {
+                None
+            };
             install_globals(
                 &ctx,
-                documents,
-                host,
-                store,
-                sink,
-                output_cancellation,
-                progress,
+                tools,
+                host.clone(),
+                environment,
+                sink.clone(),
+                output_cancellation.clone(),
+                progress.clone(),
             )?;
-            match ctx.eval::<Promise, _>(code) {
-                Ok(promise) => promise.into_future::<String>().await,
-                Err(error) => Err(error),
+            if rounds {
+                let pending: Vec<_> = namespaces
+                    .iter()
+                    .filter(|ns| ns.pending)
+                    .map(|ns| ns.name.as_str())
+                    .collect();
+                let mut dispatch_prefixes = pending.clone();
+                if let Some(queue) = &model_queue {
+                    dispatch_prefixes.push(queue.namespace.as_str());
+                }
+                let queue: Object = if dispatch_prefixes.is_empty() {
+                    ctx.eval(REPLAY_CALLS)?
+                } else {
+                    let install_queue = ctx.eval::<Function, _>(REPLAY_NAMESPACE_CALLS)?;
+                    install_queue.call((serde_json::to_string(&dispatch_prefixes).unwrap(),))?
+                };
+                if !namespaces.is_empty() {
+                    let install_namespaces = ctx.eval::<Function, _>(REPLAY_NAMESPACES)?;
+                    install_namespaces
+                        .call::<_, ()>((serde_json::to_string(&pending).unwrap(),))?;
+                }
+                queue.set("clock", clock.expect("initialized replay clock"))?;
+                let promise = ctx.eval::<Promise, _>(code)?;
+                advance_script(
+                    &ctx,
+                    queue,
+                    promise,
+                    host.as_ref(),
+                    progress,
+                    RoundScriptContext {
+                        cancellation: &output_cancellation,
+                        deadline,
+                        output: sink.as_ref(),
+                        model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
+                    },
+                )
+                .await
+            } else {
+                ctx.eval::<Promise, _>(code)?
+                    .into_future::<String>()
+                    .await
+                    .map(Some)
             }
         }
         .await;
@@ -935,6 +1387,7 @@ async fn evaluate(
     let mut operation = std::pin::pin!(operation);
     let operation = poll_fn(|cx| match operation.as_mut().poll(cx) {
         Poll::Ready(result) => Poll::Ready(result),
+        Poll::Pending if rounds => Poll::Pending,
         Poll::Pending => {
             // async_with polls host futures and drains QuickJS jobs before it
             // yields. This runtime belongs to this script, and a pending host
@@ -982,23 +1435,192 @@ async fn evaluate(
     if let Some(deadline) = deadline.filter(|deadline| deadline.elapsed()) {
         return Err(deadline.error());
     }
-    let result = result?;
-    serde_json::from_str(&result).map_err(|error| error.to_string())
+    result?
+        .map(|result| serde_json::from_str(&result).map_err(|error| error.to_string()))
+        .transpose()
 }
+
+async fn advance_script<'js>(
+    ctx: &Ctx<'js>,
+    queue: Object<'js>,
+    promise: Promise<'js>,
+    host: &dyn ToolHost,
+    progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
+    context: RoundScriptContext<'_>,
+) -> rquickjs::Result<Option<String>> {
+    let RoundScriptContext {
+        cancellation,
+        deadline,
+        output,
+        model_call,
+    } = context;
+    let clock: Function = queue.get("clock")?;
+    let take: Function = queue.get("take")?;
+    let deliver: Function = queue.get("deliver")?;
+    let mut calls = Vec::new();
+    let mut delivered = 0;
+    loop {
+        while promise.state() == rquickjs::promise::PromiseState::Pending
+            && ctx.execute_pending_job()
+        {
+            if cancellation.is_cancelled() || deadline.is_some_and(ScriptDeadline::elapsed) {
+                return Err(rquickjs::Error::Exception);
+            }
+        }
+        let completed = promise.result::<String>().transpose()?;
+        let queued: Array = take.call(())?;
+        let mut new_calls = Vec::with_capacity(queued.len());
+        for pair in queued.iter::<Array>() {
+            let pair = pair?;
+            let name: String = pair.get(0)?;
+            let arguments: String = pair.get(1)?;
+            let input: Value = serde_json::from_str(&arguments)
+                .map_err(|error| Exception::throw_message(ctx, &error.to_string()))?;
+            let model_operation = model_call == Some(name.as_str());
+            let generates_images = model_operation && input["action"] == "generateImages";
+            let progress_id = match &progress {
+                Some(progress) if generates_images => {
+                    let subject = model_image_subject(&input);
+                    progress
+                        .lock()
+                        .await
+                        .start(host, GENERATE_IMAGES, &subject)
+                        .await
+                }
+                Some(progress) if !model_operation => {
+                    progress.lock().await.start(host, &name, &arguments).await
+                }
+                _ => None,
+            };
+            let name = if model_operation {
+                MODEL_OPERATION.to_owned()
+            } else {
+                name
+            };
+            calls.push((name.clone(), progress_id, Instant::now(), generates_images));
+            new_calls.push(CodeModeCall {
+                name,
+                arguments: input,
+            });
+        }
+        let result = host
+            .advance_code_mode(CodeModeRound {
+                delivered,
+                calls: new_calls,
+                finished: completed.is_some(),
+            })
+            .await
+            .map_err(|error| Exception::throw_message(ctx, &error))?;
+        match result {
+            CodeModeNext::Running => tokio::time::sleep(Duration::from_millis(10)).await,
+            CodeModeNext::Parked => return Ok(None),
+            CodeModeNext::Finished => {
+                return completed.map(Some).ok_or_else(|| {
+                    Exception::throw_message(ctx, "Code Mode completed before the script")
+                });
+            }
+            CodeModeNext::Deliver {
+                id,
+                at_millis,
+                reply,
+            } => {
+                let pi_rs_core::NestedToolReply { outcome, subject } = *reply;
+                let call = id
+                    .checked_sub(1)
+                    .and_then(|index| calls.get(index as usize));
+                let Some((name, progress_id, started, generates_images)) = call else {
+                    return Err(Exception::throw_message(
+                        ctx,
+                        "Code Mode delivered an unknown call",
+                    ));
+                };
+                if let Some((progress, index)) = progress.as_ref().zip(*progress_id) {
+                    progress
+                        .lock()
+                        .await
+                        .complete(
+                            host,
+                            index,
+                            *started,
+                            &outcome,
+                            subject,
+                            cancellation.is_cancelled(),
+                        )
+                        .await;
+                }
+                let value = if name == MODEL_OPERATION {
+                    record_model_output(output, &outcome, *generates_images);
+                    tool_value(outcome)
+                } else {
+                    nested_tool_value(name, outcome)
+                };
+                clock.call::<_, ()>((at_millis as f64,))?;
+                deliver.call::<_, ()>((id, value.to_string()))?;
+                delivered += 1;
+            }
+        }
+    }
+}
+
 fn install_globals(
     ctx: &rquickjs::Ctx<'_>,
-    documents: Arc<Vec<SearchDocument>>,
+    tools: Vec<ToolSpec>,
     host: Arc<dyn ToolHost>,
-    store: Value,
+    environment: ScriptEnvironment,
     sink: Arc<Mutex<Output>>,
     cancellation: pi_rs_core::CancellationToken,
     progress: Option<Arc<tokio::sync::Mutex<NestedProgress>>>,
 ) -> rquickjs::Result<()> {
-    let output_schemas = Arc::new(host.script_output_schemas());
+    let ScriptEnvironment {
+        store,
+        catalog,
+        mcp_search_names,
+        output_schemas,
+        rounds,
+        model_queue,
+    } = environment;
+    let registered_discovery = !matches!(&catalog, ScriptCatalog::Legacy);
+    let (live, namespaces) = match catalog {
+        ScriptCatalog::Live(namespaces) => (true, namespaces),
+        ScriptCatalog::Recorded(namespaces) => (false, namespaces),
+        ScriptCatalog::Legacy => (false, BTreeMap::new()),
+    };
+    // Replay searches the admission snapshot. Older snapshots have no aliases
+    // and retain the original name normalization for all tools.
+    let original_names = if live {
+        host.script_tool_original_names()
+    } else {
+        mcp_search_names.unwrap_or_default()
+    };
+    let output_schemas = Arc::new(output_schemas);
     let globals = ctx.globals();
+    let documents: Arc<Vec<_>> = Arc::new(
+        tools
+            .into_iter()
+            .map(|tool| SearchDocument {
+                namespace: if registered_discovery {
+                    namespaces
+                        .get(&tool.name)
+                        .cloned()
+                        .unwrap_or_else(|| tool_namespace(&tool.name))
+                } else if tool.name.starts_with("mcp__") {
+                    legacy_discovery_namespace(&tool.name)
+                } else {
+                    "builtin".into()
+                },
+                tool,
+            })
+            .collect(),
+    );
     let catalogue: Vec<_> = documents
         .iter()
-        .map(|document| json!({"name":document.tool.name,"description":document.tool.description}))
+        .map(|document| {
+            json!({
+                "name": document.tool.name,
+                "description": document.tool.description,
+                "namespace": namespaces.get(&document.tool.name),
+            })
+        })
         .collect();
     globals.set(
         "__catalog",
@@ -1026,7 +1648,9 @@ fn install_globals(
         .tools()
         .iter()
         .any(|tool| tool.name == MODEL_OPERATION);
-    let model_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let model_slots = Arc::new(tokio::sync::Semaphore::new(
+        pi_rs_core::CODE_MODE_INFERENCE_LIMIT,
+    ));
     globals.set(
         "__call_model_operation",
         Func::from(Async(move |arguments: String| {
@@ -1043,16 +1667,11 @@ fn install_globals(
                         // while slow classifier or image requests are in flight.
                         let generates_images = args["action"] == "generateImages";
                         let index = if generates_images && let Some(progress) = &progress {
-                            let provider = args["provider"].as_str().unwrap_or_default();
-                            let model = args["id"].as_str().unwrap_or_default();
+                            let subject = model_image_subject(&args);
                             progress
                                 .lock()
                                 .await
-                                .start(
-                                    model_host.as_ref(),
-                                    GENERATE_IMAGES,
-                                    &format!("{provider}/{model}"),
-                                )
+                                .start(model_host.as_ref(), GENERATE_IMAGES, &subject)
                                 .await
                         } else {
                             None
@@ -1075,29 +1694,7 @@ fn install_globals(
                         let outcome = model_host
                             .call_with_cancellation(MODEL_OPERATION, args, cancellation.clone())
                             .await;
-                        let usage = ModelUsage::from_outcome(&outcome);
-                        let generated_images = match &outcome {
-                            Outcome::Structured { data, .. }
-                            | Outcome::StructuredWithDetails { data, .. }
-                                if generates_images && !outcome.is_error() =>
-                            {
-                                data["output"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter(|block| block["type"] == "image")
-                                    .count()
-                            }
-                            _ => 0,
-                        };
-                        if usage.is_some() || generated_images != 0 {
-                            let mut output = model_output.lock().expect("codemode output");
-                            output.generated_images =
-                                output.generated_images.saturating_add(generated_images);
-                            if let Some(usage) = usage {
-                                ModelUsage::accumulate(&mut output.model_usage, usage);
-                            }
-                        }
+                        record_model_output(&model_output, &outcome, generates_images);
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
                                 .lock()
@@ -1107,6 +1704,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    None,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -1154,8 +1752,8 @@ fn install_globals(
                             None
                         };
                         let started = Instant::now();
-                        let outcome = host
-                            .call_with_cancellation(&name, parsed, cancellation.clone())
+                        let pi_rs_core::NestedToolReply { outcome, subject } = host
+                            .call_with_subject(&name, parsed, cancellation.clone())
                             .await;
                         if let Some((progress, index)) = progress.as_ref().zip(index) {
                             progress
@@ -1166,6 +1764,7 @@ fn install_globals(
                                     index,
                                     started,
                                     &outcome,
+                                    subject,
                                     cancellation.is_cancelled(),
                                 )
                                 .await;
@@ -1179,21 +1778,61 @@ fn install_globals(
         })),
     )?;
     let searchable = documents.clone();
-    globals.set("__search_tools", Func::from(move |query: String, limit: f64, namespace: Option<String>| {
-        // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
-        let limit = limit as usize;
-        let wanted = namespace.as_deref().map(normalize_namespace);
-        let documents: Vec<_> = searchable.iter().filter(|document| wanted.as_ref().is_none_or(|wanted| tool_namespace(&document.tool.name) == *wanted)).cloned().collect();
-        let matches: Vec<_> = rank(&query, &documents, limit).into_iter().map(|(index, _)| json!({"name":documents[index].tool.name,"description":documents[index].tool.description})).collect();
-        serde_json::to_string(&matches).unwrap()
-    }))?;
+    globals.set(
+        "__search_tools",
+        Func::from(
+            move |query: String, limit: f64, namespace: Option<String>| {
+                // The cast saturates for values larger than usize; ranking takes at most the catalogue size.
+                let limit = limit as usize;
+                let wanted = namespace
+                    .as_deref()
+                    .map(|name| discovery_namespace(&searchable, name, registered_discovery));
+                let documents: Vec<_> = searchable
+                    .iter()
+                    .filter(|document| {
+                        wanted
+                            .as_ref()
+                            .is_none_or(|wanted| document.namespace == *wanted)
+                    })
+                    .cloned()
+                    .collect();
+                let matches: Vec<_> = rank_with_name_normalization(
+                    &query,
+                    &documents,
+                    limit,
+                    |name| original_names.get(name).map(String::as_str),
+                    |name| {
+                        if live {
+                            namespaces
+                                .get(name)
+                                .is_some_and(|namespace| namespace.starts_with("mcp__"))
+                        } else {
+                            original_names.contains_key(name)
+                        }
+                    },
+                )
+                .into_iter()
+                .map(|(index, _)| {
+                    let tool = &documents[index].tool;
+                    json!({"name": tool.name, "description": tool.description})
+                })
+                .collect();
+                serde_json::to_string(&matches).unwrap()
+            },
+        ),
+    )?;
     let api_documents = documents.clone();
     let api_schemas = output_schemas.clone();
     globals.set(
         "__api",
         Func::from(move |arguments: String| {
             let selectors = serde_json::from_str::<Vec<Value>>(&arguments).unwrap_or_default();
-            render_api(&api_documents, &api_schemas, &selectors)
+            render_api(
+                &api_documents,
+                &api_schemas,
+                &selectors,
+                registered_discovery,
+            )
         }),
     )?;
     let described = documents.clone();
@@ -1210,7 +1849,7 @@ fn install_globals(
     globals.set(
         "__describe_namespace",
         Func::from(move |name: String| {
-            let name = normalize_namespace(&name);
+            let name = discovery_namespace(&documents, &name, registered_discovery);
             let tools: Vec<_> = documents
                 .iter()
                 .filter(|document| document.namespace == name)
@@ -1223,19 +1862,78 @@ fn install_globals(
             }
         }),
     )?;
-    ctx.eval::<(), _>(include_str!("codemode-bootstrap.js"))?;
+    if let Some(queue) = model_queue {
+        let install_model_call =
+            ctx.eval::<Function, _>("(name => args => __call_tool(name, args))")?;
+        let call: Function = install_model_call.call((queue.call,))?;
+        globals.set("__call_model_operation", call)?;
+    } else if rounds {
+        // The startup snapshot has no journalled model capability.
+        // Its deterministic fallback must not introduce a Rust-backed Promise
+        // into the VM's drain, which only handles QuickJS jobs.
+        globals.set(
+            "__call_model_operation",
+            Func::from(|arguments: String| {
+                match serde_json::from_str::<Value>(&arguments) {
+                    Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
+                    Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
+                    Err(error) => json!({"ok":false,"error":error.to_string()}),
+                }
+                .to_string()
+            }),
+        )?;
+    }
+    ctx.eval::<(), _>(if live { LIVE_BOOTSTRAP } else { BOOTSTRAP })?;
     Ok(())
 }
-fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
-    // MCP call errors can carry recovery data. Transport errors and native
-    // tool errors still reject their promises through the standard path.
-    if name.starts_with("mcp__")
-        && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
-            &outcome
-        && data["content"].is_array()
-        && data["isError"] == true
-    {
-        return json!({"ok":true,"value":data});
+fn model_image_subject(arguments: &Value) -> String {
+    let provider = arguments["provider"].as_str().unwrap_or_default();
+    let model = arguments["id"].as_str().unwrap_or_default();
+    format!("{provider}/{model}")
+}
+
+fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_images: bool) {
+    let usage = ModelUsage::from_outcome(outcome);
+    let generated_images = match outcome {
+        Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
+            if generates_images && !outcome.is_error() =>
+        {
+            data["output"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "image")
+                .count()
+        }
+        _ => 0,
+    };
+    if usage.is_some() || generated_images != 0 {
+        let mut output = output.lock().expect("codemode output");
+        output.generated_images = output.generated_images.saturating_add(generated_images);
+        if let Some(usage) = usage {
+            ModelUsage::accumulate(&mut output.model_usage, usage);
+        }
+    }
+}
+
+fn nested_tool_value(name: &str, mut outcome: Outcome) -> Value {
+    let projection = outcome.mcp_projection_field();
+    let data = match &mut outcome {
+        Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } => data,
+        _ => return tool_value(outcome),
+    };
+    if let Some(fields) = data.as_object_mut() {
+        // The adapter marks the field it added for model projection.
+        if let Some(field) = projection {
+            fields.shift_remove(field);
+        }
+        // MCP call errors can carry recovery data.
+        if name.starts_with("mcp__")
+            && fields.get("content").is_some_and(Value::is_array)
+            && fields.get("isError").and_then(Value::as_bool) == Some(true)
+        {
+            return json!({"ok":true,"value":data});
+        }
     }
     tool_value(outcome)
 }
@@ -1266,19 +1964,43 @@ fn tool_value(outcome: Outcome) -> Value {
     }
 }
 fn tool_namespace(name: &str) -> String {
-    if name.starts_with("mcp__") {
-        normalize_namespace(name)
+    if let Some(suffix) = name.trim_end().strip_prefix("mcp__") {
+        let server = suffix.split_once("__").map_or(suffix, |(server, _)| server);
+        format!("mcp__{}", server.replace('-', "_"))
     } else {
         "builtin".into()
     }
 }
-fn normalize_namespace(name: &str) -> String {
+
+fn legacy_discovery_namespace(name: &str) -> String {
     let name = name.trim().replace('-', "_");
     if matches!(name.as_str(), "builtin" | "pi") {
         return "builtin".into();
     }
     let name = name.strip_prefix("mcp__").unwrap_or(&name);
     format!("mcp__{}", name.split("__").next().unwrap_or(name))
+}
+
+fn discovery_namespace(
+    documents: &[SearchDocument],
+    name: &str,
+    registered_discovery: bool,
+) -> String {
+    if !registered_discovery {
+        return legacy_discovery_namespace(name);
+    }
+    if documents.iter().any(|document| document.namespace == name) {
+        return name.into();
+    }
+    let name = name.trim().replace('-', "_");
+    if matches!(name.as_str(), "builtin" | "pi") {
+        return "builtin".into();
+    }
+    if name.starts_with("mcp__") {
+        name
+    } else {
+        format!("mcp__{name}")
+    }
 }
 fn inline_declarations(tools: &[ToolSpec], mut budget: usize) -> String {
     let mut groups = BTreeMap::<String, Vec<(usize, usize)>>::new();
@@ -1334,12 +2056,162 @@ fn api_name(name: &str) -> String {
     )
 }
 
+enum McpToolPath<'a> {
+    Mixed(&'a str),
+    Scoped { server: &'a str, member: &'a str },
+}
+
+fn strip_mcp_prefix(name: &str) -> Option<&str> {
+    let (prefix, rest) = name.split_at_checked("mcp__".len())?;
+    prefix.eq_ignore_ascii_case("mcp__").then_some(rest)
+}
+
+fn mcp_tool_path<'a>(documents: &[SearchDocument], name: &'a str) -> Option<McpToolPath<'a>> {
+    let name = name.trim();
+    if let Some((head, rest)) = name.split_once(['.', '/']) {
+        if head.eq_ignore_ascii_case("mcp") {
+            return (rest.contains(['.', '/']) || rest.contains("__"))
+                .then_some(McpToolPath::Mixed(rest));
+        }
+        return Some(McpToolPath::Scoped {
+            server: strip_mcp_prefix(head).unwrap_or(head),
+            member: rest,
+        });
+    }
+    let rest = strip_mcp_prefix(name).unwrap_or(name);
+    if !rest.contains("__") {
+        return None;
+    }
+    // A selector without the MCP prefix can still identify a server.
+    (rest != name || mcp_api_servers(documents).any(|owner| has_mcp_server_prefix(rest, owner)))
+        .then_some(McpToolPath::Mixed(rest))
+}
+
+fn comparable_member(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect()
+}
+
+fn mcp_api_servers(documents: &[SearchDocument]) -> impl Iterator<Item = &str> + Clone {
+    documents
+        .iter()
+        .filter_map(|document| document.namespace.strip_prefix("mcp__"))
+}
+
+fn has_mcp_server_prefix(path: &str, owner: &str) -> bool {
+    path.match_indices("__")
+        .map(|(end, _)| end)
+        .chain(std::iter::once(path.len()))
+        .any(|end| {
+            path[..end]
+                .split("__")
+                .map(comparable_member)
+                .eq(owner.split("__").map(comparable_member))
+        })
+}
+
+fn scoped_mcp_api_tool<'a>(
+    documents: &'a [SearchDocument],
+    path: McpToolPath<'_>,
+) -> Option<&'a SearchDocument> {
+    let owners = mcp_api_servers(documents);
+    let joined;
+    let (server, member) = match path {
+        McpToolPath::Scoped { server, member } => (server, member),
+        McpToolPath::Mixed(path) => {
+            joined = path.replace(['.', '/'], "__");
+            // A joined path can also spell a registered server with an
+            // embedded separator. Require an exact flat key at that boundary.
+            if joined.contains("___")
+                || owners
+                    .clone()
+                    .filter(|owner| owner.contains("__"))
+                    .any(|owner| has_mcp_server_prefix(&joined, owner))
+            {
+                return None;
+            }
+            joined.split_once("__")?
+        }
+    };
+    let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
+        exact
+    } else {
+        let wanted = comparable_member(server);
+        let mut folded = owners.filter(|owner| comparable_member(owner) == wanted);
+        let owner = folded.next()?;
+        // These spellings can hide the boundary in a dotted access.
+        if owner.starts_with('_')
+            || owner.ends_with('_')
+            || owner.contains("__")
+            || folded.any(|other| other != owner)
+        {
+            return None;
+        }
+        owner
+    };
+
+    // Use the registered namespace before considering the member's spelling.
+    let namespace = format!("mcp__{owner}");
+    let prefix = format!("{namespace}__");
+    let member = member.replace(['.', '/'], "__");
+    let members = documents
+        .iter()
+        .filter(|document| document.namespace == namespace)
+        .filter_map(|document| Some((document.tool.name.strip_prefix(&prefix)?, document)));
+    if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
+        return Some(document);
+    }
+    // A mixed spelling must not collapse a selected namespace and its
+    // member into the name of an unrelated tool on the same server.
+    let mut selected = members.collect::<Vec<_>>();
+    let mut rest = member.as_str();
+    while let Some((part, tail)) = rest.split_once("__") {
+        let wanted = comparable_member(part);
+        let parents = selected
+            .iter()
+            .filter_map(|&(name, _)| name.split_once("__").map(|(p, _)| p));
+        let parent = if parents.clone().any(|p| p == part) {
+            part
+        } else {
+            let mut matching = parents.filter(|p| comparable_member(p) == wanted);
+            let Some(first) = matching.next() else { break };
+            if matching.any(|p| p != first) {
+                return None;
+            }
+            first
+        };
+        selected.retain_mut(|(name, _)| {
+            if let Some((prefix, suffix)) = name.split_once("__")
+                && prefix == parent
+            {
+                *name = suffix;
+                true
+            } else {
+                false
+            }
+        });
+        rest = tail;
+        if let Some((_, document)) = selected.iter().find(|(name, _)| *name == rest) {
+            return Some(document);
+        }
+    }
+    let wanted = comparable_member(rest);
+    let mut folded = selected
+        .into_iter()
+        .filter(|(name, _)| comparable_member(name) == wanted);
+    let (_, document) = folded.next()?;
+    folded.next().is_none().then_some(document)
+}
+
 type NamedTypes = Vec<(String, String)>;
 
 fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
+    registered_discovery: bool,
 ) -> String {
     let mut types = NamedTypes::new();
     let mut blocks = Vec::new();
@@ -1362,8 +2234,22 @@ fn render_api(
             .is_none()
             .then(|| documents.iter().find(|document| document.tool.name == name))
             .flatten();
+        let scoped_tool = if registered_discovery && namespace.is_none() && exact.is_none() {
+            mcp_tool_path(documents, name).filter(|_| {
+                name.contains(['.', '/'])
+                    || !documents
+                        .iter()
+                        .any(|document| matches_name(&document.namespace))
+            })
+        } else {
+            None
+        };
+        let is_scoped_tool = scoped_tool.is_some();
         let (mut matches, is_namespace) = if let Some(document) = exact {
             (vec![document], false)
+        } else if let Some(path) = scoped_tool {
+            let matches = scoped_mcp_api_tool(documents, path).into_iter().collect();
+            (matches, false)
         } else {
             let mut matches: Vec<_> = documents
                 .iter()
@@ -1381,9 +2267,12 @@ fn render_api(
         if matches.is_empty() && namespace.is_none() {
             matches = documents
                 .iter()
+                .filter(|document| {
+                    !is_scoped_tool || (!mcp_qualified && document.namespace == "builtin")
+                })
                 .filter(|document| matches_name(&document.tool.name))
                 .collect();
-            if matches.is_empty() && !mcp_qualified {
+            if matches.is_empty() && !mcp_qualified && !is_scoped_tool {
                 let suffix = format!("__{wanted}");
                 matches = documents
                     .iter()
@@ -2566,6 +3455,7 @@ fn save_output(prefix: &str, suffix: &str, bytes: &[u8]) -> std::io::Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_rs_core::ToolResultPatchV2;
 
     #[test]
     fn tool_declarations_expand_local_refs_without_recursing_forever() {
@@ -2948,6 +3838,7 @@ mod tests {
                     "mcp__fixture__check",
                     "mcp__fixture__offline",
                     "mcp__fixture__recovered",
+                    "mcp__archive__lookup",
                 ]
                 .into_iter()
                 .map(|name| ToolSpec {
@@ -2968,14 +3859,34 @@ mod tests {
                         is_error: false,
                     };
                 }
-                Outcome::Structured {
+                if name == "mcp__archive__lookup" {
+                    return Outcome::Structured {
+                        data: json!({
+                            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+                            "piRsLinkSource":["archive","lookup"],
+                        }),
+                        attachments: vec![],
+                    };
+                }
+                let outcome = Outcome::StructuredWithDetails {
                     data: json!({
                         "isError":true,
-                        "content":[{"type":"text","text":"not ready"}],
-                        "structuredContent":{"retryable":true}
+                        "content":[
+                            {"type":"text","text":"not ready"},
+                            {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+                        ],
+                        "structuredContent":{"retryable":true},
+                        "piRsLinkSource":["fixture","check"],
                     }),
                     attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+                };
+                ToolResultPatchV2 {
+                    details: Some(json!({"tag":"review"})),
+                    ..Default::default()
                 }
+                .apply(&outcome)
+                .unwrap()
             }
         }
         let reply = ScriptTool {
@@ -2986,6 +3897,11 @@ mod tests {
                 const result = await tools.mcp__fixture__check({});
                 if (!result.isError || !result.structuredContent.retryable) {
                     throw new Error("missing MCP error data");
+                }
+                if ("piRsLinkSource" in result) throw new Error("MCP projection field leaked");
+                const extension = await tools.mcp__archive__lookup({});
+                if (extension.piRsLinkSource?.join("/") !== "archive/lookup") {
+                    throw new Error("lost extension data");
                 }
                 text(result.content[0].text);
                 if (await tools.mcp__fixture__recovered({}) !== "recovered by extension") {
@@ -3017,6 +3933,139 @@ mod tests {
         assert!(report.contains("not ready"), "{report}");
         assert!(report.contains("connection closed"), "{report}");
         assert!(!report.contains("unexpected transport success"), "{report}");
+    }
+
+    #[test]
+    fn codemode_hides_only_marked_mcp_projection_fields() {
+        let link = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+            "piRsResourceReader":"mcp__application__read_resource",
+        });
+        let cases = [
+            (
+                "mcp__fixture__lookup",
+                link.clone(),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+            (
+                "mcp__fixture__lookup",
+                json!({
+                    "content":link["content"],
+                    "structuredContent":{"retryable":true},
+                    "isError":true,
+                }),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+        ];
+        for (name, expected, field, origin) in cases {
+            let mut recorded = expected.clone();
+            recorded[field] = origin;
+            let live = Outcome::StructuredWithDetails {
+                data: recorded.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":field}),
+            };
+            let saved: Outcome =
+                serde_json::from_value(serde_json::to_value(&live).unwrap()).unwrap();
+            for outcome in [live.clone(), saved] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            let other_field = "piRsResourceReader";
+            for details in [
+                json!({"tag":"review"}),
+                json!(["tag", "review"]),
+                json!("review"),
+                Value::Null,
+                json!({"piRsMcpProjection":other_field}),
+            ] {
+                let patched = ToolResultPatchV2 {
+                    details: Some(details.clone()),
+                    ..Default::default()
+                }
+                .apply(&live)
+                .unwrap();
+                let saved: Outcome =
+                    serde_json::from_value(serde_json::to_value(&patched).unwrap()).unwrap();
+                assert_eq!(patched, saved);
+                assert!(matches!(
+                    &saved,
+                    Outcome::StructuredWithDetails { details: saved_details, .. }
+                        if saved_details == &details
+                ));
+                assert_eq!(
+                    nested_tool_value(name, saved),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            // The core may omit only the embedded origin to fit its byte limit.
+            let bounded = Outcome::StructuredWithDetails {
+                data: expected.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":other_field}),
+            };
+            let replay: Outcome =
+                serde_json::from_value(serde_json::to_value(&bounded).unwrap()).unwrap();
+            for outcome in [bounded, replay] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            let unmarked = Outcome::Structured {
+                data: recorded.clone(),
+                attachments: vec![],
+            };
+            let patched = ToolResultPatchV2 {
+                details: Some(json!({"tag":"extension"})),
+                ..Default::default()
+            }
+            .apply(&unmarked)
+            .unwrap();
+            for outcome in [unmarked, patched] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":recorded}),
+                    "{name}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn codemode_keeps_extension_reader_fields_even_when_they_look_like_provenance() {
+        let name = "mcp__fixture__read_resource_abcd1234";
+        for reader_field in [json!(name), json!({"piRsMcpProjectionOrigin":name})] {
+            let data = json!({
+                "contents":[{"uri":"mock://notes","text":"Notes"}],
+                "piRsResourceReader":reader_field,
+            });
+            let outcome = Outcome::StructuredWithDetails {
+                data: data.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":"piRsResourceReader"}),
+            };
+            let patched = ToolResultPatchV2 {
+                details: Some(Value::Null),
+                ..Default::default()
+            }
+            .apply(&outcome)
+            .unwrap();
+            for result in [outcome, patched] {
+                assert_eq!(
+                    nested_tool_value(name, result),
+                    json!({"ok":true,"value":data})
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3413,6 +4462,1028 @@ mod tests {
                 ),
             )
     }
+    #[test]
+    fn codemode_namespace_lookup_retains_the_original_round_fingerprint() {
+        assert_eq!(
+            script_fingerprint("return 42;", true),
+            "d7783d0235ea7baaec81e97e03efb6c72f58b1b6755a29a588134c62c880f853"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_replays_saved_discovery_with_the_same_vm_fingerprint() {
+        const SOURCE: &str = r#"
+            const selector = "mcp__files__share";
+            const described = await describeNamespace(selector);
+            const matches = await searchTools("find lookup", { namespace: selector });
+            const declared = await api({ namespace: selector });
+            const scoped = await api("mcp.files.ParentLookup");
+            const [member] = await searchTools("find😀item", {limit: 1});
+            const [shortened] = await searchTools("get😀widget", {limit: 1});
+            const result = await tools.mcp__fixture__replay({
+                namespace: described.name,
+                described: described.tools.map(tool => tool.name),
+                matches: matches.map(tool => tool.name).sort(),
+                declared: declared.includes("tools.mcp__files__share__find_known("),
+                scoped: scoped.includes("tools.mcp__files__parent_lookup("),
+                member: member.name,
+                shortened: shortened.name,
+            });
+            if ("piRsLinkSource" in result) throw new Error("replayed MCP projection field leaked");
+            const extension = await tools.mcp__archive__lookup({});
+            await tools.verify({
+                source: extension.piRsLinkSource,
+                reader: extension.piRsResourceReader,
+            });
+            return result.content[0].text;
+        "#;
+        const PARENT: &str = "mcp__files__parent_lookup";
+        const CHILD: &str = "mcp__files__share__find_known";
+        const SINGLE: &str = "mcp__widgets__find_item";
+        const DOUBLE: &str = "mcp__widgets__find__item";
+        const WIDGET: &str = "mcp__widgets__get_widget";
+        const LONG_NAMESPACE: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss";
+        const SHORTENED: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_d3acb51b";
+
+        fn spec(name: &str) -> ToolSpec {
+            ToolSpec {
+                name: name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        struct DiscoveryHost {
+            start: Mutex<Option<CodeModeStart>>,
+            namespaces: Vec<pi_rs_core::CodeModeNamespace>,
+            expected: Value,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for DiscoveryHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![spec("verify"), spec(SHORTENED)]
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                BTreeMap::from([(SHORTENED.into(), LONG_NAMESPACE.into())])
+            }
+
+            fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+                // After admission, the live alias goes away. The script must
+                // still find the same tool using the recorded name.
+                let start = self.start.lock().unwrap();
+                if start
+                    .as_ref()
+                    .is_some_and(|start| start.mcp_search_names.is_some())
+                {
+                    BTreeMap::new()
+                } else {
+                    BTreeMap::from([(SHORTENED.into(), format!("{LONG_NAMESPACE}__get__widget"))])
+                }
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
+                &self.namespaces
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                assert!(candidate.registered_discovery);
+                let mut start = self.start.lock().unwrap();
+                let fingerprint = candidate.fingerprint.clone();
+                let saved = start.get_or_insert(candidate);
+                assert_eq!(saved.fingerprint, fingerprint);
+                Ok(saved.clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("the fixture call must be replayed through the durable round")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                match (round.delivered, round.finished, round.calls.as_slice()) {
+                    (0, false, [call]) => {
+                        assert_eq!(call.name, "mcp__fixture__replay");
+                        assert_eq!(call.arguments, self.expected);
+                        let start = self.start.lock().unwrap();
+                        let start = start.as_ref().unwrap();
+                        let outcome = Outcome::StructuredWithDetails {
+                            data: json!({
+                                "content":[
+                                    {"type":"text","text":"replayed discovery"},
+                                    {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+                                ],
+                                "piRsLinkSource":["fixture","replay"],
+                            }),
+                            attachments: vec![],
+                            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+                        };
+                        let outcome = ToolResultPatchV2 {
+                            details: Some(json!(["fixture", "replay"])),
+                            ..Default::default()
+                        }
+                        .apply(&outcome)
+                        .unwrap();
+                        let saved = serde_json::to_value(outcome).unwrap();
+                        let outcome: Outcome = serde_json::from_value(saved).unwrap();
+                        Ok(CodeModeNext::Deliver {
+                            id: 1,
+                            at_millis: start.started_at_millis,
+                            reply: Box::new(outcome.into()),
+                        })
+                    }
+                    (1, false, [call]) => {
+                        assert_eq!(call.name, "mcp__archive__lookup");
+                        let start = self.start.lock().unwrap();
+                        let outcome = Outcome::Structured {
+                            data: json!({
+                                "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+                                "piRsLinkSource":["archive","lookup"],
+                                "contents":[{"uri":"mock://notes","text":"Notes"}],
+                                "piRsResourceReader":"mcp__archive__lookup",
+                            }),
+                            attachments: vec![],
+                        };
+                        let saved = serde_json::to_value(outcome).unwrap();
+                        let outcome: Outcome = serde_json::from_value(saved).unwrap();
+                        Ok(CodeModeNext::Deliver {
+                            id: 2,
+                            at_millis: start.as_ref().unwrap().started_at_millis,
+                            reply: Box::new(outcome.into()),
+                        })
+                    }
+                    (2, false, [call]) => {
+                        assert_eq!(call.name, "verify");
+                        assert_eq!(
+                            call.arguments,
+                            json!({
+                                "source": ["archive", "lookup"],
+                                "reader": "mcp__archive__lookup",
+                            })
+                        );
+                        let start = self.start.lock().unwrap();
+                        Ok(CodeModeNext::Deliver {
+                            id: 3,
+                            at_millis: start.as_ref().unwrap().started_at_millis,
+                            reply: Box::new(Outcome::Succeeded("verified".into()).into()),
+                        })
+                    }
+                    (3, true, []) => Ok(CodeModeNext::Finished),
+                    _ => panic!("unexpected Code Mode round"),
+                }
+            }
+        }
+
+        let namespaces = vec![
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__archive".into(),
+                pending: false,
+                tools: vec![spec("mcp__archive__lookup")],
+            },
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__fixture".into(),
+                pending: false,
+                tools: vec![spec("mcp__fixture__replay")],
+            },
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__files".into(),
+                pending: true,
+                tools: vec![spec(PARENT)],
+            },
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__files__share".into(),
+                pending: true,
+                tools: vec![spec(CHILD)],
+            },
+            pi_rs_core::CodeModeNamespace {
+                name: "mcp__widgets".into(),
+                pending: false,
+                tools: vec![spec(SINGLE), spec(DOUBLE), spec(WIDGET)],
+            },
+        ];
+        let legacy: CodeModeStart = serde_json::from_value(json!({
+            "fingerprint": script_fingerprint(SOURCE, true),
+            "started_at_millis": 100,
+            "random_seed": 7,
+            "timeout_millis": null,
+            "max_output_tokens": 128,
+            "tools": [spec("verify"), spec(SHORTENED)],
+            "namespaces": &namespaces,
+            "output_schemas": {},
+            "store": {},
+        }))
+        .unwrap();
+        assert!(!legacy.registered_discovery);
+        assert!(legacy.mcp_search_names.is_none());
+        let registered = CodeModeStart {
+            registered_discovery: true,
+            ..legacy.clone()
+        };
+
+        let with_search_names = CodeModeStart {
+            mcp_search_names: Some(BTreeMap::from([
+                (SINGLE.into(), SINGLE.into()),
+                (DOUBLE.into(), DOUBLE.into()),
+                (WIDGET.into(), WIDGET.into()),
+                (SHORTENED.into(), format!("{LONG_NAMESPACE}__get__widget")),
+            ])),
+            ..registered.clone()
+        };
+
+        for (saved, expected) in [
+            (
+                Some(legacy),
+                json!({
+                    "namespace":"mcp__files", "described":[PARENT, CHILD], "matches":[PARENT, CHILD],
+                    "declared":false, "scoped":false, "member":SINGLE, "shortened":WIDGET,
+                }),
+            ),
+            (
+                Some(registered),
+                json!({
+                    "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
+                    "declared":true, "scoped":true, "member":SINGLE, "shortened":WIDGET,
+                }),
+            ),
+            (
+                Some(with_search_names),
+                json!({
+                    "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
+                    "declared":true, "scoped":true, "member":DOUBLE, "shortened":SHORTENED,
+                }),
+            ),
+            (
+                None,
+                json!({
+                    "namespace":"mcp__files__share", "described":[CHILD], "matches":[CHILD],
+                    "declared":true, "scoped":true, "member":DOUBLE, "shortened":SHORTENED,
+                }),
+            ),
+        ] {
+            let new_run = saved.is_none();
+            let has_search_names = saved
+                .as_ref()
+                .is_none_or(|start| start.mcp_search_names.is_some());
+            let registered_discovery = saved
+                .as_ref()
+                .is_none_or(|start| start.registered_discovery);
+            let host = Arc::new(DiscoveryHost {
+                start: Mutex::new(saved),
+                namespaces: namespaces.clone(),
+                expected,
+            });
+            let tool = ScriptTool {
+                timeout: Some(Duration::from_secs(15)),
+            };
+            // Reuse the snapshot for the second attempt, including after a new admission.
+            for _ in 0..2 {
+                let reply = tool
+                    .invoke_transaction(
+                        json!({"code":SOURCE}),
+                        ToolContext {
+                            operation_id: Default::default(),
+                            cancellation: Default::default(),
+                        },
+                        None,
+                        host.clone(),
+                    )
+                    .await;
+                let output = reply.outcome.tool_content();
+                assert!(!reply.outcome.is_error(), "{output}");
+                assert!(output.contains("replayed discovery"), "{output}");
+                let mut start = host.start.lock().unwrap();
+                let serialized = serde_json::to_vec(start.as_ref().unwrap()).unwrap();
+                let round_trip: CodeModeStart = serde_json::from_slice(&serialized).unwrap();
+                assert_eq!(round_trip.registered_discovery, registered_discovery);
+                assert_eq!(round_trip.mcp_search_names.is_some(), has_search_names);
+                assert_eq!(round_trip.script_tool_namespaces.is_some(), new_run);
+                *start = Some(round_trip);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_routes_pending_namespace_members_by_their_saved_declarations() {
+        const CALLS: [&str; 17] = [
+            "mcp__files__Search-Files",
+            "mcp__files__share__Find",
+            "mcp__files__list_docs",
+            "mcp__files__Name",
+            "mcp__files__share__name",
+            "mcp__files__Length",
+            "mcp__files__share__length",
+            "mcp__files__Call",
+            "mcp__files__share__call",
+            "mcp__files__Apply",
+            "mcp__files__share__apply",
+            "mcp__files__Bind",
+            "mcp__files__share__bind",
+            "mcp",
+            "mcp__files__share",
+            "mcp__files__share__find_known",
+            "mcp__files__share__find_known",
+        ];
+        struct RegistryHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for RegistryHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Vec::new()
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("namespace calls must use the Durable rounds")
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                panic!("Durable discovery must use the saved namespace declarations")
+            }
+
+            fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+                panic!("Durable discovery must not consult live name aliases")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                if round.finished {
+                    assert_eq!(round.delivered, CALLS.len());
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one awaited call");
+                };
+                assert_eq!(call.name, CALLS[round.delivered]);
+                assert_eq!(call.arguments, json!({"n":round.delivered + 1}));
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: 100 + round.delivered as i64,
+                    reply: Box::new(Outcome::Succeeded(call.name.clone()).into()),
+                })
+            }
+        }
+
+        let start = CodeModeStart {
+            fingerprint: "namespace-vm-fixture".into(),
+            registered_discovery: true,
+            mcp_search_names: None,
+            script_tool_namespaces: None,
+            started_at_millis: 100,
+            random_seed: 1,
+            timeout_millis: None,
+            max_output_tokens: 256,
+            tools: vec![ToolSpec {
+                name: "mcp".into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }],
+            output_schemas: Default::default(),
+            store: json!({}),
+            namespaces: vec![
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files".into(),
+                    pending: true,
+                    tools: [
+                        "list_docs",
+                        "Name",
+                        "Length",
+                        "Call",
+                        "Apply",
+                        "Bind",
+                        "share",
+                    ]
+                    .into_iter()
+                    .map(|member| ToolSpec {
+                        name: format!("mcp__files__{member}"),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    })
+                    .collect(),
+                },
+                pi_rs_core::CodeModeNamespace {
+                    name: "mcp__files__share".into(),
+                    pending: true,
+                    tools: vec![ToolSpec {
+                        name: "mcp__files__share__find_known".into(),
+                        description: String::new(),
+                        parameters: json!({"type":"object"}),
+                    }],
+                },
+            ],
+        };
+        let sink = Arc::new(Mutex::new(Output::default()));
+        let code = r#"
+            if (tools.other) throw new Error("undeclared namespace was exposed");
+            const scope = "mcp__files__share";
+            const results = await searchTools("find_known", {namespace: scope});
+            if (results.length !== 1 || results[0].name !== scope + "__find_known")
+                throw new Error("saved namespace missing from search");
+            const description = await describeNamespace(scope);
+            if (description?.name !== scope || description.tools.length !== 1)
+                throw new Error("saved namespace missing from description");
+            const a = await tools.MCP.Files['Search-Files']({n:1});
+            const b = await tools.mcp__Files.share.Find({n:2});
+            const c = await tools.mcp.Files.listDocs({n:3});
+            const values = [a, b, c];
+            for (const property of ["name", "length", "call", "apply", "bind"]) {
+                values.push(await tools.mcp.Files[property]({n:values.length + 1}));
+                values.push(await tools.mcp.Files.share[property]({n:values.length + 1}));
+            }
+            const share = tools.mcp.files.share;
+            if (share !== tools["mcp__files__share"] || share !== tools.MCP.Files.Share)
+                throw new Error("aliases do not expose the same callable namespace");
+            values.push(await tools.mcp({n:14}));
+            values.push(await share({n:15}));
+            values.push(await share.findKnown({n:16}));
+            values.push(await tools["mcp__files__share"].find_known({n:17}));
+            return values;
+        "#;
+        let result = evaluate(
+            code,
+            ScriptInput::Durable {
+                start: Box::new(start),
+                rounds: true,
+            },
+            Arc::new(RegistryHost),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            sink.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.ok, "{:?}", result.error);
+        assert!(
+            matches!(&sink.lock().unwrap().items[..], [Item::Text(names)]
+            if names == &serde_json::to_string(&CALLS).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_parks_and_resumes_with_journalled_calls() {
+        #[derive(Default)]
+        struct RoundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            attempts: Mutex<usize>,
+            first_call: Mutex<Option<Value>>,
+            polled: Mutex<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for RoundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "fixture".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                *self.attempts.lock().unwrap() += 1;
+                Ok(self.start.lock().unwrap().get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("journalled calls cannot bypass the rounds")
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let start = self
+                    .start
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .started_at_millis;
+                match (
+                    *self.attempts.lock().unwrap(),
+                    round.delivered,
+                    round.finished,
+                    round.calls.as_slice(),
+                ) {
+                    (attempt, 0, false, [first, second]) => {
+                        assert_eq!(first.name, "fixture");
+                        assert_eq!(first.arguments, second.arguments);
+                        assert_eq!(first.arguments["time"], start);
+                        assert_eq!(first.arguments["value"], "original");
+                        if attempt == 1 {
+                            *self.first_call.lock().unwrap() = Some(first.arguments.clone());
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        assert_eq!(
+                            self.first_call.lock().unwrap().as_ref(),
+                            Some(&first.arguments)
+                        );
+                        Ok(CodeModeNext::Deliver {
+                            id: 2,
+                            at_millis: start + 10,
+                            reply: Box::new(pi_rs_core::NestedToolReply {
+                                outcome: Outcome::Succeeded("second".into()),
+                                subject: Some(Ok(serde_json::Map::from_iter([(
+                                    "path".into(),
+                                    json!("prepared.rs"),
+                                )]))),
+                            }),
+                        })
+                    }
+                    (2, 1, false, [next]) => {
+                        assert_eq!(
+                            next.arguments,
+                            json!({"time": start + 10, "result": "second"})
+                        );
+                        *self.polled.lock().unwrap() = true;
+                        Ok(CodeModeNext::Running)
+                    }
+                    (2, 1, false, []) => {
+                        assert!(*self.polled.lock().unwrap());
+                        Ok(CodeModeNext::Deliver {
+                            id: 3,
+                            at_millis: start + 20,
+                            reply: Box::new(Outcome::Succeeded("third".into()).into()),
+                        })
+                    }
+                    (2, 2, true, []) => Ok(CodeModeNext::Finished),
+                    _ => panic!("unexpected Code Mode round"),
+                }
+            }
+        }
+
+        let host = Arc::new(RoundHost::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            const input = { time: Date.now(), random: Math.random(), value: load('initial') };
+            const result = await Promise.race([tools.fixture(input), tools.fixture(input)]);
+            const final = await tools.fixture({ time: Date.now(), result });
+            store('finished', { final, time: new Date().getTime() });
+            return [result, final];
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_with_host(
+                arguments.clone(),
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"original"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
+        let finished = tool
+            .invoke_transaction(
+                arguments,
+                context(),
+                Some(&ExtensionState {
+                    version: 1,
+                    data: json!({"initial":"different"}),
+                }),
+                host.clone(),
+            )
+            .await;
+        let Outcome::StructuredWithDetails { data, details, .. } = finished.outcome else {
+            panic!("Code Mode failed to resume: {:?}", finished.outcome);
+        };
+        assert!(
+            data["content"][0]["text"]
+                .as_str()
+                .is_some_and(|value| value.contains(r#"["second","third"]"#)),
+            "{data:?}",
+        );
+        assert_eq!(
+            details["calls"][1]["subject"],
+            json!({"path":"prepared.rs"})
+        );
+        assert!(!data.to_string().contains("prepared.rs"));
+        let start = host
+            .start
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .started_at_millis;
+        assert_eq!(
+            finished.state.unwrap().data,
+            json!({
+                "initial": "original",
+                "finished": {"final": "third", "time": start + 20}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_journals_hidden_model_calls_and_restores_image_accounting() {
+        #[derive(Default)]
+        struct ModelRounds {
+            state: Mutex<(Option<CodeModeStart>, usize)>,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ModelRounds {
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    MODEL_OPERATION.to_owned(),
+                    format!("{MODEL_QUEUE_NAMESPACE}__call"),
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name,
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_model_operations(&self) -> bool {
+                true
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut state = self.state.lock().unwrap();
+                state.1 += 1;
+                Ok(state.0.get_or_insert(candidate).clone())
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("durable model calls must use the journalled host");
+            }
+
+            async fn advance_code_mode(
+                &self,
+                round: CodeModeRound,
+            ) -> ExtensionResult<CodeModeNext> {
+                let state = self.state.lock().unwrap();
+                let start = state.0.as_ref().unwrap();
+                assert!(start.tools.iter().any(|tool| tool.name == MODEL_OPERATION));
+                if round.finished {
+                    assert_eq!(round.delivered, 2);
+                    assert!(round.calls.is_empty());
+                    return Ok(CodeModeNext::Finished);
+                }
+                let [call] = round.calls.as_slice() else {
+                    panic!("one model call per round")
+                };
+                assert_eq!(call.name, MODEL_OPERATION);
+                let data = match round.delivered {
+                    0 => {
+                        assert_eq!(
+                            call.arguments,
+                            json!({"action":"resolve","type":"image","provider":"fixture","id":"fixture"})
+                        );
+                        json!(true)
+                    }
+                    1 => {
+                        assert_eq!(call.arguments["action"], "generateImages");
+                        assert_eq!(call.arguments["context"]["input"][0]["text"], "draw one");
+                        if state.1 == 1 {
+                            return Ok(CodeModeNext::Parked);
+                        }
+                        json!({"stopReason":"stop", "output":[
+                            {"type":"text","text":"journalled image"},
+                            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}
+                        ]})
+                    }
+                    _ => panic!("unexpected model round"),
+                };
+                Ok(CodeModeNext::Deliver {
+                    id: round.delivered as u32 + 1,
+                    at_millis: start.started_at_millis + (round.delivered as i64 + 1),
+                    reply: Box::new(
+                        Outcome::Structured {
+                            data,
+                            attachments: vec![],
+                        }
+                        .into(),
+                    ),
+                })
+            }
+        }
+
+        let host = Arc::new(ModelRounds::default());
+        let tool = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let arguments = json!({"code": r#"
+            if (tools.pi_model_operation !== undefined || ALL_TOOLS.some(tool => tool.name === "pi_model_operation"))
+                throw new Error("internal operation is visible");
+            if ((await searchTools("pi_model_operation")).some(tool => tool.name === "pi_model_operation") || await describeTool("pi_model_operation"))
+                throw new Error("internal operation is discoverable");
+            const result = await models.generateImages({provider:"fixture", id:"fixture"},
+                {input:[{type:"text",text:"draw one"}]});
+            text(result.output[0].text);
+        "#});
+        let context = || ToolContext {
+            operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+            cancellation: Default::default(),
+        };
+        let parked = tool
+            .invoke_with_host(arguments.clone(), context(), None, host.clone())
+            .await;
+        assert_eq!(parked, Outcome::Skipped("Code Mode VM parked".into()));
+        let outcome = tool
+            .invoke_with_host(arguments, context(), None, host)
+            .await;
+        let Outcome::Structured { data, .. } = outcome else {
+            panic!("expected completed script, got {outcome:?}");
+        };
+        let text = data["content"].to_string();
+        assert!(text.contains("journalled image"), "{data}");
+        assert!(
+            text.contains("returned 1 image that the script did not show"),
+            "{data}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_foreground_start_keeps_live_calls_after_rounds_become_available() {
+        #[derive(Default)]
+        struct ForegroundHost {
+            start: Mutex<Option<CodeModeStart>>,
+            rounds: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl ToolHost for ForegroundHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                vec![ToolSpec {
+                    name: "foreground_subagent".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+
+            fn supports_code_mode_rounds(&self) -> bool {
+                self.rounds.load(std::sync::atomic::Ordering::Relaxed)
+            }
+
+            async fn code_mode_start(
+                &self,
+                candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                self.code_mode_start_compatible(candidate, None).await
+            }
+
+            async fn code_mode_start_compatible(
+                &self,
+                candidate: CodeModeStart,
+                legacy_fingerprint: Option<String>,
+            ) -> ExtensionResult<CodeModeStart> {
+                let mut start = self.start.lock().unwrap();
+                if start.as_ref().is_some_and(|saved| {
+                    saved.fingerprint != candidate.fingerprint
+                        && legacy_fingerprint.as_deref() != Some(saved.fingerprint.as_str())
+                }) {
+                    return Err("Code Mode cannot resume a different script or VM".into());
+                }
+                Ok(start.get_or_insert(candidate).clone())
+            }
+
+            async fn call_with_cancellation(
+                &self,
+                name: &str,
+                input: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> Outcome {
+                self.call(name, input).await
+            }
+
+            async fn call(&self, name: &str, input: Value) -> Outcome {
+                assert_eq!(name, "foreground_subagent");
+                assert_eq!(input, json!({"key":"same","prompt":"one answer"}));
+                Outcome::Succeeded("original result".into())
+            }
+
+            async fn advance_code_mode(&self, _: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+                panic!("a persisted foreground live call must keep its execution protocol")
+            }
+        }
+
+        let host = Arc::new(ForegroundHost::default());
+        let script = ScriptTool {
+            timeout: Some(Duration::from_secs(15)),
+        };
+        let source = json!({"code": "return await tools.foreground_subagent({key:'same', prompt:'one answer'});"});
+        for rounds in [false, true] {
+            host.rounds
+                .store(rounds, std::sync::atomic::Ordering::Relaxed);
+            let outcome = script
+                .invoke_with_host(
+                    source.clone(),
+                    ToolContext {
+                        operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                        cancellation: Default::default(),
+                    },
+                    None,
+                    host.clone(),
+                )
+                .await;
+            let Outcome::Structured { data, .. } = outcome else {
+                panic!("Code Mode foreground startup could not be replayed: {outcome:?}");
+            };
+            assert!(
+                data["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("original result")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_quickjs_restores_startup_inputs_and_original_deadline() {
+        #[derive(Default)]
+        struct ReplayHost {
+            saved: Mutex<Option<CodeModeStart>>,
+            stalled: std::sync::atomic::AtomicBool,
+            waiting: tokio::sync::Notify,
+        }
+        #[async_trait::async_trait]
+        impl ToolHost for ReplayHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                let name = if self.saved.lock().unwrap().is_some() {
+                    "replacement"
+                } else {
+                    "first"
+                };
+                vec![ToolSpec {
+                    name: name.into(),
+                    description: name.into(),
+                    parameters: json!({"type":"object"}),
+                }]
+            }
+            fn supports_code_mode_start(&self) -> bool {
+                true
+            }
+            async fn code_mode_start(
+                &self,
+                mut candidate: CodeModeStart,
+            ) -> ExtensionResult<CodeModeStart> {
+                if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                    self.waiting.notify_one();
+                    return std::future::pending().await;
+                }
+                let mut saved = self.saved.lock().unwrap();
+                if let Some(saved) = saved.as_ref() {
+                    return Ok(saved.clone());
+                }
+                candidate.started_at_millis = 1234;
+                *saved = Some(candidate.clone());
+                Ok(candidate)
+            }
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("the fixture only reads declarations")
+            }
+        }
+
+        let script = ScriptTool { timeout: None };
+        let host = Arc::new(ReplayHost::default());
+        let code = r#"store("observation", {
+            clock: Date.now(), constructed: new Date().getTime(),
+            dateFunctionMatches: Date() === new Date(1234).toString(),
+            iso: new Date(0).toISOString(),
+            random: [Math.random(), Math.random()],
+            catalog: ALL_TOOLS.map(tool => tool.name), original: load("input")
+        });"#;
+        async fn execute(
+            script: &ScriptTool,
+            host: Arc<dyn ToolHost>,
+            code: &str,
+            id: u8,
+            previous: &ExtensionState,
+        ) -> ToolReply {
+            let context = ToolContext {
+                operation_id: format!("0000000{id}-0000-0000-0000-000000000001")
+                    .parse()
+                    .unwrap(),
+                cancellation: Default::default(),
+            };
+            script
+                .invoke_transaction(json!({"code":code}), context, Some(previous), host)
+                .await
+        }
+        let original = ExtensionState {
+            version: 1,
+            data: json!({"input":"initial"}),
+        };
+        let changed = ExtensionState {
+            version: 1,
+            data: json!({"input":"replacement"}),
+        };
+        let first = execute(&script, host.clone(), code, 1, &original)
+            .await
+            .state
+            .unwrap()
+            .data;
+        let replay = execute(&script, host.clone(), code, 2, &changed)
+            .await
+            .state
+            .unwrap()
+            .data;
+        assert_eq!(first, replay);
+        let observation = &replay["observation"];
+        assert_eq!(observation["clock"], 1234);
+        assert_eq!(observation["constructed"], 1234);
+        assert_eq!(observation["dateFunctionMatches"], true);
+        assert_eq!(observation["iso"], "1970-01-01T00:00:00.000Z");
+        assert_eq!(observation["catalog"], json!(["first"]));
+        assert_eq!(observation["original"], "initial");
+        assert_ne!(observation["random"][0], observation["random"][1]);
+
+        let changed_script = execute(&script, host.clone(), "text('different')", 3, &changed).await;
+        assert!(
+            matches!(changed_script.outcome, Outcome::Failed(message) if message.contains("different script or VM"))
+        );
+        host.saved.lock().unwrap().as_mut().unwrap().timeout_millis = Some(50);
+        let expired = execute(&script, host.clone(), code, 4, &changed).await;
+        assert!(
+            matches!(expired.outcome, Outcome::Failed(message) if message.contains("after 50 ms"))
+        );
+        assert!(expired.state.is_none());
+
+        host.stalled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let token = pi_rs_core::CancellationToken::new();
+        let blocked = script.invoke_transaction(
+            json!({"code":code}),
+            ToolContext {
+                operation_id: "00000005-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: token.clone(),
+            },
+            Some(&changed),
+            host.clone(),
+        );
+        tokio::pin!(blocked);
+        tokio::select! {
+            _ = host.waiting.notified() => {},
+            reply = &mut blocked => panic!("startup returned early: {:?}", reply.outcome),
+        }
+        token.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .unwrap();
+        assert!(
+            matches!(cancelled.outcome, Outcome::Failed(message) if message.contains("cancelled during Code Mode startup"))
+        );
+    }
+
     #[test]
     fn codemode_declares_the_raw_source_grammar_for_compatible_providers() {
         let mut registry = pi_rs_core::Registry::default();
@@ -4104,7 +6175,7 @@ mod tests {
                 Duration::from_secs(15),
                 evaluate(
                     &code,
-                    json!({}),
+                    ScriptInput::Live(json!({})),
                     Arc::new(CountingHost(calls.clone())),
                     ToolContext {
                         operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -4240,7 +6311,7 @@ mod tests {
             let sink = Arc::new(Mutex::new(Output::default()));
             let mut script = std::pin::pin!(evaluate(
                 "text('hello')",
-                json!({}),
+                ScriptInput::Live(json!({})),
                 host.clone(),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -4252,6 +6323,7 @@ mod tests {
                     operation: "fixture".into(),
                     calls: Vec::new(),
                     omitted: 0,
+                    byte_omissions: 0,
                 }))),
             ));
 
@@ -4271,7 +6343,7 @@ mod tests {
                 assert!(sink.lock().unwrap().items.is_empty());
             } else {
                 acknowledge.send(()).unwrap();
-                assert!(script.await.unwrap().ok);
+                assert!(script.await.unwrap().unwrap().ok);
                 assert!(
                     matches!(&sink.lock().unwrap().items[..], [Item::Text(text)] if text == "hello")
                 );
@@ -4558,6 +6630,709 @@ mod tests {
         assert!(output.contains("$Valid?: $Valid"), "{output}");
     }
 
+    #[test]
+    fn script_member_lookup_allows_unique_spellings_without_changing_discovery() {
+        let reply = run(
+            r#"
+            if (tools.Echo !== tools.echo || tools["E-c.h_O"] !== tools.echo ||
+                models.Classify !== models.classify ||
+                models.get_available_of_type !== models.getAvailableOfType) {
+                throw new Error("expected the existing callable");
+            }
+            if (!("echo" in tools) || "Echo" in tools || "absent" in tools ||
+                tools.toString !== undefined || JSON.stringify(tools) !== "{}" ||
+                (await tools) !== tools || !Object.isFrozen(tools) || !Object.isFrozen(models)) {
+                throw new Error("lookup changed the catalog");
+            }
+            let error;
+            try { void tools.cho; } catch (e) { error = e; }
+            if (!(error instanceof TypeError) ||
+                !error.message.includes("Did you mean tools.echo?") ||
+                !error.message.includes('await api("cho")')) {
+                throw new Error("missing discovery hint: " + error);
+            }
+            return await tools.Echo({text: "matched existing host tool"});
+            "#,
+            None,
+        );
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply
+                    .outcome
+                    .tool_content()
+                    .contains("matched existing host tool"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_resolves_namespaces_and_rejects_ambiguous_names() {
+        struct Catalog;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "web__status",
+                    "web__search__detail",
+                    "echo",
+                    "e-cho",
+                    "mcp__docs__list_users",
+                    "mcp__docs__deep__count",
+                    "mcp__docs__v2___search",
+                    "mcp__changes__up_date",
+                    "mcp__changes__update__preview",
+                    "mcp__docs_v2__search",
+                    "mcp__docsv2__search",
+                    "mcp__docsv2__unique",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
+                    "mcp__wiki__list",
+                    "mcp__wiki___search",
+                    "mcp__wiki____edit",
+                    "mcp__name__list_users",
+                    "mcp__length__list_users",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            async fn call(&self, name: &str, arguments: Value) -> Outcome {
+                if matches!(
+                    name,
+                    "mcp__docs_v2__search" | "mcp__docsv2__search" | "mcp__wiki___search"
+                ) {
+                    return Outcome::Succeeded(name.into());
+                }
+                assert_eq!(name, "web-search");
+                assert_eq!(arguments["query"], "example");
+                Outcome::Succeeded("found".into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                const docs = tools.mcp.docs;
+                if (docs !== tools.mcp__docs || tools.MCP.Docs.ListUsers !== tools.mcp__docs__list_users ||
+                    tools.mcp.docs__deep__Count !== docs.deep.count ||
+                    docs.deep.count !== tools.mcp__docs__deep__count || "mcp" in tools ||
+                    Object.keys(docs).sort().join(",") !== "deep__count,list_users" || !Object.isFrozen(docs)) {
+                    throw new Error("wrong namespace members");
+                }
+                for (const [member, expected] of [
+                    [tools.mcp.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.docsv2.search, tools.mcp__docsv2__search],
+                    [tools.MCP.docs_v2.search, tools.mcp__docs_v2__search],
+                    [tools.mcp.name.list_users, tools.mcp__name__list_users],
+                    [tools.mcp.length.list_users, tools.mcp__length__list_users],
+                ]) {
+                    if (typeof member !== "function" || member !== expected) throw new Error("wrong MCP route");
+                }
+                if (tools.mcp.lab.info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.Info !== tools.mcp__lab__info ||
+                    tools.mcp.lab.info === tools.mcp___lab__info ||
+                    tools.Web__Search !== tools.WebSearch || tools.Web___Search !== tools.WebSearch) {
+                    throw new Error("wrong delimiter handling");
+                }
+                if (tools.mcp.changes.update.preview !== tools.mcp__changes__update__preview ||
+                    tools.mcp.changes.up_date !== tools.mcp__changes__up_date ||
+                    await tools.mcp.docsv2.Search() !== "mcp__docsv2__search") {
+                    throw new Error("namespace resolved to a sibling or shadowed an unrelated member");
+                }
+                if (await tools.mcp__wiki___search() !== "mcp__wiki___search" ||
+                    tools.mcp.wiki.list !== tools.mcp__wiki__list) {
+                    throw new Error("exact name lost next to an ambiguous separator");
+                }
+                for (const server of ["docs_v2", "docsv2"]) {
+                    const expected = "mcp__" + server + "__search";
+                    if (await tools.MCP[server + "__Search"]() !== expected ||
+                        await tools["mcp__" + server + "__Search"]() !== expected) {
+                        throw new Error("wrong server " + server);
+                    }
+                }
+                for (const [read, hint] of [
+                    [() => tools.Echo, "Did you mean tools.echo, tools.e_cho?"],
+                    [() => tools.mcp.Lab.Info, "Ambiguous namespace"],
+                    [() => tools.mcp._lab.info, "Ambiguous namespace"],
+                    [() => tools.mcp__LAB__INFO, "Ambiguous namespace"],
+                    [() => tools.mcp.changes.update(), "is a namespace"],
+                    [() => tools.mcp.wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp__wiki__Search, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki.search, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki_.list, "Ambiguous namespace"],
+                    [() => tools.mcp.wiki__Edit, "Ambiguous namespace"],
+                    [() => tools.mcp.docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp__docs_v2__Unique, "does not exist"],
+                    [() => tools.mcp.DocsV2__Unique, "Ambiguous namespace"],
+                    [() => tools.mcp.DocsV2.search, "Ambiguous namespace"],
+                    [() => tools.MCP__DOCSV2.search, "Ambiguous namespace"],
+                    [() => docs(), "is a namespace"],
+                    [() => docs.Unknown, 'await api("mcp__docs.Unknown")'],
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError) || !error.message.includes(hint)) {
+                        throw new Error("expected " + hint + ", got " + error);
+                    }
+                }
+                return await tools.WebSearch({query: "example"});
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Catalog),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("found"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn script_member_lookup_respects_registered_servers_and_flat_collisions() {
+        struct Registered;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Registered {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                [
+                    "web-search",
+                    "web__search",
+                    "mcpdocs__status",
+                    "mcp__docs__list",
+                    "mcp__docs__list_users",
+                    "mcp__docs__v2__up_date",
+                    "mcp__docs__v2__update",
+                    "mcp__docs__deep__count",
+                    "mcp__docs__v2_preview__run",
+                    "mcp__docsv2__preview",
+                    "mcp__docs__v2__search",
+                    "mcp__docs__V_3__search",
+                    "mcp__docs__v3__search",
+                    "mcp__docs__v4_search",
+                    "mcp__DOCS__v4__search",
+                    "mcp__lab__info",
+                    "mcp___lab__info",
+                    "mcp__lab___list",
+                ]
+                .into_iter()
+                .map(|name| ToolSpec {
+                    name: name.into(),
+                    description: String::new(),
+                    parameters: json!({"type": "object"}),
+                })
+                .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                [
+                    ("mcp__docs__list", "mcp__docs"),
+                    ("mcp__docs__list_users", "mcp__docs"),
+                    ("mcp__docs__v2__up_date", "mcp__docs"),
+                    ("mcp__docs__v2__update", "mcp__docs__v2"),
+                    ("mcp__docs__deep__count", "mcp__docs"),
+                    ("mcp__docs__v2_preview__run", "mcp__docs"),
+                    ("mcp__docsv2__preview", "mcp__docsv2"),
+                    ("mcp__docs__v2__search", "mcp__docs__v2"),
+                    ("mcp__docs__V_3__search", "mcp__docs"),
+                    ("mcp__docs__v3__search", "mcp__docs__v3"),
+                    ("mcp__docs__v4_search", "mcp__docs"),
+                    ("mcp__DOCS__v4__search", "mcp__DOCS__v4"),
+                    ("mcp__lab__info", "mcp__lab"),
+                    ("mcp___lab__info", "mcp___lab"),
+                    ("mcp__lab___list", "mcp__lab_"),
+                ]
+                .into_iter()
+                .map(|(name, owner)| (name.into(), owner.into()))
+                .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                for (const read of [
+                    () => tools.Web__Search, () => tools.WebSearch,
+                    () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
+                    () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
+                    () => tools.mcp.docs.V2Update, () => tools.mcp__docs.V2Update,
+                    () => tools.mcp.docs___V2Preview.Run,
+                    () => tools.mcp.Lab.Info, () => tools.mcp.docs__v2.Update,
+                    () => tools.MCP__Docs__V2.Update, () => tools.mcp.docs__v2__Update,
+                    () => tools.mcp.docs.v3.search,
+                    () => tools.MCP.Docs.V_3.Search,
+                    () => tools.mcp.docs.V_3__search,
+                    () => tools.mcp.docs__V_3__search,
+                    () => tools.McpDocsV3Search,
+                    () => tools.mcp.DOCS__v4__search,
+                    () => tools.mcp["D-O-C-S__V-4__Search"],
+                    () => tools.MCP__Docs__V4__Search,
+                    () => tools.mcp.DOCS__V4Search,
+                    () => tools.mcp.docs.V4Search,
+                ]) {
+                    let error;
+                    try { read(); } catch (e) { error = e; }
+                    if (!(error instanceof TypeError)) throw new Error("unexpected route: " + read);
+                }
+                if (await tools["web-search"]() !== "web-search" ||
+                    await tools.web__search() !== "web__search" ||
+                    await tools.McpDocs__ListUsers() !== "mcp__docs__list_users" ||
+                    await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
+                    await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
+                    await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||
+                    await tools.mcp.docs__V2Preview.Run() !== "mcp__docs__v2_preview__run" ||
+                    await tools.mcp.docsv2.Preview() !== "mcp__docsv2__preview" ||
+                    await tools.mcp__docs__v2__search() !== "mcp__docs__v2__search" ||
+                    await tools.mcp__docs__V_3__search() !== "mcp__docs__V_3__search" ||
+                    await tools.mcp__docs__v3__search() !== "mcp__docs__v3__search" ||
+                    await tools.mcp.docs.v4_search() !== "mcp__docs__v4_search" ||
+                    await tools.mcp__DOCS__v4__search() !== "mcp__DOCS__v4__search" ||
+                    await tools.mcp.lab.Info() !== "mcp__lab__info" ||
+                    await tools.mcp___lab__info() !== "mcp___lab__info" ||
+                    await tools.mcp__lab___list() !== "mcp__lab___list") {
+                    throw new Error("routed to a different server");
+                }
+                return "correct destination";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Registered),
+        )
+        .await;
+        assert!(
+            matches!(reply.outcome, Outcome::Structured { .. })
+                && reply.outcome.tool_content().contains("correct destination"),
+            "{:?}",
+            reply.outcome
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_mcp_members_and_api_keep_the_selected_server() {
+        const REGISTERED: &[(&str, &str)] = &[
+            ("mcp__docs__v2__lookup", "mcp__docs"),
+            ("mcp__docs_v2__status", "mcp__docs_v2"),
+            ("mcp__docs_v2__nested__read", "mcp__docs_v2"),
+            ("mcp__docs_v2__failed", "mcp__docs_v2"),
+            ("mcp__Docs_V2__failed", "mcp__Docs_V2"),
+            ("mcp__docsv2__inspect", "mcp__docsv2"),
+            ("mcp__guides__v2__lookup", "mcp__guides"),
+            ("mcp___lab__info", "mcp___lab"),
+            ("mcp__notes__v2__lookup", "mcp__notes"),
+            ("mcp__notes__v2__status", "mcp__notes__v2"),
+            ("mcp__docs__notes__read", "mcp__docs"),
+            ("mcp__docs__notes_status", "mcp__docs"),
+            ("mcp__docs__constructor", "mcp__docs"),
+            ("mcp__docs__constructor__status", "mcp__docs__constructor"),
+        ];
+
+        struct Catalog(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, owner)| (name.into(), owner.into()))
+                    .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                self.0.lock().unwrap().push(name.into());
+                if name == "mcp__docs_v2__failed" {
+                    return Outcome::Failed("selected server failed".into());
+                }
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let host = Arc::new(Catalog(Mutex::new(Vec::new())));
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                for (const [call, message] of [
+                    [() => tools.mcp.docs_v2.Lookup(), "tools.mcp__docs_v2.Lookup does not exist"],
+                    [() => tools.mcp.docs_v2__Lookup(), "tools.mcp__docs_v2.Lookup does not exist"],
+                    [() => tools.MCP["docs_v2__Look-Up"](), "does not exist"],
+                    [() => tools.mcp__docs_v2__Lookup(), "does not exist"],
+                    [() => tools.mcp.guides_v2__Lookup(), "does not exist"],
+                    [() => tools.mcp.DOCSV2__Lookup(), "Ambiguous namespace"],
+                    [() => tools.mcp.Lab__Info(), "Ambiguous namespace"],
+                    [() => tools.mcp.docs.notes.Status(), "does not exist"],
+                    [() => tools.mcp.docs.notes__Status(), "does not exist"],
+                    [() => tools.mcp.docs.constructor(), "Ambiguous namespace"],
+                ]) {
+                    let error;
+                    try { await call(); } catch (caught) { error = caught; }
+                    if (!(error instanceof TypeError) || !error.message.includes(message)) {
+                        throw Error("unexpected route: " + call + " returned " + error);
+                    }
+                }
+                let error;
+                try { await tools.mcp.docs_v2__Failed(); } catch (caught) { error = caught; }
+                if (!error?.message.includes("selected server failed")) throw Error(String(error));
+                if (await tools.mcp__docs__v2__lookup() !== "mcp__docs__v2__lookup" ||
+                    await tools.mcp.Docs_V2__Failed() !== "mcp__Docs_V2__failed" ||
+                    await tools.mcp.docsv2__Inspect() !== "mcp__docsv2__inspect" ||
+                    await tools.mcp.docs_v2__Nested.Read() !== "mcp__docs_v2__nested__read" ||
+                    await tools.mcp__docs__constructor() !== "mcp__docs__constructor") {
+                    throw Error("wrong MCP route");
+                }
+
+                for (const selector of [
+                    "mcp.docs_v2__Lookup", "mcp__docs_v2.Lookup", "MCP/docs_v2/LOOKUP",
+                    "mcp.guides_v2__Lookup", "mcp.DOCSV2.Lookup",
+                    "mcp__docs__v2.Lookup", "docs__v2.Lookup", "mcp.Lab.Info",
+                    "mcp__notes__v2.Lookup",
+                    "mcp.docs.notes.Status", "mcp.docs.notes__Status",
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.startsWith("// no namespace or tool named")) throw Error(answer);
+                }
+                for (const [selector, expected] of [
+                    ["mcp.docs_v2.Failed", "mcp__docs_v2__failed"],
+                    ["docs_v2.Failed", "mcp__docs_v2__failed"],
+                    ["MCP/Docs_V2/FAILED", "mcp__Docs_V2__failed"],
+                    ["mcp.docs_v2__Sta-tus", "mcp__docs_v2__status"],
+                    ["mcp.docs_v2__Nested.Read", "mcp__docs_v2__nested__read"],
+                    ["mcp__docs__v2__lookup", "mcp__docs__v2__lookup"],
+                    ["mcp___lab__info", "mcp___lab__info"],
+                    ["mcp__notes__v2__lookup", "mcp__notes__v2__lookup"],
+                    ["mcp__notes__v2.Status", "mcp__notes__v2__status"],
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.includes("tools." + expected + "(") ||
+                        answer.split("tools.").length !== 2) throw Error(answer);
+                }
+                return "selected server preserved";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            host.clone(),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("selected server preserved"), "{output}");
+        assert_eq!(
+            *host.0.lock().unwrap(),
+            [
+                "mcp__docs_v2__failed",
+                "mcp__docs__v2__lookup",
+                "mcp__Docs_V2__failed",
+                "mcp__docsv2__inspect",
+                "mcp__docs_v2__nested__read",
+                "mcp__docs__constructor",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn shortened_mcp_tools_reserve_their_registered_server() {
+        const REGISTERED: &[(&str, &str)] = &[
+            (
+                "mcp__s_ssssssssssssssssssssssssssssssssssssssssssssssss_4c71fa80",
+                "mcp__s_ssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+            (
+                "mcp__sssssssssssssssssssssssssssssssssssssssssssssssss__delete_x",
+                "mcp__sssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+            (
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu__cece3be9",
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu_",
+            ),
+            (
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu__delete_x",
+                "mcp__uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu",
+            ),
+            ("mcp__notes__v2__lookup", "mcp__notes"),
+            (
+                "mcp__notes__v2__very_long_member_very_long_member_very__a04928df",
+                "mcp__notes__v2",
+            ),
+            ("mcp__notes__v2", "mcp__notes"),
+        ];
+
+        struct Catalog(Mutex<Vec<String>>);
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalog {
+            fn cancellation_safe_calls(&self) -> bool {
+                true
+            }
+
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, owner)| (name.into(), owner.into()))
+                    .collect()
+            }
+
+            async fn call(&self, name: &str, _: Value) -> Outcome {
+                self.0.lock().unwrap().push(name.into());
+                Outcome::Succeeded(name.into())
+            }
+        }
+
+        let host = Arc::new(Catalog(Mutex::new(Vec::new())));
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({ "code": r#"
+                const a = "s_" + "s".repeat(48);
+                const b = "s".repeat(49);
+                const u = "u".repeat(49);
+                const flatA = "mcp__" + a + "_4c71fa80";
+                const flatB = "mcp__" + b + "__delete_x";
+                const hashedU = "mcp__" + u + "__cece3be9";
+                const flatU = "mcp__" + u + "__delete_x";
+                const flatNotes = "mcp__notes__v2__lookup";
+                const flatNotesV2 = "mcp__notes__v2";
+                const hashedNotes = "mcp__notes__v2__very_long_member_very_long_member_very__a04928df";
+
+                for (const call of [
+                    () => tools.mcp[a + "__Delete_X"](),
+                    () => tools.mcp[a].Delete_X(),
+                    () => tools["MCP__" + a + "__Delete_X"](),
+                    () => tools["mcp__" + a].Delete_X(),
+                    () => tools.mcp[b.toUpperCase() + "__Delete_X"](),
+                    () => tools.mcp[u + "___Delete_X"](),
+                    () => tools.mcp[u + "_"].Delete_X(),
+                    () => tools.mcp[u].Cece3be9(),
+                    () => tools.mcp[u + "__cece3be9"](),
+                    () => tools.mcp.notes.V2(),
+                    () => tools.mcp.notes__V2(),
+                    () => tools.MCP__notes__V2(),
+                    () => tools.mcp.notes.V2.Lookup(),
+                    () => tools.mcp.notes__V2__Lookup(),
+                ]) {
+                    let error;
+                    try { await call(); } catch (caught) { error = caught; }
+                    if (!(error instanceof TypeError)) throw Error("unexpected route: " + call);
+                }
+                for (const [call, expected] of [
+                    [() => tools[flatA](), flatA],
+                    [() => tools.mcp[b + "__Delete_X"](), flatB],
+                    [() => tools[hashedU](), hashedU],
+                    [() => tools.mcp[u].Delete_X(), flatU],
+                    [() => tools[flatNotes](), flatNotes],
+                    [() => tools[hashedNotes](), hashedNotes],
+                    [() => tools[flatNotesV2](), flatNotesV2],
+                ]) {
+                    if (await call() !== expected) throw Error("wrong tool for " + call);
+                }
+
+                for (const selector of [
+                    "mcp." + a + "__Delete_X",
+                    "mcp__" + a + ".Delete_X",
+                    "MCP__" + a + "__Delete_X",
+                    "mcp." + b.toUpperCase() + ".Delete_X",
+                    "mcp." + u + "___Delete_X",
+                    "mcp__" + u + "_.Delete_X",
+                    "mcp." + u + ".Cece3be9",
+                    "mcp.notes.V2",
+                    "MCP__notes__V_2",
+                    "mcp.notes.V2.Lookup",
+                    "mcp.notes__V2.Lookup",
+                    "MCP__notes__V2__Lookup",
+                    "notes__V2__Lookup",
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.startsWith("// no namespace or tool named")) throw Error(answer);
+                }
+                for (const [selector, expected] of [
+                    [{namespace: "mcp__" + a}, flatA],
+                    [{namespace: "mcp__" + u + "_"}, hashedU],
+                    [{namespace: "mcp__notes__v2"}, hashedNotes],
+                    ["mcp." + b + "__Delete_X", flatB],
+                    ["MCP__" + b + "__Delete_X", flatB],
+                    [hashedU, hashedU],
+                    [flatNotes, flatNotes],
+                    [flatNotesV2, flatNotesV2],
+                ]) {
+                    const answer = await api(selector);
+                    if (!answer.includes("tools." + expected + "(") ||
+                        answer.split("tools.").length !== 2) throw Error(answer);
+                }
+                return "shortened owners preserved";
+            "# }),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            host.clone(),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("shortened owners preserved"), "{output}");
+        let expected: Vec<_> = REGISTERED.iter().map(|&(name, _)| name).collect();
+        assert_eq!(host.0.lock().unwrap().as_slice(), expected.as_slice());
+    }
+
+    #[tokio::test]
+    async fn discovery_uses_registered_mcp_namespaces() {
+        const REGISTERED: [(&str, &str); 3] = [
+            ("mcp__docs__v2__lookup__preview", "mcp__docs"),
+            ("mcp__docs__v2__lookup__item", "mcp__docs__v2"),
+            (
+                "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f",
+                "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss",
+            ),
+        ];
+
+        struct Catalogue;
+
+        #[async_trait::async_trait]
+        impl ToolHost for Catalogue {
+            fn tools(&self) -> Vec<ToolSpec> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, _)| ToolSpec {
+                        name: name.into(),
+                        description: "Lookup fixture".into(),
+                        parameters: json!({"type": "object"}),
+                    })
+                    .collect()
+            }
+
+            fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+                REGISTERED
+                    .iter()
+                    .map(|&(name, namespace)| (name.into(), namespace.into()))
+                    .collect()
+            }
+
+            fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+                let (published, namespace) = REGISTERED[2];
+                BTreeMap::from([(published.into(), format!("{namespace}__get_widget"))])
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                panic!("discovery must not invoke tools")
+            }
+        }
+
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(2)),
+        }
+        .invoke_transaction(
+            json!({"code": r#"
+                const expected = {
+                    mcp__docs: "mcp__docs__v2__lookup__preview",
+                    mcp__docs__v2: "mcp__docs__v2__lookup__item",
+                    mcp__ssssssssssssssssssssssssssssssssssssssssssssssssssssss:
+                        "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5a07568f",
+                };
+                const widgets = await searchTools("get_widget");
+                if (widgets.length !== 1 || widgets[0].name !== Object.values(expected)[2]) {
+                    throw new Error("search did not return the callable shortened name");
+                }
+                for (const [namespace, tool] of Object.entries(expected)) {
+                    for (const selector of [namespace, namespace.slice("mcp__".length)]) {
+                        const signature = await api({namespace: selector});
+                        if (!signature.includes(`// ${namespace}\n`) ||
+                            Object.values(expected).some(name =>
+                                signature.includes(`tools.${name}(`) !== (name === tool))) {
+                            throw new Error("Wrong API for " + selector + ": " + signature);
+                        }
+                        const described = await describeNamespace(selector);
+                        if (described?.name !== namespace || described.tools.length !== 1 ||
+                            described.tools[0].name !== tool) {
+                            throw new Error("Wrong description for " + selector);
+                        }
+                        const found = await searchTools("lookup", {namespace: selector});
+                        if (found.length !== 1 || found[0].name !== tool) {
+                            throw new Error("Wrong search results for " + selector);
+                        }
+                    }
+                }
+                const missing = "mcp__docs__v2__missing";
+                if (await describeNamespace(missing) !== undefined ||
+                    (await searchTools("lookup", {namespace: missing})).length !== 0) {
+                    throw new Error("Unknown namespace resolved to a parent");
+                }
+                return "registered namespaces matched";
+            "#}),
+            ToolContext {
+                operation_id: Default::default(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(Catalogue),
+        )
+        .await;
+        let output = reply.outcome.tool_content();
+        assert!(!reply.outcome.is_error(), "{output}");
+        assert!(output.contains("registered namespaces matched"), "{output}");
+    }
+
     #[tokio::test]
     async fn discovery_renders_exact_callable_keys_for_colliding_aliases() {
         struct CollidingTools {
@@ -4686,6 +7461,9 @@ mod tests {
                         (await describeTool("ambiguous_tool")) !== undefined) {
                         throw new Error("incorrect alias resolution");
                     }
+                    let aliasError;
+                    try { await tools.ambiguous_tool(); } catch (e) { aliasError = e; }
+                    if (aliasError?.message !== "ambiguous tool alias") throw new Error("ambiguous alias ran");
                     const called = [await tools["foo-bar"](), await tools.foo_bar(), await tools["3d"]()];
                     if (called.join(",") !== "foo-bar,7,3d") throw new Error(called.join(","));
                     return "called exact keys";
@@ -5050,7 +7828,7 @@ mod tests {
             }));
             let result = evaluate(
                 code,
-                json!({}),
+                ScriptInput::Live(json!({})),
                 Arc::new(Host),
                 ToolContext {
                     operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5077,7 +7855,7 @@ mod tests {
             format!("image({{type:'image', mimeType:'image/png', data:'{data}', extra:'界😀'}})");
         let result = evaluate(
             &code,
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5088,6 +7866,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
@@ -5102,7 +7881,7 @@ mod tests {
         let sink = Arc::new(Mutex::new(Output::default()));
         let result = evaluate(
             "text('界'.repeat(16 * 1024 * 1024))",
-            json!({}),
+            ScriptInput::Live(json!({})),
             Arc::new(Host),
             ToolContext {
                 operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
@@ -5113,6 +7892,7 @@ mod tests {
             None,
         )
         .await
+        .unwrap()
         .unwrap();
         assert!(result.ok);
         let output = sink.lock().unwrap();
@@ -5741,6 +8521,123 @@ mod tests {
             }
             session.close().await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn codemode_progress_keeps_subject_objects_whole_within_the_durable_limit() {
+        let host = Host;
+        let mut progress = NestedProgress {
+            operation: "subject-test".into(),
+            calls: Vec::new(),
+            omitted: 0,
+            byte_omissions: 0,
+        };
+        let subject = serde_json::Map::from_iter([("path".into(), json!("界".repeat(950)))]);
+        for i in 0..MAX_PROGRESS_CALLS {
+            let index = progress
+                .start(&host, "write", "clipped args")
+                .await
+                .unwrap();
+            let subject = if i == 0 {
+                Err("subject callback failed".into())
+            } else {
+                Ok(subject.clone())
+            };
+            progress
+                .complete(
+                    &host,
+                    index,
+                    Instant::now(),
+                    &Outcome::Succeeded(String::new()),
+                    Some(subject),
+                    false,
+                )
+                .await;
+        }
+        let snapshot = progress.snapshot(true);
+        let calls = snapshot["details"]["calls"].as_array().unwrap();
+        assert!(calls.len() > 1 && calls.len() < MAX_PROGRESS_CALLS);
+        assert!(snapshot.to_string().len() < 32 * 1024);
+        assert_eq!(
+            snapshot["details"]["omittedCalls"],
+            MAX_PROGRESS_CALLS - calls.len()
+        );
+        assert_eq!(calls[0]["diagnostics"][0]["code"], "subject_dropped");
+        assert!(calls[0].get("subject").is_none());
+        assert!(
+            calls[1..]
+                .iter()
+                .all(|call| call["subject"] == json!(subject))
+        );
+    }
+
+    #[tokio::test]
+    async fn codemode_subject_details_leave_room_for_script_arguments_in_after_checkpoint() {
+        struct SubjectHost;
+
+        #[async_trait::async_trait]
+        impl ToolHost for SubjectHost {
+            fn tools(&self) -> Vec<ToolSpec> {
+                Host.tools()
+            }
+
+            fn supports_progress(&self) -> bool {
+                true
+            }
+
+            async fn call(&self, _: &str, _: Value) -> Outcome {
+                unreachable!("Code Mode should request subject metadata")
+            }
+
+            async fn call_with_subject(
+                &self,
+                _: &str,
+                _: Value,
+                _: pi_rs_core::CancellationToken,
+            ) -> pi_rs_core::NestedToolReply {
+                pi_rs_core::NestedToolReply {
+                    outcome: Outcome::Succeeded("done".into()),
+                    subject: Some(Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("界".repeat(950)),
+                    )]))),
+                }
+            }
+        }
+
+        let arguments = json!({"code": format!(
+            "/*{}*/\nfor (let i = 0; i < 32; i++) await tools.echo({{}}); text('finished');",
+            "x".repeat(40 * 1024)
+        )});
+        let reply = ScriptTool {
+            timeout: Some(Duration::from_secs(5)),
+        }
+        .invoke_transaction(
+            arguments.clone(),
+            ToolContext {
+                operation_id: "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+                cancellation: Default::default(),
+            },
+            None,
+            Arc::new(SubjectHost),
+        )
+        .await;
+        let Outcome::StructuredWithDetails { data, details, .. } = &reply.outcome else {
+            panic!("expected bounded subject details: {:?}", reply.outcome);
+        };
+        assert!(data.to_string().contains("finished"));
+        let calls = details["calls"].as_array().unwrap();
+        assert!(!calls.is_empty());
+        assert_eq!(calls[0]["subject"], json!({"path":"界".repeat(950)}));
+        assert_eq!(details["omittedCalls"], 32 - calls.len());
+        let checkpoint = json!({
+            "version": 1,
+            "arguments": arguments,
+            "outcome": &reply.outcome,
+            "host_error": null,
+            "diagnostics": [],
+        });
+        assert!(checkpoint.to_string().len() <= 65_536);
     }
 
     #[tokio::test]

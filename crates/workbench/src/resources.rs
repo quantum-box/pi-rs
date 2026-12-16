@@ -27,6 +27,8 @@ pub struct Resources {
     pub append_system: String,
     pub skills: BTreeMap<String, Skill>,
     pub prompts: BTreeMap<String, Prompt>,
+    pub(super) skill_load_order: Vec<String>,
+    pub(super) prompt_load_order: Vec<String>,
     pub warnings: Vec<String>,
     collisions: Vec<ResourceCollision>,
     pub packages: super::packages::PackageResources,
@@ -53,12 +55,19 @@ struct Frontmatter {
     argument_hint: Option<String>,
     manual: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceLoad {
+    Cli,
+    Startup,
+    Discovered,
+}
+
 impl Resources {
     pub fn load_with_discovered(
         args: &Cli,
         discovered: &pi_rs::DiscoveredResources,
     ) -> Result<Self> {
-        let mut resources = Self::load_inner(args, false)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Cli)?;
         if discovered.skill_paths.is_empty()
             && discovered.prompt_paths.is_empty()
             && discovered.theme_paths.is_empty()
@@ -80,7 +89,7 @@ impl Resources {
             .collect();
         augmented.prompt_template = discovered.prompt_paths.clone();
         augmented.themes = discovered.theme_paths.clone();
-        let additions = match Self::load_inner(&augmented, false) {
+        let additions = match Self::load_inner(&augmented, ResourceLoad::Discovered) {
             Ok(additional) => vec![additional],
             Err(_) => {
                 // A resource can disappear or become unreadable between the
@@ -103,7 +112,7 @@ impl Resources {
                             1 => one.prompt_template.push(path.clone()),
                             _ => one.themes.push(path.clone()),
                         }
-                        match Self::load_inner(&one, false) {
+                        match Self::load_inner(&one, ResourceLoad::Discovered) {
                             Ok(additional) => loaded.push(additional),
                             Err(error) => resources.warnings.push(format!(
                                 "Could not load discovered resource {}: {error}",
@@ -115,8 +124,9 @@ impl Resources {
                 loaded
             }
         };
-        for additional in additions {
-            for (name, skill) in additional.skills {
+        for mut additional in additions {
+            for name in additional.skill_load_order {
+                let skill = additional.skills.remove(&name).expect("loaded skill");
                 if resources
                     .skills
                     .values()
@@ -126,6 +136,7 @@ impl Resources {
                 }
                 match resources.skills.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.skill_load_order.push(name);
                         entry.insert(skill);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -140,9 +151,11 @@ impl Resources {
                     _ => {}
                 }
             }
-            for (name, prompt) in additional.prompts {
+            for name in additional.prompt_load_order {
+                let prompt = additional.prompts.remove(&name).expect("loaded prompt");
                 match resources.prompts.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.prompt_load_order.push(name);
                         entry.insert(prompt);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -170,13 +183,13 @@ impl Resources {
     }
 
     pub fn load(args: &Cli) -> Result<Self> {
-        let mut resources = Self::load_inner(args, false)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Cli)?;
         resources.finish_collisions();
         Ok(resources)
     }
 
     pub(super) fn load_for_startup(args: &Cli) -> Result<Self> {
-        let mut resources = Self::load_inner(args, true)?;
+        let mut resources = Self::load_inner(args, ResourceLoad::Startup)?;
         resources.finish_collisions();
         Ok(resources)
     }
@@ -214,7 +227,8 @@ impl Resources {
         }
     }
 
-    fn load_inner(args: &Cli, startup: bool) -> Result<Self> {
+    fn load_inner(args: &Cli, load: ResourceLoad) -> Result<Self> {
+        let startup = load == ResourceLoad::Startup;
         let mut resources = Self {
             packages: super::packages::resources(args)?,
             ..Self::default()
@@ -252,25 +266,36 @@ impl Resources {
                 }
             }
         }
-        use super::resource_paths::{self, Kind};
-        let explicit_skills: Vec<_> = args
-            .skill
-            .iter()
-            .filter_map(|path| resource_paths::skill_path(args, path))
-            .collect();
+        use super::resource_paths::{self, ExplicitPath, Kind};
+        let explicit_path = |path: &Path| match load {
+            ResourceLoad::Discovered => ExplicitPath::Resolved(path.to_owned()),
+            _ => ExplicitPath::Cli(path.to_owned()),
+        };
+        let explicit_skills = args.skill.iter().filter_map(|path| {
+            if load == ResourceLoad::Discovered {
+                resource_paths::skill_source_path(args, path).map(ExplicitPath::Resolved)
+            } else {
+                Some(ExplicitPath::Cli(PathBuf::from(path)))
+            }
+        });
         let mut transient = super::packages::transient_resources(args)?;
         if startup {
             transient.themes = super::packages::startup_themes(args, true)?;
         }
         let explicit_skills: Vec<_> = explicit_skills
-            .into_iter()
-            .chain(transient.skills)
+            .chain(transient.skills.into_iter().map(ExplicitPath::Resolved))
             .collect();
         let explicit_prompts: Vec<_> = args
             .prompt_template
             .iter()
-            .cloned()
-            .chain(transient.prompts)
+            .map(|path| explicit_path(path))
+            .chain(transient.prompts.into_iter().map(ExplicitPath::Resolved))
+            .collect();
+        let explicit_themes: Vec<_> = args
+            .themes
+            .iter()
+            .map(|path| explicit_path(path))
+            .chain(transient.themes.into_iter().map(ExplicitPath::Resolved))
             .collect();
         let skill_roots = resource_paths::resolve(
             args,
@@ -293,8 +318,8 @@ impl Resources {
                 !resource_paths::named_extension(entry)
                     && !super::packages::is_package_source(entry, &workspace)
             })
-            .map(PathBuf::from)
-            .chain(transient.extensions)
+            .map(|entry| explicit_path(Path::new(entry)))
+            .chain(transient.extensions.into_iter().map(ExplicitPath::Resolved))
             .collect();
         resources.extensions = resource_paths::resolve(
             args,
@@ -310,10 +335,11 @@ impl Resources {
             .packages
             .extension_packages
             .extend(transient.extension_packages);
-        resources.themes = resource_paths::resolve_themes(
+        resources.themes = resource_paths::resolve(
             args,
+            Kind::Theme,
             &resources.packages.themes,
-            transient.themes,
+            &explicit_themes,
             &mut resources.warnings,
         )?;
         let project_config = workspace.join(".pi");
@@ -351,6 +377,7 @@ impl Resources {
             match parse_skill(&path, &mut resources.warnings) {
                 Ok(Some((name, skill))) => match resources.skills.entry(name.clone()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
+                        resources.skill_load_order.push(name);
                         entry.insert(skill);
                     }
                     std::collections::btree_map::Entry::Occupied(entry)
@@ -402,6 +429,7 @@ impl Resources {
                 match parse_prompt(&path) {
                     Ok(prompt) => match resources.prompts.entry(name.into()) {
                         std::collections::btree_map::Entry::Vacant(entry) => {
+                            resources.prompt_load_order.push(name.to_owned());
                             entry.insert(prompt);
                         }
                         std::collections::btree_map::Entry::Occupied(entry)
@@ -487,22 +515,28 @@ impl Resources {
         sections.push(("cwd".into(), workspace.display().to_string()));
         (preamble, sections)
     }
+
+    pub(super) fn has_prompt_command(&self, input: &str) -> bool {
+        split_skill_command(input).is_some_and(|(name, _)| self.skills.contains_key(name))
+            || prompt_template_arguments::split_command(input)
+                .is_some_and(|(name, _)| self.prompts.contains_key(name))
+    }
+
     pub fn expand(&self, input: &str) -> Option<String> {
-        if let Some(command) = input.strip_prefix("/skill:") {
-            let (name, arguments) = command.split_once(' ').unwrap_or((command, ""));
-            if let Some(skill) = self.skills.get(name) {
-                match read_resource(&skill.path).and_then(|text| frontmatter(&text)) {
-                    Ok((_, body)) => {
-                        return Some(pi_rs_workbench::skill_resources::format_skill_invocation(
-                            name,
-                            &skill.path,
-                            &body,
-                            arguments,
-                        ));
-                    }
-                    Err(error) => {
-                        eprintln!("Could not expand skill {}: {error}", skill.path.display())
-                    }
+        if let Some((name, arguments)) = split_skill_command(input)
+            && let Some(skill) = self.skills.get(name)
+        {
+            match read_resource(&skill.path).and_then(|text| frontmatter(&text)) {
+                Ok((_, body)) => {
+                    return Some(pi_rs_workbench::skill_resources::format_skill_invocation(
+                        name,
+                        &skill.path,
+                        &body,
+                        arguments,
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("Could not expand skill {}: {error}", skill.path.display())
                 }
             }
         }
@@ -511,6 +545,12 @@ impl Resources {
         })
     }
 }
+
+fn split_skill_command(input: &str) -> Option<(&str, &str)> {
+    let command = input.strip_prefix("/skill:")?;
+    Some(command.split_once(' ').unwrap_or((command, "")))
+}
+
 fn xml(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -780,6 +820,8 @@ mod tests {
         let skill = directory.path().join("skills/example/SKILL.md");
         let prompt = directory.path().join("prompts/greet.md");
         let theme = directory.path().join("themes/example.json");
+        #[cfg(unix)]
+        let (theme, other_theme) = (theme.with_file_name("example.json "), theme);
         let original = directory.path().join("existing/greet.md");
         for path in [&skill, &prompt, &theme, &original] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -792,6 +834,8 @@ mod tests {
         std::fs::write(&prompt, "Say hello to $ARGUMENTS").unwrap();
         std::fs::write(&original, "Existing prompt: $ARGUMENTS").unwrap();
         std::fs::write(&theme, "{}").unwrap();
+        #[cfg(unix)]
+        std::fs::write(other_theme, "{}").unwrap();
         let mut args =
             super::Cli::parse_from(["pi", "--no-skills", "--no-prompt-templates", "--no-themes"]);
         args.workspace = directory.path().into();
@@ -874,9 +918,9 @@ mod tests {
         let skill_a = root.join("first").join("SKILL.md");
         let skill_b = root.join("second").join("SKILL.md");
         let skill_c = root.join("third").join("SKILL.md");
-        let prompt_a = root.join("first/greet.md");
-        let prompt_b = root.join("second/greet.md");
-        let prompt_c = root.join("third/greet.md");
+        let prompt_a = root.join("first").join("greet.md");
+        let prompt_b = root.join("second").join("greet.md");
+        let prompt_c = root.join("third").join("greet.md");
         for path in [
             &skill_a, &skill_b, &skill_c, &prompt_a, &prompt_b, &prompt_c,
         ] {
@@ -913,7 +957,7 @@ mod tests {
             skill_a.to_string_lossy().into_owned(),
             skill_b.to_string_lossy().into_owned(),
         ];
-        args.prompt_template = vec![prompt_a.clone(), prompt_b.clone()];
+        args.prompt_template = vec![root.join("first/greet.md"), root.join("second/greet.md")];
         let resources = Resources::load(&args).unwrap();
         let skill_warning = format!(
             "Duplicate skill shared at {}; using {}",
@@ -1686,7 +1730,14 @@ mod tests {
         ];
         let resources = Resources::load(&args).unwrap();
         assert_eq!(resources.prompts["valid"].body, "available");
-        assert!(resources.warnings.is_empty(), "{:?}", resources.warnings);
+        let workspace = root.canonicalize().unwrap();
+        assert_eq!(
+            resources.warnings,
+            ["missing.md", "missing-directory", "broken-link.md"].map(|name| format!(
+                "{}: prompt template path does not exist",
+                workspace.join(name).display()
+            ))
+        );
         std::fs::write(root.join("literal[1].md"), "literal").unwrap();
         args.prompt_template = vec!["literal[1].md".into()];
         assert_eq!(
@@ -1702,15 +1753,41 @@ mod tests {
             Resources::load(&args).unwrap().prompts["valid"].body,
             "available"
         );
-        for pattern in [
+        #[cfg(windows)]
+        let rooted_workspace = {
+            use std::path::Component;
+            let mut components = workspace.components();
+            assert!(matches!(components.next(), Some(Component::Prefix(_))));
+            assert!(matches!(components.clone().next(), Some(Component::RootDir)));
+            components.as_path()
+        };
+        let parent_globs = [PathBuf::from("missing/../*.md")];
+        #[cfg(windows)]
+        let parent_globs = parent_globs.into_iter().chain([
+            PathBuf::from(format!(r"{}\missing\..\*.md", workspace.display())),
+            PathBuf::from(format!("{}/missing/../*.md", workspace.display())),
+            rooted_workspace.join(r"missing\..\*.md"),
+        ]);
+        for pattern in parent_globs {
+            args.prompt_template = vec![pattern.clone()];
+            let resources =
+                Resources::load(&args).unwrap_or_else(|error| panic!("{pattern:?}: {error}"));
+            assert_eq!(resources.prompts["valid"].body, "available", "{pattern:?}");
+        }
+        let unmatched_globs = [
             "no-match-*.md",
             "no-match-*/../valid.md",
             "no-match-*/../.",
             "[ab]/../valid.md",
             "{a,b}/../.",
-            "missing/../*.md",
-        ] {
-            args.prompt_template = vec![pattern.into()];
+        ]
+        .map(PathBuf::from);
+        #[cfg(windows)]
+        let unmatched_globs = unmatched_globs
+            .into_iter()
+            .chain([rooted_workspace.join(r"no-match-*\..\valid.md")]);
+        for pattern in unmatched_globs {
+            args.prompt_template = vec![pattern.clone()];
             assert!(
                 Resources::load(&args)
                     .err()

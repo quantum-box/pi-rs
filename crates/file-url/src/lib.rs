@@ -1,6 +1,9 @@
 //! Validated file URL conversion for native local and injected tools.
 use std::path::PathBuf;
 
+mod spellings;
+pub use spellings::tool_spellings;
+
 /// Match Node's path validation before handing a path to a local or remote backend.
 pub fn to_file_path(input: &str) -> Result<PathBuf, String> {
     let parsed = url::Url::parse(input);
@@ -8,7 +11,7 @@ pub fn to_file_path(input: &str) -> Result<PathBuf, String> {
     let (url, fallback_host) = match parsed {
         Ok(url) => (url, None),
         Err(error) => match malformed_punycode_url(input) {
-            Some((url, host)) => (url, Some(host)),
+            Some((url, _, host)) => (url, Some(host)),
             None => return Err(error.to_string()),
         },
     };
@@ -38,15 +41,16 @@ pub fn to_file_path(input: &str) -> Result<PathBuf, String> {
 
 // Node accepts some malformed ACE labels literally. Only retry authorities
 // which decode to simple ASCII hostnames; retain structural URL validation.
-#[cfg(any(windows, test))]
-fn malformed_punycode_url(input: &str) -> Option<(url::Url, String)> {
+// Return the original authority for URL spellings and the decoded host for UNC paths.
+fn malformed_punycode_url(input: &str) -> Option<(url::Url, &str, String)> {
     let prefix = input.get(..7)?;
     if !prefix.eq_ignore_ascii_case("file://") {
         return None;
     }
     let rest = &input[7..];
     let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
-    let host = decode_ascii_host(&rest[..end])?;
+    let authority = &rest[..end];
+    let host = decode_ascii_host(authority)?;
     let mut invalid_ace = false;
     let mut sanitized = Vec::new();
     let decoded = host
@@ -71,10 +75,9 @@ fn malformed_punycode_url(input: &str) -> Option<(url::Url, String)> {
         return None;
     }
     let replacement = format!("file://{}{}", sanitized.join("."), &rest[end..]);
-    Some((url::Url::parse(&replacement).ok()?, decoded))
+    Some((url::Url::parse(&replacement).ok()?, authority, decoded))
 }
 
-#[cfg(any(windows, test))]
 fn decode_ascii_host(host: &str) -> Option<String> {
     let mut decoded = String::with_capacity(host.len());
     let mut bytes = host.bytes();
@@ -89,6 +92,31 @@ fn decode_ascii_host(host: &str) -> Option<String> {
         decoded.push(byte.to_ascii_lowercase() as char);
     }
     (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Decode the written path segments before the URL parser removes dot segments.
+/// Use these for syntax checks, and use to_file_path for the actual path.
+#[doc(hidden)]
+pub fn written_file_url_segments(input: &str) -> Vec<String> {
+    // Match the URL parser's whitespace and separator handling for file URLs.
+    let input = input
+        .trim_matches(|ch| ch <= '\u{20}')
+        .replace(['\t', '\n', '\r'], "");
+    let Some(rest) = input.strip_prefix("file://") else {
+        return Vec::new();
+    };
+    let authority_and_path = rest.split(['?', '#']).next().unwrap_or_default();
+    let Some(path_start) = authority_and_path.find(['/', '\\']) else {
+        return Vec::new();
+    };
+    authority_and_path[path_start..]
+        .split(['/', '\\'])
+        .map(|segment| {
+            percent_encoding::percent_decode_str(segment)
+                .decode_utf8_lossy()
+                .into_owned()
+        })
+        .collect()
 }
 
 /// Node checks encoded separators before decoding the path as UTF-8.
@@ -199,7 +227,7 @@ mod tests {
             ("file://%78n--bad-/share", "xn--bad-"),
             ("file://xn--bad-%2exn--n3h/share", "xn--bad-.☃"),
         ] {
-            let (url, host) = malformed_punycode_url(input).unwrap();
+            let (url, _, host) = malformed_punycode_url(input).unwrap();
             assert_eq!(host, expected);
             assert_eq!(url.path(), "/share");
         }

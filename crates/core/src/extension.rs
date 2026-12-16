@@ -102,6 +102,10 @@ impl ToolResultPatchV2 {
                 Outcome::StructuredWithDetails { details, .. } => Some(details.clone()),
                 _ => None,
             };
+            let replaces_details = self
+                .details
+                .as_ref()
+                .is_some_and(|details| Some(details) != existing_details.as_ref());
             let details = self.details.or(existing_details);
             let is_error = self.is_error.unwrap_or_else(|| outcome.is_error());
             if let Some(output) = self.output {
@@ -112,6 +116,9 @@ impl ToolResultPatchV2 {
                 });
             }
             let mut data = data.clone();
+            if replaces_details {
+                outcome.retain_mcp_projection_on_details_change(&mut data);
+            }
             if is_error != outcome.is_error() {
                 let object = data
                     .as_object_mut()
@@ -536,6 +543,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_namespaces()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_original_names()
+    }
     fn has_ui(&self) -> bool {
         self.messages.has_ui()
     }
@@ -683,6 +696,113 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// Internal model tool invoked by the Code Mode model API.
+#[doc(hidden)]
+pub const CODE_MODE_MODEL_OPERATION: &str = "pi_model_operation";
+
+/// Concurrent inference calls available to one Code Mode script.
+#[doc(hidden)]
+pub const CODE_MODE_INFERENCE_LIMIT: usize = 4;
+
+/// Initial inputs to a Code Mode VM. A replay host returns the snapshot it
+/// committed for the first invocation of this operation.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeStart {
+    pub fingerprint: String,
+    /// Discovery behavior selected at admission, independently of the VM fingerprint.
+    #[serde(default)]
+    pub registered_discovery: bool,
+    /// Registered MCP names mapped to their search names. Older snapshots
+    /// without this field keep their original search behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_search_names: Option<BTreeMap<String, String>>,
+    /// Namespaces of the actual callable tools, including direct children.
+    /// Older snapshots only recorded the namespace catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_tool_namespaces: Option<BTreeMap<String, String>>,
+    pub started_at_millis: i64,
+    pub random_seed: u32,
+    pub timeout_millis: Option<u64>,
+    pub max_output_tokens: usize,
+    pub tools: Vec<ToolSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub namespaces: Vec<CodeModeNamespace>,
+    pub output_schemas: BTreeMap<String, Value>,
+    pub store: Value,
+}
+
+/// The authorized registry entries visible under one script namespace.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct CodeModeNamespace {
+    pub name: String,
+    pub pending: bool,
+    pub tools: Vec<ToolSpec>,
+}
+
+impl CodeModeStart {
+    pub fn deadline_millis(&self) -> ExtensionResult<Option<i64>> {
+        self.timeout_millis
+            .map(|timeout| {
+                i64::try_from(timeout)
+                    .ok()
+                    .and_then(|timeout| self.started_at_millis.checked_add(timeout))
+                    .ok_or_else(|| "Invalid script deadline".into())
+            })
+            .transpose()
+    }
+}
+
+/// A nested call issued by the Code Mode VM in the current drain.
+#[doc(hidden)]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct CodeModeCall {
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Advance a VM that has drained all jobs after the given number of deliveries.
+/// New calls are in issuance order. A poll after `Running` submits no calls.
+#[doc(hidden)]
+pub struct CodeModeRound {
+    pub delivered: usize,
+    pub calls: Vec<CodeModeCall>,
+    pub finished: bool,
+}
+
+/// The object a nested call acted on, or a bounded diagnostic when the tool
+/// supplied a subject that could not be retained.
+pub type NestedToolSubject = std::result::Result<serde_json::Map<String, Value>, String>;
+
+#[doc(hidden)]
+pub struct NestedToolReply {
+    pub outcome: Outcome,
+    pub subject: Option<NestedToolSubject>,
+}
+
+impl From<Outcome> for NestedToolReply {
+    fn from(outcome: Outcome) -> Self {
+        Self {
+            outcome,
+            subject: None,
+        }
+    }
+}
+
+/// The host has either committed one delivery or supplied the invocation's
+/// next state. No other result may be handed to the VM between rounds.
+#[doc(hidden)]
+pub enum CodeModeNext {
+    Deliver {
+        id: u32,
+        at_millis: i64,
+        reply: Box<NestedToolReply>,
+    },
+    Running,
+    Parked,
+    Finished,
+}
+
 /// Mediates nested tool calls through the same journal and policies as model calls.
 #[async_trait::async_trait]
 pub trait ToolHost: Send + Sync {
@@ -700,6 +820,49 @@ pub trait ToolHost: Send + Sync {
         crate::classification::classify(None, request, cancellation, None).await
     }
     fn tools(&self) -> Vec<ToolSpec>;
+
+    /// Whether the host can restore the initial inputs of a replayable Code Mode invocation.
+    fn supports_code_mode_start(&self) -> bool {
+        false
+    }
+
+    async fn code_mode_start(&self, _candidate: CodeModeStart) -> ExtensionResult<CodeModeStart> {
+        Err("durable Code Mode startup is unavailable".into())
+    }
+
+    /// Restore a saved execution with either supported fingerprint. New
+    /// executions still persist the candidate and its primary fingerprint.
+    #[doc(hidden)]
+    async fn code_mode_start_compatible(
+        &self,
+        candidate: CodeModeStart,
+        _legacy_fingerprint: Option<String>,
+    ) -> ExtensionResult<CodeModeStart> {
+        self.code_mode_start(candidate).await
+    }
+
+    /// Whether this host accepts the journalled Code Mode VM protocol.
+    #[doc(hidden)]
+    fn supports_code_mode_rounds(&self) -> bool {
+        false
+    }
+
+    /// Whether the configured model operation is an authorized durable child.
+    #[doc(hidden)]
+    fn supports_code_mode_model_operations(&self) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    fn code_mode_namespaces(&self) -> &[CodeModeNamespace] {
+        &[]
+    }
+
+    #[doc(hidden)]
+    async fn advance_code_mode(&self, _round: CodeModeRound) -> ExtensionResult<CodeModeNext> {
+        Err("durable Code Mode child dispatch is unavailable".into())
+    }
+
     /// Whether this callback can publish tools for its owning extension.
     fn supports_tool_registration(&self) -> bool {
         false
@@ -712,6 +875,14 @@ pub trait ToolHost: Send + Sync {
 
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        BTreeMap::new()
+    }
+    /// Registered script tool names mapped to their namespaces (e.g. `mcp__docs`).
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+    /// Original tool names for search, keyed by the published names exposed to scripts.
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
     fn supports_progress(&self) -> bool {
@@ -861,6 +1032,18 @@ pub trait ToolHost: Send + Sync {
             outcome = self.call(name, arguments) => outcome,
         }
     }
+    #[doc(hidden)]
+    async fn call_with_subject(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> NestedToolReply {
+        self.call_with_cancellation(name, arguments, cancellation)
+            .await
+            .into()
+    }
+
     /// Submit an ordered group together so compatible reads can overlap.
     async fn call_batch(&self, calls: Vec<(String, Value)>) -> Vec<Outcome> {
         futures_util::future::join_all(
@@ -904,8 +1087,25 @@ pub trait ToolHost: Send + Sync {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// An optional small JSON object describing what an admitted nested tool
+    /// call acts on. This pure callback sees the final, validated arguments.
+    fn nested_call_subject(
+        &self,
+        _arguments: &Value,
+    ) -> ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        Ok(None)
+    }
     /// JSON Schema for the value the tool returns to a Codemode script.
     fn script_output_schema(&self) -> Option<Arc<Value>> {
+        None
+    }
+    /// The namespace assigned to this tool at registration, if any.
+    fn script_tool_namespace(&self) -> Option<String> {
+        None
+    }
+    /// Original name to index when the public tool name had to be shortened.
+    fn script_tool_original_name(&self) -> Option<String> {
         None
     }
     /// Optional owner-supplied presentation for this tool.
@@ -919,6 +1119,11 @@ pub trait Tool: Send + Sync {
     }
     /// Whether this tool's input schema comes from an MCP tool declaration.
     fn is_mcp_tool(&self) -> bool {
+        false
+    }
+    /// Whether this registered implementation is the MCP resource-read adapter.
+    #[doc(hidden)]
+    fn is_mcp_resource_reader(&self) -> bool {
         false
     }
     /// Whether this tool can reach other registered tools.
@@ -1572,13 +1777,21 @@ fn same_tool_result_content(original: &Outcome, updated: &Outcome) -> bool {
         if aa != ba {
             return false;
         }
+        let projection = original
+            .mcp_projection_field()
+            .filter(|&field| updated.mcp_projection_field() == Some(field));
         return match (a.as_object(), b.as_object()) {
             (Some(a), Some(b)) => {
                 let left = a.iter().filter(|(key, _)| *key != "isError");
                 left.clone().count() == b.iter().filter(|(key, _)| *key != "isError").count()
-                    && left
-                        .into_iter()
-                        .all(|(key, value)| b.get(key) == Some(value))
+                    && left.into_iter().all(|(key, value)| {
+                        b.get(key).is_some_and(|after| {
+                            value == after
+                                || (projection == Some(key.as_str())
+                                    && Outcome::mcp_projection_origin(value)
+                                        == Outcome::mcp_projection_origin(after))
+                        })
+                    })
             }
             _ => a == b,
         };
@@ -1602,16 +1815,18 @@ pub async fn track_tool_result_presence(
     let has_host = host.is_some();
     STRUCTURED_PATCH_PRESERVATION
         .scope(std::cell::Cell::new((None, false)), async {
-            let (result, explicit) = extension
+            let (mut result, explicit) = extension
                 .tool_result_update_with_presence(call, outcome, context, state, host)
                 .await?;
             let tracking = STRUCTURED_PATCH_PRESERVATION.with(std::cell::Cell::get);
-            let preserves =
-                explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
-            let preserves = preserves
-                && result
-                    .as_ref()
-                    .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            if let Some(updated) = &mut result {
+                outcome.reconcile_mcp_projection_after_hook(updated);
+            }
+            let same_content = result
+                .as_ref()
+                .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            let preserves = same_content
+                && explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
             Ok((result, Some(preserves)))
         })
         .await
@@ -1748,6 +1963,19 @@ pub trait Extension: Send + Sync {
     ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
         self.command_effects(name, arguments, previous)
             .map_err(CommandCallbackFailure::Callback)
+    }
+
+    /// Invoke an active RPC command with its run's cancellation signal.
+    /// The default synchronous callback can finish after cancellation.
+    #[doc(hidden)]
+    fn command_effects_classified_with_cancellation(
+        &self,
+        name: &str,
+        arguments: &str,
+        previous: Option<&ExtensionState>,
+        _cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<ExtensionCommandEffects, CommandCallbackFailure> {
+        self.command_effects_classified(name, arguments, previous)
     }
 
     /// Opt in to publishing tools from the session-start callback host.
@@ -2294,6 +2522,15 @@ pub trait Extension: Send + Sync {
         Ok(None)
     }
 
+    #[doc(hidden)]
+    fn migrate_with_cancellation(
+        &self,
+        previous: Option<&ExtensionState>,
+        _cancellation: &CancellationToken,
+    ) -> ExtensionResult<Option<ExtensionState>> {
+        self.migrate(previous)
+    }
+
     fn context(
         &self,
         _request: &mut ContextRequest<'_>,
@@ -2634,6 +2871,17 @@ pub trait RegistryRefresher: Send + Sync {
     }
 }
 
+/// Host presentation invoked only after a tool has passed authorization.
+#[async_trait::async_trait]
+pub trait AuthorizedToolPreview: Send + Sync {
+    async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
+
+    /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
+    async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
+        self.preview(owner, name, args, context).await;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
@@ -2650,6 +2898,7 @@ pub struct Registry {
     pub(crate) mcp_servers: Arc<crate::mcp_registration::McpRuntime>,
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
+    pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
     pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
@@ -2658,6 +2907,11 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Install optional host presentation after tool authorization.
+    pub fn set_authorized_tool_preview(&mut self, preview: Arc<dyn AuthorizedToolPreview>) {
+        self.authorized_tool_preview = Some(preview);
+    }
+
     /// Install the host-authorized classifier service for SDK calls and native extensions.
     pub fn set_classifier(&mut self, classifier: Arc<dyn crate::Classifier>) {
         self.classifier = Some(classifier);
@@ -2681,6 +2935,7 @@ impl Registry {
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
+        self.authorized_tool_preview = current.authorized_tool_preview.clone();
         self.omit_mcp_declarations |= current.omit_mcp_declarations;
         if self.omit_mcp_declarations {
             self.mcp_servers = Default::default();
@@ -3928,17 +4183,17 @@ impl Registry {
         }
     }
 
-    pub(crate) fn resolve_extension_command<'a>(
+    #[doc(hidden)]
+    pub fn resolve_extension_command<'a>(
         &self,
         input: &'a str,
     ) -> Option<(RegisteredCommand, &'a str)> {
-        let (name, arguments) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-        let name = name.strip_prefix('/')?;
+        let (name, arguments) = crate::split_extension_command(input)?;
         let command = self
             .registered_commands()
             .into_iter()
             .find(|command| command.invocation_name == name)?;
-        Some((command, arguments.trim_start()))
+        Some((command, arguments))
     }
 
     /// Whether the host needs to process active user input commands off its input reader.
@@ -3961,20 +4216,51 @@ impl Registry {
         let Some((command, arguments)) = self.resolve_extension_command(input) else {
             return Ok(None);
         };
-        let Some(extension) = self.extensions.iter().find(|extension| {
-            extension.id() == command.extension_id
-                && extension.command_accepts_active_input(&command.name)
-        }) else {
+        self.dispatch_active_input_command(&command, arguments, states, false, None)
+            .map_err(crate::CommandDispatchError::into_error)
+    }
+
+    fn active_input_extension(&self, command: &RegisteredCommand) -> Option<&dyn Extension> {
+        self.extensions
+            .iter()
+            .find(|extension| {
+                extension.id() == command.extension_id
+                    && extension.command_accepts_active_input(&command.name)
+            })
+            .map(AsRef::as_ref)
+    }
+
+    #[doc(hidden)]
+    pub fn command_accepts_active_input(&self, command: &RegisteredCommand) -> bool {
+        self.active_input_extension(command).is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn dispatch_active_input_command(
+        &self,
+        command: &RegisteredCommand,
+        arguments: &str,
+        states: &ExtensionStates,
+        rpc: bool,
+        cancellation: Option<&CancellationToken>,
+    ) -> std::result::Result<Option<Vec<InputEvent>>, crate::CommandDispatchError> {
+        let Some(extension) = self.active_input_extension(command) else {
             return Ok(None);
         };
-        let effects = hook(
-            extension.as_ref(),
-            extension.command_effects(&command.name, arguments, states.get(&command.extension_id)),
+        let effects = crate::agent::command_effects_for_host(
+            extension,
+            &command.name,
+            arguments,
+            states.get(&command.extension_id),
+            rpc,
+            None,
+            cancellation,
         )?;
         if effects.state.is_some() {
             return Err(Error::Config(
                 "active input commands cannot update extension state".into(),
-            ));
+            )
+            .into());
         }
         effects
             .actions
@@ -3987,6 +4273,7 @@ impl Registry {
             })
             .collect::<crate::Result<_>>()
             .map(Some)
+            .map_err(Into::into)
     }
 
     /// Resolve command collisions in extension registration order, as Pi does.
@@ -4174,6 +4461,29 @@ impl Registry {
             .collect()
     }
 
+    pub(crate) fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_namespace()
+                    .map(|namespace| (name.clone(), namespace))
+            })
+            .collect()
+    }
+    pub(crate) fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_original_name()
+                    .map(|original| (name.clone(), original))
+            })
+            .collect()
+    }
+
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
@@ -4277,6 +4587,7 @@ impl Registry {
             mcp_servers: Arc::new(self.mcp_servers.copy_registrations()),
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
+            authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
             virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
@@ -5597,6 +5908,44 @@ mod replacement_tests {
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             Outcome::Succeeded(String::new())
         }
+    }
+
+    #[test]
+    fn script_namespaces_follow_runtime_registration_and_reset() {
+        struct Namespaced;
+        #[async_trait::async_trait]
+        impl Tool for Namespaced {
+            fn spec(&self) -> ToolSpec {
+                TestTool("bridge__read").spec()
+            }
+
+            fn script_tool_namespace(&self) -> Option<String> {
+                Some("bridge".into())
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                Outcome::Succeeded(String::new())
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(TestExtension("bridge", "plain")))
+            .unwrap();
+        let scope = super::RegistrationScope::new(&registry, "bridge").unwrap();
+        let before = registry.script_tool_namespaces();
+        scope
+            .host(None)
+            .register_tool(Arc::new(Namespaced))
+            .unwrap();
+        drop(scope);
+        assert!(before.is_empty());
+        assert_eq!(
+            registry.script_tool_namespaces(),
+            std::collections::BTreeMap::from([("bridge__read".into(), "bridge".into())])
+        );
+        registry.clear_dynamic_tools();
+        assert!(registry.script_tool_namespaces().is_empty());
     }
 
     #[test]

@@ -295,8 +295,12 @@ fn approvals_preserve_significant_whitespace_in_resource_names() {
         cwd: temp.path().to_owned(),
         reason: ResourceDiscoveryReason::Startup,
     };
-    let reported_name = " notes ";
-    for (name, body) in [(reported_name, "approved"), ("notes", "another directory")] {
+    let reported_name = " notes\u{3000}team ";
+    for (name, body) in [
+        (reported_name, "approved"),
+        ("notes\u{3000}team", "trimmed directory"),
+        (" notes team ", "ASCII-space directory"),
+    ] {
         let directory = temp.path().join(name);
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("review.md"), body).unwrap();

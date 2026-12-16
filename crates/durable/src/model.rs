@@ -14,6 +14,16 @@ use pi_rs_core::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Default client identity for the native Durable adapters.
+#[doc(hidden)]
+pub fn durable_client_identity() -> pi_rs_core::ClientIdentity {
+    pi_rs_core::ClientIdentity {
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        client: Some("pi-rs-durable".into()),
+        ..Default::default()
+    }
+}
+
 /// Construct a provider request from already prepared core conversation and tool definitions.
 pub fn model_request(
     model: impl Into<String>,
@@ -105,6 +115,11 @@ impl DurableToolRequest {
 /// An opt-in host implementation for one provider. `dispatch` must send exactly
 /// the validated body and enforce its own authorization, budgets and endpoint
 /// restrictions. Preparation must not send a request. Errors fail closed.
+///
+/// Fitted task input settlement reads `image_profile`, `supports_durable_blocks`,
+/// and `supports_durable_tool_blocks` while holding the SQLite writer lock.
+/// These methods may read committed data through the runtime's store. Keep
+/// them fast and avoid writes or operations that wait for settlement.
 #[async_trait::async_trait]
 pub trait ProviderAdapter: Send + Sync {
     /// Check an image admission against the currently known request context.

@@ -2985,6 +2985,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-bedrockruntime",
  "aws-smithy-eventstream",
  "aws-smithy-http-client",
@@ -3056,6 +3057,7 @@ dependencies = [
  "image",
  "jsonschema",
  "pi-rs-core",
+ "pi-rs-extensions",
  "pi-rs-workbench",
  "regex",
  "reqwest 0.12.28",
@@ -3085,6 +3087,7 @@ dependencies = [
  "rquickjs",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "unicode-normalization",
@@ -3096,6 +3099,9 @@ name = "pi-rs-file-url"
 version = "0.1.0"
 dependencies = [
  "idna",
+ "percent-encoding",
+ "regex",
+ "unicode-normalization",
  "url",
 ]
 

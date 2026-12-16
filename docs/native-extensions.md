@@ -77,6 +77,10 @@ A command that returns only user inputs can opt into running during an active
 Workbench turn with `command_accepts_active_input`. For an executable
 extension, list the command names in the descriptor's `active_input_commands`.
 Every active submission must set `deliver_as` to `Steer` or `FollowUp`.
+The command uses that delivery for each input. RPC clients invoke the
+command with `prompt` and may omit `streamingBehavior`. The input hook sees
+`InputSource::Extension`, and the session owner checks that the command
+still belongs to the originating run before writing the queue.
 Native tools can call `ToolHost::send_user_message` during a run. Executable
 tools receive the optional `has_user_messages` duplex capability and send
 a `send_user_message` frame with a `message` object. Its wire fields are
@@ -242,8 +246,11 @@ An executable advertises these declarations in the optional
 selectors, sections and modes stable across flag configurations. Each
 declaration provides
 `id`, `selector` (a `kind` of `exact` or `prefix` with a string `value`),
-and optional `shell`, `call` and `result` fields. `call` and `result` use
-`wrap` or `replace`. The host sends `render_tool_override` with the
+and optional `shell`, `call` and `result` fields. A declaration can set
+`shell: "self"` by itself to remove the panel background and padding. Each
+section keeps its inherited renderer or uses the standard rows. The shell
+choice applies even when authorized edit arguments are unavailable to renderer
+callbacks. `call` and `result` use `wrap` or `replace`. The host sends `render_tool_override` with the
 declaration `id`, the `section`, the current `context`, and `next` rows
 or `null`. The callback returns styled rows or `null` in the v1 response
 envelope. A missing downstream callback leaves the Workbench's ordinary
@@ -470,7 +477,9 @@ in its reply, or store longer-lived state outside the request process.
 Use `SetAutocompleteProvider` for a bounded catalog with `trigger` and
 `items`. Each item has a `value` and can carry a display label and
 description. Catalogs are tried newest first below the callback chain and
-above built-in completion. Pass `provider: None` to release a catalog. The
+above built-in completion. Slash catalogs store names with a leading `/`.
+A callback delegating to a slash command receives the bare name, so default
+application inserts a single slash even on a later line. Pass `provider: None` to release a catalog. The
 terminal accepts up to 32 callbacks and 32 catalogs with up to 256 items
 each. Both registration requests use the native executable UI channel and
 acknowledge capacity failures with `Confirmed(false)`. A successful catalog
