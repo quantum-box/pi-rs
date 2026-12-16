@@ -331,7 +331,11 @@ pub(super) fn fuzzy_score(query: &str, text: &str) -> Option<i64> {
 pub(crate) fn fuzzy_score_exact(query: &str, text: &str) -> Option<f64> {
     let query: Vec<_> = query.encode_utf16().collect();
     let text: Vec<_> = text.encode_utf16().collect();
-    if let Some(score) = alignment_score(&query, &text) {
+    fuzzy_score_units(&query, &text)
+}
+
+pub(crate) fn fuzzy_score_units(query: &[u16], text: &[u16]) -> Option<f64> {
+    if let Some(score) = alignment_score(query, text) {
         return Some(score);
     }
     let split = query.iter().position(|character| {
@@ -351,7 +355,7 @@ pub(crate) fn fuzzy_score_exact(query: &str, text: &str) -> Option<f64> {
         return None;
     }
     let swapped: Vec<_> = second.iter().chain(first).copied().collect();
-    alignment_score(&swapped, &text).map(|score| score + 5.0)
+    alignment_score(&swapped, text).map(|score| score + 5.0)
 }
 fn alignment_score(query: &[u16], text: &[u16]) -> Option<f64> {
     if query.is_empty() {

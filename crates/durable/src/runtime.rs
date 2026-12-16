@@ -7,14 +7,14 @@ pub use crate::state::{AdmissionError, AdmissionOptions, InputMode, OnAbort};
 /// They must change whenever dispatch or request-ID settlement semantics change.
 pub use crate::summary_store::ProviderIdentity as SummaryProviderIdentity;
 use crate::{
-    extension::BranchSummaryDecision,
+    extension::{BranchSummaryDecision, LeadingToolOutput},
     model::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
     recovery::{ReplayPolicy, ToolRecovery, UncertainPolicy, recover_tool},
     retry_policy::{
-        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, StopReason,
-        is_context_overflow,
+        ConversationModelRetry, Decision, Failure, ModelRetryBackoff, RetryPolicy, ScheduledRetry,
+        StopReason, is_context_overflow,
     },
 };
 pub use durable_store::fork_snapshot_packing::{
@@ -35,6 +35,8 @@ use pi_rs_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "experimental-compaction-deferred")]
+use std::collections::BTreeMap;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -887,6 +889,29 @@ impl StoredDeferredCompactionInput {
         }
     }
 
+    fn into_original_payload(self) -> Result<DetachedCompactionPayload, Error> {
+        Ok(match self {
+            Self::Text(input) => DetachedCompactionPayload::Text(input.content),
+            Self::Fitted(input) => match input.original_v1 {
+                Some(DeferredOriginalBlocks::SameAsFitted) => {
+                    DetachedCompactionPayload::Blocks(input.fitted_v1)
+                }
+                Some(DeferredOriginalBlocks::Different(blocks)) => {
+                    if crate::content::UserContent::from_yield(
+                        serde_json::Value::Array(blocks.clone()),
+                        true,
+                    )
+                    .is_none()
+                    {
+                        return Err(Error::Invalid("invalid original deferred input".into()));
+                    }
+                    DetachedCompactionPayload::Blocks(blocks)
+                }
+                None => DetachedCompactionPayload::OriginalUnavailable,
+            },
+        })
+    }
+
     fn into_submission(self, run: Uuid, operation: Uuid) -> Submission {
         let (input, image_notes, input_blocks) = match self {
             Self::Text(input) => (input, Vec::new(), None),
@@ -913,6 +938,23 @@ impl StoredDeferredCompactionInput {
     }
 }
 
+/// Bounded display rows from the active foreground compaction inventory.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Default)]
+pub struct PendingCompactionInputs {
+    pub total: usize,
+    pub editable: usize,
+    pub rows: Vec<PendingCompactionInput>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+pub struct PendingCompactionInput {
+    pub mode: InputMode,
+    pub text: String,
+    pub image_count: usize,
+    pub editable: bool,
+}
+
 /// An owner-scoped capability issued by a trusted foreground host after it
 /// validates the saved route. It cannot outlive its owner or installed adapter.
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -923,6 +965,7 @@ pub struct DeferredCompactionAuthority {
     conversation: Uuid,
     model: String,
     adapter_id: String,
+    grant_id: Uuid,
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -936,11 +979,75 @@ fn deferred_compaction_key(id: Uuid) -> Vec<u8> {
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_COMPACTION_INPUTS: usize = 128;
 #[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_INDEX_BYTES: usize = 32 * 1024;
+#[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_TEXT_BYTES: usize = 2 * 1024 * 1024;
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_FITTED_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "experimental-compaction-deferred")]
 const MAX_DEFERRED_FITTED_BATCH_BYTES: usize = 16 * 1024 * 1024;
+// Reserve withdrawn submission IDs without keeping their input payload.
+#[cfg(feature = "experimental-compaction-deferred")]
+const WITHDRAWN_DEFERRED_RECEIPT: &[u8] = br#"{"withdrawn":true}"#;
+
+#[cfg(feature = "experimental-compaction-deferred")]
+const MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn deferred_withdrawal_draft_key(conversation: Uuid) -> Vec<u8> {
+    format!("runtime/deferred-withdrawal-draft/v1/{conversation}").into_bytes()
+}
+
+/// One unacknowledged edit handoff. This record is outside the input inventory
+/// and is never eligible for placement or dispatch.
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeferredWithdrawalDraft {
+    conversation_id: Uuid,
+    operation_id: Uuid,
+    withdrawal_id: Uuid,
+    inputs: Vec<DeferredWithdrawalInput>,
+    // Ordinary payloads already live in this conversation's submission records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ordinary_submission_ids: Vec<Uuid>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredWithdrawalDraft {
+    /// Content blocks held inline in this draft.
+    pub fn input_blocks(&self) -> impl Iterator<Item = &[serde_json::Value]> {
+        self.inputs.iter().map(|input| input.content.as_slice())
+    }
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DeferredWithdrawalInput {
+    submission_id: Uuid,
+    follow_up: bool,
+    content: Vec<serde_json::Value>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredWithdrawalInput {
+    fn from_submission(submission: &Submission, mode: InputMode) -> Self {
+        Self {
+            submission_id: submission.id,
+            follow_up: mode == InputMode::FollowUp,
+            content: submission_content_blocks(submission),
+        }
+    }
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+fn submission_content_blocks(submission: &Submission) -> Vec<serde_json::Value> {
+    submission.input_blocks.as_ref().map_or_else(
+        || vec![serde_json::json!({"type":"text", "text":submission.content})],
+        |value| value.blocks.clone(),
+    )
+}
 
 #[cfg(feature = "experimental-compaction-deferred")]
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -957,6 +1064,32 @@ struct DeferredCompactionIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fitted_bytes: Option<usize>,
     ids: Vec<Uuid>,
+    // Legacy receipts have no grant and remain available for settlement and recovery.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    withdrawal_grants: BTreeMap<Uuid, Uuid>,
+}
+
+#[cfg(feature = "experimental-compaction-deferred")]
+impl DeferredCompactionIndex {
+    fn matches_foreground(
+        &self,
+        state: &Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+    ) -> bool {
+        self.version == 1
+            && self.conversation == state.id
+            && self.operation == operation
+            && self.model == authority.model
+            && self.provider_adapter.as_deref() == Some(authority.adapter_id.as_str())
+            && self.foreground_bound
+            && self.host_route == FOREGROUND_COMPACTION_ROUTE
+            && !self.ids.is_empty()
+            && self.ids.len() <= MAX_DEFERRED_COMPACTION_INPUTS
+            && self.ids.iter().all(|id| !id.is_nil())
+            && self.ids.iter().copied().collect::<HashSet<_>>().len() == self.ids.len()
+            && self.fitted_bytes.unwrap_or(0) <= MAX_DEFERRED_FITTED_BATCH_BYTES
+    }
 }
 
 #[cfg(feature = "experimental-compaction-deferred")]
@@ -1886,6 +2019,9 @@ pub struct Conversation {
 struct PendingDiagnosticProvenance {
     operation_id: Uuid,
     derived_indices: Vec<usize>,
+    // The original output can outlive the metadata limit and a runtime restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_is_structured: Option<bool>,
 }
 
 /// A diagnostic associated with a finalized tool result. Diagnostics are also
@@ -2017,6 +2153,7 @@ fn record_tool_result(
     c.pending_diagnostic_provenance = Some(PendingDiagnosticProvenance {
         operation_id,
         derived_indices,
+        output_is_structured: Some(outcome.is_structured()),
     });
     c.tool_results.push(ToolResultMetadata {
         operation_id,
@@ -2116,6 +2253,17 @@ fn tool_error_bindings(c: &Conversation) -> Result<std::collections::BTreeMap<us
             Some(*exact[0])
         } else if candidates.is_empty() {
             None
+        } else if let [legacy] = candidates.as_slice()
+            && block_id.is_none()
+            && legacy.content_block_id.is_none()
+            && !c.messages.iter().enumerate().any(|(other_index, message)| {
+                other_index != index
+                    && matches!(message, Message::Tool { call_id: other, .. } if other == call_id)
+            })
+        {
+            // An inline result from before adapter selection has no occurrence
+            // binding. Keep its status unknown instead of joining it by call ID.
+            None
         } else {
             return Err(Error::Invalid(
                 "ambiguous durable tool result metadata".into(),
@@ -2144,52 +2292,84 @@ pub(crate) fn local_schema_references(value: &serde_json::Value) -> bool {
     }
 }
 
-fn validate_tool_metadata(filters: &ToolFilters, metadata: &mut ToolResultMetadata) {
+pub(crate) fn tool_output_schema_matches(
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+) -> bool {
+    local_schema_references(schema)
+        && jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(value))
+}
+
+pub(crate) fn tool_output_schema_rejects(
+    schema: &serde_json::Value,
+    structured_output: Option<&serde_json::Value>,
+    is_error: bool,
+) -> bool {
+    structured_output.map_or(!is_error, |value| {
+        !tool_output_schema_matches(schema, value)
+    })
+}
+
+fn tool_metadata_size(metadata: &ToolResultMetadata) -> serde_json::Result<usize> {
+    serde_json::to_vec(&(
+        &metadata.details,
+        &metadata.structured_output,
+        &metadata.attachments,
+        &metadata.diagnostics,
+    ))
+    .map(|bytes| bytes.len())
+}
+
+fn apply_tool_metadata_schema(
+    filters: &ToolFilters,
+    metadata: &mut ToolResultMetadata,
+    schema_rejected_output: bool,
+) -> bool {
     if metadata.schema_validated {
-        return;
+        return false;
     }
     metadata.schema_validated = true;
     if metadata.redacted || metadata.metadata_truncated {
-        return;
+        return false;
     }
     let Some(schema) = filters.output_schemas.get(&metadata.tool) else {
-        return;
+        return false;
     };
-    let broken = match &metadata.structured_output {
-        None if metadata.is_error => false,
-        None => true,
-        Some(value) => {
-            !local_schema_references(schema)
-                || jsonschema::validator_for(schema)
-                    .map_or(true, |validator| !validator.is_valid(value))
-        }
-    };
-    if broken {
-        metadata.structured_output = None;
-        metadata.attachments.clear();
-        metadata.diagnostics.push(ToolDiagnostic {
-            severity: DiagnosticSeverity::Error,
-            code: Some("invalid_structured_output".into()),
-            message: "structured output missing or does not match the configured schema".into(),
-        });
-        if serde_json::to_vec(&(
-            &metadata.details,
-            &metadata.structured_output,
-            &metadata.attachments,
-            &metadata.diagnostics,
-        ))
-        .map_or(true, |bytes| bytes.len() > 65_536)
-        {
-            metadata.details = None;
-            metadata.structured_output = None;
-            metadata.attachments.clear();
-            metadata.diagnostics = vec![ToolDiagnostic {
-                severity: DiagnosticSeverity::Warn,
-                code: Some("metadata_truncated".into()),
-                message: "tool result metadata exceeded 65536 bytes".into(),
-            }];
-            metadata.metadata_truncated = true;
-        }
+    if !schema_rejected_output
+        && !tool_output_schema_rejects(
+            schema,
+            metadata.structured_output.as_ref(),
+            metadata.is_error,
+        )
+    {
+        return false;
+    }
+
+    metadata.structured_output = None;
+    metadata.attachments.clear();
+    metadata.diagnostics.push(ToolDiagnostic {
+        severity: DiagnosticSeverity::Error,
+        code: Some("invalid_structured_output".into()),
+        message: "structured output missing or does not match the configured schema".into(),
+    });
+    true
+}
+
+fn validate_tool_metadata(
+    filters: &ToolFilters,
+    metadata: &mut ToolResultMetadata,
+    schema_rejected_output: bool,
+) {
+    if apply_tool_metadata_schema(filters, metadata, schema_rejected_output)
+        && tool_metadata_size(metadata).map_or(true, |size| size > 65_536)
+    {
+        metadata.details = None;
+        metadata.diagnostics = vec![ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            code: Some("metadata_truncated".into()),
+            message: "tool result metadata exceeded 65536 bytes".into(),
+        }];
+        metadata.metadata_truncated = true;
     }
 }
 
@@ -2447,6 +2627,19 @@ fn append_diagnostic_text(content: &mut String, diagnostic: &str) {
     content.push_str(diagnostic);
 }
 
+pub(crate) fn leading_tool_projection_matches(
+    blocks: &[serde_json::Value],
+    projection: &str,
+) -> bool {
+    blocks
+        .first()
+        .filter(|block| block["type"] == "text")
+        .and_then(|block| block["text"].as_str())
+        .and_then(|text| text.strip_prefix(projection))
+        .and_then(pi_rs_core::tool_output_note)
+        .is_some()
+}
+
 // Remove an exact host-generated projection even if a hook split it across
 // text blocks, preserving independently written content and non-text blocks.
 fn strip_structured_projection(blocks: &mut [serde_json::Value], projection: &str) {
@@ -2507,6 +2700,13 @@ mod structured_projection_tests {
         assert_eq!(blocks[1]["data"], "unchanged");
         assert_eq!(blocks[2]["text"], " after");
     }
+}
+
+fn pending_tool_output_is_structured(c: &Conversation, operation_id: Uuid) -> Option<bool> {
+    c.pending_diagnostic_provenance
+        .as_ref()
+        .filter(|provenance| provenance.operation_id == operation_id)
+        .and_then(|provenance| provenance.output_is_structured)
 }
 
 fn diagnostic_origins(
@@ -3053,6 +3253,14 @@ impl Conversation {
             _ => None,
         }
     }
+    /// The current tool while its execution is in progress.
+    pub fn running_tool_call(&self) -> Option<&ToolCall> {
+        match self.phase {
+            Phase::ToolRunning { .. } | Phase::TaskPending { .. } => self.active_tool_call(),
+            _ => None,
+        }
+    }
+
     /// Identity of the answer settling a submission. Older persisted answers
     /// predate answer IDs and return None.
     pub fn answer_id(&self, submission: Uuid) -> Option<Uuid> {
@@ -3117,6 +3325,34 @@ impl Conversation {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn active_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.selective_run.as_ref().map(|scope| scope.operation)
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn parked_deferred_operation(&self, input: &Submission) -> Option<Uuid> {
+        let SubmissionKind::DeferredCompactionInputV1 { run, operation } = input.kind else {
+            return None;
+        };
+        (input.status == Status::Queued
+            && self.held_inputs.contains(&input.id)
+            && self
+                .selective_run
+                .as_ref()
+                .is_none_or(|scope| scope.run != run))
+        .then_some(operation)
+    }
+
+    /// The newest activated batch with unplaced input held after its run stopped.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn parked_deferred_compaction_operation(&self) -> Option<Uuid> {
+        self.submissions
+            .iter()
+            .rev()
+            .find_map(|input| self.parked_deferred_operation(input))
+    }
+
     /// Ordinary prompts still waiting for delivery, including held prompts.
     /// Keep admission order within each mode. A legacy input without a saved
     /// mode is a follow-up, just as it is when withdrawing the queue.
@@ -3164,16 +3400,26 @@ impl Conversation {
     /// Observe the scheduled window while the conversation waits to retry generation.
     /// A legacy backoff without a recorded start returns its deadline for both times.
     pub fn model_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        self.model_retry_status().map(|retry| retry.window)
+    }
+
+    /// Waiting generation, including the persisted retry number and current limit.
+    pub fn model_retry_status(&self) -> Option<ScheduledRetry> {
         if !matches!(self.phase, Phase::RetryWait { .. }) {
             return None;
         }
-        self.retry_state.backoff()
+        self.retry_state.scheduled(RetryPolicy::default())
     }
 
     /// Observe the scheduled retry window for an opted-in manual compaction.
     pub fn compaction_retry_backoff(&self) -> Option<ModelRetryBackoff> {
+        self.compaction_retry_status().map(|retry| retry.window)
+    }
+
+    /// Waiting manual compaction, excluding unrelated generation attempts.
+    pub fn compaction_retry_status(&self) -> Option<ScheduledRetry> {
         match &self.phase {
-            Phase::CompactionRetryWait { retry, .. } => retry.backoff(),
+            Phase::CompactionRetryWait { retry, .. } => retry.scheduled(RetryPolicy::default()),
             _ => None,
         }
     }
@@ -3207,6 +3453,28 @@ impl Conversation {
         })
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn accepts_deferred_compaction_inputs(&self, operation: Uuid) -> bool {
+        !self.abort_requested
+            && self.active_manual_compaction == Some(operation)
+            && matches!(
+                self.phase,
+                Phase::CompactionHook { .. }
+                    | Phase::CompactionReady { .. }
+                    | Phase::CompactionRunning { .. }
+                    | Phase::CompactionAbandoned { .. }
+                    | Phase::CompactionRetryAccounting { .. }
+                    | Phase::CompactionRetryWait { .. }
+                    | Phase::CompactionAccounting { .. }
+                    | Phase::CompactionPlacement { .. }
+            )
+            && self.manual_compactions.iter().any(|op| {
+                op.id == operation
+                    && op.status.has_deferred_fence()
+                    && *op.status.outcome() == ManualCompactionStatus::Running
+            })
+    }
+
     /// Current model request identity for a submission placed in this run.
     pub fn model_request_id(&self, submission: Uuid) -> Option<Uuid> {
         match self.phase {
@@ -3228,6 +3496,8 @@ pub struct ConversationView {
     /// Up to 16 recently admitted foreground conversations of the active tool.
     pub foreground_subagents: Vec<Uuid>,
     pub entries: Vec<Message>,
+    /// Original ordered blocks keyed by the index in `entries`.
+    pub entry_blocks: HashMap<usize, crate::transcript::MessageContentBlocks>,
     pub older: Option<ViewCursor>,
 }
 
@@ -3518,6 +3788,8 @@ pub struct ViewPage {
 /// This identifies a transcript position only; it does not establish a safe fork.
 pub struct PositionedMessage {
     pub message: Message,
+    /// The ordered blocks stored separately from the native message body.
+    pub content_blocks: Option<crate::transcript::MessageContentBlocks>,
     pub position: ViewCursor,
     /// Identity and atomic commit association, absent for legacy batches.
     pub history: Option<MessageHistory>,
@@ -3646,6 +3918,8 @@ pub struct SessionBranchSummaryPlan {
     common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    // Present when the selected hooks can see tool results omitted from messages().
+    hook_messages: Option<Vec<SessionMessageEntry>>,
     user_wants_summary: bool,
     // A selection that stays at the current entry needs no extension decision.
     extensions: Option<crate::extension::Resolved>,
@@ -3660,6 +3934,8 @@ struct SessionBranchTransition {
 }
 
 impl SessionBranchSummaryPlan {
+    /// The abandoned messages used for model summarization, in transcript order.
+    /// Tool results are omitted.
     pub fn messages(&self) -> &[SessionMessageEntry] {
         &self.messages
     }
@@ -3700,7 +3976,7 @@ impl SessionBranchSummaryPlan {
                     target: self.target,
                     old_leaf: self.leaf,
                     common_ancestor: self.common_ancestor,
-                    messages: &self.messages,
+                    messages: self.hook_messages.as_deref().unwrap_or(self.messages()),
                     instructions,
                     replace_instructions,
                 },
@@ -7296,6 +7572,19 @@ impl Harness {
         Self::open_paused_checked(path, options, |_| Ok(()))
     }
 
+    /// Open without starting workers, retaining the registrations used to bind
+    /// checkpointable tools. Pass a clone of the registry that supplied the
+    /// tool's selection snapshot. Reinstalling by name creates new registrations.
+    pub fn open_paused_with_extensions(
+        path: impl AsRef<Path>,
+        options: Options,
+        registry: crate::extension::Registry,
+    ) -> Result<Self, Error> {
+        let harness = Self::open_paused(path, options)?;
+        *harness.extensions.write().map_err(|_| Error::Failed)? = registry;
+        Ok(harness)
+    }
+
     fn open_paused_checked(
         path: impl AsRef<Path>,
         options: Options,
@@ -7727,6 +8016,22 @@ impl Harness {
             .and_then(|id| self.provider_adapter.as_ref().filter(|a| a.id() == id))
             .is_some_and(|a| a.supports_tool_result_metadata())
     }
+    fn expand_tool_result_images(
+        &self,
+        c: &Conversation,
+        blocks: &mut Vec<serde_json::Value>,
+        is_structured: Option<bool>,
+    ) {
+        let adapter = self
+            .provider_adapter
+            .as_deref()
+            .filter(|adapter| c.provider_adapter.as_deref() == Some(adapter.id()));
+        crate::tool_projection::expand_bound_tool_images(blocks, is_structured, |mime_type| {
+            adapter.is_none_or(|adapter| {
+                adapter.supports_inferred_tool_image(&c.config.model, mime_type)
+            })
+        });
+    }
     /// Append a finalized result and bind the operation identity when the
     /// selected provider consumes result metadata.
     fn append_tool_with_status(
@@ -7737,16 +8042,25 @@ impl Harness {
         operation_id: Uuid,
         mut content: String,
     ) -> Result<(), Error> {
+        let mut is_structured = if content.is_empty() {
+            Some(false)
+        } else {
+            pending_tool_output_is_structured(c, operation_id)
+        };
         if let Some(metadata) = c
             .tool_results
             .iter()
             .find(|m| m.operation_id == operation_id)
-            && let Some(diagnostic) = render_metadata_diagnostics(metadata, &[])
         {
-            append_diagnostic_text(&mut content, &diagnostic);
+            if metadata.redacted {
+                is_structured = Some(false);
+            }
+            if let Some(diagnostic) = render_metadata_diagnostics(metadata, &[]) {
+                append_diagnostic_text(&mut content, &diagnostic);
+            }
         }
         if !self.status_aware(c) {
-            return append_tool(c, calls, index, content);
+            return append_tool(c, calls, index, content, is_structured);
         }
         let metadata = c
             .tool_results
@@ -7756,13 +8070,12 @@ impl Harness {
         let message_id = Uuid::new_v4();
         metadata.content_block_id = Some(message_id);
         let position = c.messages.len();
-        append_tool(c, calls, index, String::new())?;
+        append_tool(c, calls, index, String::new(), is_structured)?;
+        let mut blocks = vec![serde_json::json!({"type":"text","text":content})];
+        self.expand_tool_result_images(c, &mut blocks, is_structured);
         c.content_blocks.insert(
             position,
-            crate::transcript::MessageContentBlocks {
-                message_id,
-                blocks: vec![serde_json::json!({"type":"text","text":content})],
-            },
+            crate::transcript::MessageContentBlocks { message_id, blocks },
         );
         Ok(())
     }
@@ -7822,31 +8135,93 @@ impl Harness {
             attachments,
             diagnostics: result.diagnostics,
         };
-        validate_tool_metadata(&c.tool_filters, &mut metadata);
+        let schema_rejected_output = matches!(
+            task.state(),
+            crate::task::TaskState::Succeeded(value)
+                if value[crate::async_task_tool::SCHEMA_REJECTED_OUTPUT_FIELD] == true
+        );
+        validate_tool_metadata(&c.tool_filters, &mut metadata, schema_rejected_output);
         // A structured Outcome is projected into text before the hook chain.
         // Unlike text authored by a hook, that projection is not an independent
         // output channel. Remove only the provable projection if the original
         // structured value violates the currently configured schema.
-        if let Some(schema) = c.tool_filters.output_schemas.get(&call.name)
-            && !host_generated
-        {
-            if task.checkpoint().phase != "replay-safe-async-after" {
+        let schema = c.tool_filters.output_schemas.get(&call.name);
+        let mut structured_projection = None;
+        let mut replacement_is_structured = None;
+        let mut output_type_known = host_generated;
+        if !host_generated {
+            let checkpoint = task.checkpoint();
+            let evidence = if checkpoint.phase == "replay-safe-async-after" {
+                match crate::async_task_tool::after_checkpoint_evidence(&checkpoint.data) {
+                    Ok(evidence) => Some(evidence),
+                    Err(error) if schema.is_some() => {
+                        return Err(Error::Invalid(format!(
+                            "invalid checkpointable raw result: {error}"
+                        )));
+                    }
+                    Err(_) => None,
+                }
+            } else if schema.is_some() {
                 return Err(Error::Invalid("missing checkpointable raw result".into()));
-            }
-            let evidence =
-                crate::async_task_tool::after_checkpoint_evidence(&task.checkpoint().data)
-                    .map_err(|error| {
-                        Error::Invalid(format!("invalid checkpointable raw result: {error}"))
-                    })?;
-            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome) = evidence
-                && let Outcome::Structured { ref data, .. }
-                | Outcome::StructuredWithDetails { ref data, .. } = outcome
-                && (!local_schema_references(schema)
-                    || jsonschema::validator_for(schema)
-                        .map_or(true, |validator| !validator.is_valid(data)))
+            } else {
+                None
+            };
+            output_type_known = evidence.is_some();
+            if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
+                evidence
             {
-                let projection = outcome.tool_content();
-                strip_structured_projection(&mut result.output, &projection);
+                let leading_output = match task.state() {
+                    crate::task::TaskState::Succeeded(value) => value
+                        .get(crate::async_task_tool::LEADING_TOOL_OUTPUT_FIELD)
+                        .map(|value| serde_json::from_value::<LeadingToolOutput>(value.clone()))
+                        .transpose()?,
+                    _ => None,
+                };
+                let leading_replaced = matches!(
+                    leading_output,
+                    Some(LeadingToolOutput::Replaced | LeadingToolOutput::ReplacedWithMetadata)
+                );
+                match &outcome {
+                    Outcome::Structured { data, .. }
+                    | Outcome::StructuredWithDetails { data, .. } => {
+                        let projection = outcome.tool_content();
+                        if schema.is_some_and(|schema| !tool_output_schema_matches(schema, data)) {
+                            strip_structured_projection(&mut result.output, &projection);
+                        } else if !leading_replaced {
+                            structured_projection = Some(projection);
+                        }
+                    }
+                    Outcome::Succeeded(output) | Outcome::SucceededWithDetails { output, .. }
+                        if !leading_replaced =>
+                    {
+                        if let Some(data) = &metadata.structured_output {
+                            let projection = serde_json::json!({
+                                "data": data,
+                                "attachments": metadata.attachments,
+                            })
+                            .to_string();
+                            // The hooks added structured data. The final output must also
+                            // introduce its matching envelope, so a metadata-only edit or
+                            // a note on an envelope-shaped string keeps the original type.
+                            if !output.starts_with(&projection) {
+                                structured_projection = Some(projection);
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+                // For executed tools, the final hook result supplies the type
+                // and status, even when the raw outcome was a tool error.
+                if leading_output == Some(LeadingToolOutput::ReplacedWithMetadata) {
+                    replacement_is_structured = Some(
+                        metadata.structured_output.as_ref().is_some_and(|data| {
+                            let projection =
+                                serde_json::json!({"data": data, "attachments": metadata.attachments})
+                                    .to_string();
+                            leading_tool_projection_matches(&result.output, &projection)
+                        }),
+                    );
+                }
             }
         }
         // The saved result does not retain diagnostic provenance. Conservatively
@@ -7908,17 +8283,33 @@ impl Harness {
         let simple = result.output.len() == 1
             && result.output[0].as_object().is_some_and(|o| o.len() == 2)
             && result.output[0]["type"] == "text";
+        let is_structured = replacement_is_structured.unwrap_or_else(|| {
+            structured_projection.as_deref().is_some_and(|projection| {
+                leading_tool_projection_matches(&result.output, projection)
+            })
+        });
         if simple && !self.status_aware(c) {
             let text = result.output[0]["text"]
                 .as_str()
                 .ok_or_else(|| Error::Invalid("invalid result text".into()))?
                 .to_owned();
-            append_tool(c, calls, index, text)?;
+            append_tool(c, calls, index, text, Some(is_structured))?;
         } else {
             let position = c.messages.len();
-            append_tool(c, calls, index, String::new())?;
+            append_tool(
+                c,
+                calls,
+                index,
+                String::new(),
+                output_type_known.then_some(is_structured),
+            )?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
+            self.expand_tool_result_images(
+                c,
+                &mut result.output,
+                output_type_known.then_some(is_structured),
+            );
             c.content_blocks.insert(
                 position,
                 crate::transcript::MessageContentBlocks {
@@ -7949,7 +8340,7 @@ impl Harness {
             if let Some(diagnostic) = render_tool_diagnostics(&diagnostics) {
                 append_diagnostic_text(&mut content, &diagnostic);
             }
-            return append_tool(c, calls, index, content);
+            return append_tool(c, calls, index, content, Some(false));
         }
         let operation_id = Uuid::new_v4();
         record_tool_result(c, calls, index, operation_id, &outcome, Vec::new())?;
@@ -9514,7 +9905,7 @@ impl Harness {
                     .iter()
                     .any(|r| r.operation_id == metadata.operation_id)
                 {
-                    validate_tool_metadata(&state.tool_filters, metadata);
+                    validate_tool_metadata(&state.tool_filters, metadata, false);
                 }
             }
         }
@@ -13157,17 +13548,39 @@ impl Harness {
             current = nodes.get(&entry).ok_or(InvalidCursor)?.parent_id;
         }
         current = tree.leaf_id;
-        let mut messages = Vec::new();
+        let mut abandoned = Vec::new();
         while let Some(entry) = current.filter(|entry| !retained_path.contains(entry)) {
             let node = nodes.get(&entry).ok_or(InvalidCursor)?;
-            if let SessionEntry::Message(message) = &node.entry
-                && !matches!(message.message, Message::Tool { .. })
-            {
-                messages.push(message.clone());
+            if let SessionEntry::Message(message) = &node.entry {
+                abandoned.push(message);
             }
             current = node.parent_id;
         }
-        messages.reverse();
+        abandoned.reverse();
+        let messages: Vec<_> = abandoned
+            .iter()
+            .copied()
+            .filter(|entry| !matches!(entry.message, Message::Tool { .. }))
+            .cloned()
+            .collect();
+        let hook_messages = if messages.len() != abandoned.len()
+            && extensions
+                .as_ref()
+                .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            let errors = self.session_tool_errors(abandoned.iter().copied())?;
+            let mut entries: Vec<_> = abandoned.into_iter().cloned().collect();
+            for entry in &mut entries {
+                if let Message::Tool { is_error, .. } = &mut entry.message
+                    && let Some(error) = errors.get(&entry.history.id)
+                {
+                    *is_error = *error;
+                }
+            }
+            Some(entries)
+        } else {
+            None
+        };
         Ok(SessionBranchSummaryPlan {
             conversation: id,
             target: entry_id,
@@ -13178,6 +13591,7 @@ impl Harness {
             extensions,
             config: state.config,
             messages,
+            hook_messages,
             report_owner: Arc::downgrade(&self.owner),
             storage_failed: self.storage_failed.clone(),
         })
@@ -13830,13 +14244,13 @@ impl Harness {
 
     /// Read result statuses at their original observations, even when the
     /// active conversation no longer contains those entries after compaction.
-    fn session_tree_tool_errors(&self, tree: &SessionTree) -> Result<HashMap<Uuid, bool>, Error> {
+    fn session_tool_errors<'a>(
+        &self,
+        entries: impl IntoIterator<Item = &'a SessionMessageEntry>,
+    ) -> Result<HashMap<Uuid, bool>, Error> {
         let mut visited = HashSet::new();
         let mut errors = HashMap::new();
-        for node in &tree.entries {
-            let SessionEntry::Message(entry) = &node.entry else {
-                continue;
-            };
+        for entry in entries {
             let history = &entry.history;
             if !matches!(&entry.message, Message::Tool { .. })
                 || !visited.insert((history.origin, history.commit))
@@ -15112,8 +15526,19 @@ impl Harness {
 
     /// Capture current state and at most `limit` newest messages. The live
     /// checkpoint and conversation record are read consistently by retrying if
-    /// the latter changes while the checkpoint is read.
+    /// the latter changes while the checkpoint is read. Ordered content blocks
+    /// are included. Use [`Self::view_positioned_page_with_blocks`] to continue
+    /// reading them from the returned `older` cursor.
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
+        self.view_messages(id, limit, false)
+    }
+
+    fn view_messages(
+        &self,
+        id: Uuid,
+        limit: std::num::NonZeroUsize,
+        restore_truncated_tool_images: bool,
+    ) -> Result<ConversationView, Error> {
         let ConversationStatusView {
             state,
             live,
@@ -15125,7 +15550,7 @@ impl Harness {
                 "legacy conversation has no immutable transcript; save it before viewing".into(),
             )
         })?;
-        let page = self.view_page(
+        let page = self.view_positioned_page_with_blocks(
             id,
             ViewCursor {
                 cursor,
@@ -15133,14 +15558,107 @@ impl Harness {
             },
             limit,
         )?;
+        let truncated_results: HashMap<_, _> = if restore_truncated_tool_images {
+            state
+                .tool_results
+                .iter()
+                .filter(|result| result.metadata_truncated && !result.redacted)
+                .filter_map(|result| result.content_block_id.map(|id| (id, result)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut entries = Vec::with_capacity(page.entries.len());
+        let mut entry_blocks = HashMap::new();
+        for entry in page.entries {
+            let projected = entry.content_blocks.as_ref().and_then(|binding| {
+                let result = truncated_results.get(&binding.message_id)?;
+                self.project_truncated_tool_envelope(&entry, binding, result)
+            });
+            if let Some(mut binding) = entry.content_blocks {
+                if let Some(projected) = projected {
+                    binding.blocks.splice(..1, projected.blocks);
+                }
+                entry_blocks.insert(entries.len(), binding);
+            }
+            entries.push(entry.message);
+        }
         Ok(ConversationView {
             state,
             live,
             tool_progress,
             foreground_subagents,
-            entries: page.entries,
+            entries,
+            entry_blocks,
             older: page.older,
         })
+    }
+
+    fn project_truncated_tool_envelope(
+        &self,
+        entry: &PositionedMessage,
+        binding: &crate::transcript::MessageContentBlocks,
+        result: &ToolResultMetadata,
+    ) -> Option<pi_rs_core::ToolOutputImages> {
+        let Message::Tool {
+            call_id,
+            is_structured: Some(true),
+            ..
+        } = &entry.message
+        else {
+            return None;
+        };
+        let first = binding.blocks.first()?;
+        let text = first["text"].as_str()?;
+        if call_id != &result.call_id
+            || first["type"] != "text"
+            || first.as_object()?.len() != 2
+            || !text.starts_with('{')
+            || !binding.blocks.iter().any(|block| block["type"] == "image")
+        {
+            return None;
+        }
+
+        // An already expanded image result can have an envelope-shaped caption.
+        // Require the original pre-hook output of this occurrence as evidence.
+        let history = entry
+            .history
+            .as_ref()
+            .filter(|history| history.id == binding.message_id)?;
+        self.verify_occurrence_origin(
+            entry.position.cursor.transcript_id(),
+            &entry.position.cursor,
+            history.origin,
+            history.commit,
+        )
+        .ok()?;
+        let previous = history.commit.checked_sub(1)?;
+        let [_, fork] = self.fork_anchor_checks(history.origin, previous).ok()?;
+        let snapshot = self.owner.store().get(&fork.key).ok()??;
+        let Expected::Version(version) = fork.expected else {
+            return None;
+        };
+        if version != snapshot.version {
+            return None;
+        }
+        let mut snapshot: serde_json::Value = serde_json::from_slice(&snapshot.value).ok()?;
+        let Phase::ToolFinished {
+            operation_id,
+            calls,
+            index,
+            content,
+            ..
+        } = serde_json::from_value(snapshot.get_mut("phase")?.take()).ok()?
+        else {
+            return None;
+        };
+        if operation_id != result.operation_id
+            || &calls.get(index)?.id != call_id
+            || !leading_tool_projection_matches(&binding.blocks, &content)
+        {
+            return None;
+        }
+        pi_rs_core::project_tool_output_images(text, Some(true))
     }
 
     fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
@@ -15311,6 +15829,8 @@ impl Harness {
 
     /// Capture the active transcript and return its newest positioned messages.
     /// Positions can be serialized and revisited after later appends or reopening.
+    /// Returns [`crate::transcript::Error::UnsupportedContentBlocks`] if a
+    /// visited transcript record contains ordered content blocks.
     pub fn view_positioned(
         &self,
         id: Uuid,
@@ -16899,19 +17419,46 @@ impl Harness {
     }
 
     /// Read a position inclusively, with stable positions for every returned message.
+    /// Rejects transcript records with ordered content blocks.
     /// A position is scoped to its conversation and is not a fork authorization.
     pub fn view_positioned_page(
         &self,
         id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.read_positioned_page(id, position, limit, false)
+    }
+
+    /// Read a position inclusively, retaining ordered content blocks.
+    /// Uses the same limits and position scope as [`Self::view_positioned_page`].
+    pub fn view_positioned_page_with_blocks(
+        &self,
+        id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.read_positioned_page(id, position, limit, true)
+    }
+
+    fn read_positioned_page(
+        &self,
+        id: Uuid,
         mut position: ViewCursor,
         limit: std::num::NonZeroUsize,
+        with_blocks: bool,
     ) -> Result<PositionedViewPage, Error> {
         self.subagent_store()?;
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut entries = Vec::new();
         let mut older = None;
         for _ in 0..limit.get() {
-            let mut page = transcript.read(&position.cursor, std::num::NonZeroUsize::MIN)?;
+            let batch_limit = std::num::NonZeroUsize::MIN;
+            let mut page = if with_blocks {
+                transcript.read_with_blocks(&position.cursor, batch_limit)?
+            } else {
+                transcript.read(&position.cursor, batch_limit)?
+            };
             let Some(record) = page.records.pop() else {
                 older = None;
                 break;
@@ -16924,6 +17471,12 @@ impl Harness {
                 .compacted_histories()?
                 .map(|histories| histories.to_vec());
             let (messages, base, metadata) = change.parts()?;
+            let mut blocks_by_id: HashMap<_, _> = record
+                .content_blocks
+                .into_iter()
+                .flatten()
+                .map(|binding| (binding.message_id, binding))
+                .collect();
             let batch_len = messages.len();
             let end = position.remaining.unwrap_or(messages.len());
             if end > messages.len() {
@@ -16937,13 +17490,8 @@ impl Harness {
                     .enumerate()
                     .skip(start)
                     .rev()
-                    .map(|(index, message)| PositionedMessage {
-                        message,
-                        position: ViewCursor {
-                            cursor: position.cursor.clone(),
-                            remaining: Some(index + 1),
-                        },
-                        history: histories
+                    .map(|(index, message)| {
+                        let history = histories
                             .as_ref()
                             .and_then(|entries| entries[index].clone())
                             .or_else(|| {
@@ -16955,7 +17503,18 @@ impl Harness {
                                         origin: *origin,
                                         commit_boundary: index + 1 == batch_len,
                                     })
-                            }),
+                            });
+                        PositionedMessage {
+                            message,
+                            content_blocks: history
+                                .as_ref()
+                                .and_then(|entry| blocks_by_id.remove(&entry.id)),
+                            position: ViewCursor {
+                                cursor: position.cursor.clone(),
+                                remaining: Some(index + 1),
+                            },
+                            history,
+                        }
                     }),
             );
             if start > 0 {
@@ -20487,7 +21046,7 @@ impl Harness {
         &mut self,
         input: DeferredCompactionInput,
     ) -> Result<(), Error> {
-        self.stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(input), false)
+        self.stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(input), None)
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -20512,6 +21071,7 @@ impl Harness {
             conversation: id,
             model: state.config.model,
             adapter_id: adapter.id().to_owned(),
+            grant_id: Uuid::new_v4(),
         })
     }
 
@@ -20655,7 +21215,7 @@ impl Harness {
                 profile,
                 original_v1,
             }),
-            true,
+            Some(authority.grant_id),
         )?;
         Ok(crate::images::ImageAdmissionResult {
             submission_id: submission,
@@ -20667,8 +21227,9 @@ impl Harness {
     fn stage_deferred_compaction_receipt(
         &mut self,
         record: StoredDeferredCompactionInput,
-        foreground_bound: bool,
+        withdrawal_grant: Option<Uuid>,
     ) -> Result<(), Error> {
+        let foreground_bound = withdrawal_grant.is_some();
         let input = record.receipt();
         if input.id.is_nil()
             || input.conversation.is_nil()
@@ -20711,7 +21272,10 @@ impl Harness {
             ));
         }
         loop {
-            let index_entry = self.owner.store().get_bounded(&index_key, 16 * 1024)?;
+            let index_entry = self
+                .owner
+                .store()
+                .get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?;
             let mut index = match &index_entry {
                 Some(entry) => {
                     let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
@@ -20742,6 +21306,7 @@ impl Harness {
                     foreground_bound,
                     fitted_bytes: None,
                     ids: Vec::new(),
+                    withdrawal_grants: BTreeMap::new(),
                 },
             };
             if let Some(existing) = self
@@ -20749,6 +21314,9 @@ impl Harness {
                 .store()
                 .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
             {
+                if existing.value.as_slice() == WITHDRAWN_DEFERRED_RECEIPT {
+                    return Err(Error::Invalid("deferred input was withdrawn".into()));
+                }
                 let previous: StoredDeferredCompactionInput =
                     serde_json::from_slice(&existing.value)?;
                 if previous != record || !index.ids.contains(&input.id) {
@@ -20783,19 +21351,7 @@ impl Harness {
                 ));
             }
             let (state, version) = self.load(input.conversation)?;
-            if state.abort_requested
-                || state.active_manual_compaction != Some(input.operation)
-                || !matches!(
-                    state.phase,
-                    Phase::CompactionHook { .. }
-                        | Phase::CompactionReady { .. }
-                        | Phase::CompactionRunning { .. }
-                        | Phase::CompactionAbandoned { .. }
-                        | Phase::CompactionRetryAccounting { .. }
-                        | Phase::CompactionRetryWait { .. }
-                        | Phase::CompactionAccounting { .. }
-                        | Phase::CompactionPlacement { .. }
-                )
+            if !state.accepts_deferred_compaction_inputs(input.operation)
                 || state
                     .submissions
                     .iter()
@@ -20804,11 +21360,6 @@ impl Harness {
                     .application_writes
                     .iter()
                     .any(|write| write.id == input.id)
-                || !state.manual_compactions.iter().any(|op| {
-                    op.id == input.operation
-                        && op.status.has_deferred_fence()
-                        && *op.status.outcome() == ManualCompactionStatus::Running
-                })
                 || state.config.model != input.model
                 || state.provider_adapter != input.provider_adapter
             {
@@ -20837,6 +21388,9 @@ impl Harness {
                 index.fitted_bytes = Some(bytes);
             }
             index.ids.push(input.id);
+            if let Some(grant) = withdrawal_grant {
+                index.withdrawal_grants.insert(input.id, grant);
+            }
             match self.owner.store().commit(
                 &[
                     Check {
@@ -20872,6 +21426,297 @@ impl Harness {
         }
     }
 
+    /// Prepare a selective withdrawal while this operation can still admit inputs.
+    /// The caller fences the conversation version in the same commit as this batch.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn prepare_deferred_compaction_withdrawal(
+        &self,
+        state: &Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
+        prepare_draft: impl FnOnce(Option<&mut DeferredWithdrawalDraft>) -> Result<(), Error>,
+    ) -> Result<(Vec<Uuid>, Option<crate::task_store::OwnedBatch>), Error> {
+        if !self.owns_compaction_authority(authority)
+            || state.id != authority.conversation
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let index_key = deferred_index_key(state.id, operation);
+            let entry =
+                if !submissions.is_empty() && state.accepts_deferred_compaction_inputs(operation) {
+                    snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
+                } else {
+                    None
+                };
+            let index = entry
+                .as_ref()
+                .map(|entry| serde_json::from_slice::<DeferredCompactionIndex>(&entry.value))
+                .transpose()?;
+            if index
+                .as_ref()
+                .is_some_and(|index| !index.matches_foreground(state, authority, operation))
+            {
+                return Err(Error::Invalid(
+                    "invalid foreground compaction inventory".into(),
+                ));
+            }
+
+            let mut withdrawn = Vec::new();
+            let mut checks = Vec::new();
+            let mut mutations = Vec::new();
+            let mut fitted_bytes = index
+                .as_ref()
+                .and_then(|index| index.fitted_bytes)
+                .unwrap_or(0);
+            let mut draft = withdrawal_id.map(|withdrawal_id| DeferredWithdrawalDraft {
+                conversation_id: state.id,
+                operation_id: operation,
+                withdrawal_id,
+                inputs: Vec::new(),
+                ordinary_submission_ids: Vec::new(),
+            });
+            let mut draft_bytes = 0;
+            let selected = index.iter().flat_map(|index| {
+                index.ids.iter().copied().filter_map(move |id| {
+                    (submissions.contains(&id)
+                        && index.withdrawal_grants.get(&id) == Some(&authority.grant_id))
+                    .then_some((index, id))
+                })
+            });
+            for (index, id) in selected {
+                let key = deferred_compaction_key(id);
+                let receipt = snapshot
+                    .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
+                let input = record.receipt();
+                if input.id != id
+                    || input.conversation != state.id
+                    || input.operation != operation
+                    || input.model != index.model
+                    || input.provider_adapter != index.provider_adapter
+                    || input.host_route != index.host_route
+                {
+                    return Err(Error::Invalid("deferred receipt mismatch".into()));
+                }
+                if record.is_fitted() {
+                    fitted_bytes =
+                        fitted_bytes
+                            .checked_sub(receipt.value.len())
+                            .ok_or_else(|| {
+                                Error::Invalid("deferred fitted input index mismatch".into())
+                            })?;
+                }
+                if let Some(draft) = &mut draft {
+                    let follow_up = input.mode == InputMode::FollowUp;
+                    let content = match record.into_original_payload()? {
+                        DetachedCompactionPayload::Text(text) => {
+                            vec![serde_json::json!({"type":"text", "text":text})]
+                        }
+                        DetachedCompactionPayload::Blocks(blocks) => blocks,
+                        DetachedCompactionPayload::OriginalUnavailable => {
+                            return Err(Error::Invalid("original deferred input is unavailable".into()));
+                        }
+                    };
+                    let input = DeferredWithdrawalInput {
+                        submission_id: id,
+                        follow_up,
+                        content,
+                    };
+                    draft_bytes += serde_json::to_vec(&input)?.len();
+                    if draft_bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                        return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                    }
+                    draft.inputs.push(input);
+                }
+                withdrawn.push(id);
+                checks.push(Check {
+                    key: key.clone(),
+                    expected: Expected::Version(receipt.version),
+                });
+                mutations.push(Mutation::Put {
+                    key,
+                    value: WITHDRAWN_DEFERRED_RECEIPT.to_vec(),
+                });
+            }
+            // The compaction may have settled since the client requested withdrawal.
+            // Save any ordinary inputs withdrawn by this commit even if none of
+            // the requested deferred receipts can still be withdrawn.
+            prepare_draft(draft.as_mut())?;
+            if let Some(draft) = draft.filter(|draft| {
+                !draft.inputs.is_empty() || !draft.ordinary_submission_ids.is_empty()
+            }) {
+                if !state.manual_compactions.iter().any(|record| {
+                    record.id == operation && record.status.has_deferred_fence()
+                }) {
+                    return Err(Error::Invalid("unknown deferred compaction operation".into()));
+                }
+                let key = deferred_withdrawal_draft_key(state.id);
+                if snapshot.key_version(&key)?.is_some() {
+                    return Err(Error::Invalid(
+                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
+                    ));
+                }
+                let value = serde_json::to_vec(&draft)?;
+                if value.len() > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                    return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                }
+                checks.push(Check {
+                    key: key.clone(),
+                    expected: Expected::Missing,
+                });
+                mutations.push(Mutation::Put { key, value });
+            }
+            if let (Some(entry), Some(mut index)) = (entry, index)
+                && !withdrawn.is_empty()
+            {
+                index.ids.retain(|id| !withdrawn.contains(id));
+                for id in &withdrawn {
+                    index.withdrawal_grants.remove(id);
+                }
+                checks.push(Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                });
+                mutations.push(if index.ids.is_empty() {
+                    Mutation::Delete { key: index_key }
+                } else {
+                    index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
+                    Mutation::Put {
+                        key: index_key,
+                        value: serde_json::to_vec(&index)?,
+                    }
+                });
+            }
+            let batch = (!mutations.is_empty()).then_some(crate::task_store::OwnedBatch {
+                checks,
+                mutations,
+            });
+            Ok((withdrawn, batch))
+        })
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn prepare_parked_compaction_withdrawal(
+        &self,
+        state: &mut Conversation,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+        ordinary: &[WithdrawnInput],
+        single: bool,
+    ) -> Result<
+        (
+            Option<DeferredWithdrawalDraft>,
+            Option<crate::task_store::OwnedBatch>,
+        ),
+        Error,
+    > {
+        if !self.owns_compaction_authority(authority)
+            || state.id != authority.conversation
+            || state.config.model != authority.model
+            || state.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+        {
+            return Err(Error::Invalid("foreground authority has expired".into()));
+        }
+        let Some(operation) = operation.or_else(|| state.parked_deferred_compaction_operation())
+        else {
+            return Ok((None, None));
+        };
+        if !state
+            .submissions
+            .iter()
+            .any(|input| state.parked_deferred_operation(input) == Some(operation))
+        {
+            return Ok((None, None));
+        }
+        if !state.manual_compactions.iter().any(|record| {
+            record.id == operation
+                && record.status.has_deferred_fence()
+                && *record.status.outcome() == ManualCompactionStatus::Applied
+        }) {
+            return Err(Error::Invalid(
+                "parked input has no applied compaction".into(),
+            ));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            let key = deferred_withdrawal_draft_key(state.id);
+            if snapshot.key_version(&key)?.is_some() {
+                return Err(Error::Invalid(
+                    "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
+                ));
+            }
+            let mut draft = DeferredWithdrawalDraft {
+                conversation_id: state.id,
+                operation_id: operation,
+                withdrawal_id,
+                inputs: Vec::new(),
+                ordinary_submission_ids: ordinary.iter().map(|input| input.submission.id).collect(),
+            };
+            let mut bytes = serde_json::to_vec(&draft)?.len();
+            let mut checks = vec![Check { key: key.clone(), expected: Expected::Missing }];
+            for index in 0..state.submissions.len() {
+                if state.parked_deferred_operation(&state.submissions[index]) != Some(operation) {
+                    continue;
+                }
+                let input = &mut state.submissions[index];
+                let mode = state.input_modes.get(&input.id).copied().unwrap_or(InputMode::FollowUp);
+                let receipt_key = deferred_compaction_key(input.id);
+                let entry = snapshot
+                    .get_bounded(&receipt_key, MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("parked deferred receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+                let receipt = record.receipt();
+                if receipt.id != input.id
+                    || receipt.conversation != state.id
+                    || receipt.operation != operation
+                    || receipt.mode != mode
+                    || receipt.model != authority.model
+                    || receipt.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
+                    || receipt.host_route != FOREGROUND_COMPACTION_ROUTE
+                {
+                    return Err(Error::Invalid("parked deferred receipt mismatch".into()));
+                }
+                let content = match record.into_original_payload()? {
+                    DetachedCompactionPayload::Text(text) => {
+                        vec![serde_json::json!({"type":"text", "text":text})]
+                    }
+                    DetachedCompactionPayload::Blocks(blocks) => blocks,
+                    DetachedCompactionPayload::OriginalUnavailable => {
+                        submission_content_blocks(input)
+                    }
+                };
+                let saved = DeferredWithdrawalInput {
+                    submission_id: input.id,
+                    follow_up: mode == InputMode::FollowUp,
+                    content,
+                };
+                bytes += serde_json::to_vec(&saved)?.len() + usize::from(!draft.inputs.is_empty());
+                if bytes > MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES {
+                    return Err(Error::Invalid("withdrawal draft exceeds 16 MiB".into()));
+                }
+                checks.push(Check { key: receipt_key, expected: Expected::Version(entry.version) });
+                state.held_inputs.remove(&input.id);
+                input.status = Status::Unanswered { reason: "aborted".into() };
+                draft.inputs.push(saved);
+                if single {
+                    break;
+                }
+            }
+            let value = serde_json::to_vec(&draft)?;
+            let batch = crate::task_store::OwnedBatch {
+                checks,
+                mutations: vec![Mutation::Put { key, value }],
+            };
+            Ok((Some(draft), Some(batch)))
+        })
+    }
+
     // The exact seal, the optional selected queue and Applied are committed
     // in one transaction. Without a live foreground grant the receipts remain detached.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -20882,7 +21727,119 @@ impl Harness {
         version: u64,
     ) -> Result<Option<crate::task_store::OwnedBatch>, Error> {
         let index_key = deferred_index_key(state.id, operation);
-        let Some(entry) = self.owner.store().get_bounded(&index_key, 16 * 1024)? else {
+        // A withdrawal can replace receipt payloads and remove the index.
+        // Read them together, then fence those versions at placement.
+        let pending = self
+            .owner
+            .store()
+            .with_read_snapshot(|snapshot| -> Result<_, Error> {
+                let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
+                else {
+                    return Ok(None);
+                };
+                if !state
+                    .manual_compactions
+                    .iter()
+                    .any(|op| op.id == operation && op.status.has_deferred_fence())
+                {
+                    return Err(Error::Invalid(
+                        "legacy deferred compaction needs reconciliation".into(),
+                    ));
+                }
+                let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+                if index.version != 1
+                    || index.conversation != state.id
+                    || index.operation != operation
+                    || index.ids.is_empty()
+                    || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
+                    || index.ids.iter().any(Uuid::is_nil)
+                    || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
+                    || index.model != state.config.model
+                    || index.provider_adapter != state.provider_adapter
+                    || index.host_route.is_empty()
+                    || index.host_route.len() > 1024
+                    || (index.foreground_bound && index.host_route != FOREGROUND_COMPACTION_ROUTE)
+                {
+                    return Err(Error::Invalid("invalid deferred compaction seal".into()));
+                }
+                let activate = index.foreground_bound
+                    && state.active.is_none()
+                    && state.selective_run.is_none()
+                    && state.compaction_return_turns.is_none()
+                    && state.pending_independent_summary.is_none()
+                    && state.pending_resets.is_empty()
+                    && !state
+                        .application_writes
+                        .iter()
+                        .any(|write| !write.placed && !write.withdrawn)
+                    && self.has_compaction_input_authority(state)?;
+                let mut selected = Vec::new();
+                let mut fitted_bytes = 0_usize;
+                let mut checks = vec![Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                }];
+                let mut receipt_versions = Vec::with_capacity(index.ids.len());
+                for id in &index.ids {
+                    if state.submissions.iter().any(|s| s.id == *id)
+                        || state.application_writes.iter().any(|w| w.id == *id)
+                    {
+                        return Err(Error::Invalid(
+                            "deferred ID conflicts with existing work".into(),
+                        ));
+                    }
+                    let key = deferred_compaction_key(*id);
+                    let receipt = snapshot
+                        .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
+                        .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
+                    let record: StoredDeferredCompactionInput =
+                        serde_json::from_slice(&receipt.value)?;
+                    let input = record.receipt();
+                    if !record.valid_payload(index.foreground_bound)
+                        || (!record.is_fitted() && receipt.value.len() > MAX_DEFERRED_TEXT_BYTES)
+                        || input.id != *id
+                        || input.conversation != state.id
+                        || input.operation != operation
+                        || input.model != index.model
+                        || input.provider_adapter != index.provider_adapter
+                        || input.host_route != index.host_route
+                    {
+                        return Err(Error::Invalid("deferred receipt mismatch".into()));
+                    }
+                    checks.push(Check {
+                        key,
+                        expected: Expected::Version(receipt.version),
+                    });
+                    receipt_versions.push((*id, receipt.version));
+                    if record.is_fitted() {
+                        fitted_bytes = fitted_bytes.saturating_add(receipt.value.len());
+                        if fitted_bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
+                            return Err(Error::Invalid(
+                                "deferred fitted input batch is too large".into(),
+                            ));
+                        }
+                    }
+                    if activate {
+                        selected.push(record);
+                    }
+                }
+                if fitted_bytes != index.fitted_bytes.unwrap_or(0) {
+                    return Err(Error::Invalid(
+                        "deferred fitted input index mismatch".into(),
+                    ));
+                }
+                Ok(Some((
+                    index,
+                    entry.version,
+                    activate,
+                    selected,
+                    receipt_versions,
+                    checks,
+                )))
+            })?;
+        let Some((index, index_version, activate, selected, receipt_versions, mut checks)) =
+            pending
+        else {
             return Ok(Some(crate::task_store::OwnedBatch {
                 checks: vec![Check {
                     key: index_key,
@@ -20891,98 +21848,6 @@ impl Harness {
                 mutations: vec![],
             }));
         };
-        if !state
-            .manual_compactions
-            .iter()
-            .any(|op| op.id == operation && op.status.has_deferred_fence())
-        {
-            return Err(Error::Invalid(
-                "legacy deferred compaction needs reconciliation".into(),
-            ));
-        }
-        let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-        if index.version != 1
-            || index.conversation != state.id
-            || index.operation != operation
-            || index.ids.is_empty()
-            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-            || index.ids.iter().any(Uuid::is_nil)
-            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
-            || index.model != state.config.model
-            || index.provider_adapter != state.provider_adapter
-            || index.host_route.is_empty()
-            || index.host_route.len() > 1024
-            || (index.foreground_bound && index.host_route != FOREGROUND_COMPACTION_ROUTE)
-        {
-            return Err(Error::Invalid("invalid deferred compaction seal".into()));
-        }
-        let activate = index.foreground_bound
-            && state.active.is_none()
-            && state.selective_run.is_none()
-            && state.compaction_return_turns.is_none()
-            && state.pending_independent_summary.is_none()
-            && state.pending_resets.is_empty()
-            && !state
-                .application_writes
-                .iter()
-                .any(|write| !write.placed && !write.withdrawn)
-            && self.has_compaction_input_authority(state)?;
-        let mut selected = Vec::new();
-        let mut fitted_bytes = 0_usize;
-        let mut checks = vec![Check {
-            key: index_key,
-            expected: Expected::Version(entry.version),
-        }];
-        let mut receipt_versions = Vec::with_capacity(index.ids.len());
-        for id in &index.ids {
-            if state.submissions.iter().any(|s| s.id == *id)
-                || state.application_writes.iter().any(|w| w.id == *id)
-            {
-                return Err(Error::Invalid(
-                    "deferred ID conflicts with existing work".into(),
-                ));
-            }
-            let key = deferred_compaction_key(*id);
-            let receipt = self
-                .owner
-                .store()
-                .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
-                .ok_or_else(|| Error::Invalid("deferred receipt missing".into()))?;
-            let record: StoredDeferredCompactionInput = serde_json::from_slice(&receipt.value)?;
-            let input = record.receipt();
-            if !record.valid_payload(index.foreground_bound)
-                || (!record.is_fitted() && receipt.value.len() > MAX_DEFERRED_TEXT_BYTES)
-                || input.id != *id
-                || input.conversation != state.id
-                || input.operation != operation
-                || input.model != index.model
-                || input.provider_adapter != index.provider_adapter
-                || input.host_route != index.host_route
-            {
-                return Err(Error::Invalid("deferred receipt mismatch".into()));
-            }
-            checks.push(Check {
-                key,
-                expected: Expected::Version(receipt.version),
-            });
-            receipt_versions.push((*id, receipt.version));
-            if record.is_fitted() {
-                fitted_bytes = fitted_bytes.saturating_add(receipt.value.len());
-                if fitted_bytes > MAX_DEFERRED_FITTED_BATCH_BYTES {
-                    return Err(Error::Invalid(
-                        "deferred fitted input batch is too large".into(),
-                    ));
-                }
-            }
-            if activate {
-                selected.push(record);
-            }
-        }
-        if fitted_bytes != index.fitted_bytes.unwrap_or(0) {
-            return Err(Error::Invalid(
-                "deferred fitted input index mismatch".into(),
-            ));
-        }
         let activation_block = if activate {
             self.activate_deferred_compaction_batch(state, operation, index.ids, selected)?
         } else {
@@ -20998,7 +21863,7 @@ impl Harness {
             activation_block,
             activated_at_settlement: Some(activate && activation_block.is_none()),
             prior_state_version: version,
-            index_version: entry.version,
+            index_version,
             receipt_versions,
         };
         let key = deferred_seal_key(state.id, operation);
@@ -21113,10 +21978,10 @@ impl Harness {
                 "compaction was not admitted for deferred input".into(),
             ));
         }
-        let Some(entry) = self
-            .owner
-            .store()
-            .get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        let Some(entry) = self.owner.store().get_bounded(
+            &deferred_index_key(state.id, operation),
+            MAX_DEFERRED_INDEX_BYTES,
+        )?
         else {
             return Ok(DeferredCompactionBatchStatus {
                 operation_id: operation,
@@ -21220,25 +22085,15 @@ impl Harness {
         if matches!(manual.status.outcome(), ManualCompactionStatus::Running) {
             return Ok(None);
         }
-        let Some(entry) =
-            snapshot.get_bounded(&deferred_index_key(state.id, operation), 16 * 1024)?
+        let Some(entry) = snapshot.get_bounded(
+            &deferred_index_key(state.id, operation),
+            MAX_DEFERRED_INDEX_BYTES,
+        )?
         else {
             return Ok(None);
         };
         let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-        if index.version != 1
-            || index.conversation != state.id
-            || index.operation != operation
-            || index.model != authority.model
-            || index.provider_adapter.as_deref() != Some(authority.adapter_id.as_str())
-            || !index.foreground_bound
-            || index.host_route != FOREGROUND_COMPACTION_ROUTE
-            || index.ids.is_empty()
-            || index.ids.len() > MAX_DEFERRED_COMPACTION_INPUTS
-            || index.ids.iter().any(Uuid::is_nil)
-            || index.ids.iter().copied().collect::<HashSet<_>>().len() != index.ids.len()
-            || index.fitted_bytes.unwrap_or(0) > MAX_DEFERRED_FITTED_BATCH_BYTES
-        {
+        if !index.matches_foreground(state, authority, operation) {
             return Err(Error::Invalid(
                 "invalid foreground compaction inventory".into(),
             ));
@@ -21295,6 +22150,186 @@ impl Harness {
         Ok((state, version))
     }
 
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn foreground_pending_compaction_inputs(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        limit: usize,
+    ) -> Result<(Conversation, PendingCompactionInputs), Error> {
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        let Some(operation) = state
+            .deferred_input_compaction()
+            .filter(|operation| state.accepts_deferred_compaction_inputs(*operation))
+        else {
+            return Ok((state, PendingCompactionInputs::default()));
+        };
+        let pending = self.owner.store().with_read_snapshot(|snapshot| {
+            // A settlement or abort can change the conversation while a
+            // withdrawal can change only the index. Read both consistently.
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid(
+                    "conversation changed during pending input read".into(),
+                ));
+            }
+            let Some(entry) = snapshot.get_bounded(
+                &deferred_index_key(state.id, operation),
+                MAX_DEFERRED_INDEX_BYTES,
+            )?
+            else {
+                return Ok(PendingCompactionInputs::default());
+            };
+            let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
+            if !index.matches_foreground(&state, authority, operation) {
+                return Err(Error::Invalid(
+                    "invalid foreground compaction inventory".into(),
+                ));
+            }
+            let editable = |id: &Uuid| index.withdrawal_grants.get(id) == Some(&authority.grant_id);
+            let mut steering = Vec::new();
+            let mut follow_up = Vec::new();
+            // Modes are stored in the receipts. Scan in admission order until
+            // no later steering input can change the bounded preview.
+            for id in &index.ids {
+                if steering.len() == limit {
+                    break;
+                }
+                let entry = snapshot
+                    .get_bounded(&deferred_compaction_key(*id), MAX_DEFERRED_FITTED_BYTES)?
+                    .ok_or_else(|| Error::Invalid("pending receipt missing".into()))?;
+                let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
+                let input = record.receipt();
+                if input.id != *id
+                    || input.conversation != state.id
+                    || input.operation != operation
+                    || input.model != index.model
+                    || input.provider_adapter != index.provider_adapter
+                    || input.host_route != index.host_route
+                {
+                    return Err(Error::Invalid("pending receipt identity mismatch".into()));
+                }
+                let rows = match input.mode {
+                    InputMode::Steer => &mut steering,
+                    InputMode::FollowUp if follow_up.len() < limit - steering.len() => {
+                        &mut follow_up
+                    }
+                    InputMode::FollowUp => continue,
+                };
+                let blocks = match &record {
+                    StoredDeferredCompactionInput::Text(_) => &[][..],
+                    StoredDeferredCompactionInput::Fitted(input) => match &input.original_v1 {
+                        Some(DeferredOriginalBlocks::Different(blocks)) => blocks.as_slice(),
+                        _ => input.fitted_v1.as_slice(),
+                    },
+                };
+                let text = blocks
+                    .iter()
+                    .find_map(|block| block["text"].as_str())
+                    .unwrap_or(&input.content);
+                rows.push(PendingCompactionInput {
+                    mode: input.mode,
+                    // Keep one extra character for the RPC preview's ellipsis.
+                    text: text
+                        .chars()
+                        .take_while(|ch| *ch != '\n')
+                        .take(257)
+                        .collect(),
+                    image_count: blocks
+                        .iter()
+                        .filter(|block| block["type"] == "image")
+                        .count(),
+                    editable: editable(id),
+                });
+            }
+            let remaining = limit - steering.len();
+            steering.extend(follow_up.into_iter().take(remaining));
+            Ok(PendingCompactionInputs {
+                total: index.ids.len(),
+                editable: index.ids.iter().filter(|id| editable(id)).count(),
+                rows: steering,
+            })
+        })?;
+        Ok((state, pending))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    fn read_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        expand_ordinary: bool,
+    ) -> Result<Option<(DeferredWithdrawalDraft, u64, u64)>, Error> {
+        let (state, version) = self.validated_foreground_read_state(authority)?;
+        if state.id != authority.conversation {
+            return Err(Error::Invalid(
+                "withdrawal draft conversation mismatch".into(),
+            ));
+        }
+        self.owner.store().with_read_snapshot(|snapshot| {
+            if snapshot.key_version(&Self::key(state.id))? != Some(version) {
+                return Err(Error::Invalid(
+                    "conversation changed during withdrawal draft read".into(),
+                ));
+            }
+            let key = deferred_withdrawal_draft_key(state.id);
+            let Some(entry) = snapshot.get_bounded(&key, MAX_DEFERRED_WITHDRAWAL_DRAFT_BYTES)?
+            else {
+                return Ok(None);
+            };
+            let mut draft: DeferredWithdrawalDraft = serde_json::from_slice(&entry.value)?;
+            if draft.conversation_id != state.id
+                || draft.withdrawal_id.is_nil()
+                || !state.manual_compactions.iter().any(|operation| {
+                    operation.id == draft.operation_id && operation.status.has_deferred_fence()
+                })
+                || (draft.inputs.is_empty() && draft.ordinary_submission_ids.is_empty())
+                || draft.inputs.len() > MAX_DEFERRED_COMPACTION_INPUTS
+            {
+                return Err(Error::Invalid("invalid deferred withdrawal draft".into()));
+            }
+            if expand_ordinary && !draft.ordinary_submission_ids.is_empty() {
+                let references = std::mem::take(&mut draft.ordinary_submission_ids);
+                let mut ids: HashSet<_> = references.iter().copied().collect();
+                if ids.len() != references.len()
+                    || ids.contains(&Uuid::nil())
+                    || draft
+                        .inputs
+                        .iter()
+                        .any(|input| ids.contains(&input.submission_id))
+                {
+                    return Err(Error::Invalid(
+                        "invalid ordinary withdrawal references".into(),
+                    ));
+                }
+                let mut ordinary = Vec::with_capacity(ids.len());
+                for submission in &state.submissions {
+                    if !ids.remove(&submission.id) {
+                        continue;
+                    }
+                    if submission.kind != SubmissionKind::Input
+                        || !matches!(&submission.status, Status::Unanswered { reason } if reason == "aborted")
+                    {
+                        return Err(Error::Invalid(
+                            "invalid ordinary withdrawal reference".into(),
+                        ));
+                    }
+                    let mode = state
+                        .input_modes
+                        .get(&submission.id)
+                        .copied()
+                        .unwrap_or(InputMode::FollowUp);
+                    ordinary.push(DeferredWithdrawalInput::from_submission(submission, mode));
+                }
+                if !ids.is_empty() {
+                    return Err(Error::Invalid("ordinary withdrawal input is missing".into()));
+                }
+                // Match clear_queue: ordinary inputs precede deferred inputs
+                // within each mode after the editor groups steering and follow-ups.
+                ordinary.append(&mut draft.inputs);
+                draft.inputs = ordinary;
+            }
+            Ok(Some((draft, entry.version, version)))
+        })
+    }
+
     /// Read exactly one original detached payload using a foreground capability.
     /// `None` includes pending, activated, unknown evidence, and non-member IDs.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -21348,28 +22383,7 @@ impl Harness {
             {
                 return Err(Error::Invalid("detached receipt identity mismatch".into()));
             }
-            Ok(Some(match record {
-                StoredDeferredCompactionInput::Text(input) => {
-                    DetachedCompactionPayload::Text(input.content)
-                }
-                StoredDeferredCompactionInput::Fitted(input) => match input.original_v1 {
-                    Some(DeferredOriginalBlocks::SameAsFitted) => {
-                        DetachedCompactionPayload::Blocks(input.fitted_v1)
-                    }
-                    Some(DeferredOriginalBlocks::Different(blocks)) => {
-                        if crate::content::UserContent::from_yield(
-                            serde_json::Value::Array(blocks.clone()),
-                            true,
-                        )
-                        .is_none()
-                        {
-                            return Err(Error::Invalid("invalid original detached input".into()));
-                        }
-                        DetachedCompactionPayload::Blocks(blocks)
-                    }
-                    None => DetachedCompactionPayload::OriginalUnavailable,
-                },
-            }))
+            Ok(Some(record.into_original_payload()?))
         })
     }
 
@@ -21433,7 +22447,10 @@ impl Harness {
         let entry = self
             .owner
             .store()
-            .get_bounded(&deferred_index_key(conversation, operation), 16 * 1024)?
+            .get_bounded(
+                &deferred_index_key(conversation, operation),
+                MAX_DEFERRED_INDEX_BYTES,
+            )?
             .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
         let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
         if index.version != 1
@@ -21476,7 +22493,7 @@ impl Harness {
             let entry = self
                 .owner
                 .store()
-                .get_bounded(&index_key, 16 * 1024)?
+                .get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
                 .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
             let index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
             if index.version != 1
@@ -21617,6 +22634,9 @@ impl Harness {
             else {
                 return Ok(None);
             };
+            if entry.value.as_slice() == WITHDRAWN_DEFERRED_RECEIPT {
+                return Ok(None);
+            }
             let record: StoredDeferredCompactionInput = serde_json::from_slice(&entry.value)?;
             let input = record.receipt();
             if input.id != id {
@@ -21625,7 +22645,7 @@ impl Harness {
             let index_entry = snapshot
                 .get_bounded(
                     &deferred_index_key(input.conversation, input.operation),
-                    16 * 1024,
+                    MAX_DEFERRED_INDEX_BYTES,
                 )?
                 .ok_or_else(|| Error::Invalid("deferred index missing".into()))?;
             let index: DeferredCompactionIndex = serde_json::from_slice(&index_entry.value)?;
@@ -22381,6 +23401,20 @@ impl Harness {
     /// Withdraw all queued inputs in one commit and return them in admission order.
     /// Inputs that have already entered a run remain part of that run.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
+        self.clear_input_queue_with(id, |_| true, |_, _, _| Ok(((), None)))
+            .map(|(ordinary, _)| ordinary)
+    }
+
+    fn clear_input_queue_with<T>(
+        &mut self,
+        id: Uuid,
+        include: impl Fn(&Submission) -> bool,
+        prepare_deferred: impl Fn(
+            &Self,
+            &mut Conversation,
+            &[WithdrawnInput],
+        ) -> Result<(T, Option<crate::task_store::OwnedBatch>), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, T), Error> {
         self.load(id)?;
         let gate = self.owner.conversation_controls().get(id).callback_start;
         let _start_lease = gate.try_enter().ok_or(Error::TaskPublicationBusy)?;
@@ -22388,7 +23422,7 @@ impl Harness {
             let (mut state, version) = self.load(id)?;
             let mut withdrawn = Vec::new();
             for input in &mut state.submissions {
-                if input.status == Status::Queued {
+                if input.status == Status::Queued && include(input) {
                     let mode = state
                         .input_modes
                         .get(&input.id)
@@ -22405,17 +23439,25 @@ impl Harness {
                     };
                 }
             }
-            if withdrawn.is_empty() {
-                return Ok(withdrawn);
+            let (deferred, deferred_batch) = prepare_deferred(self, &mut state, &withdrawn)?;
+            if withdrawn.is_empty() && deferred_batch.is_none() {
+                return Ok((withdrawn, deferred));
             }
             #[cfg(feature = "experimental-compaction-deferred")]
             clear_exhausted_selective_run(&mut state);
             let merge = self.merge_admissions;
             self.merge_admissions = false;
-            let result = self.save(&state, Expected::Version(version));
+            let result = self.save_composed_locked(
+                &state,
+                Expected::Version(version),
+                None,
+                &[],
+                &[],
+                deferred_batch.as_ref(),
+            );
             self.merge_admissions = merge;
             match result {
-                Ok(()) => return Ok(withdrawn),
+                Ok(()) => return Ok((withdrawn, deferred)),
                 Err(Error::Storage(durable_store::Error::Conflict { .. })) => continue,
                 Err(error) => return Err(error),
             }
@@ -24896,7 +25938,14 @@ impl Harness {
                             );
                             append_harness_diagnostic(&mut metadata, diagnostic);
                         }
-                        content = blocks[0]["text"].as_str().unwrap_or_default().to_owned();
+                        let bounded_content = blocks[0]["text"].as_str().unwrap_or_default();
+                        if bounded_content != content
+                            && let Some(provenance) = c.pending_diagnostic_provenance.as_mut()
+                            && provenance.operation_id == operation_id
+                        {
+                            provenance.output_is_structured = Some(false);
+                        }
+                        content = bounded_content.to_owned();
                     }
                     c.tool_results.push(metadata);
                 } else if !c.extensions.is_empty() {
@@ -24915,10 +25964,10 @@ impl Harness {
                         );
                     }
                 }
-                c.pending_diagnostic_provenance = None;
                 // The effect already committed; retain its result even if an
                 // after-tool hook was interrupted by the abort.
                 self.append_tool_with_status(&mut c, &calls, index, operation_id, content)?;
+                c.pending_diagnostic_provenance = None;
                 for i in index + 1..calls.len() {
                     self.append_skipped_with_status(&mut c, &calls, i, "aborted before dispatch")?;
                 }
@@ -28539,10 +29588,15 @@ impl Harness {
                     self.record_extension_reports(c.id, operation_id, "after_tool", reports)?;
                     let replaced = result.as_str().is_some_and(|value| value != content);
                     let mut retained_output_unchanged = !output_replaced;
+                    let is_structured = if content.is_empty() {
+                        Some(false)
+                    } else {
+                        pending_tool_output_is_structured(&c, operation_id)
+                    };
                     let mut content = result.as_str().unwrap_or(&content).to_owned();
                     let pending = c.pending_tool_result.take();
                     let is_pending = pending.is_some();
-                    let metadata = pending.or_else(|| {
+                    let mut metadata = pending.or_else(|| {
                         c.tool_results
                             .iter()
                             .find(|metadata| metadata.operation_id == operation_id)
@@ -28552,7 +29606,7 @@ impl Harness {
                     let mut explicit_diagnostics = Vec::new();
                     let mut gate_diagnostics = Vec::new();
                     let mut host_notice = None;
-                    if let Some(mut metadata) = metadata {
+                    if let Some(metadata) = &mut metadata {
                         (derived, explicit_diagnostics) =
                             diagnostic_origins(&c, operation_id, &metadata.diagnostics);
                         // A proved gate rejection is host metadata even when a
@@ -28579,7 +29633,7 @@ impl Harness {
                         if replaced {
                             derived.clear();
                             redact_tool_metadata(
-                                &mut metadata,
+                                metadata,
                                 "output_redacted",
                                 "tool metadata withheld after output replacement",
                             );
@@ -28598,84 +29652,10 @@ impl Harness {
                             );
                             derived.clear();
                         }
-                        let value = crate::extension::ToolResult {
-                            output: content.clone(),
-                            is_error: metadata.is_error,
-                            details: metadata.details.clone(),
-                            structured_output: metadata.structured_output.clone(),
-                            attachments: metadata.attachments.clone(),
-                            diagnostics: metadata.diagnostics.clone(),
-                        };
-                        let (value, result_changed, explicitly_replaced, reports) = fenced_poll(
-                            selected.after_tool_result_with_derived(
-                                &hook_call, value, &context, &derived,
-                            ),
-                            self.execution_gate.as_ref(),
-                            cancel,
-                        )
-                        .await
-                        .ok_or(Error::Interrupted)?;
-                        self.subagent_store()?;
-                        if cancel.is_cancelled() {
-                            self.failed = true;
-                            return Err(Error::Interrupted);
-                        }
-                        self.record_extension_reports(
-                            c.id,
-                            operation_id,
-                            "after_tool_result",
-                            reports,
-                        )?;
-                        if result_changed {
-                            retained_output_unchanged &= !explicitly_replaced;
-                            if explicitly_replaced {
-                                derived.clear();
-                            } else {
-                                derived = crate::extension::remaining_derived_diagnostics(
-                                    &metadata.diagnostics,
-                                    &value.diagnostics,
-                                    &derived,
-                                );
-                            }
-                            content = value.output;
-                            metadata.is_error = value.is_error;
-                            metadata.details = value.details;
-                            metadata.structured_output = value.structured_output;
-                            metadata.attachments = value.attachments;
-                            metadata.diagnostics = value.diagnostics;
-                            // Values with ambiguous occurrence identity are all
-                            // treated as derived until the next redaction.
-                            explicit_diagnostics = metadata.diagnostics.clone();
-                            for diagnostic in &derived {
-                                if let Some(index) = explicit_diagnostics
-                                    .iter()
-                                    .rposition(|item| item == diagnostic)
-                                {
-                                    explicit_diagnostics.remove(index);
-                                }
-                            }
-                            metadata.redacted = false;
-                            metadata.metadata_truncated = false;
-                            metadata.schema_validated = false;
-                        }
-                        validate_tool_metadata(&c.tool_filters, &mut metadata);
-                        if is_pending {
-                            c.tool_results.push(metadata);
-                        } else if let Some(existing) = c
-                            .tool_results
-                            .iter_mut()
-                            .find(|item| item.operation_id == operation_id)
-                        {
-                            *existing = metadata;
-                        }
                     }
                     c.pending_diagnostic_provenance = None;
-                    let metadata = c
-                        .tool_results
-                        .iter()
-                        .find(|m| m.operation_id == operation_id);
                     let mut extra = std::collections::BTreeMap::new();
-                    if let Some(metadata) = metadata {
+                    if let Some(metadata) = &metadata {
                         extra.insert("isError".into(), serde_json::json!(metadata.is_error));
                         if let Some(details) = &metadata.details {
                             extra.insert("details".into(), details.clone());
@@ -28688,19 +29668,65 @@ impl Harness {
                             serde_json::to_value(&metadata.attachments)?,
                         );
                     }
-                    let block_result = crate::extension::ToolBlockResult {
+                    let initial = crate::extension::ToolBlockResult {
                         output: vec![serde_json::json!({"type":"text", "text":content})],
-                        diagnostics: metadata.map(|m| m.diagnostics.clone()).unwrap_or_default(),
+                        diagnostics: metadata
+                            .as_ref()
+                            .map(|m| m.diagnostics.clone())
+                            .unwrap_or_default(),
                         extra,
                     };
-                    let original_block_result = block_result.clone();
-                    let (mut block_result, blocks_replaced, reports) = fenced_poll(
-                        selected.runtime_after_tool_blocks_with_derived(
+                    let finalize_metadata = |blocks: &crate::extension::ToolBlockResult,
+                                             metadata_replaced|
+                     -> Result<_, Error> {
+                        let Some(mut metadata) = metadata.clone() else {
+                            return Ok(None);
+                        };
+                        if metadata_replaced {
+                            metadata.is_error = blocks.extra["isError"] == true;
+                            metadata.details = blocks.extra.get("details").cloned();
+                            metadata.structured_output =
+                                blocks.extra.get("structuredOutput").cloned();
+                            metadata.attachments = blocks
+                                .extra
+                                .get("attachments")
+                                .cloned()
+                                .map(serde_json::from_value)
+                                .transpose()?
+                                .unwrap_or_default();
+                            metadata.redacted = false;
+                            metadata.metadata_truncated = false;
+                            metadata.schema_validated = false;
+                        }
+                        metadata.diagnostics.clone_from(&blocks.diagnostics);
+                        Ok(Some(metadata))
+                    };
+                    let schema = c.tool_filters.output_schemas.get(&call.name);
+                    let fits_mask = |candidate: &crate::extension::ToolBlockResult, _| {
+                        !schema.is_some_and(|schema| {
+                            tool_output_schema_rejects(
+                                schema,
+                                candidate.extra.get("structuredOutput"),
+                                candidate
+                                    .extra
+                                    .get("isError")
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true),
+                            )
+                        }) && finalize_metadata(candidate, true).is_ok_and(|metadata| {
+                            metadata.is_none_or(|metadata| {
+                                tool_metadata_size(&metadata).is_ok_and(|size| size <= 65_536)
+                            })
+                        })
+                    };
+                    let mut result = fenced_poll(
+                        selected.runtime_after_conversation_tool(
                             &hook_call,
-                            block_result,
-                            false,
+                            initial.clone(),
                             &context,
+                            schema,
                             &derived,
+                            &fits_mask,
                         ),
                         self.execution_gate.as_ref(),
                         cancel,
@@ -28713,52 +29739,79 @@ impl Harness {
                         self.failed = true;
                         return Err(Error::Interrupted);
                     }
-                    if !reports.is_empty() {
+                    let (block_reports, result_reports): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut result.reports)
+                            .into_iter()
+                            .partition(|report| report.operation == "after_tool_blocks");
+                    self.record_extension_reports(
+                        c.id,
+                        operation_id,
+                        "after_tool_result",
+                        result_reports,
+                    )?;
+                    if !block_reports.is_empty() {
                         self.record_extension_reports(
                             c.id,
                             operation_id,
                             "after_tool_blocks",
-                            reports,
+                            block_reports,
                         )?;
                         return Err(Error::Invalid("block-aware after-tool hook failed".into()));
                     }
-                    if block_result != original_block_result
-                        && (block_result.diagnostics.len() > 32
-                            || block_result.diagnostics.iter().any(|d| {
-                                d.message.len() > 4096
-                                    || d.code.as_ref().is_some_and(|code| code.len() > 256)
-                            })
-                            || serde_json::to_vec(&block_result.diagnostics)?.len() > 65_536
-                            || serde_json::to_vec(&block_result.output)?.len() > 8 * 1024 * 1024)
-                    {
-                        return Err(Error::Invalid(
-                            "block-aware tool result exceeds limits".into(),
-                        ));
-                    }
-                    if let Some(metadata) = c
-                        .tool_results
-                        .iter_mut()
-                        .find(|m| m.operation_id == operation_id)
-                    {
-                        if block_result != original_block_result
-                            && serde_json::to_vec(&(
-                                &metadata.details,
-                                &metadata.structured_output,
-                                &metadata.attachments,
-                                &block_result.diagnostics,
-                            ))?
-                            .len()
-                                > 65_536
-                        {
-                            return Err(Error::Invalid(
-                                "block-aware tool metadata exceeds limits".into(),
-                            ));
+                    let mut final_metadata =
+                        finalize_metadata(&result.result, result.metadata_replaced)?;
+                    let oversized_metadata = if let Some(metadata) = &mut final_metadata {
+                        if result.blocks_changed || result.metadata_replaced {
+                            // Measure the hook result after discarding invalid data, while
+                            // its remaining metadata is still intact.
+                            apply_tool_metadata_schema(&c.tool_filters, metadata, false);
+                            tool_metadata_size(metadata)? > 65_536
+                        } else {
+                            validate_tool_metadata(&c.tool_filters, metadata, false);
+                            false
                         }
-                        metadata.diagnostics = block_result.diagnostics;
+                    } else {
+                        false
+                    };
+                    let fallback = oversized_metadata
+                        || result.validate_runtime_block_content_limits().is_err();
+                    let leading_block_unchanged =
+                        fallback || initial.output.first() == result.result.output.first();
+                    if fallback {
+                        // Settle the already completed tool with the pre-chain result.
+                        // Discard the rejected output and its provenance together.
+                        result = crate::extension::OrderedToolResult::retained(initial, &derived);
+                        final_metadata =
+                            finalize_metadata(&result.result, result.metadata_replaced)?;
+                        if let Some(metadata) = &mut final_metadata {
+                            validate_tool_metadata(&c.tool_filters, metadata, false);
+                        }
                     }
-                    retained_output_unchanged &= !blocks_replaced;
-                    if blocks_replaced {
-                        derived.clear();
+                    let mut block_result = result.result;
+                    let leading_output = result.leading;
+                    let retained_leading_block =
+                        !output_replaced && leading_output == LeadingToolOutput::Retained;
+                    retained_output_unchanged &= !result.output_replaced;
+                    derived = result.derived;
+                    if let Some(metadata) = final_metadata {
+                        explicit_diagnostics.clone_from(&block_result.diagnostics);
+                        for diagnostic in &derived {
+                            if let Some(index) = explicit_diagnostics
+                                .iter()
+                                .rposition(|item| item == diagnostic)
+                            {
+                                explicit_diagnostics.remove(index);
+                            }
+                        }
+                        if is_pending {
+                            c.tool_results.push(metadata);
+                        } else if let Some(existing) = c
+                            .tool_results
+                            .iter_mut()
+                            .find(|item| item.operation_id == operation_id)
+                        {
+                            *existing = metadata;
+                        }
                     }
                     let bounded = result_limits.and_then(|proof| {
                         bound_tool_output(
@@ -28771,11 +29824,37 @@ impl Harness {
                             },
                         )
                     });
+                    let mut is_structured = if retained_leading_block
+                        && bounded.is_none()
+                        && (is_structured.is_some() || leading_block_unchanged)
+                    {
+                        is_structured
+                    } else {
+                        Some(false)
+                    };
                     if let Some(metadata) = c
                         .tool_results
                         .iter_mut()
                         .find(|metadata| metadata.operation_id == operation_id)
                     {
+                        // A hook may supply a new structured projection. Require
+                        // matching metadata before interpreting replacement text.
+                        if leading_output == LeadingToolOutput::ReplacedWithMetadata
+                            && bounded.is_none()
+                            && !metadata.redacted
+                            && !metadata.metadata_truncated
+                            && let Some(data) = &metadata.structured_output
+                        {
+                            let envelope = serde_json::json!({
+                                "data": data,
+                                "attachments": metadata.attachments,
+                            })
+                            .to_string();
+                            is_structured = Some(leading_tool_projection_matches(
+                                &block_result.output,
+                                &envelope,
+                            ));
+                        }
                         if retained_output_unchanged
                             && let Some(diagnostic) = truncation.or(interrupted_truncation)
                         {
@@ -28827,10 +29906,10 @@ impl Harness {
                     let needs_occurrence = self.status_aware(&c);
                     if simple && !needs_occurrence {
                         content = block_result.output[0]["text"].as_str().unwrap().to_owned();
-                        append_tool(&mut c, &calls, index, content)?;
+                        append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new())?;
+                        append_tool(&mut c, &calls, index, String::new(), is_structured)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results
@@ -28839,6 +29918,7 @@ impl Harness {
                         {
                             metadata.content_block_id = Some(message_id);
                         }
+                        self.expand_tool_result_images(&c, &mut block_result.output, is_structured);
                         c.content_blocks.insert(
                             position,
                             crate::transcript::MessageContentBlocks {
@@ -30138,8 +31218,10 @@ impl Scheduler {
         let receipt = self
             .harness
             .foreground_compaction_receipt(authority, operation, submission, content, mode)?;
-        self.harness
-            .stage_deferred_compaction_receipt(StoredDeferredCompactionInput::Text(receipt), true)
+        self.harness.stage_deferred_compaction_receipt(
+            StoredDeferredCompactionInput::Text(receipt),
+            Some(authority.grant_id),
+        )
     }
 
     /// Read the handoff recorded for one operation under the same validated
@@ -30152,6 +31234,18 @@ impl Scheduler {
     ) -> Result<DeferredCompactionBatchStatus, Error> {
         self.harness
             .foreground_compaction_batch_status(authority, operation)
+    }
+
+    /// Read bounded previews alongside the ordinary queue at the same store
+    /// observation. The current grant controls editability across reconnects.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn foreground_pending_compaction_inputs(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        limit: usize,
+    ) -> Result<(Conversation, PendingCompactionInputs), Error> {
+        self.harness
+            .foreground_pending_compaction_inputs(authority, limit)
     }
 
     /// Read one original payload only when this foreground batch is detached.
@@ -30476,14 +31570,13 @@ impl Scheduler {
         {
             return Err(Error::Invalid("invalid summary provider identity".into()));
         }
-        let mut harness = Harness::open_paused(path, options)?;
+        let mut harness = Harness::open_paused_with_extensions(path, options, registry)?;
         if let Some(adapter) = adapter {
             harness.install_provider_adapter(adapter)?;
         }
         if pin_adapter {
             harness.pin_provider_adapter()?;
         }
-        *harness.extensions.write().map_err(|_| Error::Failed)? = registry;
         harness.summary_provider = summary_provider.clone();
         if let Some((parent, config, allowed_tools)) = management {
             harness.conversation(parent)?;
@@ -30926,7 +32019,12 @@ impl Scheduler {
         capture: &SessionEntryCursor,
     ) -> Result<(SessionTree, HashMap<Uuid, bool>), Error> {
         let tree = self.harness.session_tree(capture)?;
-        let errors = self.harness.session_tree_tool_errors(&tree)?;
+        let errors = self
+            .harness
+            .session_tool_errors(tree.entries.iter().filter_map(|node| match &node.entry {
+                SessionEntry::Message(entry) => Some(entry),
+                _ => None,
+            }))?;
         Ok((tree, errors))
     }
 
@@ -30972,6 +32070,11 @@ impl Scheduler {
     ) -> Result<Option<crate::document::Document>, Error> {
         self.harness.document(address)
     }
+    /// List saved direct foreground children of the parent's durable tools.
+    pub fn foreground_subagent_ids(&self, parent: Uuid) -> Result<Vec<Uuid>, Error> {
+        self.harness.foreground_subagent_ids(parent)
+    }
+
     /// Read a direct foreground child of one of the parent's durable tools.
     pub fn foreground_subagent_view(
         &self,
@@ -30980,6 +32083,17 @@ impl Scheduler {
         limit: std::num::NonZeroUsize,
     ) -> Result<ConversationView, Error> {
         self.harness.foreground_subagent_view(parent, child, limit)
+    }
+
+    /// Read a foreground child's display snapshot, restoring proven legacy tool images.
+    pub fn foreground_subagent_display_view(
+        &self,
+        parent: Uuid,
+        child: Uuid,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<ConversationView, Error> {
+        self.harness.require_foreground_subagent(parent, child)?;
+        self.harness.view_messages(child, limit, true)
     }
 
     pub fn view(&self, id: Uuid, limit: std::num::NonZeroUsize) -> Result<ConversationView, Error> {
@@ -31121,6 +32235,16 @@ impl Scheduler {
         limit: std::num::NonZeroUsize,
     ) -> Result<PositionedViewPage, Error> {
         self.harness.view_positioned_page(id, position, limit)
+    }
+    /// Continue a view while retaining ordered content blocks.
+    pub fn view_positioned_page_with_blocks(
+        &self,
+        id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.harness
+            .view_positioned_page_with_blocks(id, position, limit)
     }
     pub fn send_signal(&self, signal: &crate::conversation_signal::Signal) -> Result<(), Error> {
         self.harness.send_signal(signal)
@@ -32090,6 +33214,259 @@ impl Scheduler {
     /// Withdraw all queued inputs, keeping the currently running input.
     pub fn clear_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
         self.harness.clear_input_queue(id)
+    }
+
+    /// Withdraw ordinary queued inputs while preserving activated compaction inputs.
+    pub fn clear_ordinary_input_queue(&mut self, id: Uuid) -> Result<Vec<WithdrawnInput>, Error> {
+        self.harness
+            .clear_input_queue_with(
+                id,
+                |input| !input.kind.is_deferred_compaction_input(),
+                |_, _, _| Ok(((), None)),
+            )
+            .map(|(ordinary, _)| ordinary)
+    }
+
+    /// Withdraw ordinary inputs and one batch parked by an ended selective run.
+    /// A scoped abort supplies its operation so it cannot take older parked work.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_parked_compaction_recovery(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+    ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
+        self.clear_input_queue_with_parked_compaction_recovery_checked(
+            authority,
+            operation,
+            withdrawal_id,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Validate all restored inputs before committing a parked withdrawal.
+    /// The check must not access the store. It runs again on a commit conflict.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_parked_compaction_recovery_checked(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Option<Uuid>,
+        withdrawal_id: Uuid,
+        check: impl Fn(&[WithdrawnInput], Option<&DeferredWithdrawalDraft>) -> Result<(), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, Option<DeferredWithdrawalDraft>), Error> {
+        if withdrawal_id.is_nil() {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness.clear_input_queue_with(
+            authority.conversation,
+            |input| !input.kind.is_deferred_compaction_input(),
+            |harness, state, ordinary| {
+                let (draft, batch) = harness.prepare_parked_compaction_withdrawal(
+                    state,
+                    authority,
+                    operation,
+                    withdrawal_id,
+                    ordinary,
+                    false,
+                )?;
+                check(ordinary, draft.as_ref())?;
+                Ok((draft, batch))
+            },
+        )
+    }
+
+    /// Save one parked input for editing without withdrawing any other queued input.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn withdraw_next_parked_compaction_input(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        withdrawal_id: Uuid,
+    ) -> Result<Option<DeferredWithdrawalDraft>, Error> {
+        if withdrawal_id.is_nil() {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness
+            .clear_input_queue_with(
+                authority.conversation,
+                |_| false,
+                |harness, state, _| {
+                    harness.prepare_parked_compaction_withdrawal(
+                        state,
+                        authority,
+                        None,
+                        withdrawal_id,
+                        &[],
+                        true,
+                    )
+                },
+            )
+            .map(|(_, draft)| draft)
+    }
+
+    /// Clear ordinary queued inputs and selectively withdraw pending compaction
+    /// receipts from this foreground grant in the same commit.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        self.clear_input_queue_with_pending_compaction_recovery(
+            authority,
+            operation,
+            submissions,
+            None,
+        )
+    }
+
+    /// With a withdrawal ID, atomically retain one draft until the editor confirms receipt.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction_recovery(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        self.clear_input_queue_with_pending_compaction_recovery_checked(
+            authority,
+            operation,
+            submissions,
+            withdrawal_id,
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Validate the ordinary inputs and optional recovery draft within the read snapshot.
+    /// The check must not access the store. It runs again on a commit conflict.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn clear_input_queue_with_pending_compaction_recovery_checked(
+        &mut self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        submissions: &HashSet<Uuid>,
+        withdrawal_id: Option<Uuid>,
+        check: impl Fn(&[WithdrawnInput], Option<&DeferredWithdrawalDraft>) -> Result<(), Error>,
+    ) -> Result<(Vec<WithdrawnInput>, Vec<Uuid>), Error> {
+        if withdrawal_id.is_some_and(|id| id.is_nil()) {
+            return Err(Error::Invalid("withdrawal ID must be non-nil".into()));
+        }
+        self.harness.clear_input_queue_with(
+            authority.conversation,
+            |input| !input.kind.is_deferred_compaction_input(),
+            |harness, state, ordinary| {
+                harness.prepare_deferred_compaction_withdrawal(
+                    state,
+                    authority,
+                    operation,
+                    submissions,
+                    withdrawal_id,
+                    |draft| {
+                        check(ordinary, draft.as_deref())?;
+                        if let Some(draft) = draft {
+                            draft
+                                .ordinary_submission_ids
+                                .extend(ordinary.iter().map(|input| input.submission.id));
+                        }
+                        Ok(())
+                    },
+                )
+            },
+        )
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn has_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<bool, Error> {
+        self.harness.validated_foreground_read_state(authority)?;
+        let key = deferred_withdrawal_draft_key(authority.conversation);
+        self.harness
+            .owner
+            .store()
+            .with_read_snapshot(|snapshot| Ok(snapshot.key_version(&key)?.is_some()))
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+    ) -> Result<Option<DeferredWithdrawalDraft>, Error> {
+        Ok(self
+            .harness
+            .read_deferred_withdrawal_draft(authority, true)?
+            .map(|(draft, _, _)| draft))
+    }
+
+    /// Delete only the draft for this acknowledged operation and withdrawal.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn acknowledge_deferred_withdrawal_draft(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        withdrawal: Uuid,
+    ) -> Result<(), Error> {
+        self.acknowledge_deferred_withdrawal(authority, operation, withdrawal, None)
+    }
+
+    /// Acknowledge one restored input, or the whole draft when no input is specified.
+    #[cfg(feature = "experimental-compaction-deferred")]
+    pub fn acknowledge_deferred_withdrawal(
+        &self,
+        authority: &DeferredCompactionAuthority,
+        operation: Uuid,
+        withdrawal: Uuid,
+        submission: Option<Uuid>,
+    ) -> Result<(), Error> {
+        let key = deferred_withdrawal_draft_key(authority.conversation);
+        loop {
+            let Some((mut draft, version, conversation_version)) = self
+                .harness
+                .read_deferred_withdrawal_draft(authority, submission.is_none())?
+            else {
+                return Ok(());
+            };
+            if draft.operation_id != operation || draft.withdrawal_id != withdrawal {
+                return Ok(());
+            }
+            if let Some(submission) = submission {
+                let count = draft.inputs.len() + draft.ordinary_submission_ids.len();
+                draft
+                    .inputs
+                    .retain(|input| input.submission_id != submission);
+                draft.ordinary_submission_ids.retain(|id| *id != submission);
+                if draft.inputs.len() + draft.ordinary_submission_ids.len() == count {
+                    return Ok(());
+                }
+            }
+            let mutation = if submission.is_some()
+                && (!draft.inputs.is_empty() || !draft.ordinary_submission_ids.is_empty())
+            {
+                Mutation::Put {
+                    key: key.clone(),
+                    value: serde_json::to_vec(&draft)?,
+                }
+            } else {
+                Mutation::Delete { key: key.clone() }
+            };
+            let checks = [
+                Check {
+                    key: Harness::key(authority.conversation),
+                    expected: Expected::Version(conversation_version),
+                },
+                Check {
+                    key: key.clone(),
+                    expected: Expected::Version(version),
+                },
+            ];
+            match self.harness.owner.store().commit(&checks, &[mutation]) {
+                Ok(()) => return Ok(()),
+                Err(durable_store::Error::Conflict { .. }) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     pub fn blocked(&self, id: Uuid) -> Result<Option<(Uuid, String)>, Error> {
@@ -35285,6 +36662,7 @@ fn append_tool(
     calls: &[ToolCall],
     index: usize,
     content: String,
+    is_structured: Option<bool>,
 ) -> Result<(), Error> {
     let call = calls
         .get(index)
@@ -35294,7 +36672,7 @@ fn append_tool(
         content,
         // Durable result status and blocks are bound to transcript occurrences.
         is_error: false,
-        is_structured: None,
+        is_structured,
     });
     c.auto_compaction_attempted = false;
     Ok(())
@@ -36788,11 +38166,148 @@ mod scheduler_tests {
         c.messages.truncate(1);
         c.tool_results.truncate(1);
         c.content_blocks.clear();
+        c.tool_results[0].content_block_id = Some(first);
         assert!(tool_error_bindings(&c).is_err());
         c.context_generation = Some(Uuid::new_v4());
         assert!(tool_error_bindings(&c).is_err());
+
+        c.tool_results[0].content_block_id = None;
+        assert!(tool_error_bindings(&c).unwrap().is_empty());
+
+        c.messages.push(c.messages[0].clone());
+        assert!(tool_error_bindings(&c).is_err());
+        c.messages.pop();
+        let mut reused = c.tool_results[0].clone();
+        reused.operation_id = Uuid::new_v4();
+        c.tool_results.push(reused);
+        assert!(tool_error_bindings(&c).is_err());
         c.tool_results.clear();
         assert!(tool_error_bindings(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn foreground_restores_truncated_legacy_tool_images_only_with_the_original_output() {
+        for has_attachments in [true, false] {
+            check_truncated_legacy_tool_image_restoration(has_attachments);
+        }
+    }
+
+    fn check_truncated_legacy_tool_image_restoration(has_attachments: bool) {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"aGk="});
+        let appended = json!({"type":"image","mimeType":"image/png","data":"AA=="});
+        let attachments = if has_attachments {
+            json!([{"id":"asset","media_type":"image/png"}])
+        } else {
+            json!([])
+        };
+        let original = Outcome::StructuredWithDetails {
+            data: json!({"content":[image]}),
+            attachments: serde_json::from_value(attachments).unwrap(),
+            details: json!("x".repeat(70_000)),
+        };
+        // Use the same byte order as the tool's original serialized output.
+        let envelope = original.tool_content();
+        let note = "[warn] saved result";
+        let text = json!({"type":"text","text":format!("{envelope}\r\n{note}")});
+        let warning =
+            json!({"type":"text","text":"[warn] tool result metadata exceeded 65536 bytes"});
+        let saved = vec![text.clone(), appended.clone(), warning.clone()];
+        // Expanding the content-only quote on write can yield the same saved
+        // blocks as an unexpanded envelope after the structured metadata is lost.
+        let quote = Outcome::StructuredWithDetails {
+            data: json!({"content":[text, appended]}),
+            attachments: vec![],
+            details: json!("x".repeat(70_000)),
+        };
+        let calls = vec![ToolCall {
+            id: "read-1".into(),
+            name: "read".into(),
+            arguments: "{}".into(),
+        }];
+        let mut cases = Vec::new();
+        for (case, outcome, structured, redacted, has_predecessor, restores) in [
+            ("legacy envelope", &original, true, false, true, true),
+            ("native caption", &quote, true, false, true, false),
+            ("plain text", &original, false, false, true, false),
+            ("redacted", &original, true, true, true, false),
+            (
+                "missing original output",
+                &original,
+                true,
+                false,
+                false,
+                false,
+            ),
+        ] {
+            let id = h.create_conversation(config()).unwrap();
+            let (mut state, version) = h.load(id).unwrap();
+            let operation_id = Uuid::new_v4();
+            record_tool_result(&mut state, &calls, 0, operation_id, outcome, vec![]).unwrap();
+            assert!(state.tool_results[0].metadata_truncated);
+            assert!(state.tool_results[0].structured_output.is_none());
+            state.messages.push(Message::Assistant {
+                content: String::new(),
+                calls: calls.clone(),
+                replay: None,
+            });
+            if has_predecessor {
+                state.phase = Phase::ToolFinished {
+                    turns: 0,
+                    calls: calls.clone(),
+                    index: 0,
+                    operation_id,
+                    arguments: json!({}),
+                    content: outcome.tool_content(),
+                };
+            }
+            h.save(&state, Expected::Version(version)).unwrap();
+
+            let (mut state, version) = h.load(id).unwrap();
+            if let Some(pending) = state.pending_tool_result.take() {
+                state.tool_results.push(pending);
+            }
+            let message_id = Uuid::new_v4();
+            state.tool_results[0].content_block_id = Some(message_id);
+            state.tool_results[0].redacted = redacted;
+            let position = state.messages.len();
+            append_tool(&mut state, &calls, 0, String::new(), Some(structured)).unwrap();
+            state.content_blocks.insert(
+                position,
+                crate::transcript::MessageContentBlocks {
+                    message_id,
+                    blocks: saved.clone(),
+                },
+            );
+            state.phase = Phase::Idle;
+            state.pending_diagnostic_provenance = None;
+            h.save(&state, Expected::Version(version)).unwrap();
+            cases.push((case, id, restores));
+        }
+        drop(h);
+
+        let h = Harness::open_paused(&path, options(placement_model())).unwrap();
+        let mut restored = Vec::new();
+        if has_attachments {
+            let mut envelope: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+            envelope["data"]["content"][0]["data"] = json!("[image attached]");
+            restored.push(json!({"type":"text","text":envelope.to_string()}));
+        }
+        restored.extend([image, json!({"type":"text","text":note}), appended, warning]);
+        let limit = std::num::NonZeroUsize::MIN;
+        for (case, id, restores) in cases {
+            let display = h.view_messages(id, limit, true).unwrap();
+            let expected = if restores { &restored } else { &saved };
+            assert_eq!(
+                &display.entry_blocks[&0].blocks, expected,
+                "{case}, has_attachments={has_attachments}"
+            );
+            assert_eq!(h.view(id, limit).unwrap().entry_blocks[&0].blocks, saved);
+        }
     }
 
     struct GatedModel {
@@ -41095,12 +42610,44 @@ mod scheduler_tests {
             ids[0]
         );
         assert!(h.fork_by_entry_id(child, ids[1]).is_err());
+
+        let limit = std::num::NonZeroUsize::MIN;
+        for fork in [child, descendant] {
+            assert!(matches!(
+                h.view_positioned(fork, limit),
+                Err(Error::Transcript(
+                    crate::transcript::Error::UnsupportedContentBlocks
+                ))
+            ));
+            let view = h.view(fork, limit).unwrap();
+            assert_eq!(view.entries, forked.messages);
+            assert_eq!(view.entry_blocks[&0], forked.content_blocks[&0]);
+        }
+
         let new_id = h
             .append_user_blocks(child, vec![json!({"type":"text", "text":"new"})])
             .unwrap();
         let appended = h.conversation(child).unwrap();
         assert_eq!(appended.content_blocks[&0].message_id, ids[0]);
         assert_eq!(appended.content_blocks[&1].message_id, new_id);
+        let newest = h.view(child, limit).unwrap();
+        assert_eq!(newest.entry_blocks[&0].message_id, new_id);
+        let older = newest.older.unwrap();
+        assert!(matches!(
+            h.view_positioned_page(child, older.clone(), limit),
+            Err(Error::Transcript(
+                crate::transcript::Error::UnsupportedContentBlocks
+            ))
+        ));
+        let previous = h
+            .view_positioned_page_with_blocks(child, older, limit)
+            .unwrap();
+        let [image] = previous.entries.as_slice() else {
+            panic!("expected the retained image message");
+        };
+        assert_eq!(&image.message, &forked.messages[0]);
+        assert_eq!(image.history.as_ref().unwrap().id, ids[0]);
+        assert_eq!(image.content_blocks.as_ref(), forked.content_blocks.get(&0));
         assert_eq!(
             h.resolved_occurrences(child, appended.transcript.unwrap())
                 .unwrap()[0],
@@ -46235,6 +47782,1117 @@ mod scheduler_tests {
                             .is_err()
                     );
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpointable_result_hooks_preserve_type_and_schema_across_settlement() {
+        use crate::async_task_tool::{
+            DurableAsyncTool, DurableTaskHost, DurableToolResume, DurableToolStep,
+            ReplaySafeAuthorization, ReplaySafeConversationHooksAuthorization,
+            register_conversation_replay_safe_durable_tool_with_selected_hooks,
+        };
+        use crate::extension::{
+            Context, Extension, ExtensionIdentity, Hook, OutputProvenance, ToolBlockResult,
+            ToolResult,
+        };
+        use crate::model::{DurableToolRequest, ProviderAdapter, ProviderAttempt};
+        use serde_json::{Value, json};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct ToolThenAnswer;
+        #[async_trait::async_trait]
+        impl Model for ToolThenAnswer {
+            async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+                let calls = if request
+                    .messages
+                    .iter()
+                    .any(|m| matches!(m, Message::Tool { .. }))
+                {
+                    vec![]
+                } else {
+                    vec![ToolCall {
+                        id: "call".into(),
+                        name: "provenance_job".into(),
+                        arguments: "{}".into(),
+                    }]
+                };
+                Ok(stream::iter([
+                    Ok(ModelEvent::Text("ok".into())),
+                    Ok(ModelEvent::Complete { calls, usage: None }),
+                ])
+                .boxed())
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ProviderAdapter for ToolThenAnswer {
+            fn id(&self) -> &str {
+                "provenance-test"
+            }
+
+            fn supports_durable_tool_blocks(&self) -> bool {
+                true
+            }
+
+            async fn prepare(
+                &self,
+                _: &ProviderAttempt,
+                _: &ModelRequest,
+            ) -> pi_rs_core::Result<Value> {
+                Ok(json!({}))
+            }
+
+            fn validate(
+                &self,
+                _: &ProviderAttempt,
+                _: &ModelRequest,
+                _: &Value,
+            ) -> pi_rs_core::Result<()> {
+                Ok(())
+            }
+
+            async fn prepare_with_tool_blocks(
+                &self,
+                _: &ProviderAttempt,
+                request: &DurableToolRequest,
+            ) -> pi_rs_core::Result<Value> {
+                request.validate_bindings()?;
+                Ok(json!({}))
+            }
+
+            fn validate_with_tool_blocks(
+                &self,
+                _: &ProviderAttempt,
+                request: &DurableToolRequest,
+                _: &Value,
+            ) -> pi_rs_core::Result<()> {
+                request.validate_bindings()
+            }
+
+            async fn dispatch(
+                &self,
+                _: &ProviderAttempt,
+                request: &ModelRequest,
+                _: Value,
+            ) -> pi_rs_core::Result<ModelStream> {
+                self.stream(request.clone()).await
+            }
+        }
+
+        struct Reply {
+            release: Arc<Semaphore>,
+            outcome: Outcome,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Tool for Reply {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "provenance_job".into(),
+                    description: String::new(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> Outcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.outcome.clone()
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl DurableAsyncTool for Reply {
+            async fn execute_durable(
+                &self,
+                args: Value,
+                ctx: pi_rs_core::ToolContext,
+                _: DurableToolResume,
+                _: &dyn DurableTaskHost,
+            ) -> Result<DurableToolStep, String> {
+                tokio::time::timeout(Duration::from_secs(10), self.release.acquire())
+                    .await
+                    .map_err(|_| "tool was not released".to_owned())?
+                    .map_err(|e| e.to_string())?
+                    .forget();
+                Ok(DurableToolStep::Complete(self.invoke(args, ctx).await))
+            }
+        }
+
+        struct InterruptBeforePublication(Mutex<Option<CancellationToken>>);
+
+        #[async_trait::async_trait]
+        impl Hook for InterruptBeforePublication {
+            async fn after_tool_result(
+                &self,
+                _: &crate::extension::ToolCall,
+                _: &ToolResult,
+                _: &Context<'_>,
+            ) -> Result<Option<ToolResult>, String> {
+                if let Some(cancel) = self.0.lock().unwrap().take() {
+                    cancel.cancel();
+                }
+                Ok(None)
+            }
+        }
+
+        const LARGE_INVALID_DATA_BYTES: usize = 59_000;
+        const BLOCK_NOTE_BYTES: usize = 4096;
+
+        #[derive(Clone, Copy)]
+        enum Edit {
+            Project(u64),
+            ProjectText(u64),
+            ProjectAfterLegacy(u64),
+            ProjectAfterAttachmentChange(u64),
+            PublishMetadata(u64),
+            PublishBlockMetadata(u64),
+            ProjectBlocks(u64),
+            PublishBlockAttachments(u64),
+            RepairBlockData,
+            RepairLargeData,
+            PublishOversizedData { schema_valid: bool },
+            PublishInvalidDataWithOversizedDetails,
+            PublishInvalidSchema,
+            PublishInvalidBlockMetadata,
+            ProjectInvalidImage { with_attachment: bool },
+            DropStructuredOutput { is_error: bool },
+            AppendBlock,
+            AppendDiagnostics(usize),
+            RewritePlainText,
+            LegacyNote,
+            ReplaceWithSameText,
+            ReplaceWithSameBlocks,
+            MarkFailed,
+            AppendNote,
+            CheckProjectionAndAppendNote,
+            Keep,
+        }
+
+        fn data(value: u64) -> Value {
+            json!({
+                "value": value,
+                "content":[{"type":"image","mimeType":"image/png","data":"AA=="}],
+            })
+        }
+
+        fn attachments(value: u64) -> Vec<pi_rs_core::AttachmentRef> {
+            vec![pi_rs_core::AttachmentRef {
+                id: format!("ref-{value}"),
+                media_type: "image/png".into(),
+            }]
+        }
+
+        fn projection(value: u64) -> String {
+            projection_with_attachments(value, value)
+        }
+
+        fn projection_with_attachments(value: u64, attachment_value: u64) -> String {
+            Outcome::Structured {
+                data: data(value),
+                attachments: attachments(attachment_value),
+            }
+            .tool_content()
+        }
+
+        #[async_trait::async_trait]
+        impl Hook for Edit {
+            async fn after_tool(
+                &self,
+                _: &crate::extension::ToolCall,
+                result: &Value,
+                _: &Context<'_>,
+            ) -> Result<Option<Value>, String> {
+                Ok(matches!(self, Self::LegacyNote)
+                    .then(|| json!(format!("{} (legacy)", result.as_str().unwrap()))))
+            }
+
+            async fn after_tool_result_with_provenance(
+                &self,
+                _: &crate::extension::ToolCall,
+                result: &ToolResult,
+                _: &Context<'_>,
+            ) -> Result<Option<(ToolResult, OutputProvenance)>, String> {
+                let mut result = result.clone();
+                let provenance = match *self {
+                    Self::Project(value)
+                    | Self::ProjectAfterLegacy(value)
+                    | Self::ProjectAfterAttachmentChange(value) => {
+                        if matches!(self, Self::ProjectAfterLegacy(_)) {
+                            assert_eq!(result.output, "plain (legacy)");
+                        }
+                        if value == 2 {
+                            assert_eq!(result.output, projection(1));
+                            assert_eq!(result.structured_output, Some(data(1)));
+                            let attachment_value =
+                                if matches!(self, Self::ProjectAfterAttachmentChange(_)) {
+                                    2
+                                } else {
+                                    1
+                                };
+                            assert_eq!(result.attachments, attachments(attachment_value));
+                        }
+                        result.output = projection(value);
+                        result.structured_output = Some(data(value));
+                        result.attachments = attachments(value);
+                        OutputProvenance::Replaced
+                    }
+                    Self::RepairLargeData => {
+                        assert_eq!(result.output, "\r\nnote");
+                        assert_eq!(
+                            result.structured_output,
+                            Some(json!("x".repeat(LARGE_INVALID_DATA_BYTES)))
+                        );
+                        assert_eq!(result.attachments, attachments(2));
+                        result.output = projection(2);
+                        result.structured_output = Some(data(2));
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishOversizedData { schema_valid } => {
+                        let padding = json!("x".repeat(66_000));
+                        let value = if schema_valid {
+                            result.is_error = true;
+                            let mut value = data(2);
+                            value["padding"] = padding;
+                            value
+                        } else {
+                            padding
+                        };
+                        result.structured_output = Some(value);
+                        result.attachments = attachments(2);
+                        result.output = "hook replacement".into();
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishInvalidDataWithOversizedDetails => {
+                        result.structured_output = Some(json!("invalid"));
+                        result.details = Some(json!("x".repeat(66_000)));
+                        result.is_error = true;
+                        result.output = "hook replacement".into();
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishInvalidSchema => {
+                        result.structured_output = Some(json!({"value": "not an integer"}));
+                        result.attachments.clear();
+                        result.output = "rejected hook output".into();
+                        OutputProvenance::Replaced
+                    }
+                    Self::ProjectInvalidImage { with_attachment } => {
+                        let data = json!({
+                            "content": [{"type":"image", "mimeType":"image/png", "data":"!"}],
+                        });
+                        result.attachments = if with_attachment {
+                            attachments(2)
+                        } else {
+                            vec![]
+                        };
+                        result.output = Outcome::Structured {
+                            data: data.clone(),
+                            attachments: result.attachments.clone(),
+                        }
+                        .tool_content();
+                        result.structured_output = Some(data);
+                        OutputProvenance::Replaced
+                    }
+                    Self::DropStructuredOutput { is_error } => {
+                        result.structured_output = None;
+                        result.attachments = attachments(2);
+                        if is_error {
+                            assert!(result.is_error);
+                            OutputProvenance::Retained
+                        } else {
+                            assert!(!result.is_error);
+                            result.attachments[0].id = "x".repeat(66_000);
+                            result.output = "hook replacement".into();
+                            OutputProvenance::Replaced
+                        }
+                    }
+                    Self::ProjectText(value) => {
+                        result.output = projection(value);
+                        result.is_error = false;
+                        OutputProvenance::Replaced
+                    }
+                    Self::PublishMetadata(value) => {
+                        assert_eq!(result.output, projection(value));
+                        assert!(!result.is_error);
+                        result.structured_output = Some(data(value));
+                        result.attachments = attachments(value);
+                        OutputProvenance::Replaced
+                    }
+                    Self::RewritePlainText => {
+                        result.output = "a text-only hook ran after multiple blocks".into();
+                        OutputProvenance::Replaced
+                    }
+                    Self::ReplaceWithSameText => OutputProvenance::Replaced,
+                    Self::MarkFailed => {
+                        result.is_error = true;
+                        OutputProvenance::Retained
+                    }
+                    Self::AppendNote | Self::CheckProjectionAndAppendNote => {
+                        if matches!(self, Self::CheckProjectionAndAppendNote) {
+                            assert_eq!(result.output, projection(1));
+                            assert_eq!(result.structured_output, Some(data(1)));
+                            assert_eq!(result.attachments, attachments(1));
+                            assert!(!result.is_error);
+                        }
+                        result.output.push_str("\r\nnote");
+                        OutputProvenance::Infer
+                    }
+                    Self::PublishBlockMetadata(_)
+                    | Self::ProjectBlocks(_)
+                    | Self::PublishBlockAttachments(_)
+                    | Self::RepairBlockData
+                    | Self::PublishInvalidBlockMetadata
+                    | Self::AppendBlock
+                    | Self::AppendDiagnostics(_)
+                    | Self::LegacyNote
+                    | Self::ReplaceWithSameBlocks
+                    | Self::Keep => {
+                        return Ok(None);
+                    }
+                };
+                Ok(Some((result, provenance)))
+            }
+
+            fn supports_runtime_tool_blocks(&self) -> bool {
+                matches!(
+                    self,
+                    Self::PublishBlockMetadata(_)
+                        | Self::ProjectBlocks(_)
+                        | Self::PublishBlockAttachments(_)
+                        | Self::RepairBlockData
+                        | Self::PublishInvalidBlockMetadata
+                        | Self::AppendBlock
+                        | Self::AppendDiagnostics(_)
+                        | Self::LegacyNote
+                        | Self::ReplaceWithSameBlocks
+                )
+            }
+
+            fn supports_runtime_tool_block_metadata(&self) -> bool {
+                matches!(
+                    self,
+                    Self::PublishBlockMetadata(_)
+                        | Self::ProjectBlocks(_)
+                        | Self::PublishBlockAttachments(_)
+                        | Self::PublishInvalidBlockMetadata
+                        | Self::RepairBlockData
+                )
+            }
+
+            async fn after_tool_blocks_with_provenance(
+                &self,
+                call: &crate::extension::ToolCall,
+                result: &ToolBlockResult,
+                nested: bool,
+                context: &Context<'_>,
+            ) -> Result<Option<(ToolBlockResult, OutputProvenance)>, String> {
+                let mut rewritten = result.clone();
+                let provenance =
+                    match *self {
+                        Self::ReplaceWithSameBlocks => OutputProvenance::Replaced,
+                        Self::PublishBlockMetadata(value) | Self::ProjectBlocks(value) => {
+                            let block = json!({"type": "text", "text": projection(value)});
+                            if matches!(self, Self::PublishBlockMetadata(_)) {
+                                assert_eq!(result.output.as_slice(), std::slice::from_ref(&block));
+                                assert_eq!(result.extra.get("isError"), Some(&Value::Bool(false)));
+                            }
+                            if value == 2 {
+                                assert_eq!(result.output[0]["text"], projection(1));
+                                assert!(!result.extra.contains_key("structuredOutput"));
+                                assert!(result.extra.get("attachments").is_none_or(|refs| {
+                                    refs.as_array().is_some_and(Vec::is_empty)
+                                }));
+                            }
+                            rewritten.output = vec![block];
+                            rewritten
+                                .extra
+                                .insert("structuredOutput".into(), data(value));
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!(attachments(value)));
+                            OutputProvenance::Replaced
+                        }
+                        Self::PublishBlockAttachments(value) => {
+                            assert!(!result.extra.contains_key("structuredOutput"));
+                            assert_eq!(result.extra.get("attachments"), Some(&json!([])));
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!(attachments(value)));
+                            OutputProvenance::Infer
+                        }
+                        Self::RepairBlockData => {
+                            assert!(!result.extra.contains_key("structuredOutput"));
+                            assert_eq!(result.extra.get("attachments"), Some(&json!([])));
+                            rewritten.output = vec![json!({
+                                "type": "text",
+                                "text": projection_with_attachments(2, 1),
+                            })];
+                            rewritten.extra.insert("structuredOutput".into(), data(2));
+                            OutputProvenance::Replaced
+                        }
+                        Self::AppendBlock => {
+                            rewritten.output.push(json!({"type":"text", "text":"note"}));
+                            OutputProvenance::Retained
+                        }
+                        Self::PublishInvalidBlockMetadata => {
+                            rewritten.output =
+                                vec![json!({"type":"text", "text":"rejected hook output"})];
+                            rewritten
+                                .extra
+                                .insert("attachments".into(), json!("not an array"));
+                            OutputProvenance::Replaced
+                        }
+                        Self::AppendDiagnostics(count) => {
+                            rewritten
+                                .diagnostics
+                                .extend((0..count).map(|_| ToolDiagnostic {
+                                    severity: DiagnosticSeverity::Info,
+                                    code: Some("block_note".into()),
+                                    message: "n".repeat(BLOCK_NOTE_BYTES),
+                                }));
+                            OutputProvenance::Retained
+                        }
+                        Self::LegacyNote => {
+                            return self
+                                .after_tool_blocks(&call.clone(), result, nested, context)
+                                .await
+                                .map(|value| value.map(|value| (value, OutputProvenance::Infer)));
+                        }
+                        _ => return Ok(None),
+                    };
+                Ok(Some((rewritten, provenance)))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        struct Case {
+            name: &'static str,
+            edits: &'static [Edit],
+            initial_error: bool,
+            final_error: bool,
+            schema_rejects: bool,
+            invalid_data_bytes: usize,
+            initial_structured_value: Option<u64>,
+            block_backed: bool,
+            projected_value: Option<u64>,
+            attachment_value: Option<u64>,
+            is_structured: bool,
+        }
+
+        let projected = Case {
+            name: "provenance_note",
+            edits: &[Edit::Project(1), Edit::AppendNote],
+            initial_error: false,
+            final_error: false,
+            schema_rejects: false,
+            invalid_data_bytes: 0,
+            initial_structured_value: None,
+            block_backed: false,
+            projected_value: Some(1),
+            attachment_value: None,
+            is_structured: true,
+        };
+        let repaired = Case {
+            name: "provenance_repair",
+            edits: &[
+                Edit::ProjectText(1),
+                Edit::PublishMetadata(1),
+                Edit::AppendNote,
+            ],
+            initial_error: true,
+            ..projected
+        };
+        for case in [
+            projected,
+            Case {
+                name: "provenance_replace_original_structured",
+                initial_structured_value: Some(0),
+                ..projected
+            },
+            Case {
+                name: "provenance_equal_text",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ReplaceWithSameText,
+                    Edit::AppendNote,
+                ],
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_equal_blocks",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::AppendNote,
+                ],
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_reverse_equal_blocks",
+                edits: &[
+                    Edit::ReplaceWithSameBlocks,
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_legacy_once",
+                edits: &[
+                    Edit::LegacyNote,
+                    Edit::ProjectAfterLegacy(1),
+                    Edit::AppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_new",
+                edits: &[Edit::Project(1), Edit::Project(2), Edit::AppendNote],
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_oversized_metadata",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishOversizedData { schema_valid: true },
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_metadata_type",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishInvalidBlockMetadata,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_metadata_schema",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::AppendNote,
+                    Edit::PublishInvalidSchema,
+                ],
+                ..projected
+            },
+            repaired,
+            Case {
+                name: "provenance_block_repair",
+                edits: &[
+                    Edit::ProjectText(1),
+                    Edit::PublishBlockMetadata(1),
+                    Edit::AppendNote,
+                ],
+                ..repaired
+            },
+            Case {
+                name: "provenance_final_block",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectBlocks(2),
+                    Edit::AppendBlock,
+                    Edit::RewritePlainText,
+                ],
+                block_backed: true,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_final_text_after_block",
+                edits: &[
+                    Edit::ProjectBlocks(1),
+                    Edit::Project(2),
+                    Edit::AppendBlock,
+                    Edit::RewritePlainText,
+                ],
+                block_backed: true,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_block_attachments_preserve_unvalidated_data",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::PublishBlockAttachments(2),
+                    Edit::ProjectAfterAttachmentChange(2),
+                    Edit::AppendNote,
+                ],
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_block_data_preserves_hidden_attachments",
+                edits: &[Edit::Project(1), Edit::RepairBlockData, Edit::AppendNote],
+                projected_value: Some(2),
+                attachment_value: Some(1),
+                ..projected
+            },
+            Case {
+                name: "provenance_large_invalid_raw_metadata_with_block_diagnostic",
+                edits: &[Edit::AppendDiagnostics(1)],
+                invalid_data_bytes: 65_000,
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_over_budget_metadata_repaired_by_later_hook",
+                edits: &[
+                    Edit::PublishBlockAttachments(2),
+                    Edit::AppendDiagnostics(2),
+                    Edit::AppendNote,
+                    Edit::RepairLargeData,
+                    Edit::AppendNote,
+                ],
+                invalid_data_bytes: LARGE_INVALID_DATA_BYTES,
+                projected_value: Some(2),
+                ..projected
+            },
+            Case {
+                name: "provenance_later_hook_runs_after_rejected_replacement",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::PublishOversizedData { schema_valid: true },
+                    Edit::AppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_projected_image",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectInvalidImage {
+                        with_attachment: false,
+                    },
+                    Edit::CheckProjectionAndAppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_keep_mask_on_invalid_projected_image_with_attachment",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectInvalidImage {
+                        with_attachment: true,
+                    },
+                    Edit::CheckProjectionAndAppendNote,
+                ],
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_final_metadata",
+                edits: &[Edit::PublishOversizedData { schema_valid: true }],
+                initial_structured_value: Some(1),
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_schema_invalid_final_metadata",
+                edits: &[Edit::PublishOversizedData {
+                    schema_valid: false,
+                }],
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_schema_invalid_failed_result",
+                edits: &[Edit::PublishOversizedData {
+                    schema_valid: false,
+                }],
+                initial_error: true,
+                final_error: true,
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_details_after_schema_rejection",
+                edits: &[Edit::PublishInvalidDataWithOversizedDetails],
+                initial_structured_value: Some(1),
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_missing_schema_output_with_oversized_attachments",
+                edits: &[Edit::DropStructuredOutput { is_error: false }],
+                initial_structured_value: Some(0),
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_missing_schema_output_on_failure",
+                edits: &[Edit::DropStructuredOutput { is_error: true }],
+                initial_error: true,
+                final_error: true,
+                projected_value: None,
+                attachment_value: Some(2),
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_final_block_invalid",
+                edits: &[Edit::ProjectBlocks(1), Edit::AppendNote],
+                schema_rejects: true,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_repair_invalid",
+                schema_rejects: true,
+                is_structured: false,
+                ..repaired
+            },
+            Case {
+                name: "provenance_original_failure",
+                edits: &[Edit::Keep],
+                initial_error: true,
+                final_error: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_mark_failed",
+                edits: &[Edit::Project(1), Edit::MarkFailed, Edit::AppendNote],
+                final_error: true,
+                ..projected
+            },
+        ] {
+            let name = case.name;
+            let oversized_hook = matches!(
+                case.edits,
+                [Edit::PublishOversizedData { .. }
+                    | Edit::PublishInvalidDataWithOversizedDetails
+                    | Edit::DropStructuredOutput { is_error: false }]
+            );
+            let invalid_image = case
+                .edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::ProjectInvalidImage { .. }));
+            let paths = [(false, false), (true, false), (true, true)];
+            for (checkpointable, reopen) in paths
+                .into_iter()
+                .chain((oversized_hook || invalid_image).then_some((false, true)))
+            {
+                let cancel = CancellationToken::new();
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("db");
+                let release = Arc::new(Semaphore::new(0));
+                let outcome = if let Some(value) = case.initial_structured_value {
+                    Outcome::Structured {
+                        data: data(value),
+                        attachments: attachments(value),
+                    }
+                } else if case.invalid_data_bytes > 0 {
+                    Outcome::Structured {
+                        data: json!("x".repeat(case.invalid_data_bytes)),
+                        attachments: vec![],
+                    }
+                } else if case.initial_error {
+                    Outcome::Failed("original failure".into())
+                } else {
+                    Outcome::Succeeded("plain".into())
+                };
+                let reply = Arc::new(Reply {
+                    release: release.clone(),
+                    outcome: outcome.clone(),
+                    calls: AtomicUsize::new(0),
+                });
+                let mut hooks: Vec<Arc<dyn Hook>> = case
+                    .edits
+                    .iter()
+                    .map(|&edit| Arc::new(edit) as Arc<dyn Hook>)
+                    .collect();
+                if reopen && !checkpointable {
+                    hooks.push(Arc::new(InterruptBeforePublication(Mutex::new(Some(
+                        cancel.clone(),
+                    )))));
+                }
+                let identity = ExtensionIdentity::new(
+                    1,
+                    name.into(),
+                    (0..hooks.len()).map(|i| format!("{name}-{i}")).collect(),
+                )
+                .unwrap();
+                let mut extensions = crate::extension::Registry::default();
+                extensions
+                    .install_identified(
+                        Extension {
+                            name: name.into(),
+                            hooks,
+                            ..Default::default()
+                        },
+                        identity,
+                    )
+                    .unwrap();
+
+                let selection = [name.to_owned()];
+                let mut registry = crate::task_scheduler::Registry::default();
+                let tool = if checkpointable {
+                    register_conversation_replay_safe_durable_tool_with_selected_hooks(
+                        &mut registry,
+                        reply.clone(),
+                        name,
+                        1,
+                        vec![],
+                        &extensions.snapshot(),
+                        &selection,
+                        ReplaySafeAuthorization::host_attests_replay_safe(),
+                        ReplaySafeConversationHooksAuthorization::host_attests_hooks_replay_safe(),
+                    )
+                    .unwrap()
+                    .register()
+                } else {
+                    RegisteredTool {
+                        tool: reply.clone(),
+                        replay: ReplayPolicy::Unsafe,
+                    }
+                };
+                let open = || {
+                    let mut h = Harness::open_paused_with_extensions(
+                        &path,
+                        Options {
+                            model: Arc::new(ToolThenAnswer),
+                            tools: vec![tool.clone()],
+                            restart_limit: 3,
+                            max_turns: 4,
+                            uncertain_policy: UncertainPolicy::InterruptedResult,
+                        },
+                        extensions.clone(),
+                    )
+                    .unwrap();
+                    if case.block_backed {
+                        h.install_provider_adapter(Arc::new(ToolThenAnswer))
+                            .unwrap();
+                    }
+                    h
+                };
+                let mut h = open();
+                let id = h.create_conversation(config()).unwrap();
+                if case.block_backed {
+                    h.select_provider_adapter(id, true).unwrap();
+                }
+                h.select_extensions(id, selection.to_vec()).unwrap();
+                let value_schema = match (case.schema_rejects, case.projected_value) {
+                    (true, _) => json!({"const": 0}),
+                    // The first replacement is intentionally invalid in the
+                    // two-value cases. Only the final value must pass.
+                    (false, Some(2)) => json!({"const": 2}),
+                    _ => json!({"type": "integer"}),
+                };
+                // In the image case both replacements pass the schema.
+                let required = if invalid_image {
+                    json!(["content"])
+                } else {
+                    json!(["value", "content"])
+                };
+                h.set_tool_output_schema(
+                    id,
+                    "provenance_job".into(),
+                    Some(json!({
+                        "type": "object",
+                        "required": required,
+                        "properties": {"value": value_schema},
+                    })),
+                )
+                .unwrap();
+                let driver = checkpointable.then(|| h.start_tasks(registry.clone()).unwrap());
+                let run = h.submit_and_run(id, None, "go".into(), &cancel).await;
+                if reopen && !checkpointable {
+                    assert!(matches!(run, Err(Error::Interrupted)));
+                    assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
+                    drop(h);
+                    h = open();
+                    assert!(matches!(
+                        h.conversation(id).unwrap().phase,
+                        Phase::ToolFinished { .. }
+                    ));
+                    h.resume_conversation(id, &CancellationToken::new())
+                        .await
+                        .unwrap();
+                } else {
+                    run.unwrap();
+                }
+                if let Some(driver) = driver {
+                    let task = h
+                        .conversation(id)
+                        .unwrap()
+                        .tool_attempt()
+                        .unwrap()
+                        .operation_id;
+                    release.add_permits(1);
+                    let task = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        driver.wait_for_task(task, &cancel),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    let crate::task::TaskState::Succeeded(receipt) = task.state() else {
+                        panic!(
+                            "expected a settled rich result for {name}: {:?}",
+                            task.state()
+                        );
+                    };
+                    if oversized_hook {
+                        assert!(serde_json::to_vec(receipt).unwrap().len() <= 60 * 1024);
+                        assert_eq!(
+                            receipt[crate::async_task_tool::SCHEMA_REJECTED_OUTPUT_FIELD] == true,
+                            case.schema_rejects,
+                        );
+                        if case.schema_rejects {
+                            let saved = &receipt["task_content_v1"];
+                            assert!(saved.get("structuredOutput").is_none(), "{name}");
+                            assert!(saved.get("attachments").is_none(), "{name}");
+                        }
+                    }
+                    assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
+                    assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
+                    assert!(h.conversation(id).unwrap().tool_results.is_empty());
+                    let driver = if reopen {
+                        driver.shutdown().unwrap();
+                        drop(h);
+                        h = open();
+                        h.start_tasks(registry).unwrap()
+                    } else {
+                        driver
+                    };
+                    h.resume_conversation(id, &cancel).await.unwrap();
+                    driver.shutdown().unwrap();
+                }
+                drop(h);
+
+                let h = open();
+                let conversation = h.conversation(id).unwrap();
+                let results: Vec<_> = conversation
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, message)| match message {
+                        Message::Tool {
+                            content,
+                            is_structured,
+                            ..
+                        } => Some((index, content, *is_structured)),
+                        _ => None,
+                    })
+                    .collect();
+                let context = format!("{name}, checkpointable={checkpointable}, reopen={reopen}");
+                assert_eq!(reply.calls.load(Ordering::SeqCst), 1, "{context}");
+                assert_eq!(results.len(), 1, "{context}");
+                let (index, text, is_structured) = results[0];
+                assert_eq!(is_structured, Some(case.is_structured), "{context}");
+                let expected_text = match case.projected_value {
+                    Some(value) => format!(
+                        "{}\r\nnote",
+                        projection_with_attachments(value, case.attachment_value.unwrap_or(value)),
+                    ),
+                    None if oversized_hook && case.schema_rejects => "hook replacement".into(),
+                    None if case.invalid_data_bytes > 0
+                        || case.initial_structured_value.is_some() =>
+                    {
+                        String::new()
+                    }
+                    None => outcome.tool_content(),
+                };
+                if case.block_backed {
+                    assert!(text.is_empty(), "{context}");
+                    let binding = &conversation.content_blocks[&index];
+                    assert_eq!(
+                        binding.blocks,
+                        [
+                            json!({"type":"text", "text":projection(case.projected_value.unwrap())}),
+                            json!({"type":"text", "text":"note"}),
+                        ],
+                        "{context}",
+                    );
+                    assert_eq!(
+                        conversation.tool_results[0].content_block_id,
+                        Some(binding.message_id),
+                        "{context}",
+                    );
+                } else if case.invalid_data_bytes > 0 && case.projected_value.is_none() {
+                    assert!(!text.contains("xxxxxxxx"), "{context}");
+                } else if case.final_error
+                    || case.schema_rejects
+                    || case
+                        .edits
+                        .iter()
+                        .any(|edit| matches!(edit, Edit::AppendDiagnostics(_)))
+                {
+                    assert!(text.starts_with(&expected_text), "{context}: {text}");
+                } else {
+                    assert_eq!(text, &expected_text, "{context}");
+                }
+                assert_eq!(conversation.tool_results.len(), 1, "{context}");
+                let result = &conversation.tool_results[0];
+                assert_eq!(result.is_error, case.final_error, "{context}");
+                if oversized_hook {
+                    assert!(!result.metadata_truncated, "{context}");
+                    assert_eq!(result.details, None, "{context}");
+                }
+                let expected_data = case
+                    .projected_value
+                    .or(case.initial_structured_value)
+                    .filter(|_| !case.schema_rejects)
+                    .map(data);
+                assert_eq!(result.structured_output, expected_data, "{context}");
+                let expected_attachments = case
+                    .attachment_value
+                    .or(case.projected_value)
+                    .or(case.initial_structured_value)
+                    .filter(|_| !case.schema_rejects)
+                    .map(attachments)
+                    .unwrap_or_default();
+                assert_eq!(result.attachments, expected_attachments, "{context}");
+                if let Some(count) = case.edits.iter().find_map(|edit| match edit {
+                    Edit::AppendDiagnostics(count) => Some(*count),
+                    _ => None,
+                }) {
+                    assert!(!result.metadata_truncated, "{context}");
+                    let expected_note = "n".repeat(BLOCK_NOTE_BYTES);
+                    assert_eq!(
+                        result
+                            .diagnostics
+                            .iter()
+                            .filter(|diagnostic| {
+                                diagnostic.code.as_deref() == Some("block_note")
+                                    && diagnostic.message == expected_note
+                            })
+                            .count(),
+                        count,
+                        "{context}"
+                    );
+                }
+                assert_eq!(
+                    result
+                        .diagnostics
+                        .iter()
+                        .filter(|diagnostic| {
+                            diagnostic.code.as_deref() == Some("invalid_structured_output")
+                        })
+                        .count(),
+                    usize::from(case.schema_rejects),
+                    "{context}",
+                );
             }
         }
     }

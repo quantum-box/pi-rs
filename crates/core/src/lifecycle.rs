@@ -700,6 +700,10 @@ pub(crate) async fn notify_with_host(
 #[derive(Clone)]
 pub(crate) enum ActiveHost {
     Shared(std::sync::Arc<dyn ToolHost>),
+    TurnEnd {
+        host: std::sync::Arc<crate::agent::CallbackRootHost>,
+        cancellation: crate::CancellationToken,
+    },
     AgentStart {
         scoped: crate::agent::AgentStartHost,
         mcp: std::sync::Arc<dyn ToolHost>,
@@ -1185,6 +1189,7 @@ async fn notify_inner(
     .await;
     let mcp_host = host.map(|host| match host {
         ActiveHost::Shared(host) => host,
+        ActiveHost::TurnEnd { host, .. } => host,
         ActiveHost::AgentStart { mcp, .. } => mcp,
     });
     deliver_mcp_changes(registry, states, timeout, observer, mcp_host).await;
@@ -1287,6 +1292,16 @@ async fn notify_inner_once(
                                     let scoped =
                                         host.with_callback_lifetime(lifetime).unwrap_or(host);
                                     crate::sdk::scope_callback_host(scoped)
+                                }
+                                ActiveHost::TurnEnd { host, cancellation } => {
+                                    let lifetime = crate::CancellationToken::new();
+                                    _lifetime = lifetime.clone().drop_guard();
+                                    host.for_turn_end(
+                                        extension.id(),
+                                        lifetime,
+                                        cancellation.clone(),
+                                        deadline,
+                                    )
                                 }
                                 ActiveHost::AgentStart { scoped: host, .. } => {
                                     let lifetime = host.cancellation.child_token();

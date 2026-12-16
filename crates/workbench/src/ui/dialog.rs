@@ -3,7 +3,7 @@ use super::{
     cell_width::text_width,
     editor::Editor,
     keys::{self, Keys},
-    render::{Line, Span, wrap},
+    render::{Entry, Line, Span, TranscriptOptions, wrap},
     theme::Theme,
 };
 use crate::clipboard::{BrowserUrlCopy, osc52_sequence};
@@ -11,12 +11,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use pi_rs::{Error, Result, UiRequest, UiResponse};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::sync::Arc;
 use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use uuid::Uuid;
 
 pub struct Dialog {
     pub id: Uuid,
     request: UiRequest,
+    transcript: Option<Vec<TranscriptLine>>,
     editor: Editor,
     selected: usize,
     scroll_max: Cell<usize>,
@@ -27,6 +29,42 @@ pub struct Dialog {
     masked: bool,
     details: Option<String>,
     browser_sign_in: Option<BrowserSignIn>,
+}
+
+pub(crate) enum TranscriptLine {
+    Text {
+        text: String,
+        color: &'static str,
+    },
+    Image {
+        attachment: Arc<super::images::InlineAttachment>,
+        placeholder: String,
+    },
+}
+
+impl TranscriptLine {
+    fn render(&self, theme: &Theme, width: usize, options: TranscriptOptions<'_>) -> Vec<Line> {
+        match self {
+            Self::Text { text, color } => wrap(&[Span::themed(text, theme, color)], width),
+            Self::Image {
+                attachment,
+                placeholder,
+            } => {
+                let rows =
+                    Entry::Image(attachment.clone()).render(theme, width, false, false, options);
+                if rows.is_empty() {
+                    let text = if options.inline_images.is_some() {
+                        "[image unavailable]"
+                    } else {
+                        placeholder.as_str()
+                    };
+                    wrap(&[Span::themed(text, theme, "toolOutput")], width)
+                } else {
+                    rows
+                }
+            }
+        }
+    }
 }
 
 struct BrowserSignIn {
@@ -73,6 +111,7 @@ impl Dialog {
         Self {
             id,
             request,
+            transcript: None,
             editor,
             selected: 0,
             scroll_max: Cell::new(0),
@@ -85,6 +124,15 @@ impl Dialog {
             browser_sign_in: None,
         }
     }
+    pub(crate) fn refresh_transcript(&mut self, replacement: Vec<TranscriptLine>) {
+        if matches!(self.request, UiRequest::Custom { .. }) {
+            if self.selected >= self.scroll_max.get() {
+                self.selected = usize::MAX;
+            }
+            self.transcript = Some(replacement);
+        }
+    }
+
     pub fn secret(title: String) -> Self {
         Self::masked_input(title, "Paste or enter your API key", None)
     }
@@ -450,7 +498,25 @@ impl Dialog {
             column,
         ))
     }
+    #[cfg(test)]
     pub fn render(&self, theme: &Theme, width: usize, height: usize, keys: &Keys) -> Vec<Line> {
+        self.render_with_transcript_options(
+            theme,
+            width,
+            height,
+            keys,
+            TranscriptOptions::default(),
+        )
+    }
+
+    pub(crate) fn render_with_transcript_options(
+        &self,
+        theme: &Theme,
+        width: usize,
+        height: usize,
+        keys: &Keys,
+        options: TranscriptOptions<'_>,
+    ) -> Vec<Line> {
         let heading = wrap(&[Span::themed(self.heading(), theme, "accent")], width);
         let heading_height = self.heading_height(width, height);
         let pages = if self.error.is_some() && matches!(self.request, UiRequest::Editor { .. }) {
@@ -522,7 +588,14 @@ impl Dialog {
                 ));
             }
             UiRequest::Custom { lines: body, .. } => {
-                let rows = super::render::component_lines(body, theme, width);
+                let rows: Vec<_> = if let Some(transcript) = &self.transcript {
+                    transcript
+                        .iter()
+                        .flat_map(|line| line.render(theme, width, options))
+                        .collect()
+                } else {
+                    super::render::component_lines(body, theme, width)
+                };
                 let max = rows.len().saturating_sub(available);
                 self.scroll_max.set(max);
                 lines.extend(
