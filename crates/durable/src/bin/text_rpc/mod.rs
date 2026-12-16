@@ -3498,12 +3498,18 @@ mod compaction_publication_tests {
                     }
                 }
             };
-            // Ordinary text fits in the remaining space, but both queues combined do not.
-            let size = json!({"bytes": MAX_REQUEST_BYTES - 96, "hasText":true, "hasImages":false});
-            let mut abort = json!({"type":"abort","restoreQueue":true,"recoverParkedDeferred":1});
-            if oversized {
-                abort["draftRequestSize"] = size.clone();
-            }
+            // The editor already has text. Each queue fits alone. Joined with the
+            // escaped paragraph breaks, the complete request fits exactly or is one byte over.
+            let combined = format!("\n\nqueued ordinary\n\n{parked_text}\n\nnext parked input");
+            let added = (serde_json::to_vec(&combined).unwrap().len() - 2) as u64;
+            let size = json!({
+                "bytes": MAX_REQUEST_BYTES - added + u64::from(oversized),
+                "hasText": true, "hasImages": false
+            });
+            let abort = json!({
+                "type":"abort","restoreQueue":true,"recoverParkedDeferred":1,
+                "draftRequestSize":size.clone()
+            });
             let interrupted = call(abort).await;
             let restored = if oversized {
                 assert_eq!(interrupted["success"], false, "{interrupted}");
