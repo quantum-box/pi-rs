@@ -378,6 +378,16 @@ async fn result_hooks_preserve_leading_output_type_and_verify_replacements() {
             true,
             true,
         ),
+        // Without a metadata-aware adapter the same envelope is stored as a string.
+        (
+            2,
+            Some(data.clone()),
+            Some(data.clone()),
+            no_follow_ups,
+            true,
+            false,
+        ),
+        (2, None, None, &[], false, false),
         (2, None, None, &[], false, true),
         (0, None, Some(old_data.clone()), &[], false, true),
         (
