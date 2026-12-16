@@ -515,17 +515,31 @@ fn eof_starts_input_grace_while_mode_waits_for_gated_hook() {
 }
 
 #[cfg(unix)]
-fn shutdown_with_input_blocking_mode(release_hook: bool, close_stdin: bool) {
+fn start_input_gated_rpc(root: &std::path::Path, hold_startup: bool) -> Rpc {
     use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::tempdir().unwrap();
-    let script = dir.path().join("hook.py");
+    if hold_startup {
+        std::fs::write(root.join("hold-startup"), "").unwrap();
+    }
+    let script = root.join("hook.py");
     std::fs::write(
         &script,
         r##"#!/usr/bin/env python3
 import json, os, sys, time
 r=json.load(sys.stdin)
 if r['type']=='describe':
-    result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True}
+    startup=os.path.exists(os.path.join(os.environ['PI_RS_HOME'],'hold-startup'))
+    result={'id':'gate','dependencies':[],'commands':[],'tools':[],'input_hook':True,
+            'lifecycle_hook':startup,'session_lifecycle_hook':startup,'session_info_hook':startup}
+elif r['type']=='lifecycle' and r['event']['type'] in ('session_start','session_info_changed'):
+    root=os.environ['PI_RS_HOME']
+    gate='start' if r['event']['type']=='session_start' else 'rename'
+    open(os.path.join(root,gate+'-entered'),'w').close()
+    release=os.path.join(root,gate+'-release')
+    deadline = time.monotonic() + 20
+    while not os.path.exists(release) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert os.path.exists(release), f'{gate} gate timed out'
+    result=None
 elif r['type']=='input':
     root=os.environ['PI_RS_HOME']
     open(os.path.join(root,'hook-entered'),'w').close()
@@ -540,10 +554,332 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut rpc = Rpc::start_with_args(
-        dir.path(),
+    Rpc::start_with_args(
+        root,
         &["--offline", "--extension", script.to_str().unwrap()],
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_queued_at_startup_starts_input_grace_when_mode_reaches_gated_hook() {
+    shutdown_queued_at_startup_with_input_blocking_mode(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_queued_at_startup_preserves_input_then_mode_when_hook_completes() {
+    shutdown_queued_at_startup_with_input_blocking_mode(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn mode_input_grace_waits_for_session_start_at_shutdown_and_eof() {
+    let mut runs = Vec::new();
+    for close_stdin in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut rpc = start_input_gated_rpc(root, true);
+        wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+        // Dispatch the input and mode during startup by sending no snapshot first.
+        rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
+        rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+        if !close_stdin {
+            rpc.send(json!({"type":"shutdown","id":"stop"}));
+        }
+        rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+        assert_eq!(rpc.response("barrier")["success"], true);
+        if close_stdin {
+            drop(rpc.input.take());
+        }
+        runs.push((dir, rpc, close_stdin));
+    }
+
+    // Startup outlasts the input grace on both exit paths.
+    std::thread::sleep(Duration::from_secs(6));
+    for (dir, mut rpc, close_stdin) in runs {
+        std::fs::write(dir.path().join("hook-release"), "").unwrap();
+        std::fs::write(dir.path().join("start-release"), "").unwrap();
+        assert_eq!(rpc.response("steer")["success"], true);
+        assert_eq!(rpc.response("mode")["success"], true);
+        if !close_stdin {
+            assert_eq!(rpc.response("stop")["success"], true);
+        }
+        assert!(rpc.child.wait().unwrap().success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_waits_for_mode_behind_busy_session_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    std::fs::write(root.join("start-release"), "").unwrap();
+
+    rpc.send(json!({"type":"set_session_name","id":"name","name":"Hold the journal owner"}));
+    assert_eq!(rpc.response("name")["success"], true);
+    wait_for_callback_file(root, "rename", "rename-entered", Duration::from_secs(20));
+    // A running shell makes RPC send the second rename to the worker.
+    rpc.send(json!({"type":"bash","id":"shell","command":"sleep 15","excludeFromContext":true}));
+    rpc.send(json!({"type":"set_session_name","id":"busy-name","name":"Second name"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+
+    std::thread::sleep(Duration::from_secs(6));
+    std::fs::write(root.join("rename-release"), "").unwrap();
+    let (mut name_seen, mut mode_seen) = (false, false);
+    loop {
+        let event = rpc.next();
+        if event["type"] != "response" {
+            continue;
+        }
+        match event["id"].as_str() {
+            Some("busy-name") => name_seen = true,
+            Some("mode") => mode_seen = true,
+            Some("stop") => {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => continue,
+        }
+        assert_eq!(event["success"], true, "{event}");
+    }
+    assert!(
+        name_seen && mode_seen,
+        "shutdown overtook the rename or mode"
     );
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"set_session_name","id":"name","name":"Hold the journal owner"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"clear_queue","id":"clear"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"startup-barrier"}));
+    assert_eq!(rpc.response("startup-barrier")["success"], true);
+
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("name")["success"], true);
+    wait_for_callback_file(root, "rename", "rename-entered", Duration::from_secs(20));
+    // The deferred mode and clear are dispatched before this abort is read.
+    // The rename callback keeps the journal owner from processing either.
+    rpc.send(json!({"type":"abort","id":"dispatch-barrier"}));
+    assert_eq!(rpc.response("dispatch-barrier")["success"], true);
+
+    // After the input grace would have expired, verify that the parent still
+    // services abort while the mode is waiting for the unrelated callback.
+    std::thread::sleep(Duration::from_secs(6));
+    rpc.send(json!({"type":"abort","id":"late-abort"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("shutdown stopped servicing abort while the rename callback was pending");
+        if event["type"] == "response" {
+            assert_eq!(event["id"], "late-abort", "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+
+    std::fs::write(root.join("rename-release"), "").unwrap();
+    let (mut mode_seen, mut clear_seen) = (false, false);
+    loop {
+        let event = rpc.next();
+        if event["type"] != "response" {
+            continue;
+        }
+        assert_eq!(event["success"], true, "{event}");
+        match event["id"].as_str() {
+            Some("mode") => mode_seen = true,
+            Some("clear") => clear_seen = true,
+            Some("stop") => break,
+            _ => panic!("unexpected response: {event}"),
+        }
+    }
+    assert!(
+        mode_seen && clear_seen,
+        "shutdown overtook the mode or clear"
+    );
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_shutdown_keeps_applied_mode_write_live_after_later_input_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("settings.lock"))
+        .unwrap();
+    settings_lock.lock().unwrap();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_state","id":"startup-state"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"first","mode":"all"}));
+    rpc.send(json!({"type":"get_state","id":"applied"}));
+    rpc.send(json!({"type":"steer","id":"input","message":"hold"}));
+    rpc.send(json!({"type":"set_follow_up_mode","id":"second","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"queued"}));
+    assert_eq!(rpc.response("queued")["success"], true);
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("applied")["data"]["steeringMode"], "all");
+    wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+
+    // The second mode is behind the hook. The first only needs a settings
+    // write. Abort must remain available while that write holds up shutdown.
+    std::thread::sleep(Duration::from_secs(6));
+    rpc.send(json!({"type":"abort_bash","id":"after-grace"}));
+    assert_eq!(rpc.response("after-grace")["success"], true);
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("input")["success"], true);
+    settings_lock.unlock().unwrap();
+    for id in ["first", "second", "stop"] {
+        assert_eq!(rpc.response(id)["success"], true, "{id}");
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["steeringMode"], "all");
+    assert_eq!(settings["followUpMode"], "all");
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
+    restart_input_grace_after_mode_settings_wait(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn eof_restarts_input_grace_after_clear_and_mode_settings_wait() {
+    restart_input_grace_after_mode_settings_wait(true);
+}
+
+#[cfg(unix)]
+fn restart_input_grace_after_mode_settings_wait(close_stdin: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("settings.lock"))
+        .unwrap();
+    settings_lock.lock().unwrap();
+
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_state","id":"startup-state"}));
+    rpc.send(json!({"type":"steer","id":"first-input","message":"first"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"first-mode","mode":"all"}));
+    rpc.send(json!({"type":"get_state","id":"applied"}));
+    rpc.send(json!({"type":"clear_queue","id":"first-clear"}));
+    rpc.send(json!({"type":"set_auto_retry","id":"settings","enabled":false}));
+    rpc.send(json!({"type":"steer","id":"second-input","message":"second"}));
+    rpc.send(json!({"type":"set_follow_up_mode","id":"second-mode","mode":"all"}));
+    if !close_stdin {
+        rpc.send(json!({"type":"shutdown","id":"stop"}));
+    }
+    rpc.send(json!({"type":"abort_bash","id":"startup-barrier"}));
+    assert_eq!(rpc.response("startup-barrier")["success"], true);
+
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("startup-state")["success"], true);
+    wait_for_callback_file(
+        root,
+        "first input hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
+    // The first mode and clear have been dispatched behind the held input
+    // before abort can be read.
+    rpc.send(json!({"type":"abort","id":"first-barrier"}));
+    assert_eq!(rpc.response("first-barrier")["success"], true);
+    if close_stdin {
+        drop(rpc.input.take());
+        // Let the parent observe EOF while the first hook and clear are held.
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("first-input")["success"], true);
+    assert_eq!(rpc.response("applied")["data"]["steeringMode"], "all");
+    assert_eq!(rpc.response("first-clear")["success"], true);
+
+    // Only the settings write is holding up the second pair. Keep the lock
+    // through the first wait's original deadline.
+    std::fs::remove_file(root.join("hook-entered")).unwrap();
+    std::fs::remove_file(root.join("hook-release")).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    settings_lock.unlock().unwrap();
+    assert_eq!(rpc.response("first-mode")["success"], true);
+    assert_eq!(rpc.response("settings")["success"], true);
+
+    wait_for_callback_file(
+        root,
+        "second input hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
+    if close_stdin {
+        // Give the parent time to dispatch the deferred mode while the hook is held.
+        std::thread::sleep(Duration::from_millis(250));
+    } else {
+        rpc.send(json!({"type":"abort","id":"second-barrier"}));
+        assert_eq!(rpc.response("second-barrier")["success"], true);
+    }
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("second-input")["success"], true);
+    assert_eq!(rpc.response("second-mode")["success"], true);
+    if !close_stdin {
+        assert_eq!(rpc.response("stop")["success"], true);
+    }
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+fn shutdown_queued_at_startup_with_input_blocking_mode(release_hook: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    // Hold all three operations behind a snapshot. The barrier proves shutdown
+    // was accepted before either the input or the mode could be dispatched.
+    rpc.send(json!({"type":"get_state","id":"state"}));
+    rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+    let shutdown_started = Instant::now();
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("state")["success"], true);
+    wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+    assert_input_and_mode_drain(rpc, root, shutdown_started, release_hook, false);
+}
+
+#[cfg(unix)]
+fn shutdown_with_input_blocking_mode(release_hook: bool, close_stdin: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rpc = start_input_gated_rpc(dir.path(), false);
     rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
     wait_for_callback_file(
         dir.path(),
@@ -556,6 +892,17 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
     if !close_stdin {
         rpc.send(json!({"type":"shutdown","id":"stop"}));
     }
+    assert_input_and_mode_drain(rpc, dir.path(), shutdown_started, release_hook, close_stdin);
+}
+
+#[cfg(unix)]
+fn assert_input_and_mode_drain(
+    mut rpc: Rpc,
+    root: &std::path::Path,
+    shutdown_started: Instant,
+    release_hook: bool,
+    close_stdin: bool,
+) {
     rpc.send(json!({"type":"abort","id":"abort"}));
     if close_stdin {
         drop(rpc.input.take());
@@ -570,7 +917,9 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
         {
             Ok(event) => event,
             Err(mpsc::RecvTimeoutError::Disconnected) if close_stdin => break,
-            Err(error) => panic!("RPC exit did not drain input and mode: {error}; {replies:?}"),
+            Err(error) => panic!(
+                "RPC exit did not drain input and mode: {error}; abort={abort_seen}; {replies:?}"
+            ),
         };
         if event["type"] != "response" {
             continue;
@@ -579,7 +928,7 @@ print(json.dumps({'version':1,'response':{'Ok':result}}))
             assert_eq!(event["success"], true, "{event}");
             abort_seen = true;
             if release_hook {
-                std::fs::write(dir.path().join("hook-release"), "").unwrap();
+                std::fs::write(root.join("hook-release"), "").unwrap();
             }
         } else if event["id"] == "stop" {
             assert!(!close_stdin, "{event}");

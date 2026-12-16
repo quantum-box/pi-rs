@@ -251,6 +251,9 @@ async fn resolve_command(
 pub(super) struct Keys {
     entries: BTreeMap<String, SavedKey>,
     revision: String,
+    // Catalog publication depends on this provider alone. Forgetting another
+    // key changes the session revision without changing the OpenRouter login.
+    openrouter_revision: Option<[u8; 32]>,
 }
 
 #[derive(Clone)]
@@ -521,6 +524,18 @@ impl Keys {
         Self {
             entries,
             revision: format!("{:x}", Sha256::digest(value.to_string())),
+            openrouter_revision: value.as_object().and_then(|entries| {
+                let mut digest = Sha256::new();
+                let mut found = false;
+                for (name, entry) in entries {
+                    if name.eq_ignore_ascii_case("openrouter") {
+                        digest.update(name.as_bytes());
+                        digest.update(entry.to_string().as_bytes());
+                        found = true;
+                    }
+                }
+                found.then(|| digest.finalize().into())
+            }),
         }
     }
 
@@ -528,7 +543,14 @@ impl Keys {
         &self.revision
     }
 
+    pub(super) fn openrouter_revision(&self) -> Option<[u8; 32]> {
+        self.openrouter_revision
+    }
+
     pub(super) fn forget(&mut self, provider: &str) {
+        if provider == "openrouter" {
+            self.openrouter_revision = None;
+        }
         if self.entries.remove(provider).is_some() {
             self.revision = format!(
                 "{:x}",
@@ -1705,6 +1727,64 @@ mod tests {
                 .credential(&provider, "https://attacker.example/v1/responses")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn openrouter_logout_snapshot_matches_the_committed_store() {
+        let mut data = json!({
+            "openrouter":{"type":"api_key","key":"first-fixture"},
+            "mistral":{"type":"api_key","key":"unrelated-fixture"}
+        });
+        let mut keys = Keys::parse(&data);
+        let original = keys.openrouter_revision();
+        assert!(original.is_some());
+        keys.forget("mistral");
+        data.as_object_mut().unwrap().remove("mistral");
+        assert_eq!(keys.openrouter_revision(), original);
+        assert_eq!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        data["openrouter"]["key"] = json!("another-fixture");
+        assert_ne!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        keys.forget("openrouter");
+        data.as_object_mut().unwrap().remove("openrouter");
+        assert_eq!(
+            keys.openrouter_revision(),
+            Keys::parse(&data).openrouter_revision()
+        );
+        assert!(keys.openrouter_revision().is_none());
+    }
+
+    #[test]
+    fn openrouter_regions_match_only_the_documented_api_paths() {
+        let provider = Provider::named("openrouter").unwrap();
+        let builtin = super::super::builtin_chat::find("openrouter").unwrap();
+        let default = provider.default_endpoint();
+        let bound = Keys::parse(
+            &json!({"openrouter":{"type":"api_key","key":"fixture","endpoint":default}}),
+        );
+        let ambient = Keys::parse(&json!({"openrouter":{"type":"api_key","key":"fixture"}}));
+        for region in ["us", "eu"] {
+            for suffix in ["chat/completions", "messages"] {
+                let path = format!("https://{region}.openrouter.ai/api/v1/{suffix}");
+                assert!(builtin.is_official_endpoint(&path));
+                assert_eq!(ambient.get(&provider, &path), Some("fixture"));
+                assert!(bound.get(&provider, &path).is_none());
+            }
+        }
+        for endpoint in [
+            "https://us.openrouter.ai/proxy/api/v1/messages",
+            "https://us.openrouter.ai.example.org/api/v1/chat/completions",
+            "http://eu.openrouter.ai/api/v1/chat/completions",
+            "https://eu.openrouter.ai/api/v1/messages?other=1",
+        ] {
+            assert!(!builtin.is_official_endpoint(endpoint));
+            assert!(ambient.get(&provider, endpoint).is_none());
+        }
     }
 
     #[test]

@@ -67,9 +67,9 @@ jobs:
   native:
     name: Native tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    # On macOS the serial suite can finish 84 minutes into the job.
-    # Leave time for SDK examples and extra terminal checks on Durable branches.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || matrix.os == 'macos-latest' && 110 || 90 }}
+    # A cold macOS job can take 103 minutes before adding MCP discovery.
+    # Allow for the serial MCP suite, terminal checks and SDK examples.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || matrix.os == 'macos-latest' && 165 || 90 }}
     strategy:
       fail-fast: false
       matrix:

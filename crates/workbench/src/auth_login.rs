@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 use super::{
     Cli, Provider, anthropic_auth, chatgpt_auth, codex_auth, config, copilot_auth,
     google_ai_ultra_auth, kimi_auth, meta_auth, model_auth, model_profiles, openrouter_auth,
-    radius_auth, vertex_auth, xai_auth,
+    openrouter_catalog, radius_auth, vertex_auth, xai_auth,
 };
 
 pub(super) struct OAuthOptions<'a> {
@@ -368,6 +368,7 @@ pub(super) async fn login(
         if id != provider.id() {
             println!("Subscription models are available under {id}.");
         }
+        openrouter_catalog::after_login(args, id).await;
     } else {
         if provider.is_google_ai_ultra()
             || matches!(provider.id(), "openai-codex" | "openai-chatgpt")
@@ -379,6 +380,7 @@ pub(super) async fn login(
         let workspace = args.workspace.clone();
         let cancel = args.command_cancel.clone();
         let prompt_name = name.clone();
+        let provider_id = provider.id().to_owned();
         tokio::task::spawn_blocking(move || {
             api_key_login(&provider, &prompt_name, &profiles, &workspace, &cancel)
         })
@@ -388,6 +390,7 @@ pub(super) async fn login(
             "Saved API key for {name}. Credentials saved to {}",
             path.display()
         );
+        openrouter_catalog::after_login(args, &provider_id).await;
     }
     Ok(0)
 }

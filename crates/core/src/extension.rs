@@ -1895,6 +1895,11 @@ pub trait Extension: Send + Sync {
         None
     }
 
+    /// The settings declaration that selected this file-backed extension.
+    fn command_package_origin(&self) -> Option<&ExtensionPackageOrigin> {
+        None
+    }
+
     /// Whether this in-process extension is supplied as a host built-in.
     /// Extensions without a source path default to inline provenance.
     fn source_is_builtin(&self) -> bool {
@@ -2823,6 +2828,34 @@ pub enum ExtensionCommandSourceKind {
     Builtin,
     Inline,
     File,
+}
+
+/// Settings scope of a package declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtensionPackageScope {
+    User,
+    Project,
+}
+
+/// Display metadata from the package declaration that selected an executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtensionPackageOrigin {
+    pub source: String,
+    pub scope: ExtensionPackageScope,
+}
+
+/// Host-known provenance for a command's owning extension.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "origin", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum ExtensionCommandSourceInfo {
+    Package {
+        /// The execution path rendered as display text.
+        path: String,
+        source: String,
+        scope: ExtensionPackageScope,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -4369,6 +4402,21 @@ impl Registry {
             taken.insert(command.invocation_name.clone());
         }
         commands
+    }
+
+    /// Return the package source information for an extension in this registry.
+    pub fn command_source_info(&self, extension_id: &str) -> Option<ExtensionCommandSourceInfo> {
+        let extension = self
+            .extensions
+            .iter()
+            .find(|extension| extension.id() == extension_id)?;
+        let origin = extension.command_package_origin()?;
+        let path = extension.command_source()?.to_string_lossy().into_owned();
+        Some(ExtensionCommandSourceInfo::Package {
+            path,
+            source: origin.source.clone(),
+            scope: origin.scope,
+        })
     }
 
     /// Attach the embedding application's optional interaction surface.

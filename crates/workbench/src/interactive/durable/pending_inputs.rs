@@ -9,6 +9,8 @@ pub(crate) struct InputQueue {
     attempts: u8,
     retry_after: Option<Instant>,
     total: usize,
+    editable: usize,
+    pub(super) dequeue_blocked: bool,
     rows: Vec<String>,
 }
 
@@ -22,6 +24,7 @@ impl InputQueue {
         self.attempts = 0;
         self.retry_after = None;
         self.total = 0;
+        self.editable = 0;
         self.rows.clear();
     }
 
@@ -52,12 +55,20 @@ impl InputQueue {
                 }
                 return true;
             }
+            Some("response") if event["command"] == "durable_defer_compaction_input" => {
+                self.invalidate();
+            }
             Some("response") if event["success"] == true => match event["command"].as_str() {
                 Some("get_state") => {
-                    *self = Self::default();
+                    *self = Self {
+                        dequeue_blocked: self.dequeue_blocked,
+                        ..Self::default()
+                    };
                     if data["durablePendingInputs"] == 1 {
                         self.session = uuid(&data["sessionId"]);
-                        if data["pendingMessageCount"].as_u64().unwrap_or(0) > 0 {
+                        if data["pendingMessageCount"].as_u64().unwrap_or(0) > 0
+                            || uuid(&data["durableDeferredCompactionInputs"]["operationId"]).is_some()
+                        {
                             self.invalidate();
                         }
                     }
@@ -66,6 +77,7 @@ impl InputQueue {
                     self.invalidate()
                 }
                 Some("clear_queue" | "abort") => self.invalidate(),
+                Some("durable_cancel_compaction") if data["cancelled"] == true => self.invalidate(),
                 Some("fork_at_entry" | "checkout_entry" | "navigate_entry")
                     if self.session.is_some() =>
                 {
@@ -108,6 +120,11 @@ impl InputQueue {
             .as_u64()
             .and_then(|n| usize::try_from(n).ok())
             .unwrap_or(0);
+        self.editable = data["editable"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(self.total)
+            .min(self.total);
         self.rows = data["inputs"]
             .as_array()
             .into_iter()
@@ -131,13 +148,18 @@ impl InputQueue {
                     1 => "[1 image] ".into(),
                     n => format!("[{n} images] "),
                 };
-                Some(format!("{label}: {images}{text}").trim_end().to_owned())
+                let access = if input["editable"] == false {
+                    "[read-only] "
+                } else {
+                    ""
+                };
+                Some(format!("{label}: {access}{images}{text}").trim_end().to_owned())
             })
             .collect();
     }
 
     pub(crate) fn dequeue_binding(&self, view: &View, args: &Cli, keys: &Keys) -> Option<KeyEvent> {
-        if self.total == 0 {
+        if self.dequeue_blocked || self.editable == 0 {
             return None;
         }
         let empty = view.editor.text.is_empty() && view.draft_images.is_empty();
@@ -182,8 +204,13 @@ impl InputQueue {
             if !hint.is_empty() {
                 hint.push_str(" · ");
             }
+            let action = if self.editable == self.total {
+                "edit all queued messages"
+            } else {
+                "edit available queued messages"
+            };
             hint.push_str(&format!(
-                "↳ {} to edit all queued messages",
+                "↳ {} to {action}",
                 crate::ui::keys::binding_hint(binding)
             ));
         }
@@ -294,6 +321,97 @@ mod tests {
         assert_eq!(queue.total, 2);
         queue.observe(&response("abort", json!({})));
         assert!(queue.rows.is_empty());
+    }
+
+    #[test]
+    fn previews_deferred_inputs_and_discards_snapshots_after_withdrawal_or_settlement() {
+        let args = Cli::parse_from(["pi"]);
+        let theme = Theme::system();
+        let mut keys = Keys::default();
+        keys.set_test_binding("app.message.dequeue", "alt+up");
+        let mut view = View::default();
+        let session = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        view.durable_queue.observe(&response(
+            "get_state",
+            json!({"sessionId":session,"pendingMessageCount":0,"durablePendingInputs":1,
+                   "durableDeferredCompactionInputs":{"operationId":operation}}),
+        ));
+        let prior = |id| {
+            let mut event = answer(id, session);
+            event["data"]["total"] = json!(1);
+            event["data"]["editable"] = json!(0);
+            event["data"]["inputs"] = json!([
+                {"inputMode":"followUp","text":"kept across restart","editable":false}
+            ]);
+            event
+        };
+        let with_live = |id| {
+            let mut event = prior(id);
+            event["data"]["total"] = json!(2);
+            event["data"]["editable"] = json!(1);
+            event["data"]["inputs"].as_array_mut().unwrap().insert(
+                0,
+                json!({"inputMode":"steer","text":"edit me","imageCount":1}),
+            );
+            event
+        };
+        let request = refresh(&mut view.durable_queue).unwrap();
+        view.durable_queue.observe(&prior(request));
+        assert_eq!(
+            view.durable_queue.rows,
+            ["Follow-up: [read-only] kept across restart"]
+        );
+        assert!(
+            view.durable_queue
+                .dequeue_binding(&view, &args, &keys)
+                .is_none()
+        );
+
+        view.durable_queue.observe(&response(
+            "durable_defer_compaction_input",
+            json!({"disposition":"deferred"}),
+        ));
+        let request = refresh(&mut view.durable_queue).unwrap();
+        view.durable_queue.observe(&with_live(request));
+        let binding = view.durable_queue.dequeue_binding(&view, &args, &keys);
+        let mut rows = Vec::new();
+        view.durable_queue.append(&mut rows, &theme, binding, 80, 4);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].spans[0].text, "Steering: [1 image] edit me");
+        assert_eq!(
+            rows[1].spans[0].text,
+            "Follow-up: [read-only] kept across restart"
+        );
+        assert_eq!(
+            rows[2].spans[0].text,
+            "↳ Alt+↑ to edit available queued messages"
+        );
+        assert!(rows.iter().all(|row| row.spans[0].color == theme.color("dim")));
+
+        view.durable_queue.observe(&response(
+            "durable_defer_compaction_input",
+            json!({"disposition":"deferred"}),
+        ));
+        let stale = refresh(&mut view.durable_queue).unwrap();
+        view.durable_queue.observe(&response("clear_queue", json!({})));
+        view.durable_queue.observe(&with_live(stale));
+        assert!(view.durable_queue.rows.is_empty());
+        let request = refresh(&mut view.durable_queue).unwrap();
+        view.durable_queue.observe(&prior(request));
+        assert_eq!(view.durable_queue.rows.len(), 1);
+
+        view.durable_queue
+            .observe(&json!({"type":"durable_compaction_end","operationId":operation}));
+        assert!(view.durable_queue.rows.is_empty());
+        let request = refresh(&mut view.durable_queue).unwrap();
+        let mut settled = answer(request, session);
+        settled["data"]["total"] = json!(0);
+        settled["data"]["inputs"] = json!([]);
+        view.durable_queue.observe(&settled);
+        view.durable_queue.observe(&prior(stale));
+        assert!(view.durable_queue.rows.is_empty());
+        assert_eq!(view.durable_queue.total, 0);
     }
 
     #[test]
