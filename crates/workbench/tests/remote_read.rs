@@ -57,8 +57,9 @@ impl Model for Script {
                     ToolCall {
                         id: "one".into(),
                         name: "read".into(),
-                        arguments: json!({"path":"@nested/../remote.txt", "offset":2,"limit":1})
-                            .to_string(),
+                        arguments:
+                            json!({"path":"@types/nested/../remote.txt", "offset":2,"limit":1})
+                                .to_string(),
                     },
                     ToolCall {
                         id: "invalid".into(),
@@ -134,11 +135,13 @@ async fn model_calls_remote_read_with_validation_and_pagination() {
     );
     let calls = remote.calls.lock().unwrap();
     assert_eq!(calls.len(), 3);
-    assert!(
-        calls
-            .iter()
-            .all(|(_, p)| *p == root.path().canonicalize().unwrap().join("remote.txt"))
-    );
+    assert!(calls.iter().all(|(_, p)| {
+        *p == root
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("@types/remote.txt")
+    }));
 }
 #[tokio::test]
 async fn remote_read_cancellation_and_scope() {

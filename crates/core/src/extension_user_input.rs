@@ -183,9 +183,11 @@ pub(crate) struct PreparedUserMessage {
 impl PreparedUserMessage {
     pub(crate) fn commit(self, session: &mut Session, observer: &mut crate::Observer<'_>) {
         if !self.reply.is_closed() && !self.cancellation.is_cancelled() {
-            let result = crate::AgentInput::from(self.message)
-                .apply(session, observer)
-                .map_err(|error| error.to_string());
+            // Keep the original attachments queued until the host prepares them for delivery.
+            let prepare_images = session.supports_record_metadata();
+            let result =
+                crate::agent::queue_message(session, self.message, prepare_images, observer)
+                    .map_err(|error| error.to_string());
             let _ = self.reply.send(result);
         }
     }
