@@ -1539,10 +1539,123 @@ fn branch_summary_source_round_trips_legacy_uuid_and_root_strings() {
     }
 }
 
+#[tokio::test]
+async fn branch_summary_hook_report_survives_cancelling_the_next_hook() {
+    use crate::extension::{BranchSummaryRequest, Extension, Hook, Report};
+    use pi_rs_core::TreeDecision;
+
+    struct Failing;
+    #[async_trait::async_trait]
+    impl Hook for Failing {
+        async fn before_branch_summary(
+            &self,
+            _: &BranchSummaryRequest<'_>,
+            _: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            Err("summary source unavailable".into())
+        }
+    }
+
+    struct Waiting(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Hook for Waiting {
+        async fn before_branch_summary(
+            &self,
+            _: &BranchSummaryRequest<'_>,
+            _: &CancellationToken,
+        ) -> Result<Option<TreeDecision>, String> {
+            self.0.store(true, Ordering::Release);
+            std::future::pending().await
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut h = Harness::open_paused(&path, options()).unwrap();
+    let id = h
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    let (mut state, version) = h.load(id).unwrap();
+    state.messages.push(Message::User {
+        content: "abandoned".into(),
+    });
+    h.save(&state, Expected::Version(version)).unwrap();
+
+    let waiting = Arc::new(AtomicBool::new(false));
+    h.install_extension(Extension {
+        name: "summary-extension".into(),
+        hooks: vec![Arc::new(Failing), Arc::new(Waiting(waiting.clone()))],
+        ..Default::default()
+    })
+    .unwrap();
+    h.select_extensions(id, vec!["summary-extension".into()])
+        .unwrap();
+    let position = h.session_entries_start(id).unwrap();
+    let original = h.session_tree(&position).unwrap();
+    let plan = h
+        .plan_session_branch_summary(id, original.leaf_id.unwrap())
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let mut attempt = Box::pin(plan.before_summary(None, false, &cancel));
+    assert!(futures_util::poll!(attempt.as_mut()).is_pending());
+    assert!(waiting.load(Ordering::Acquire));
+    let before_cancel = h
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 10)
+        .unwrap();
+    assert_eq!(before_cancel.len(), 1);
+
+    // The RPC abort drops the pending task without waiting for another poll.
+    cancel.cancel();
+    drop(attempt);
+    drop(h);
+
+    let h = Harness::open_paused(&path, options()).unwrap();
+    let batches = h
+        .subscribe_extension_reports()
+        .unwrap()
+        .read(0, 10)
+        .unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0].batch;
+    assert_eq!(batch, &before_cancel[0].batch);
+    assert_eq!(batch.conversation_id, id);
+    assert_eq!(batch.phase, "before_branch_summary");
+    assert_eq!(
+        batch.reports,
+        [Report {
+            extension: "summary-extension".into(),
+            operation: "before_branch_summary".into(),
+            error: "summary source unavailable".into(),
+        }]
+    );
+    let reopened = h.session_entries_start(id).unwrap();
+    assert_eq!(reopened, position);
+    assert_eq!(h.session_tree(&reopened).unwrap(), original);
+}
+
 #[tokio::test(start_paused = true)]
 async fn extension_branch_summary_fences_replacement_and_persists_label() {
     use crate::extension::{BranchSummaryRequest, Extension, Hook};
     use pi_rs_core::{TreeDecision, TreeSummary, Usage};
+
+    fn nested_details(depth: usize, abandoned: Option<Uuid>) -> Value {
+        (1..depth).fold(
+            serde_json::json!({"abandoned": abandoned}),
+            |value, layer| {
+                if layer % 2 == 0 {
+                    Value::Array(vec![value])
+                } else {
+                    Value::Object([("nested".into(), value)].into_iter().collect())
+                }
+            },
+        )
+    }
 
     struct Summarizer {
         shared: Uuid,
@@ -1563,7 +1676,11 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
             if request.instructions == Some("timeout") {
                 return std::future::pending().await;
             }
-            assert_eq!(request.instructions, Some("keep the decision"));
+            let depth = match request.instructions {
+                Some("keep the decision") => 80,
+                Some("deep details") => 8_192,
+                other => panic!("unexpected instructions: {other:?}"),
+            };
             assert!(!request.replace_instructions);
             assert_eq!(request.common_ancestor, Some(self.shared));
             let [target, abandoned] = request.messages else {
@@ -1574,7 +1691,7 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
             Ok(Some(TreeDecision {
                 summary: Some(TreeSummary {
                     summary: "Extension chose this summary".into(),
-                    details: Some(serde_json::json!({"abandoned": request.old_leaf})),
+                    details: Some(nested_details(depth, request.old_leaf)),
                     usage: Some(Usage {
                         input_tokens: 19,
                         output_tokens: 4,
@@ -1634,7 +1751,31 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
         plan.before_summary(Some("timeout"), false, &token).await,
         Err(reason) if reason == "summary-extension branch summary hook timed out"
     ));
+    assert!(matches!(
+        plan.before_summary(Some("deep details"), false, &token).await,
+        Err(reason) if reason == "Branch summary details are too deeply nested"
+    ));
     assert!(h.extension_reports().unwrap().is_empty());
+
+    let before = h.session_entries_start(id).unwrap();
+    let too_deep = TreeDecision {
+        summary: Some(TreeSummary {
+            summary: "Do not move the leaf".into(),
+            details: Some(nested_details(81, Some(original))),
+            usage: None,
+        }),
+        label: Some("Do not save the label".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        h.finish_session_branch_summary_with_decision(plan, None, too_deep),
+        Err(Error::Invalid(reason)) if reason == "Branch summary details are too deeply nested"
+    ));
+    let after = h.session_entries_start(id).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(h.session_tree(&after).unwrap(), tree);
+
+    let plan = h.plan_session_branch_summary(id, target).unwrap();
     let decision = plan
         .before_summary(Some("keep the decision"), false, &token)
         .await
@@ -1696,10 +1837,7 @@ async fn extension_branch_summary_fences_replacement_and_persists_label() {
     );
     assert!(summary.from_extension);
     assert_eq!(summary.summary, "Extension chose this summary");
-    assert_eq!(
-        summary.details,
-        Some(serde_json::json!({"abandoned": original}))
-    );
+    assert_eq!(summary.details, Some(nested_details(80, Some(original))));
     assert_eq!(summary.usage.unwrap().output_tokens, 4);
     assert_eq!(
         h.conversation(id).unwrap().messages,

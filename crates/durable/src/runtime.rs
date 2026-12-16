@@ -3659,8 +3659,7 @@ impl SessionBranchSummaryPlan {
         if cancel.is_cancelled() {
             return Err("Branch summary cancelled".into());
         }
-        let mut reports = Vec::new();
-        let decision = extensions
+        extensions
             .before_branch_summary(
                 &crate::extension::BranchSummaryRequest {
                     conversation: self.conversation,
@@ -3672,24 +3671,22 @@ impl SessionBranchSummaryPlan {
                     replace_instructions,
                 },
                 cancel,
-                &mut reports,
+                |report| {
+                    let owner = self
+                        .report_owner
+                        .upgrade()
+                        .ok_or_else(|| "Branch summary host is closed".to_owned())?;
+                    ExtensionReportBatch {
+                        conversation_id: self.conversation,
+                        operation_id: Uuid::new_v4(),
+                        phase: report.operation.clone(),
+                        reports: vec![report],
+                    }
+                    .record(&owner, &self.storage_failed)
+                    .map_err(|error| error.to_string())
+                },
             )
-            .await;
-        if !reports.is_empty() {
-            let owner = self
-                .report_owner
-                .upgrade()
-                .ok_or_else(|| "Branch summary host is closed".to_owned())?;
-            ExtensionReportBatch {
-                conversation_id: self.conversation,
-                operation_id: Uuid::new_v4(),
-                phase: "before_branch_summary".into(),
-                reports,
-            }
-            .record(&owner, &self.storage_failed)
-            .map_err(|error| error.to_string())?;
-        }
-        decision
+            .await
     }
 }
 
@@ -12482,9 +12479,18 @@ impl Harness {
     pub fn finish_session_branch_summary_with_generation(
         &mut self,
         plan: SessionBranchSummaryPlan,
-        generated: Option<GeneratedBranchSummary>,
-        decision: pi_rs_core::TreeDecision,
+        mut generated: Option<GeneratedBranchSummary>,
+        mut decision: pi_rs_core::TreeDecision,
     ) -> Result<Option<SessionMessageEntry>, Error> {
+        // SDK callers can pass summaries directly. Dispose of over-deep details safely
+        // even if cancellation, a stale plan, or summary precedence discards them.
+        let extension_depth = decision
+            .summary
+            .as_mut()
+            .map(crate::extension::check_branch_summary_details_depth);
+        let generated_depth = generated.as_mut().map(|generation| {
+            crate::extension::check_branch_summary_details_depth(&mut generation.summary)
+        });
         if plan.extensions.is_some() && decision.cancel {
             return Err(Error::WaitCancelled);
         }
@@ -12520,6 +12526,10 @@ impl Harness {
                 if !generated.summary.trim().is_empty()
                     && generated.summary.len() <= 256 * 1024 =>
             {
+                extension_depth
+                    .or(generated_depth)
+                    .transpose()
+                    .map_err(|error| Error::Invalid(error.into()))?;
                 if serde_json::to_vec(&generated.details)?.len() > 256 * 1024 {
                     return Err(Error::Invalid(
                         "Branch summary details are too large".into(),

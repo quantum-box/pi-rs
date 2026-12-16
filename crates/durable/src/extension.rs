@@ -404,6 +404,52 @@ pub enum BeforeCompact {
     Summary(String),
 }
 
+// Leave room for the enclosing history and RPC objects within serde_json's reader limit.
+const BRANCH_SUMMARY_DETAILS_MAX_DEPTH: usize = 80;
+
+fn branch_summary_details_fit(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    let mut pending = vec![(value, 0)];
+    while let Some((value, depth)) = pending.pop() {
+        if depth == BRANCH_SUMMARY_DETAILS_MAX_DEPTH && (value.is_array() || value.is_object()) {
+            return false;
+        }
+        match value {
+            Value::Array(items) => pending.extend(items.iter().map(|item| (item, depth + 1))),
+            Value::Object(fields) => pending.extend(fields.values().map(|item| (item, depth + 1))),
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Check depth before recursive serialization, cloning, or destruction of a summary.
+pub(crate) fn check_branch_summary_details_depth(
+    summary: &mut pi_rs_core::TreeSummary,
+) -> Result<(), &'static str> {
+    use serde_json::Value;
+
+    if summary
+        .details
+        .as_ref()
+        .is_none_or(branch_summary_details_fit)
+    {
+        return Ok(());
+    }
+
+    // Value's normal destructor recurses. Take apart rejected containers iteratively.
+    let mut pending: Vec<_> = summary.details.take().into_iter().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => pending.extend(fields.into_iter().map(|(_, item)| item)),
+            _ => (),
+        }
+    }
+    Err("Branch summary details are too deeply nested")
+}
+
 /// Immutable history captured before selecting a branch summary.
 pub struct BranchSummaryRequest<'a> {
     pub conversation: uuid::Uuid,
@@ -1507,10 +1553,10 @@ impl Resolved {
         &self,
         request: &BranchSummaryRequest<'_>,
         cancel: &pi_rs_core::CancellationToken,
-        reports: &mut Vec<Report>,
+        mut report: impl FnMut(Report) -> Result<(), String> + Send,
     ) -> Result<pi_rs_core::TreeDecision, String> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut decision = pi_rs_core::TreeDecision::default();
+        let mut decision = Ok(pi_rs_core::TreeDecision::default());
         for extension in &self.extensions {
             for hook in &extension.hooks {
                 let result = tokio::select! {
@@ -1521,13 +1567,20 @@ impl Resolved {
                     ) => result,
                 };
                 match result {
-                    Ok(Ok(Some(next))) if next.cancel => {
-                        return Err("Branch summary cancelled".into());
+                    Ok(Ok(Some(mut next))) => {
+                        let depth = next
+                            .summary
+                            .as_mut()
+                            .map(check_branch_summary_details_depth)
+                            .transpose();
+                        if next.cancel {
+                            return Err("Branch summary cancelled".into());
+                        }
+                        decision = depth.map(|_| next).map_err(str::to_owned);
                     }
-                    Ok(Ok(Some(next))) => decision = next,
                     Ok(Ok(None)) => (),
                     Ok(Err(error)) => {
-                        reports.push(failure(&extension.name, "before_branch_summary", error));
+                        report(failure(&extension.name, "before_branch_summary", error))?;
                     }
                     Err(_) => {
                         return Err(format!("{} branch summary hook timed out", extension.name));
@@ -1535,7 +1588,7 @@ impl Resolved {
                 }
             }
         }
-        Ok(decision)
+        decision
     }
 
     /// First decision wins; ordinary hook errors are collected and skipped.
