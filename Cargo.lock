@@ -2985,6 +2985,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-bedrockruntime",
  "aws-smithy-eventstream",
  "aws-smithy-http-client",

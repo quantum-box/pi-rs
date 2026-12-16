@@ -7184,6 +7184,53 @@ preferences. `compat.vercelGatewayRouting` sends the configured `only` and
 provider defaults for each routing field they specify. Local fixtures verify the request fields.
 Live gateway routing was unverified.
 
+### Native model request User-Agent
+
+Upstream `ad224e730` and the `identity.ts`, `client-identity.ts` and
+`pi-user-agent.ts` implementations at `f6ff88b3` append `ClientIdentity.client`
+in detailed and short mode. The Rust SDK uses `pi-rs/<version> (<os>; rust; <arch>)`
+or `pi-rs`, with the default trailing token `pi-rs-sdk`. The CLI uses its
+own package version and `pi-rs-cli`. Native Durable OpenAI, Anthropic, Gemini
+and Ollama adapters default to the Durable package version and
+`pi-rs-durable`. A custom value is sent as supplied. An empty client token
+omits the suffix in both generated forms.
+
+SDK callers configure the fallback with `with_client_identity` on the
+native Chat Completions, OpenAI/Azure Responses, Anthropic Messages and
+Google model adapters. This preserves existing request and model trait
+signatures. The existing case-insensitive headers, including model and
+caller values, take priority. An omitted header falls back to the adapter
+identity. Google AI Ultra uses its approved `app/version` value. Browser
+WASM leaves the User-Agent to the browser. Codex/ChatGPT subscription
+transports, Pi Messages, provider-specific fixed headers, and attribution
+retain their existing behavior. This does not add identity options to the
+separate image and classifier transports.
+
+Bedrock ConverseStream appends `pi-rs/<version>` or `pi-rs` and the optional
+client token to the AWS Rust SDK's `User-Agent`. `Bedrock::with_client_identity`
+also accepts a custom visible ASCII suffix. An empty custom value adds no
+suffix. Bedrock uses the SDK's existing platform metadata and leaves
+`x-amz-user-agent` and configured app names to the AWS SDK. It appends the
+suffix only when the request has a single `User-Agent` that matches the
+SDK-generated value. Headers passed to `Bedrock::with_headers` take precedence.
+A caller-configured SDK interceptor can also supply a different value. Upstream
+uses the AWS JavaScript SDK's `customUserAgent` setting, which escapes generated
+tokens.
+
+### Merging SDK request headers
+
+Upstream Pi at `219c7ed4` exports `mergeHeaders`. The Rust SDK exposes
+`pi_rs::merge_headers(base, overrides)` with optional borrowed
+`ProviderHeaders` maps. Each override replaces every case variant of its
+HTTP field name, in insertion order. The last spelling and value win.
+A `None` value is retained as JSON `null` so that the caller can suppress a
+default before building wire headers. Only two absent maps produce `None`.
+The helper does not mutate its inputs or send a request.
+Rust treats every valid HTTP field name as a map key. In particular, a
+`__proto__` override keeps its supplied value. This intentionally differs
+from assigning that property on an ordinary JavaScript object, where the
+assignment can drop the field.
+
 ### Session sharing destinations
 
 `/share` and `pi share` honor `sessionShareDestination`. The default
