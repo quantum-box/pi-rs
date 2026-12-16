@@ -427,6 +427,7 @@ mod tests {
             let initial = pi_rs_core::CodeModeStart {
                 fingerprint: "first-script".into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: 450,
                 random_seed: 7,
                 timeout_millis: Some(150),
@@ -651,6 +652,7 @@ mod tests {
             host.code_mode_start(pi_rs_core::CodeModeStart {
                 fingerprint: self.name.into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: Some(self.timeout_millis),
@@ -855,6 +857,7 @@ mod tests {
             host.code_mode_start(pi_rs_core::CodeModeStart {
                 fingerprint: "round-bridge".into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: None,
@@ -1059,6 +1062,7 @@ mod tests {
             host.code_mode_start(CodeModeStart {
                 fingerprint: "model-capacity".into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: None,
@@ -1295,6 +1299,7 @@ mod tests {
                 .code_mode_start(pi_rs_core::CodeModeStart {
                     fingerprint: "namespace-round".into(),
                     registered_discovery: false,
+                    mcp_search_names: None,
                     started_at_millis: input["started"].as_i64().unwrap(),
                     random_seed: 1,
                     timeout_millis: input["timeout"].as_u64(),
@@ -1644,6 +1649,7 @@ mod tests {
             host.code_mode_start(CodeModeStart {
                 fingerprint: "child-failure-round".into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: crate::runtime::wall_time_millis(),
                 random_seed: 1,
                 timeout_millis: None,
@@ -1904,6 +1910,7 @@ mod tests {
             let start = pi_rs_core::CodeModeStart {
                 fingerprint: "bridge-script".into(),
                 registered_discovery: false,
+                mcp_search_names: None,
                 started_at_millis: 100,
                 random_seed: 5,
                 timeout_millis: Some(25),
