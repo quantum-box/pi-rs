@@ -31,6 +31,7 @@ pub struct ToolSearch {
 struct SearchCatalog {
     documents: Vec<SearchDocument>,
     original_names: BTreeMap<String, String>,
+    mcp_names: bool,
 }
 
 impl ToolSearch {
@@ -44,10 +45,25 @@ impl ToolSearch {
         documents: Vec<SearchDocument>,
         original_names: BTreeMap<String, String>,
     ) -> Self {
+        Self::with_names(documents, original_names, false)
+    }
+
+    /// Index registered MCP names. Map each unshortened MCP tool to its published name.
+    #[doc(hidden)]
+    pub fn with_mcp_names(documents: Vec<SearchDocument>, names: BTreeMap<String, String>) -> Self {
+        Self::with_names(documents, names, true)
+    }
+
+    fn with_names(
+        documents: Vec<SearchDocument>,
+        original_names: BTreeMap<String, String>,
+        mcp_names: bool,
+    ) -> Self {
         Self {
             catalog: Arc::new(SearchCatalog {
                 documents,
                 original_names,
+                mcp_names,
             }),
         }
     }
@@ -184,11 +200,12 @@ impl Tool for SearchTool {
             .filter(|document| !previous.loaded.contains(&document.tool.name))
             .cloned()
             .collect();
-        let matches = rank_with_original_names(
+        let matches = rank_with_name_normalization(
             query,
             &documents,
             usize::try_from(limit).unwrap_or(usize::MAX),
             |published| self.0.original_names.get(published).map(String::as_str),
+            |published| self.0.mcp_names && self.0.original_names.contains_key(published),
         );
         let loaded: Vec<_> = matches
             .iter()
@@ -225,13 +242,22 @@ pub fn rank(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<(usi
     rank_with_original_names(query, documents, limit, |_| None)
 }
 
-/// Also index the unshortened name provided for each published name. The
-/// returned indices still refer to the supplied documents.
+/// Also index the unshortened name provided for each published name.
 pub fn rank_with_original_names<'a>(
     query: &str,
     documents: &[SearchDocument],
     limit: usize,
     original_name: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<(usize, f64)> {
+    rank_with_name_normalization(query, documents, limit, original_name, |_| false)
+}
+
+pub(crate) fn rank_with_name_normalization<'a>(
+    query: &str,
+    documents: &[SearchDocument],
+    limit: usize,
+    original_name: impl Fn(&str) -> Option<&'a str>,
+    is_mcp: impl Fn(&str) -> bool,
 ) -> Vec<(usize, f64)> {
     let query_terms: BTreeSet<_> = tokenize(query).into_iter().collect();
     if query_terms.is_empty() || documents.is_empty() || limit == 0 {
@@ -254,7 +280,9 @@ pub fn rank_with_original_names<'a>(
             }
             let original_name = original_name(&document.tool.name);
             let mut name: BTreeSet<_> = tokenize(&document.tool.name).into_iter().collect();
-            if let Some(original) = original_name {
+            if let Some(original) =
+                original_name.filter(|&name| name != document.tool.name.as_str())
+            {
                 name.extend(tokenize(original));
             }
             Indexed {
@@ -292,12 +320,10 @@ pub fn rank_with_original_names<'a>(
         })
         .collect();
     let full_name_bonus: f64 = weights.values().sum();
-    let exact_query = normalize_name(query);
+    let exact_query = normalize_name(query, false);
+    let exact_mcp_query = normalize_name(query, true);
     let exact_suffix = format!("__{exact_query}");
-    let exact_name = |name: &str| {
-        let name = normalize_name(name);
-        name == exact_query || name.ends_with(&exact_suffix)
-    };
+    let exact_mcp_suffix = format!("__{exact_mcp_query}");
     let full_local_name =
         |terms: &BTreeSet<String>| !terms.is_empty() && terms.is_subset(&query_terms);
     let mut matches = Vec::new();
@@ -332,8 +358,22 @@ pub fn rank_with_original_names<'a>(
         {
             score += full_name_bonus;
         }
-        let exact = exact_name(&documents[index].tool.name)
-            || document.original_name.is_some_and(exact_name);
+        let published = documents[index].tool.name.as_str();
+        let mcp = is_mcp(published);
+        let (query, suffix) = if mcp {
+            (&exact_mcp_query, &exact_mcp_suffix)
+        } else {
+            (&exact_query, &exact_suffix)
+        };
+        let exact_name = |name: &str| {
+            let name = normalize_name(name, mcp);
+            name == *query || name.ends_with(suffix.as_str())
+        };
+        let exact = exact_name(published)
+            || document
+                .original_name
+                .filter(|&name| name != published)
+                .is_some_and(exact_name);
         matches.push((index, score, covered, exact));
     }
     matches.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(b.1.total_cmp(&a.1)));
@@ -376,18 +416,24 @@ fn schema_text(root: &Value, text: &mut String) {
         }
     }
 }
-fn normalize_name(name: &str) -> String {
-    name.trim()
-        .to_lowercase()
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || "_$".contains(character) {
-                character
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn normalize_name(name: &str, mcp: bool) -> String {
+    // Pi trims with JavaScript's whitespace rules and replaces each invalid
+    // UTF-16 code unit. Keep the existing normalization for other tools.
+    let name = if mcp {
+        name.trim_matches(|ch: char| ch == '\u{feff}' || (ch.is_whitespace() && ch != '\u{85}'))
+    } else {
+        name.trim()
+    };
+    let mut normalized = String::with_capacity(name.len());
+    for ch in name.to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || "_$".contains(ch) {
+            normalized.push(ch);
+        } else {
+            let count = if mcp { ch.len_utf16() } else { 1 };
+            normalized.extend(std::iter::repeat_n('_', count));
+        }
+    }
+    normalized
 }
 fn tokenize(text: &str) -> Vec<String> {
     static CAMEL: LazyLock<Regex> = LazyLock::new(|| Regex::new("([a-z0-9])([A-Z])").unwrap());
@@ -502,6 +548,33 @@ mod tests {
         }
         assert_eq!(rank("get_widget", &documents, 1)[0].0, 0);
         assert_eq!(documents[1].tool.name, published);
+    }
+
+    #[test]
+    fn mcp_exact_names_use_utf16_and_unregistered_names_keep_their_ranking() {
+        let short = "mcp__other__get_widget";
+        let published = format!("mcp__{}_0123abcd", "s".repeat(50));
+        let original = format!("mcp__{}__get__widget", "s".repeat(54));
+        let mcp_docs = [document(short, "fixture"), document(&published, "fixture")];
+        let names = BTreeMap::from([(short, short), (published.as_str(), original.as_str())]);
+
+        for query in ["get😀widget", "get__widget", "\u{feff}get😀widget\u{feff}"] {
+            let matches = rank_with_name_normalization(
+                query,
+                &mcp_docs,
+                1,
+                |name| names.get(name).copied(),
+                |name| names.contains_key(name),
+            );
+            assert_eq!(matches[0].0, 1, "{query:?}");
+        }
+
+        let local_docs = [
+            document("mcp__local__get_widget", "fixture"),
+            document("mcp__local__get__widget", "fixture"),
+        ];
+        assert_eq!(rank("get😀widget", &local_docs, 1)[0].0, 0);
+        assert_eq!(rank("get__widget", &local_docs, 1)[0].0, 1);
     }
 
     struct HiddenTool;

@@ -3048,7 +3048,7 @@ fn mcp_tool_search(
         .flat_map(|server| server.tool_search_original_names())
         .map(|(published, original)| (published.to_owned(), original.to_owned()))
         .collect();
-    pi_rs_extensions::tool_search::ToolSearch::with_original_names(documents, original_names)
+    pi_rs_extensions::tool_search::ToolSearch::with_mcp_names(documents, original_names)
 }
 
 fn select_tools(
