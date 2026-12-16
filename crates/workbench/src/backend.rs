@@ -11,6 +11,7 @@ use pi_rs::{
     QueuedMessage, Result, Session, SessionShutdownReason, SessionStartReason,
 };
 use pi_rs_workbench::coding::{CodingTools, UserShellExecution};
+use pi_rs_workbench::image_profile::{ImageResizeProfile, normalize_content};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
@@ -21,6 +22,13 @@ use super::{
 };
 
 mod queue;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum AutocompleteSuggestionFiles {
+    Attachment,
+    Path,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -104,11 +112,15 @@ enum Request {
         providers: Vec<pi_rs::AutocompleteCallback>,
         call: pi_rs::AutocompleteCall,
         fallback: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        fallback_files: Option<AutocompleteSuggestionFiles>,
     },
     AutocompleteFallback {
         id: Uuid,
         query: Uuid,
         reply: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        files: Option<AutocompleteSuggestionFiles>,
     },
     CancelAutocomplete {
         id: Uuid,
@@ -137,6 +149,8 @@ enum Request {
         queued_only: bool,
         #[serde(default)]
         require_command: bool,
+        #[serde(default, rename = "_terminal_command_probe")]
+        command_probe: Option<String>,
         #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
         #[serde(default)]
@@ -376,6 +390,7 @@ struct ControlState {
     token: Option<CancellationToken>,
     operation_generation: u64,
     agent_input_scope: Option<CancellationToken>,
+    input_image_profile: Option<ImageResizeProfile>,
     queued: usize,
     pending_cancel: bool,
     pending_rpc_cancels: std::collections::HashSet<u64>,
@@ -408,6 +423,37 @@ impl ControlState {
             self.pending_rpc_cancels.insert(operation);
         }
     }
+}
+
+pub(super) async fn resize_extension_images(
+    text: &mut String,
+    images: &mut Vec<pi_rs::ImageContent>,
+    profile: Option<ImageResizeProfile>,
+    auto_resize: bool,
+) -> Result<()> {
+    if auto_resize && !images.is_empty() {
+        let profile = profile.unwrap_or_default();
+        let originals = std::mem::take(images);
+        let (prepared, hints) = tokio::task::spawn_blocking(move || {
+            let mut prepared = Vec::with_capacity(originals.len());
+            let mut hints = Vec::new();
+            for image in originals {
+                match normalize_content(image, profile) {
+                    Ok(image) => prepared.push(image),
+                    Err(error) => hints.push(format!("[Image omitted: {error}]")),
+                }
+            }
+            (prepared, hints)
+        })
+        .await
+        .map_err(|error| Error::Config(format!("image preparation failed: {error}")))?;
+        *images = prepared;
+        if !hints.is_empty() {
+            text.push_str("\n\n");
+            text.push_str(&hints.join("\n"));
+        }
+    }
+    Ok(())
 }
 
 struct SessionSnapshot {
@@ -1260,6 +1306,17 @@ pub fn run(
     Box::pin(run_worker(args, ready))
 }
 
+fn worker_run_aborted(
+    result: &Result<()>,
+    rpc_preflight: bool,
+    cancel: &CancellationToken,
+) -> bool {
+    // A hard compaction budget error takes precedence in the prompt reply.
+    // Keep the simultaneous abort for settlement so RPC can publish a saved input.
+    matches!(result, Err(Error::Cancelled))
+        || (rpc_preflight && cancel.is_cancelled() && matches!(result, Err(Error::Budget)))
+}
+
 async fn run_worker(
     mut args: Cli,
     mut ready: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1372,6 +1429,17 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
+    if args.terminal_managed_worker {
+        // Slash catalogs can also offer literal paths. The worker owns the
+        // inventory of registered extension commands.
+        let names: Vec<_> = runtime
+            .registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| command.invocation_name)
+            .collect();
+        output(json!({"type":"autocomplete_extension_commands","names":names}));
+    }
     notify_worker_start(
         &args,
         &runtime,
@@ -1517,14 +1585,14 @@ async fn run_worker(
                         let result = apply_idle_inputs(&args, &snapshot, inputs);
                         match result {
                             Ok((_, Some(run_id))) => (Request::TriggerCustom { run_id }, false),
-                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                            Ok((true, None)) => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
                             Ok((false, None)) => continue,
                             Err(error) => { output(json!({"type":"error","message":error.to_string()})); continue; }
                         }
                     }
                     None => break,
                 },
-                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, rpc: false, id: None, rpc_operation: None }, false),
+                _ = std::future::ready(()), if continue_queue => (Request::Prompt { content: None, images: vec![], queued_only: true, require_command: false, command_probe: None, rpc: false, id: None, rpc_operation: None }, false),
             }
         };
         cache.clear(&args.session, "conversation context changed");
@@ -1820,6 +1888,7 @@ async fn run_worker(
                 && matches!(&request, Request::TriggerCustom { .. }));
         let mut started = !rpc_agent;
         let mut agent_preflight = false;
+        let mut rpc_precommitted_input = None;
         let mut compact_result = serde_json::Value::Null;
         let cancel = CancellationToken::new();
         let session_id = snapshot.lock().expect("session snapshot").session_id();
@@ -1828,6 +1897,7 @@ async fn run_worker(
             state.token = Some(cancel.clone());
             state.operation_generation = state.operation_generation.wrapping_add(1);
             state.set_agent_input_active(false);
+            state.input_image_profile = args.model_image_resize();
             let reserved = request.rpc_operation();
             state.rpc_operation = rpc_phase.as_ref().map(|phase| {
                 if let Some(operation) = reserved {
@@ -1897,7 +1967,7 @@ async fn run_worker(
             Request::Prompt { .. } | Request::Extension { .. } | Request::TriggerCustom { .. }
         );
         // The worker operation carries the complete command state. Pin it
-        // before entering the activity scope so wrapping and polling it cannot
+        // before either task-local scope so wrapping and polling it cannot
         // copy that state through several Windows debug stack frames.
         let operation = Box::pin(async {
             if matches!(&request, Request::McpStatus { inspect: false }) {
@@ -1939,6 +2009,17 @@ async fn run_worker(
                 .map(|_| runtime.live_tool_model_context(&args, session));
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
+                if let pi_rs::Notification::Committed(record) = &event
+                    && let pi_rs::Event::ModelSelected { provider, model, .. } = &record.event
+                {
+                    let provider = provider
+                        .as_deref()
+                        .unwrap_or(super::providers::Provider::Ollama.id());
+                    active.lock().expect("worker control").input_image_profile =
+                        args.model_profiles.provider(provider).and_then(|provider| {
+                            args.model_image_resize_for(&provider, model)
+                        });
+                }
                 if let Some(update) = tool_model_context.as_mut()
                     && let pi_rs::Notification::Committed(record) = &event
                 {
@@ -1993,6 +2074,7 @@ async fn run_worker(
                     mut images,
                     queued_only,
                     require_command,
+                    command_probe,
                     rpc,
                     ..
                 } => {
@@ -2010,9 +2092,12 @@ async fn run_worker(
                     {
                         return Ok(());
                     }
+                    let command_probe = command_probe
+                        .as_deref()
+                        .filter(|_| args.terminal_managed_worker && !rpc);
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
-                    if let Some(input) = content.as_deref() {
+                    if let Some(input) = command_probe.or(content.as_deref()) {
                         match agent.try_extension_command_with_submission(session, input, rpc, &mut observer) {
                             Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
                                 let name = input.split_whitespace().next().unwrap_or(input).trim_start_matches('/');
@@ -2052,7 +2137,15 @@ async fn run_worker(
                                     return Ok(());
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                if let Some(probe) = command_probe {
+                                    if runtime.resources.has_prompt_command(probe) {
+                                        content = Some(probe.to_owned());
+                                    } else if let Some(input) = content.as_deref() {
+                                        output(json!({"type":"prompt_fallback","content":input}));
+                                    }
+                                }
+                            }
                         }
                     }
                     if !extension_input
@@ -2113,25 +2206,29 @@ async fn run_worker(
                     }
                     agent_preflight = rpc_agent;
                     let run_id = Uuid::new_v4();
-                    if !images.is_empty() {
+                    if !extension_input && !images.is_empty() {
                         agent
                             .append_prompt_with_images(
                                 session,
                                 content.take().unwrap_or_default(),
-                                images,
+                                std::mem::take(&mut images),
                                 run_id,
                                 &cancel,
                                 &mut observer,
                             )
                             .await?;
+                        if rpc_agent {
+                            rpc_precommitted_input = Some(run_id);
+                        }
                         observer(pi_rs::Notification::Committed(
                             session.records().last().expect("appended user input"),
                         ));
                     }
-                    let answer = Box::pin(agent.run_correlated_with_start(
+                    let answer = Box::pin(agent.run_correlated_with_start_and_images(
                         session,
                         run_id,
                         content,
+                        images,
                         &mut queued,
                         &cancel,
                         &mut |_| {
@@ -2192,21 +2289,18 @@ async fn run_worker(
                     ).await?;
                     *render_registry.lock().expect("tool renderer registry") = agent.registry.clone();
                     let run_id = Uuid::new_v4();
-                    let mut text = None;
-                    if let Some(input) = input {
-                        if input.images.is_empty() {
-                            text = Some(input.text);
-                        } else {
-                            agent.append_prompt_with_images(session, input.text, input.images, run_id, &cancel, &mut observer).await?;
-                            observer(pi_rs::Notification::Committed(session.records().last().expect("appended user input")));
-                        }
-                    }
-                    let answer = Box::pin(agent.run_correlated_with_events(
+                    let (text, images) = match input {
+                        Some(input) => (Some(input.text), input.images),
+                        None => (None, Vec::new()),
+                    };
+                    let answer = Box::pin(agent.run_correlated_with_start_and_images(
                         session,
                         run_id,
                         text,
+                        images,
                         &mut queued,
                         &cancel,
+                        &mut |_| {},
                         &mut |event| match event {
                             pi_rs::AgentEvent::Notification(event) => observer(event),
                             event if args.trace => {
@@ -2381,6 +2475,34 @@ async fn run_worker(
             }
             Ok::<(), Error>(())
         });
+        let image_control = active.clone();
+        let profiles = args.model_profiles.clone();
+        let auto_resize = args.settings.resize_model_images();
+        let operation = pi_rs::with_user_image_preparer(
+            move |mut text, mut images, delivery| {
+                let profile = match delivery {
+                    pi_rs::UserImagePreparation::Initial(Some(selection)) => profiles
+                        .provider(&selection.request_provider)
+                        .and_then(|provider| profiles.model(&provider, &selection.model))
+                        .and_then(|model| model.image_resize()),
+                    pi_rs::UserImagePreparation::Initial(None) => {
+                        image_control.lock().expect("worker control").input_image_profile
+                    }
+                    pi_rs::UserImagePreparation::Queued => {
+                        let state = image_control.lock().expect("worker control");
+                        match state.live_model.as_ref().filter(|run| run.latest.is_some()) {
+                            Some(run) => run.args.model_image_resize(),
+                            None => state.input_image_profile,
+                        }
+                    }
+                };
+                async move {
+                    resize_extension_images(&mut text, &mut images, profile, auto_resize).await?;
+                    Ok((text, images))
+                }
+            },
+            operation,
+        );
         let operation_phase = rpc_phase.clone();
         let operation_control = active.clone();
         let mut operation = Box::pin(pi_rs::with_agent_activity_callback(
@@ -2496,9 +2618,21 @@ async fn run_worker(
         {
             output(json!({"type":"error","message":error.to_string()}));
         }
-        output(
-            json!({"type":"agent_settled","success":result.is_ok(),"aborted":matches!(result, Err(Error::Cancelled)),"started":started,"preflight":agent_preflight,"_rpc_operation":rpc_operation}),
-        );
+        let aborted = worker_run_aborted(&result, agent_preflight && !started, &cancel);
+        let mut settled = json!({
+            "type":"agent_settled",
+            "success":result.is_ok(),
+            "aborted":aborted,
+            "started":started,
+            "preflight":agent_preflight,
+            "_rpc_operation":rpc_operation
+        });
+        if aborted && !started
+            && let Some(input_id) = rpc_precommitted_input
+        {
+            settled["_rpc_precommitted_input"] = json!(input_id);
+        }
+        output(settled);
         #[cfg(debug_assertions)]
         if test_pause_after_trigger
             && let Some(path) = std::env::var_os("PI_RS_TEST_RPC_TRIGGER_SETTLED_GATE")
@@ -2628,10 +2762,8 @@ fn apply_idle_inputs(
         let mut starts_run = false;
         for input in inputs {
             match input {
-                AgentInput::EnqueueAndContinue { message, reply } => {
-                    let result = AgentInput::from(message).apply(&mut session, &mut observer);
-                    starts_run |= result.is_ok();
-                    replies.push((reply, result));
+                input @ AgentInput::EnqueueAndContinue { .. } => {
+                    starts_run |= input.apply(&mut session, &mut observer).is_ok();
                 }
                 AgentInput::Enqueue { message, reply } => {
                     let result = AgentInput::from(message).apply(&mut session, &mut observer);
@@ -2993,7 +3125,10 @@ impl TranscriptRenderRecord {
     }
 }
 
-type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+type AutocompleteFallback = (
+    Uuid,
+    oneshot::Sender<Option<(pi_rs::AutocompleteReply, Option<AutocompleteSuggestionFiles>)>>,
+);
 
 struct AutocompleteTask {
     id: Uuid,
@@ -3009,15 +3144,16 @@ impl AutocompleteTask {
     }
 }
 
-async fn resolve_terminal_autocomplete<F, Fut>(
+async fn resolve_terminal_autocomplete<F, Fut, P>(
     registry: &pi_rs::Registry,
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<pi_rs::AutocompleteResolution>
+) -> Option<(pi_rs::AutocompleteResolution, pi_rs::AutocompleteProvenance<P>)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteReply>> + Send,
+    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteFallback<P>>> + Send,
+    P: Send,
 {
     use std::time::Duration;
 
@@ -3033,7 +3169,7 @@ where
         };
         return tokio::time::timeout(
             Duration::from_secs(60),
-            registry.autocomplete_resolution_with_timeout(
+            registry.autocomplete_resolution_with_provenance(
                 providers,
                 call,
                 fallback,
@@ -3047,11 +3183,44 @@ where
 
     tokio::time::timeout(
         Duration::from_secs(1),
-        registry.autocomplete_resolution_with(providers, call, fallback),
+        registry.autocomplete_resolution_with_provenance(
+            providers,
+            call,
+            fallback,
+            Duration::from_millis(300),
+        ),
     )
     .await
     .ok()
     .flatten()
+}
+
+fn native_file_suggestions(
+    reply: &pi_rs::AutocompleteReply,
+    sources: &[pi_rs::AutocompleteSource<Option<pi_rs::AutocompleteReply>>],
+) -> Option<pi_rs::AutocompleteReply> {
+    use pi_rs::AutocompleteReply::Suggestions;
+
+    let Suggestions { prefix, items } = reply else {
+        return None;
+    };
+    let mut native = Vec::new();
+    for source in sources
+        .iter()
+        .filter(|source| source.from_original_draft)
+        .filter_map(|source| source.metadata.as_ref())
+    {
+        if let Suggestions { prefix: searched, items: rows } = source
+            && searched == prefix
+        {
+            for row in rows {
+                if items.iter().any(|item| item.value == row.value) && !native.contains(row) {
+                    native.push(row.clone());
+                }
+            }
+        }
+    }
+    (!native.is_empty()).then(|| Suggestions { prefix: prefix.clone(), items: native })
 }
 
 #[cfg(test)]
@@ -3328,6 +3497,7 @@ fn read_requests(
                     providers,
                     call,
                     fallback,
+                    fallback_files,
                 } => {
                     drop(autocomplete.take());
                     if !terminal_managed || providers.len() > 32 || !call.valid_input() {
@@ -3340,17 +3510,26 @@ fn read_requests(
                     let task = runtime.spawn(async move {
                         let fallback_for = |delegated: pi_rs::AutocompleteCall| {
                             let same = delegated == call;
-                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let fallback = same
+                                .then(|| fallback.clone().map(|reply| (reply, fallback_files)))
+                                .flatten();
                             let replies = &replies;
                             async move {
-                                if same {
-                                    return fallback;
-                                }
-                                let query = Uuid::new_v4();
-                                let (send, receive) = oneshot::channel();
-                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
-                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
-                                receive.await.ok().flatten()
+                                let response = if same {
+                                    fallback
+                                } else {
+                                    let query = Uuid::new_v4();
+                                    let (send, receive) = oneshot::channel();
+                                    *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                    output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                    receive.await.ok().flatten()
+                                };
+                                response.map(|(reply, files)| pi_rs::AutocompleteFallback {
+                                    metadata: (files == Some(AutocompleteSuggestionFiles::Attachment))
+                                        .then(|| reply.clone()),
+                                    path_suggestions: files == Some(AutocompleteSuggestionFiles::Path),
+                                    reply,
+                                })
                             }
                         };
                         let reply = resolve_terminal_autocomplete(
@@ -3358,13 +3537,20 @@ fn read_requests(
                         ).await;
                         output(json!({
                             "type":"autocomplete_result", "id":id,
-                            "reply":reply.as_ref().map(|result| &result.reply),
-                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                            "reply":reply.as_ref().map(|(result, _)| &result.reply),
+                            "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
+                            "native_file_suggestions":reply.as_ref().and_then(|(result, provenance)| native_file_suggestions(&result.reply, &provenance.sources)),
+                            "path_rows":reply.as_ref().map(|(_, provenance)| &provenance.path_rows),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });
                 }
-                Request::AutocompleteFallback { id, query, reply } => {
+                Request::AutocompleteFallback {
+                    id,
+                    query,
+                    reply,
+                    files,
+                } => {
                     if let Some(task) = &autocomplete
                         && task.id == id
                     {
@@ -3374,7 +3560,7 @@ fn read_requests(
                             .is_some_and(|(current, _)| *current == query)
                             && let Some((_, send)) = pending.take()
                         {
-                            let _ = send.send(reply);
+                            let _ = send.send(reply.map(|reply| (reply, files)));
                         }
                     }
                 }
@@ -4310,6 +4496,19 @@ mod share_context_tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn rpc_preflight_abort_keeps_the_budget_error_and_the_settlement_signal() {
+        let cancel = CancellationToken::new();
+        let result = Err(Error::Budget);
+        assert!(!worker_run_aborted(&result, true, &cancel));
+        cancel.cancel();
+        assert!(worker_run_aborted(&result, true, &cancel));
+        assert!(matches!(result, Err(Error::Budget)));
+        assert!(!worker_run_aborted(&result, false, &cancel));
+        assert!(!worker_run_aborted(&Ok(()), true, &cancel));
+        assert!(worker_run_aborted(&Err(Error::Cancelled), false, &cancel));
     }
 
     #[test]
@@ -5383,6 +5582,354 @@ mod share_context_tests {
 #[cfg(test)]
 mod message_host_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn extension_images_keep_original_data_when_auto_resize_is_disabled() {
+        let original = pi_rs::ImageContent {
+            data: "iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+        };
+        for profile in [None, Some(ImageResizeProfile::default())] {
+            let mut text = "caption".to_owned();
+            let mut images = vec![original.clone()];
+            resize_extension_images(&mut text, &mut images, profile, false)
+                .await
+                .unwrap();
+            assert_eq!(text, "caption");
+            assert_eq!(images.as_slice(), std::slice::from_ref(&original));
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_user_images_are_prepared_at_queue_delivery() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use pi_rs::{
+            ContentBlock, ContextContent, Event, Extension, ExtensionState, ExtensionUserMessage,
+            ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Tool,
+            ToolCall, ToolContext, ToolHost, ToolSpec, UserMessageDelivery, with_queue_image_preparer,
+        };
+        use std::sync::atomic::AtomicU32;
+        use tokio::sync::Notify;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<ModelRequest>>);
+
+        #[async_trait::async_trait]
+        impl Model for Capture {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let events = if request.model == "initial" {
+                    vec![Ok(ModelEvent::Complete {
+                        calls: vec![ToolCall {
+                            id: "image-input".into(),
+                            name: "send_image".into(),
+                            arguments: "{}".into(),
+                        }],
+                        usage: None,
+                    })]
+                } else {
+                    vec![
+                        Ok(ModelEvent::Text("done".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: None,
+                        }),
+                    ]
+                };
+                self.0.lock().unwrap().push(request);
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        struct SendImages {
+            original: ImageContent,
+            queued: Notify,
+            release: Notify,
+        }
+
+        struct ImageExtension(Arc<SendImages>);
+
+        impl Extension for ImageExtension {
+            fn id(&self) -> &str {
+                "image-input"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn Tool>> {
+                vec![self.0.clone()]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl Tool for SendImages {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "send_image".into(),
+                    description: "queue a fixture image".into(),
+                    parameters: json!({"type":"object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("the fixture needs the tool host")
+            }
+
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                _: ToolContext,
+                _: Option<&ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                for (content, delivery) in [
+                    ("tool steer", UserMessageDelivery::Steer),
+                    ("tool follow-up", UserMessageDelivery::FollowUp),
+                ] {
+                    host.send_user_message(ExtensionUserMessage {
+                        content: ContextContent::Blocks(vec![
+                            ContentBlock::Text {
+                                text: content.into(),
+                                text_signature: None,
+                            },
+                            ContentBlock::Image {
+                                data: self.original.data.clone(),
+                                mime_type: self.original.mime_type.clone(),
+                            },
+                        ]),
+                        deliver_as: Some(delivery),
+                    })
+                    .await
+                    .unwrap();
+                    self.queued.notify_one();
+                    self.release.notified().await;
+                }
+                Outcome::Succeeded("queued".into())
+            }
+        }
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(40, 20)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let original = ImageContent {
+            data: STANDARD.encode(png.into_inner()),
+            mime_type: "image/png".into(),
+        };
+        let assert_image = |images: &[ImageContent], auto_resize: bool| {
+            let [image] = images else {
+                panic!("expected one attachment");
+            };
+            let bytes = STANDARD.decode(&image.data).unwrap();
+            assert_eq!(
+                image::load_from_memory(&bytes).unwrap().width(),
+                if auto_resize { 24 } else { 40 },
+            );
+            if !auto_resize {
+                assert_eq!(image, &original);
+            }
+        };
+
+        for (auto_resize, interrupt) in [(true, false), (false, false), (true, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("session.jsonl");
+            let mut session = Session::open(&path).unwrap();
+            let control = pi_rs::LiveModelControl::default();
+            session.set_live_model_control(control.clone());
+            let model = Arc::new(Capture::default());
+            let tool = Arc::new(SendImages {
+                original: original.clone(),
+                queued: Notify::new(),
+                release: Notify::new(),
+            });
+            let mut registry = pi_rs::Registry::default();
+            registry
+                .register(Arc::new(ImageExtension(tool.clone())))
+                .unwrap();
+            let agent = pi_rs::Agent {
+                model: model.as_ref(),
+                model_name: "initial",
+                registry: &registry,
+                system_prompt: "",
+                limits: Default::default(),
+            };
+            let (sender, mut inputs) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let width = Arc::new(AtomicU32::new(16));
+            let image_width = width.clone();
+            let abort = cancel.clone();
+            let prepare = move |mut text, mut images| {
+                let profile = ImageResizeProfile {
+                    max_width: Some(image_width.load(Ordering::SeqCst)),
+                    ..Default::default()
+                };
+                let abort = abort.clone();
+                async move {
+                    if interrupt {
+                        abort.cancel();
+                        return std::future::pending().await;
+                    }
+                    resize_extension_images(&mut text, &mut images, Some(profile), auto_resize)
+                        .await?;
+                    Ok((text, images))
+                }
+            };
+            let submit_and_select_model = async {
+                tool.queued.notified().await;
+                let (reply, queued) = oneshot::channel();
+                assert!(
+                    sender
+                        .send(AgentInput::Enqueue {
+                            message: pi_rs::QueuedInput {
+                                id: Uuid::new_v4(),
+                                kind: InputKind::FollowUp,
+                                content: "normal input".into(),
+                            }
+                            .into(),
+                            reply,
+                        })
+                        .await
+                        .is_ok()
+                );
+                queued.await.unwrap().unwrap();
+                tool.release.notify_one();
+
+                tool.queued.notified().await;
+                control.select(Arc::new(pi_rs::LiveModelSelection {
+                    adapter: model.clone(),
+                    provider: None,
+                    request_provider: "fixture".into(),
+                    model: "delivery".into(),
+                    thinking: None,
+                    limits: Default::default(),
+                }));
+                width.store(24, Ordering::SeqCst);
+                tool.release.notify_one();
+            };
+            let mut observer = |_: pi_rs::Notification<'_>| {};
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(
+                    with_queue_image_preparer(
+                        prepare,
+                        Box::pin(agent.run_correlated(
+                            &mut session,
+                            Uuid::new_v4(),
+                            Some("start".into()),
+                            &mut inputs,
+                            &cancel,
+                            &mut observer,
+                        )),
+                    ),
+                    submit_and_select_model,
+                )
+            })
+            .await
+            .expect("tool input and model switch should settle");
+
+            let queued = session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::InputQueued { input } => Some((input.content.as_str(), input.kind)),
+                    Event::InputQueuedWithImages { input } => {
+                        assert_eq!(input.images.as_slice(), std::slice::from_ref(&original));
+                        Some((input.input.content.as_str(), input.input.kind))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                queued,
+                [
+                    ("tool steer", InputKind::Steer),
+                    ("normal input", InputKind::FollowUp),
+                    ("tool follow-up", InputKind::FollowUp),
+                ]
+            );
+
+            if interrupt {
+                assert!(matches!(result, Err(Error::Cancelled)));
+                assert!(
+                    session
+                        .records()
+                        .iter()
+                        .all(|record| !matches!(record.event, Event::UserWithImages { .. }))
+                );
+                drop(session);
+                session = Session::open(&path).unwrap();
+                assert_eq!(session.queued_inputs().len(), 3);
+                let resumed = CancellationToken::new();
+                assert!(
+                    with_queue_image_preparer(
+                        |mut text, mut images| async move {
+                            let profile = ImageResizeProfile {
+                                max_width: Some(24),
+                                ..Default::default()
+                            };
+                            resize_extension_images(&mut text, &mut images, Some(profile), true)
+                                .await?;
+                            Ok((text, images))
+                        },
+                        agent.apply_queued_inputs_with_lifecycle(
+                            &mut session,
+                            &resumed,
+                            &mut observer,
+                        ),
+                    )
+                    .await
+                    .unwrap()
+                );
+            } else {
+                assert_eq!(result.unwrap(), "done");
+                let requests = model.0.lock().unwrap();
+                assert_eq!(requests.len(), 3);
+                assert_eq!(requests[0].model, "initial");
+                let steering = requests[1].messages.iter().filter_map(|message| match message {
+                    Message::UserWithImages { content, .. } => Some(content.as_str()),
+                    _ => None,
+                });
+                assert!(steering.eq(["tool steer"]));
+                assert!(
+                    requests[1..]
+                        .iter()
+                        .all(|request| request.model == "delivery")
+                );
+                let deliveries = requests
+                    .last()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::UserWithImages { content, images } => {
+                            assert_image(images, auto_resize);
+                            Some(content.as_str())
+                        }
+                        Message::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    deliveries,
+                    ["start", "tool steer", "normal input", "tool follow-up"]
+                );
+            }
+
+            let delivered = session
+                .records()
+                .iter()
+                .filter_map(|record| match &record.event {
+                    Event::UserWithImages {
+                        content,
+                        images,
+                        input_id: Some(_),
+                    } => {
+                        assert_image(images, auto_resize);
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(delivered, ["tool steer", "tool follow-up"]);
+            assert!(session.queued_inputs().is_empty());
+        }
+    }
 
     #[test]
     fn active_extension_input_scope_expires_when_the_agent_settles() {

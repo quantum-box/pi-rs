@@ -2,8 +2,8 @@
 //! one invocation. Never consult a newer registration with the same name.
 use super::{
     BTreeMap, BTreeSet, McpToolPath, SearchDocument, Value, api_name, describe_tool,
-    has_mcp_server_prefix, json, mcp_api_owner, mcp_tool_path, rank, render_api,
-    script_tool_by_name,
+    has_mcp_server_prefix, json, mcp_api_owner, mcp_tool_path, rank_with_original_names,
+    render_api, script_tool_by_name,
 };
 use futures_util::future::join_all;
 use pi_rs_core::{
@@ -35,6 +35,7 @@ pub(super) struct Catalog {
     pub(super) documents: Arc<Vec<SearchDocument>>,
     pub(super) schemas: Arc<Schemas>,
     pub(super) original_names: Arc<BTreeMap<String, String>>,
+    pub(super) search_names: Arc<BTreeMap<String, String>>,
 }
 
 impl Catalog {
@@ -43,7 +44,11 @@ impl Catalog {
         document: SearchDocument,
         schema: Option<&Arc<Value>>,
         original_name: Option<&String>,
+        search_name: Option<&String>,
     ) {
+        if let Some(name) = search_name {
+            Arc::make_mut(&mut self.search_names).insert(document.tool.name.clone(), name.clone());
+        }
         if let Some(original_name) = original_name {
             Arc::make_mut(&mut self.original_names)
                 .insert(document.tool.name.clone(), original_name.clone());
@@ -442,14 +447,13 @@ impl Discovery {
         let waited = named.into_iter().zip(waited).collect();
         // A concurrent discovery may have exposed another name while we waited.
         let mut visible = self.visible.lock().expect("visible script tools");
-        let (
-            Catalog {
-                documents,
-                schemas,
-                original_names,
-            },
-            connecting,
-        ) = self.with_arrivals(&mut visible, waited);
+        let (catalog, connecting) = self.with_arrivals(&mut visible, waited);
+        let Catalog {
+            documents,
+            schemas,
+            original_names,
+            search_names,
+        } = &catalog;
         let arrived = &documents[visible.documents.len()..];
 
         // Only names in the answer become visible to this script.
@@ -460,17 +464,15 @@ impl Discovery {
         let text = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or_default();
         let answer = match op {
             "api" => Value::String(render_api_with_pending(
-                &documents,
-                &schemas,
+                &catalog,
                 &api_selectors,
-                &original_names,
                 &api_tool_targets,
                 &connecting,
                 &mut record_name,
             )),
             "search" => {
                 let limit = args.get(1).and_then(Value::as_f64).unwrap_or(8.0) as usize;
-                let found = search(&documents, text(0), scope.as_deref(), limit);
+                let found = search(&catalog, text(0), scope.as_deref(), limit);
                 Value::Array(
                     found
                         .into_iter()
@@ -481,10 +483,10 @@ impl Discovery {
                         .collect(),
                 )
             }
-            "tool" => script_tool_by_name(&documents, text(0))
+            "tool" => script_tool_by_name(documents, text(0))
                 .map(|tool| {
                     record_name(&tool.name);
-                    describe_tool(tool, &schemas)
+                    describe_tool(tool, schemas)
                 })
                 .unwrap_or(Value::Null),
             "namespace" => {
@@ -493,7 +495,7 @@ impl Discovery {
                     .filter(|d| scope.as_deref() == Some(d.namespace.as_str()))
                     .map(|d| {
                         record_name(&d.tool.name);
-                        describe_tool(&d.tool, &schemas)
+                        describe_tool(&d.tool, schemas)
                     })
                     .collect();
                 if tools.is_empty() {
@@ -510,6 +512,7 @@ impl Discovery {
                     doc.clone(),
                     schemas.get(&doc.tool.name),
                     original_names.get(&doc.tool.name),
+                    search_names.get(&doc.tool.name),
                 );
             }
         }
@@ -599,9 +602,11 @@ impl Discovery {
             Arc::make_mut(&mut visible.documents).retain(|doc| !stale.contains(&doc.tool.name));
             let schemas = Arc::make_mut(&mut visible.schemas);
             let original_names = Arc::make_mut(&mut visible.original_names);
+            let search_names = Arc::make_mut(&mut visible.search_names);
             for name in stale {
                 schemas.remove(&name);
                 original_names.remove(&name);
+                search_names.remove(&name);
             }
         }
 
@@ -618,6 +623,7 @@ impl Discovery {
                 }
                 let schema = catalog.output_schemas.get(&tool.name);
                 let original = catalog.pre_registration_names.get(&tool.name);
+                let search_name = catalog.search_names.get(&tool.name);
                 visible.push(
                     SearchDocument {
                         tool,
@@ -625,6 +631,7 @@ impl Discovery {
                     },
                     schema,
                     original,
+                    search_name,
                 );
             }
         }
@@ -633,31 +640,38 @@ impl Discovery {
 }
 
 fn search(
-    documents: &[SearchDocument],
+    catalog: &Catalog,
     query: &str,
     namespace: Option<&str>,
     limit: usize,
 ) -> Vec<SearchDocument> {
-    let candidates: Vec<_> = documents
+    let candidates: Vec<_> = catalog
+        .documents
         .iter()
         .filter(|d| namespace.is_none_or(|name| d.namespace == name))
         .cloned()
         .collect();
-    rank(query, &candidates, limit)
-        .into_iter()
-        .map(|(index, _)| candidates[index].clone())
-        .collect()
+    rank_with_original_names(query, &candidates, limit, |name| {
+        catalog.search_names.get(name).map(String::as_str)
+    })
+    .into_iter()
+    .map(|(index, _)| candidates[index].clone())
+    .collect()
 }
 
 fn render_api_with_pending(
-    documents: &[SearchDocument],
-    schemas: &Schemas,
+    catalog: &Catalog,
     selectors: &[Value],
-    original_names: &BTreeMap<String, String>,
     tool_targets: &ApiToolTargets<'_>,
     connecting: &[&str],
     record_name: &mut impl FnMut(&str),
 ) -> String {
+    let Catalog {
+        documents,
+        schemas,
+        original_names,
+        ..
+    } = catalog;
     if !selectors
         .iter()
         .any(|selector| selector["query"].is_string())
@@ -702,7 +716,7 @@ fn render_api_with_pending(
             .copied()
             .filter(|n| within.is_none_or(|w| w == *n))
             .collect();
-        let found = search(documents, query, within, limit);
+        let found = search(catalog, query, within, limit);
         let suffix = within.map(|name| format!(" in {name}")).unwrap_or_default();
         if found.is_empty() {
             blocks.push(format!("// nothing matches {}{suffix}", json!(query)));
@@ -843,6 +857,9 @@ mod tests {
                 catalog.tools.push(spec(extra));
             }
             if detached {
+                catalog
+                    .search_names
+                    .insert(name.clone(), format!("{}__get_widget", ns.name));
                 catalog.detached_names.insert(name);
             } else if let Some(&(_, original)) = self.renames.get(ns.name.as_str()) {
                 catalog.pre_registration_names.insert(name, original.into());
@@ -2567,6 +2584,10 @@ mod tests {
             const hits = await searchTools("manual", {{namespace:{server}}});
             if (hits.length !== 1 || hits[0].name !== {key} || Object.hasOwn(hits[0], "declaration"))
                 throw Error("wrong search result");
+            const matches = await searchTools("get_widget", {{namespace:{server}}});
+            if (matches.length !== 1 || matches[0].name !== {key}) throw Error("lost unshortened search terms");
+            const declaration = await api({{query:"get_widget", namespace:{server}}});
+            if (!declaration.includes("tools." + {key} + "(")) throw Error("missing search declaration");
             if ({key} in tools || Object.keys(tools).includes({key})) throw Error("changed snapshot");
             if ((await describeTool({key}))?.name !== {key}) throw Error("wrong description");
             if (await tools[{key}]() !== "arrived") throw Error("wrong route");

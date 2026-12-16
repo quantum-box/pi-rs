@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::mcp::{HttpClientKind, HttpClients};
+
 // Match rmcp's address policy, but never exempt an OAuth destination that is
 // also a proxy host. A resolver cannot distinguish a proxy lookup from a
 // NO_PROXY direct destination lookup with the same name.
@@ -155,10 +157,8 @@ impl rmcp::transport::auth::OAuthHttpClient for OAuthHttp {
     }
 }
 
-fn oauth_http(
-    url: &str,
-    options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
-) -> Result<OAuthHttp> {
+fn oauth_http(url: &str, clients: &HttpClients) -> Result<OAuthHttp> {
+    let options = clients.options.as_ref();
     let base =
         reqwest_mcp::Url::parse(url).map_err(|_| Error::Config("invalid MCP OAuth URL".into()))?;
     let base_ip = base
@@ -195,8 +195,9 @@ fn oauth_http(
             .collect()
         }),
     });
-    let build = |redirect| {
-        let mut builder = reqwest_mcp::Client::builder()
+    let build = |kind, redirect| {
+        let mut builder = clients
+            .builder(kind)
             .timeout(std::time::Duration::from_secs(30))
             .dns_resolver(resolver.clone())
             .redirect(redirect);
@@ -214,26 +215,29 @@ fn oauth_http(
             .map_err(|_| Error::Config("could not build MCP OAuth HTTP client".into()))
     };
     Ok(OAuthHttp {
-        follow: build(reqwest_mcp::redirect::Policy::custom({
-            let resolver = resolver.clone();
-            move |attempt| {
-                if !resolver.allows_url(attempt.url()) || attempt.previous().len() > 10 {
-                    attempt.error(std::io::Error::other("MCP OAuth redirect rejected"))
-                } else {
-                    attempt.follow()
+        follow: build(
+            HttpClientKind::OAuthWithRedirects,
+            reqwest_mcp::redirect::Policy::custom({
+                let resolver = resolver.clone();
+                move |attempt| {
+                    if !resolver.allows_url(attempt.url()) || attempt.previous().len() > 10 {
+                        attempt.error(std::io::Error::other("MCP OAuth redirect rejected"))
+                    } else {
+                        attempt.follow()
+                    }
                 }
-            }
-        }))?,
-        stop: build(reqwest_mcp::redirect::Policy::none())?,
+            }),
+        )?,
+        stop: build(
+            HttpClientKind::OAuthNoRedirect,
+            reqwest_mcp::redirect::Policy::none(),
+        )?,
         resolver,
     })
 }
 
-async fn oauth_manager(
-    url: &str,
-    options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
-) -> Result<AuthorizationManager> {
-    AuthorizationManager::new_with_oauth_http_client(url, Arc::new(oauth_http(url, options)?))
+async fn oauth_manager(url: &str, clients: &HttpClients) -> Result<AuthorizationManager> {
+    AuthorizationManager::new_with_oauth_http_client(url, Arc::new(oauth_http(url, clients)?))
         .await
         .map_err(auth_error)
 }
@@ -781,6 +785,17 @@ pub async fn client_with_http_options(
     client: reqwest_mcp::Client,
     options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
 ) -> Result<(crate::mcp_oauth_client::SafeAuthClient, String)> {
+    client_with_http_clients(name, url, client, &HttpClients::from_options(options)).await
+}
+
+/// Restore an authorized resource client with host builders for OAuth traffic.
+/// The supplied resource client must disable redirects, as in [client].
+pub async fn client_with_http_clients(
+    name: &str,
+    url: &str,
+    client: reqwest_mcp::Client,
+    clients: &HttpClients,
+) -> Result<(crate::mcp_oauth_client::SafeAuthClient, String)> {
     let mut store = FileCredentials::new(name, url)?;
     let guard = store.acquire_refresh_guard().await.map_err(auth_error)?;
     let envelope = store
@@ -789,11 +804,11 @@ pub async fn client_with_http_options(
         .ok_or_else(|| auth_error(AuthError::AuthorizationRequired))?;
     store.generation = Some(envelope.generation);
     let identity = envelope.generation.to_string();
-    let mut manager = oauth_manager(url, options).await?;
+    let mut manager = oauth_manager(url, clients).await?;
     manager.set_credential_store(store.clone());
     if let Some(registration) = &envelope.registration {
         if let Some(metadata_url) = registration.auth_server_metadata_url.as_deref() {
-            manager.set_metadata(configured_metadata(metadata_url, url, options).await?);
+            manager.set_metadata(configured_metadata(metadata_url, url, clients).await?);
         } else if let Some(challenge) = registration.challenge.as_deref() {
             manager.set_metadata(discover_metadata(&manager, Some(challenge)).await?);
         }
@@ -888,7 +903,7 @@ pub async fn login_with_secret_with_http_options(
             ..ClientOptions::default()
         }),
         scopes,
-        options,
+        &HttpClients::from_options(options),
         announce,
         None,
     )
@@ -924,7 +939,7 @@ pub async fn login_with_metadata_with_http_options(
             ..ClientOptions::default()
         }),
         scopes,
-        options,
+        &HttpClients::from_options(options),
         announce,
         None,
     )
@@ -952,8 +967,32 @@ pub async fn login_configured_with_http_options(
     options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
     announce: impl Fn(&str),
 ) -> Result<()> {
+    login_configured_with_http_clients(
+        name,
+        url,
+        settings,
+        challenge,
+        scopes,
+        &HttpClients::from_options(options),
+        announce,
+    )
+    .await
+}
+
+/// Use the supplied builders for OAuth discovery, explicit metadata,
+/// registration and code exchange. Pass the same [HttpClients] to
+/// [crate::mcp::McpExtension::connect_with_http_clients] for refreshes.
+pub async fn login_configured_with_http_clients(
+    name: &str,
+    url: &str,
+    settings: Option<&OAuthClientSettings>,
+    challenge: Option<&str>,
+    scopes: &[String],
+    clients: &HttpClients,
+    announce: impl Fn(&str),
+) -> Result<()> {
     login_configured_inner(
-        name, url, settings, challenge, scopes, options, announce, None,
+        name, url, settings, challenge, scopes, clients, announce, None,
     )
     .await
 }
@@ -965,7 +1004,7 @@ async fn login_configured_inner(
     settings: Option<&OAuthClientSettings>,
     challenge: Option<&str>,
     scopes: &[String],
-    options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
+    clients: &HttpClients,
     announce: impl Fn(&str),
     staging: Option<Staging>,
 ) -> Result<()> {
@@ -1004,7 +1043,7 @@ async fn login_configured_inner(
             registration: settings.client_registration,
         }),
         scopes,
-        options,
+        clients,
         announce,
         staging,
     )
@@ -1037,7 +1076,7 @@ pub async fn login_with_secret_with_http_options_and_deadline(
                 ..ClientOptions::default()
             }),
             scopes,
-            options,
+            &HttpClients::from_options(options),
             announce,
             Some(staged.clone()),
         )
@@ -1069,7 +1108,7 @@ pub async fn login_with_metadata_with_http_options_and_deadline(
                 ..ClientOptions::default()
             }),
             scopes,
-            options,
+            &HttpClients::from_options(options),
             announce,
             Some(staged.clone()),
         )
@@ -1103,7 +1142,7 @@ pub async fn login_configured_with_http_options_and_deadline(
             settings,
             challenge,
             scopes,
-            options,
+            &HttpClients::from_options(options),
             announce,
             Some(staged.clone()),
         ),
@@ -1158,7 +1197,7 @@ where
                     ..ClientOptions::default()
                 }),
                 scopes,
-                options,
+                &HttpClients::from_options(options),
                 announce,
                 Some(staged.clone()),
             )
@@ -1172,7 +1211,7 @@ where
                     ..ClientOptions::default()
                 }),
                 scopes,
-                options,
+                &HttpClients::from_options(options),
                 announce,
                 Some(staged.clone()),
             )
@@ -1185,7 +1224,7 @@ where
                     settings,
                     None,
                     scopes,
-                    options,
+                    &HttpClients::from_options(options),
                     announce,
                     Some(staged.clone()),
                 )
@@ -1206,7 +1245,7 @@ where
                     settings,
                     challenge,
                     scopes,
-                    options,
+                    &HttpClients::from_options(options),
                     announce,
                     Some(staged.clone()),
                 )
@@ -1254,7 +1293,7 @@ pub(crate) async fn upgrade(
     url: &str,
     previous: Uuid,
     requested: &[String],
-    options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
+    clients: &HttpClients,
     announce: impl Fn(&str),
 ) -> Result<Uuid> {
     let store = FileCredentials::new(name, url)?;
@@ -1285,7 +1324,7 @@ pub(crate) async fn upgrade(
         url,
         Registration::Upgrade(Box::new(upgrade)),
         &scopes,
-        options,
+        clients,
         announce,
         None,
     )
@@ -1502,9 +1541,9 @@ pub fn validate_oauth_client_settings(client: &OAuthClientSettings) -> Result<()
 async fn configured_metadata(
     value: &str,
     resource: &str,
-    options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
+    clients: &HttpClients,
 ) -> Result<AuthorizationMetadata> {
-    let http = oauth_http(resource, options)?;
+    let http = oauth_http(resource, clients)?;
     let target = safe_http_url(value)?;
     if !http.resolver.allows_url(&target) {
         return Err(Error::Config("MCP OAuth metadata address rejected".into()));
@@ -1573,7 +1612,7 @@ async fn authorize(
     url: &str,
     registration: Registration<'_>,
     scopes: &[String],
-    http_options: Option<&crate::mcp::HttpOptionsWithProxyHosts>,
+    clients: &HttpClients,
     announce: impl Fn(&str),
     staging: Option<Staging>,
 ) -> Result<Uuid> {
@@ -1647,7 +1686,7 @@ async fn authorize(
             scopes: upgrade.scopes.clone(),
         }));
     }
-    let mut manager = oauth_manager(url, http_options).await?;
+    let mut manager = oauth_manager(url, clients).await?;
     if let Some(staged) = staging.as_ref() {
         manager.set_credential_store(StagedCredentials {
             store: store.clone(),
@@ -1657,7 +1696,7 @@ async fn authorize(
         manager.set_credential_store(store.clone());
     }
     let metadata = if let Some(metadata_url) = options.auth_server_metadata_url {
-        configured_metadata(metadata_url, url, http_options).await?
+        configured_metadata(metadata_url, url, clients).await?
     } else {
         discover_metadata(&manager, options.challenge).await?
     };
@@ -1847,7 +1886,9 @@ pub(crate) async fn test_oauth_client(
         new_login: false,
         ..store
     };
-    let mut manager = oauth_manager(resource, None).await.unwrap();
+    let mut manager = oauth_manager(resource, &HttpClients::default())
+        .await
+        .unwrap();
     manager.set_metadata(serde_json::from_value(serde_json::json!({
         "issuer":resource, "authorization_endpoint":resource, "token_endpoint":token_url, "response_types_supported":["code"]
     })).unwrap());
@@ -2558,7 +2599,7 @@ mod tests {
             let task = runtime.as_ref().unwrap().block_on(async move {
                 let url = format!("http://{address}");
                 let options = direct_fixture_options();
-                let mut manager = oauth_manager(&format!("{url}/mcp"), Some(&options)).await.unwrap();
+                let mut manager = oauth_manager(&format!("{url}/mcp"), &HttpClients::from_options(Some(&options))).await.unwrap();
                 manager.set_metadata(serde_json::from_value(serde_json::json!({
                     "issuer":url, "authorization_endpoint":format!("http://{address}/authorize"),
                     "token_endpoint":format!("http://{address}/token"), "response_types_supported":["code"]
@@ -2676,7 +2717,7 @@ mod tests {
         let task = runtime.block_on(async move {
             let url = format!("http://{address}");
             let options = direct_fixture_options();
-            let mut manager = oauth_manager(&format!("{url}/mcp"), Some(&options)).await.unwrap();
+            let mut manager = oauth_manager(&format!("{url}/mcp"), &HttpClients::from_options(Some(&options))).await.unwrap();
             manager.set_metadata(serde_json::from_value(serde_json::json!({
                 "issuer":url, "authorization_endpoint":format!("http://{address}/authorize"),
                 "token_endpoint":format!("http://{address}/token"), "response_types_supported":["code"]
@@ -2826,9 +2867,12 @@ mod tests {
             }
             requests
         });
-        let mut manager = oauth_manager("http://127.0.0.1:1/mcp", Some(&options))
-            .await
-            .unwrap();
+        let mut manager = oauth_manager(
+            "http://127.0.0.1:1/mcp",
+            &HttpClients::from_options(Some(&options)),
+        )
+        .await
+        .unwrap();
         let metadata: AuthorizationMetadata = serde_json::from_value(serde_json::json!({
             "issuer":"http://127.0.0.1:1", "authorization_endpoint":"http://127.0.0.1:1/authorize", "token_endpoint":"http://127.0.0.1:1/token", "registration_endpoint":"http://127.0.0.1:1/register", "response_types_supported":["code"]
         })).unwrap();
@@ -2864,6 +2908,20 @@ mod tests {
     #[tokio::test]
     async fn no_proxy_routes_oauth_discovery_metadata_registration_code_exchange_and_refresh_directly()
      {
+        check_oauth_clients(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn host_http_builders_reach_oauth_discovery_metadata_registration_exchange_and_refresh() {
+        check_oauth_clients(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn host_http_builders_work_without_explicit_proxy_options() {
+        check_oauth_clients(true, false).await;
+    }
+
+    async fn check_oauth_clients(custom: bool, explicit_options: bool) {
         use std::time::Duration;
         use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -2885,6 +2943,18 @@ mod tests {
             },
             proxy_hosts: vec!["localhost".into()],
         };
+        let mut clients = HttpClients::from_options(explicit_options.then_some(&options));
+        if custom {
+            clients.factory = Some(Arc::new(|kind| {
+                let name = match kind {
+                    HttpClientKind::Resource => panic!("unexpected resource request"),
+                    HttpClientKind::OAuthWithRedirects => "fixture-follow",
+                    HttpClientKind::OAuthNoRedirect => "fixture-direct",
+                };
+                // Keep the local fixture independent of ambient proxy settings.
+                reqwest_mcp::Client::builder().no_proxy().user_agent(name)
+            }));
+        }
         let server_base = base.clone();
         let server = tokio::spawn(async move {
             let mut requests = Vec::new();
@@ -2903,6 +2973,21 @@ mod tests {
                         .to_ascii_lowercase()
                         .starts_with("proxy-authorization:")
                 }));
+                let agent = headers.iter().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("user-agent").then(|| value.trim())
+                });
+                if custom {
+                    // rmcp follows checked redirects for registration. Discovery,
+                    // explicit metadata, code exchange and refresh must stop.
+                    if first.starts_with("POST /register ") {
+                        assert_eq!(agent, Some("fixture-follow"));
+                    } else {
+                        assert_eq!(agent, Some("fixture-direct"));
+                    }
+                } else {
+                    assert!(!agent.is_some_and(|name| name.starts_with("fixture-")));
+                }
                 let body = fixture_body(&mut socket, length, Duration::from_secs(5))
                     .await
                     .unwrap();
@@ -2934,11 +3019,11 @@ mod tests {
             }
         });
         let resource = format!("{base}/mcp");
-        let mut manager = oauth_manager(&resource, Some(&options)).await.unwrap();
+        let mut manager = oauth_manager(&resource, &clients).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(5), manager.resolve_metadata())
             .await
             .unwrap();
-        let metadata = configured_metadata(&format!("{base}/metadata"), &resource, Some(&options))
+        let metadata = configured_metadata(&format!("{base}/metadata"), &resource, &clients)
             .await
             .unwrap();
         manager.set_metadata(metadata);
@@ -3036,9 +3121,12 @@ mod tests {
                     .unwrap();
             }
         });
-        let manager = oauth_manager("http://127.0.0.1:1/mcp", Some(&options))
-            .await
-            .unwrap();
+        let manager = oauth_manager(
+            "http://127.0.0.1:1/mcp",
+            &HttpClients::from_options(Some(&options)),
+        )
+        .await
+        .unwrap();
         let _ = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             manager.resolve_metadata(),
@@ -3066,9 +3154,13 @@ mod tests {
             listener.local_addr().unwrap().port()
         );
         assert!(
-            configured_metadata(&target, "https://public.example/mcp", Some(&options))
-                .await
-                .is_err()
+            configured_metadata(
+                &target,
+                "https://public.example/mcp",
+                &HttpClients::from_options(Some(&options))
+            )
+            .await
+            .is_err()
         );
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
@@ -3127,7 +3219,9 @@ mod tests {
             proxy_hosts: vec!["localhost".into()],
         };
         let base = "http://127.0.0.1:1".to_owned();
-        let mut manager = oauth_manager(&base, Some(&options)).await.unwrap();
+        let mut manager = oauth_manager(&base, &HttpClients::from_options(Some(&options)))
+            .await
+            .unwrap();
         manager.set_metadata(serde_json::from_value(serde_json::json!({
             "issuer":base, "authorization_endpoint":format!("{base}/authorize"),
             "token_endpoint":format!("{base}/token"), "registration_endpoint":format!("{base}/register"),

@@ -25,12 +25,30 @@ pub struct SearchDocument {
 
 /// Hidden tools remain executable, but enter model requests only after discovery.
 pub struct ToolSearch {
-    documents: Arc<Vec<SearchDocument>>,
+    catalog: Arc<SearchCatalog>,
 }
+
+struct SearchCatalog {
+    documents: Vec<SearchDocument>,
+    original_names: BTreeMap<String, String>,
+}
+
 impl ToolSearch {
     pub fn new(documents: Vec<SearchDocument>) -> Self {
+        Self::with_original_names(documents, BTreeMap::new())
+    }
+
+    /// Index original names keyed by the published tool name. Results and
+    /// activation always use the published name.
+    pub fn with_original_names(
+        documents: Vec<SearchDocument>,
+        original_names: BTreeMap<String, String>,
+    ) -> Self {
         Self {
-            documents: Arc::new(documents),
+            catalog: Arc::new(SearchCatalog {
+                documents,
+                original_names,
+            }),
         }
     }
 }
@@ -53,7 +71,7 @@ impl Extension for ToolSearch {
         ID
     }
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
-        vec![Arc::new(SearchTool(self.documents.clone()))]
+        vec![Arc::new(SearchTool(self.catalog.clone()))]
     }
     fn migrate(
         &self,
@@ -76,11 +94,13 @@ impl Extension for ToolSearch {
         request.tools_mut().retain(|tool| {
             loaded.contains(&tool.name)
                 || !self
+                    .catalog
                     .documents
                     .iter()
                     .any(|document| document.tool.name == tool.name)
         });
         for document in self
+            .catalog
             .documents
             .iter()
             .filter(|document| loaded.contains(&document.tool.name))
@@ -116,7 +136,8 @@ impl Extension for ToolSearch {
         let names: Vec<String> =
             serde_json::from_value(data["loaded"].clone()).map_err(|error| error.to_string())?;
         current.loaded.extend(names.into_iter().filter(|name| {
-            self.documents
+            self.catalog
+                .documents
                 .iter()
                 .any(|document| document.tool.name == *name)
         }));
@@ -126,7 +147,7 @@ impl Extension for ToolSearch {
         }))
     }
 }
-struct SearchTool(Arc<Vec<SearchDocument>>);
+struct SearchTool(Arc<SearchCatalog>);
 #[async_trait::async_trait]
 impl Tool for SearchTool {
     fn spec(&self) -> ToolSpec {
@@ -158,14 +179,16 @@ impl Tool for SearchTool {
         };
         let documents: Vec<_> = self
             .0
+            .documents
             .iter()
             .filter(|document| !previous.loaded.contains(&document.tool.name))
             .cloned()
             .collect();
-        let matches = rank(
+        let matches = rank_with_original_names(
             query,
             &documents,
             usize::try_from(limit).unwrap_or(usize::MAX),
+            |published| self.0.original_names.get(published).map(String::as_str),
         );
         let loaded: Vec<_> = matches
             .iter()
@@ -188,19 +211,37 @@ impl Tool for SearchTool {
     }
 }
 
-struct Indexed {
+struct Indexed<'a> {
     name: BTreeSet<String>,
     local: BTreeSet<String>,
+    original_name: Option<&'a str>,
+    original_local: Option<BTreeSet<String>>,
     counts: BTreeMap<String, usize>,
     length: usize,
     namespace: BTreeSet<String>,
 }
 /// Return document indices in relevance order, preserving input order for ties.
 pub fn rank(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<(usize, f64)> {
+    rank_with_original_names(query, documents, limit, |_| None)
+}
+
+/// Also index the unshortened name provided for each published name. The
+/// returned indices still refer to the supplied documents.
+pub fn rank_with_original_names<'a>(
+    query: &str,
+    documents: &[SearchDocument],
+    limit: usize,
+    original_name: impl Fn(&str) -> Option<&'a str>,
+) -> Vec<(usize, f64)> {
     let query_terms: BTreeSet<_> = tokenize(query).into_iter().collect();
     if query_terms.is_empty() || documents.is_empty() || limit == 0 {
         return vec![];
     }
+    let local_terms = |name: &str| {
+        tokenize(name.rsplit("__").next().unwrap_or_default())
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
     let indexed: Vec<_> = documents
         .iter()
         .map(|document| {
@@ -211,11 +252,16 @@ pub fn rank(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<(usi
             for token in &tokens {
                 *counts.entry(token.clone()).or_default() += 1;
             }
+            let original_name = original_name(&document.tool.name);
+            let mut name: BTreeSet<_> = tokenize(&document.tool.name).into_iter().collect();
+            if let Some(original) = original_name {
+                name.extend(tokenize(original));
+            }
             Indexed {
-                name: tokenize(&document.tool.name).into_iter().collect(),
-                local: tokenize(document.tool.name.rsplit("__").next().unwrap_or_default())
-                    .into_iter()
-                    .collect(),
+                name,
+                local: local_terms(&document.tool.name),
+                original_name,
+                original_local: original_name.map(local_terms),
                 counts,
                 length: tokens.len(),
                 namespace: tokenize(&document.namespace).into_iter().collect(),
@@ -247,6 +293,13 @@ pub fn rank(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<(usi
         .collect();
     let full_name_bonus: f64 = weights.values().sum();
     let exact_query = normalize_name(query);
+    let exact_suffix = format!("__{exact_query}");
+    let exact_name = |name: &str| {
+        let name = normalize_name(name);
+        name == exact_query || name.ends_with(&exact_suffix)
+    };
+    let full_local_name =
+        |terms: &BTreeSet<String>| !terms.is_empty() && terms.is_subset(&query_terms);
     let mut matches = Vec::new();
     for (index, document) in indexed.iter().enumerate() {
         let norm = 1.2 * (1.0 - 0.75 + 0.75 * document.length as f64 / average);
@@ -271,11 +324,16 @@ pub fn rank(query: &str, documents: &[SearchDocument], limit: usize) -> Vec<(usi
         if score == 0.0 {
             continue;
         }
-        if !document.local.is_empty() && document.local.is_subset(&query_terms) {
+        if full_local_name(&document.local)
+            || document
+                .original_local
+                .as_ref()
+                .is_some_and(full_local_name)
+        {
             score += full_name_bonus;
         }
-        let name = normalize_name(&documents[index].tool.name);
-        let exact = name == exact_query || name.ends_with(&format!("__{exact_query}"));
+        let exact = exact_name(&documents[index].tool.name)
+            || document.original_name.is_some_and(exact_name);
         matches.push((index, score, covered, exact));
     }
     matches.sort_by(|a, b| b.3.cmp(&a.3).then(b.2.cmp(&a.2)).then(b.1.total_cmp(&a.1)));
@@ -426,6 +484,26 @@ mod tests {
         );
         assert_eq!(tokenize("cafe\u{301}"), ["café"]);
     }
+    #[test]
+    fn ranking_matches_and_prefers_original_names_without_changing_result_indices() {
+        let server = "s".repeat(54);
+        let published = format!("mcp__{}_0123abcd", "s".repeat(50));
+        let original = format!("mcp__{server}__get_widget");
+        let documents = [
+            document("fixture", "Get widget information"),
+            document(&published, "Fixture"),
+        ];
+        let names = BTreeMap::from([(published.clone(), original.clone())]);
+        for query in ["get_widget", &original, &published] {
+            let matches = rank_with_original_names(query, &documents, 1, |name| {
+                names.get(name).map(String::as_str)
+            });
+            assert_eq!(matches[0].0, 1, "{query}");
+        }
+        assert_eq!(rank("get_widget", &documents, 1)[0].0, 0);
+        assert_eq!(documents[1].tool.name, published);
+    }
+
     struct HiddenTool;
     #[async_trait::async_trait]
     impl Tool for HiddenTool {

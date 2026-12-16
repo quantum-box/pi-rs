@@ -1745,6 +1745,10 @@ pub struct Conversation {
     has_session_labels: bool,
     #[serde(skip)]
     forked_session_labels: Vec<SessionLabelEntry>,
+    #[serde(skip)]
+    session_checkout: Option<SessionCheckout>,
+    #[serde(skip)]
+    session_branch_summary: Option<SessionBranchSummary>,
     #[serde(default)]
     pub queue_modes: QueueModes,
     #[serde(default)]
@@ -1955,6 +1959,15 @@ fn record_tool_result(
         Outcome::Structured { data, attachments } => {
             (None, Some(data.clone()), attachments.clone())
         }
+        Outcome::StructuredWithDetails {
+            data,
+            attachments,
+            details,
+        } => (
+            Some(details.clone()),
+            Some(data.clone()),
+            attachments.clone(),
+        ),
         _ => (None, None, Vec::new()),
     };
     let mut derived_indices = Vec::new();
@@ -2179,7 +2192,7 @@ fn model_tool_content(
     index: usize,
     outcome: &Outcome,
 ) -> String {
-    if matches!(outcome, Outcome::Structured { .. })
+    if outcome.is_structured()
         && calls
             .get(index)
             .is_some_and(|call| filters.output_schemas.contains_key(&call.name))
@@ -3538,6 +3551,47 @@ pub struct SessionMessageEntry {
     pub context_replacement: bool,
     /// The summary and first retained identity for a recorded compaction.
     pub compaction: Option<SessionCompaction>,
+    /// Present when this model-context message represents an archived branch.
+    pub branch_summary: Option<Box<SessionBranchSummary>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBranchSummary {
+    pub id: Uuid,
+    pub from_id: Uuid,
+    pub summary: String,
+}
+
+impl SessionBranchSummary {
+    const PREFIX: &str =
+        "The user navigated away from the following branch. Summary of the abandoned branch:\n\n";
+
+    fn message(&self) -> Message {
+        Message::User {
+            content: format!("{}{}", Self::PREFIX, self.summary),
+        }
+    }
+}
+
+/// A snapshot of the abandoned entries and the session version they came from.
+/// A host may generate a summary without holding the session's writer gate.
+pub struct SessionBranchSummaryPlan {
+    conversation: Uuid,
+    target: Uuid,
+    version: u64,
+    leaf: Option<Uuid>,
+    config: Config,
+    messages: Vec<SessionMessageEntry>,
+}
+
+impl SessionBranchSummaryPlan {
+    pub fn messages(&self) -> &[SessionMessageEntry] {
+        &self.messages
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3618,6 +3672,24 @@ pub struct SessionTreeEntry {
     pub label: Option<SessionLabelEntry>,
 }
 
+impl SessionTreeEntry {
+    fn navigation_target(&self) -> (Option<Uuid>, Option<&SessionMessageEntry>) {
+        match &self.entry {
+            SessionEntry::Message(message)
+                if message.compaction.is_none()
+                    && message.branch_summary.is_none()
+                    && matches!(
+                        message.message,
+                        Message::User { .. } | Message::UserWithImages { .. }
+                    ) =>
+            {
+                (self.parent_id, Some(message))
+            }
+            _ => (Some(self.entry.id()), None),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionTree {
     pub entries: Vec<SessionTreeEntry>,
@@ -3626,7 +3698,44 @@ pub struct SessionTree {
 
 enum SessionTreeEvent {
     ContextStart,
+    Checkout(Option<Uuid>),
     Entry(SessionEntry),
+}
+
+#[derive(Clone, Debug)]
+enum SessionCheckout {
+    Root,
+    Entry {
+        id: Uuid,
+        source: crate::transcript::Cursor,
+        prefix_histories: Option<Vec<Option<MessageHistory>>>,
+    },
+}
+
+enum CheckoutBatch {
+    Append { stable_prefix: usize, added: usize },
+    BlockReset { messages: usize },
+}
+
+impl CheckoutBatch {
+    fn prefix_lengths(&self, count: usize) -> Result<(usize, usize), Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let (base, added) = match *self {
+            Self::Append {
+                stable_prefix,
+                added,
+            } => (stable_prefix, added),
+            Self::BlockReset { messages } => (0, messages),
+        };
+        if count == 0 || count >= added {
+            return Err(InvalidSnapshot.into());
+        }
+        Ok((
+            base.checked_add(count).ok_or(InvalidSnapshot)?,
+            base.checked_add(added).ok_or(InvalidSnapshot)?,
+        ))
+    }
 }
 
 struct SessionMessageBatch {
@@ -4861,6 +4970,19 @@ pub enum ForkBoundary {
     Display { entry_id: Uuid },
 }
 
+enum ResetForkCut {
+    Replay {
+        state: Box<Conversation>,
+        position: crate::transcript::Cursor,
+        revision: u64,
+        checks: Vec<Check>,
+    },
+    Anchored {
+        reset: Uuid,
+        checks: Vec<Check>,
+    },
+}
+
 /// An immutable link to the conversation that exposed the selected history.
 /// The source may be an earlier ancestor for inherited entries.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4898,6 +5020,13 @@ impl ForkParent {
 struct DisplayForkOrigin {
     source: Uuid,
     observation: u64,
+}
+
+struct DisplayEntryCut {
+    source: Uuid,
+    observation: crate::observer::Cursor,
+    visible_writes: usize,
+    checks: Vec<Check>,
 }
 
 fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
@@ -7028,10 +7157,9 @@ impl Harness {
                     .map_err(|error| {
                         Error::Invalid(format!("invalid checkpointable raw result: {error}"))
                     })?;
-            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(
-                outcome @ Outcome::Structured { .. },
-            ) = evidence
-                && let Outcome::Structured { ref data, .. } = outcome
+            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome) = evidence
+                && let Outcome::Structured { ref data, .. }
+                | Outcome::StructuredWithDetails { ref data, .. } = outcome
                 && (!local_schema_references(schema)
                     || jsonschema::validator_for(schema)
                         .map_or(true, |validator| !validator.is_valid(data)))
@@ -8636,6 +8764,8 @@ impl Harness {
                     other => Error::Signal(other),
                 })?;
         let mut state = state.clone();
+        let checkout = state.session_checkout.take();
+        let branch_summary = state.session_branch_summary.take();
         validate_pending_reset_blocks(&state)?;
         let key = Self::key(state.id);
         let base = self
@@ -8786,8 +8916,10 @@ impl Harness {
                 }
             }
         }
+        let preserve_block_prefix = checkout.is_none() && !reset_proven && !block_compaction;
         if let Some(previous) = old
             && !previous.content_blocks.is_empty()
+            && preserve_block_prefix
         {
             let unchanged = state.messages.starts_with(&previous.messages)
                 && previous
@@ -8796,7 +8928,7 @@ impl Harness {
                     .all(|(i, b)| state.content_blocks.get(i) == Some(b))
                 && previous.context_generation == state.context_generation
                 && state.resets == previous.resets;
-            if !unchanged && !reset_proven && !block_compaction {
+            if !unchanged {
                 return Err(crate::transcript::Error::UnsupportedContentBlocks.into());
             }
         }
@@ -8840,8 +8972,7 @@ impl Harness {
                     false,
                 )
                 .is_none()
-                || (!block_compaction
-                    && !reset_proven
+                || (preserve_block_prefix
                     && index < old_len
                     && old.and_then(|s| s.content_blocks.get(&index)) != Some(binding))
             {
@@ -8853,7 +8984,11 @@ impl Harness {
                 "independent compaction proof changed".into(),
             ));
         }
-        let change = if let Some((system_end, first_kept)) = compacted {
+        let change = if matches!(checkout, Some(SessionCheckout::Root)) {
+            Some(TranscriptChange::Replace(Vec::new()))
+        } else if checkout.is_some() {
+            None
+        } else if let Some((system_end, first_kept)) = compacted {
             let previous = old.unwrap();
             let (source, created) =
                 self.resolved_occurrences_with_ids(state.id, previous.transcript.clone().unwrap())?;
@@ -9024,7 +9159,7 @@ impl Harness {
         let new_blocks: Vec<_> = state
             .content_blocks
             .range(if reset_proven { 0 } else { old_len }..)
-            .filter(|_| !block_compaction)
+            .filter(|_| !block_compaction && checkout.is_none())
             .map(|(&index, binding)| (index, binding.clone()))
             .collect();
         if !new_blocks.is_empty() {
@@ -9049,7 +9184,57 @@ impl Harness {
             }
         }
         let mut atomic_evidence: Option<(u64, Vec<Check>, Vec<Mutation>)> = None;
-        let prepared = if let Some(plan) = atomic_resets {
+        let prepared = if let Some(summary) = &branch_summary {
+            let previous = old
+                .and_then(|prior| prior.transcript.as_ref())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let mut records = Vec::new();
+            let (source, change) = match checkout.as_ref() {
+                Some(SessionCheckout::Root) => (
+                    previous,
+                    TranscriptChange::ReplaceV2 {
+                        messages: vec![summary.message()],
+                        ids: vec![summary.id],
+                        commit,
+                        origin: state.id,
+                    },
+                ),
+                Some(SessionCheckout::Entry {
+                    source,
+                    prefix_histories,
+                    ..
+                }) => {
+                    if let Some(histories) = prefix_histories {
+                        let cut = TranscriptChange::ForkCut {
+                            messages: state.messages[..state.messages.len() - 1].to_vec(),
+                            histories: histories.clone(),
+                            commit,
+                            origin: state.id,
+                        };
+                        let blocks: Vec<_> = state.content_blocks.values().cloned().collect();
+                        records.push((
+                            serde_json::to_value(cut)?,
+                            (!blocks.is_empty()).then_some(blocks),
+                        ));
+                    }
+                    (
+                        source,
+                        TranscriptChange::AppendV2 {
+                            messages: vec![summary.message()],
+                            ids: vec![summary.id],
+                            commit,
+                            origin: state.id,
+                        },
+                    )
+                }
+                None => return Err(crate::fork::Error::InvalidSnapshot.into()),
+            };
+            records.push((serde_json::to_value(change)?, None));
+            let (batch, cursor) = crate::transcript::Transcript::new(self.owner.store(), state.id)
+                .prepare_checkout_append(previous, source, &records)?;
+            state.transcript = Some(cursor);
+            Some(batch)
+        } else if let Some(plan) = atomic_resets {
             let steps = plan.steps;
             use crate::reset_manifest::{ExpectedBinding, ManifestCursor, ResetCut, ResetManifest};
             if steps.len() < 2 {
@@ -9322,6 +9507,34 @@ impl Harness {
             atomic_evidence = Some((revision, checks, mutations));
             state.transcript = Some(anchor_cursor);
             Some(batch)
+        } else if let Some(SessionCheckout::Entry {
+            source,
+            prefix_histories,
+            ..
+        }) = &checkout
+        {
+            let previous = old
+                .and_then(|prior| prior.transcript.as_ref())
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let transcript = crate::transcript::Transcript::new(self.owner.store(), state.id);
+            let (batch, cursor) = if let Some(histories) = prefix_histories {
+                let cut = TranscriptChange::ForkCut {
+                    messages: state.messages.clone(),
+                    histories: histories.clone(),
+                    commit,
+                    origin: state.id,
+                };
+                transcript.prepare_checkout_projection(
+                    previous,
+                    source,
+                    &serde_json::to_value(cut)?,
+                    state.content_blocks.values().cloned().collect(),
+                )?
+            } else {
+                transcript.prepare_checkout(previous, source)?
+            };
+            state.transcript = Some(cursor);
+            Some(batch)
         } else if expected == Expected::Missing
             && let Some(len) = state.block_fork_cut
         {
@@ -9421,7 +9634,15 @@ impl Harness {
             event["_reset_baseline_sha256"] =
                 serde_json::Value::String(reset_baseline_digest(baseline)?);
         }
-        if let Some(info) = state.session_info.as_ref()
+        if let Some(checkout) = checkout {
+            event["session_checkout"] = match checkout {
+                SessionCheckout::Root => serde_json::Value::Null,
+                SessionCheckout::Entry { id, .. } => serde_json::to_value(id)?,
+            };
+            if let Some(summary) = branch_summary {
+                event["session_branch_summary"] = serde_json::to_value(summary)?;
+            }
+        } else if let Some(info) = state.session_info.as_ref()
             && old.is_some_and(|old| old.session_info.as_ref() != Some(info))
         {
             event["session_info"] = serde_json::to_value(info)?;
@@ -10106,6 +10327,8 @@ impl Harness {
             last_session_label: None,
             has_session_labels: false,
             forked_session_labels: Vec::new(),
+            session_checkout: None,
+            session_branch_summary: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],
@@ -10429,6 +10652,30 @@ impl Harness {
         )
     }
 
+    fn append_documents_unchanged(
+        &self,
+        previous_key: &[u8],
+        append_key: &[u8],
+        revision: u64,
+    ) -> Result<bool, Error> {
+        let store = self.owner.store();
+        let Some(previous_revision) = store.document_cut(previous_key)? else {
+            return Ok(false);
+        };
+        if previous_revision >= revision {
+            return Ok(previous_revision == revision);
+        }
+        // A newer cut can include writes made between the two conversation
+        // commits. The latest document revision must predate the append itself.
+        let previous = store.first_commit_for_key(previous_key)?;
+        let documents = store.document_commit_sequence(revision)?;
+        let append = store.first_commit_for_key(append_key)?;
+        Ok(matches!((previous, documents, append),
+            (Some(previous), Some(documents), Some(append))
+                if previous < documents && documents < append
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn fork_at_selected(
         &mut self,
@@ -10437,7 +10684,7 @@ impl Harness {
         boundary: ForkBoundary,
         prefix: Option<(usize, usize)>,
         application_cut: Option<(u64, Vec<crate::application_entry::ApplicationEntry>)>,
-        reset_cut: Option<(Conversation, crate::transcript::Cursor, u64, Vec<Check>)>,
+        reset_cut: Option<ResetForkCut>,
         display_cut: Option<usize>,
         evidence: &[Check],
         membership: &crate::session_membership::ForkMembershipProof,
@@ -10459,9 +10706,9 @@ impl Harness {
             .get(key.as_bytes())?
             .ok_or(crate::fork::Error::InvalidCursor)?;
         let revision = match (&application_cut, &reset_cut) {
-            (_, Some((_, _, revision, _))) => *revision,
-            (Some((revision, _)), None) => *revision,
-            (None, None) => self
+            (_, Some(ResetForkCut::Replay { revision, .. })) => *revision,
+            (Some((revision, _)), _) => *revision,
+            (None, _) => self
                 .owner
                 .store()
                 .document_cut(key.as_bytes())?
@@ -10473,7 +10720,12 @@ impl Harness {
                 .checked_sub(1)
                 .ok_or(crate::fork::Error::InvalidSnapshot)?;
             let previous_key = format!("runtime/fork/{}/{:020}", id, previous);
-            if self.owner.store().document_cut(previous_key.as_bytes())? != Some(revision) {
+            let unchanged = if reset_cut.is_none() {
+                self.append_documents_unchanged(previous_key.as_bytes(), key.as_bytes(), revision)?
+            } else {
+                self.owner.store().document_cut(previous_key.as_bytes())? == Some(revision)
+            };
+            if !unchanged {
                 return Err(crate::fork::Error::InvalidSnapshot.into());
             }
         }
@@ -10488,7 +10740,20 @@ impl Harness {
             }
             writes.truncate(len);
         }
-        if let Some((cut, position, _, _)) = &reset_cut {
+        if let Some(ResetForkCut::Anchored { reset, .. }) = &reset_cut {
+            let writes = value
+                .pointer_mut("/documents/pi-rs~1runtime~1application-writes")
+                .and_then(serde_json::Value::as_array_mut)
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            let after_reset = serde_json::to_value(reset)?;
+            writes.retain(|write| write.get("after_reset") != Some(&after_reset));
+        }
+        if let Some(ResetForkCut::Replay {
+            state: cut,
+            position,
+            ..
+        }) = &reset_cut
+        {
             value["_transcript"] = serde_json::to_value(position)?;
             value["config"] = serde_json::to_value(&cut.config)?;
             value["submissions"] = serde_json::to_value(&cut.submissions)?;
@@ -10689,6 +10954,8 @@ impl Harness {
             last_session_label: None,
             has_session_labels,
             forked_session_labels,
+            session_checkout: None,
+            session_branch_summary: None,
             config: point.config,
             queue_modes: point
                 .documents
@@ -10838,9 +11105,13 @@ impl Harness {
             membership
                 .append_to(state.id, &mut batch)
                 .map_err(|error| Error::Invalid(format!("fork session membership: {error}")))?;
-            if let Some((_, _, _, checks)) = &reset_cut {
-                batch.checks.extend(checks.clone());
-            } else {
+            if let Some(
+                ResetForkCut::Replay { checks, .. } | ResetForkCut::Anchored { checks, .. },
+            ) = &reset_cut
+            {
+                batch.checks.extend_from_slice(checks);
+            }
+            if !matches!(reset_cut, Some(ResetForkCut::Replay { .. })) {
                 self.record_display_fork_origin(&state, id, cursor, &mut batch)?;
             }
             if let Some((_, entries)) = &application_cut {
@@ -11136,8 +11407,35 @@ impl Harness {
     /// Fork a display write whose placement and visible ancestry can be
     /// authenticated. Ambiguous and untracked cuts are rejected.
     pub fn fork_by_display_entry_id(&mut self, id: Uuid, entry_id: Uuid) -> Result<Uuid, Error> {
-        let _bounded_reads = crate::transcript::BoundedForkReads::enter();
-        let _bounded_runtime_reads = durable_store::BoundedReadScope::enter(
+        let _reads = Self::display_entry_read_scope();
+        let membership = self.fork_membership_proof(id)?;
+        let _proof_scope = ResetProofScope::enter();
+        let cut = self.prepare_display_entry_cut(id, entry_id)?;
+        #[cfg(test)]
+        DISPLAY_FORK_BEFORE_SAVE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        self.fork_at_selected(
+            cut.source,
+            cut.observation,
+            ForkBoundary::Display { entry_id },
+            None,
+            None,
+            None,
+            Some(cut.visible_writes),
+            &cut.checks,
+            &membership,
+        )
+    }
+
+    fn display_entry_read_scope() -> (
+        crate::transcript::BoundedForkReads,
+        durable_store::BoundedReadScope,
+    ) {
+        let transcript = crate::transcript::BoundedForkReads::enter();
+        let runtime = durable_store::BoundedReadScope::enter(
             &[
                 b"runtime/conversation/",
                 b"runtime/fork/",
@@ -11151,27 +11449,25 @@ impl Harness {
             ],
             crate::transcript::DISPLAY_FORK_RECORD_LIMIT,
         );
-        let membership = self.fork_membership_proof(id)?;
-        let _proof_scope = ResetProofScope::enter();
-        self.fork_by_display_entry_with_origin(
-            id,
-            entry_id,
-            None,
-            Vec::new(),
-            &mut HashSet::new(),
-            &membership,
-        )
+        (transcript, runtime)
     }
 
-    fn fork_by_display_entry_with_origin(
-        &mut self,
+    fn prepare_display_entry_cut(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<DisplayEntryCut, Error> {
+        self.display_entry_cut_with_origin(id, entry_id, None, Vec::new(), &mut HashSet::new())
+    }
+
+    fn display_entry_cut_with_origin(
+        &self,
         id: Uuid,
         entry_id: Uuid,
         through: Option<crate::observer::Cursor>,
         mut checks: Vec<Check>,
         visited: &mut HashSet<Uuid>,
-        membership: &crate::session_membership::ForkMembershipProof,
-    ) -> Result<Uuid, Error> {
+    ) -> Result<DisplayEntryCut, Error> {
         if visited.len() >= 32 || !visited.insert(id) {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
@@ -11328,13 +11624,12 @@ impl Harness {
                             expected: Expected::Version(source.version),
                         },
                     ]);
-                    return self.fork_by_display_entry_with_origin(
+                    return self.display_entry_cut_with_origin(
                         origin.source,
                         entry_id,
                         Some(crate::observer::Cursor(origin.observation)),
                         checks,
                         visited,
-                        membership,
                     );
                 }
                 snapshot
@@ -11376,23 +11671,12 @@ impl Harness {
                         if before.map(|entry| entry.value) != after.map(|entry| entry.value) {
                             return Err(crate::fork::Error::InvalidSnapshot.into());
                         }
-                        #[cfg(test)]
-                        DISPLAY_FORK_BEFORE_SAVE.with(|hook| {
-                            if let Some(hook) = hook.borrow_mut().take() {
-                                hook();
-                            }
+                        return Ok(DisplayEntryCut {
+                            source: id,
+                            observation: record.cursor,
+                            visible_writes: index + 1,
+                            checks,
                         });
-                        return self.fork_at_selected(
-                            id,
-                            record.cursor,
-                            ForkBoundary::Display { entry_id },
-                            None,
-                            None,
-                            None,
-                            Some(index + 1),
-                            &checks,
-                            membership,
-                        );
                     }
                 }
                 prior = Some((snapshot, observed, writes, revision));
@@ -11406,8 +11690,8 @@ impl Harness {
     }
 
     /// Fork at the commit that first exposed this complete message batch.
-    /// Interior positions require proof of unchanged fork state or a tool-free
-    /// append changing only config; incomplete tool transcripts are rejected.
+    /// Interior positions require a proven append or a replay-authenticated
+    /// reset. Incomplete tool transcripts are rejected.
     pub fn fork_at_position(&mut self, id: Uuid, position: ViewCursor) -> Result<Uuid, Error> {
         let membership = self.fork_membership_proof(id)?;
         self.fork_at_position_with_membership(id, position, &membership)
@@ -11463,6 +11747,7 @@ impl Harness {
             | TranscriptChange::AppendV4 { stable_prefix, .. } => Some(*stable_prefix),
             _ => None,
         };
+        let replacement = matches!(change, TranscriptChange::ReplaceV2 { .. });
         let (messages, _, metadata) = change.parts()?;
         let (commit, origin) = metadata
             .as_ref()
@@ -11501,11 +11786,12 @@ impl Harness {
                 .ok_or(crate::fork::Error::InvalidSnapshot)?,
         )?;
         if reference.as_ref() != Some(&position.cursor) {
-            if count != messages.len() {
-                return Err(crate::fork::Error::InvalidSnapshot.into());
-            }
-            let (cut, revision, checks) =
+            let (mut cut, revision, checks) =
                 self.prove_failure_reset_cut(id, &position.cursor, commit)?;
+            let prefix = (count < messages.len()).then_some((count, messages.len()));
+            if prefix.is_some() {
+                Self::exclude_unreached_reset_writes(&mut cut)?;
+            }
             let entry_id = metadata
                 .as_ref()
                 .and_then(|(ids, _, _)| ids.get(count - 1).copied())
@@ -11514,9 +11800,14 @@ impl Harness {
                 id,
                 record.cursor,
                 ForkBoundary::Message { entry_id },
+                prefix,
                 None,
-                None,
-                Some((cut, position.cursor, revision, checks)),
+                Some(ResetForkCut::Replay {
+                    state: Box::new(cut),
+                    position: position.cursor,
+                    revision,
+                    checks,
+                }),
                 None,
                 &[],
                 membership,
@@ -11571,8 +11862,15 @@ impl Harness {
             .and_then(|(ids, _, _)| ids.get(count - 1).copied())
             .or_else(|| compacted_metadata.as_ref().map(|(_, _, _, id, _)| *id))
             .ok_or(crate::fork::Error::InvalidSnapshot)?;
+        let mut reset_cut = None;
         let prefix = if count == messages.len() {
             None
+        } else if replacement {
+            let (reset, checks) = self
+                .anchored_block_reset(id, commit, &position.cursor)?
+                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+            reset_cut = Some(ResetForkCut::Anchored { reset, checks });
+            Some((count, messages.len()))
         } else {
             let prefix = stable_prefix.ok_or(crate::fork::Error::InvalidSnapshot)?;
             let total = prefix
@@ -11589,11 +11887,107 @@ impl Harness {
             ForkBoundary::Message { entry_id },
             prefix,
             None,
-            None,
+            reset_cut,
             None,
             &[],
             membership,
         )
+    }
+
+    fn anchored_block_reset(
+        &self,
+        conversation: Uuid,
+        observation: u64,
+        position: &crate::transcript::Cursor,
+    ) -> Result<Option<(Uuid, Vec<Check>)>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+        let transcript = crate::transcript::Transcript::new(self.owner.store(), conversation);
+        let page = transcript.read_with_blocks(position, std::num::NonZeroUsize::MIN)?;
+        let entry = page.records.first().ok_or(InvalidSnapshot)?;
+        let Some(blocks) = entry
+            .content_blocks
+            .as_ref()
+            .filter(|blocks| !blocks.is_empty())
+        else {
+            return Ok(None);
+        };
+        let TranscriptChange::ReplaceV2 {
+            messages,
+            ids,
+            origin,
+            commit,
+        } = serde_json::from_value(entry.value.clone())?
+        else {
+            return Ok(None);
+        };
+        let previous = observation
+            .checked_sub(1)
+            .filter(|id| *id != 0)
+            .ok_or(InvalidSnapshot)?;
+        if origin != conversation
+            || commit != observation
+            || self
+                .session_observation_transcript(conversation, observation)?
+                .as_ref()
+                != Some(position)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        let previous_checks = self.fork_anchor_checks(conversation, previous)?;
+        let current_checks = self.fork_anchor_checks(conversation, observation)?;
+        let snapshot = |check: &Check, index| -> Result<serde_json::Value, Error> {
+            let entry = self.owner.store().get(&check.key)?.ok_or(InvalidSnapshot)?;
+            if check.expected != Expected::Version(entry.version) {
+                return Err(InvalidSnapshot.into());
+            }
+            let snapshot: serde_json::Value = serde_json::from_slice(&entry.value)?;
+            let record = self.session_observation(conversation, index)?;
+            if snapshot.get("_transcript") != record.value.get("_transcript")
+                || snapshot.pointer("/documents/pi-rs~1runtime~1resets")
+                    != record.value.get("resets")
+            {
+                return Err(InvalidSnapshot.into());
+            }
+            Ok(record.value)
+        };
+        let before = snapshot(&previous_checks[1], previous)?;
+        let after = snapshot(&current_checks[1], observation)?;
+        let prior = serde_json::from_value(before["_transcript"].clone())?;
+        let before: Vec<crate::reset::Reset> = serde_json::from_value(before["resets"].clone())?;
+        let after: Vec<crate::reset::Reset> = serde_json::from_value(after["resets"].clone())?;
+        let [reset] = after
+            .strip_prefix(before.as_slice())
+            .ok_or(InvalidSnapshot)?
+        else {
+            return Err(InvalidSnapshot.into());
+        };
+        let handoff = reset.message();
+        let offset = usize::from(handoff.is_some());
+        if messages.len() != offset + blocks.len()
+            || ids.len() != messages.len()
+            || handoff
+                .as_ref()
+                .is_some_and(|message| messages.first() != Some(message))
+            || messages[offset..]
+                .iter()
+                .zip(&ids[offset..])
+                .zip(blocks)
+                .any(|((message, id), binding)| {
+                    !matches!(message, Message::User { content } if content.is_empty())
+                        || *id != binding.message_id
+                })
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        let anchor = format!("runtime/fork/{conversation}/{observation:020}");
+        let mut checks = previous_checks.to_vec();
+        checks.extend(current_checks);
+        checks.extend(transcript.atomic_append_checks(
+            anchor.as_bytes(),
+            &prior,
+            std::slice::from_ref(position),
+        )?);
+        Ok(Some((reset.id, checks)))
     }
 
     fn original_occurrence_position(
@@ -11832,11 +12226,23 @@ impl Harness {
             leaf_id: None,
         };
         let mut latest_labels = HashMap::new();
+        let mut visited = HashSet::new();
         for event in events.into_iter().rev() {
-            let SessionTreeEvent::Entry(entry) = event else {
-                tree.leaf_id = None;
-                continue;
+            let entry = match event {
+                SessionTreeEvent::Entry(entry) => entry,
+                SessionTreeEvent::ContextStart => {
+                    tree.leaf_id = None;
+                    continue;
+                }
+                SessionTreeEvent::Checkout(entry) => {
+                    if entry.is_some_and(|entry| !visited.contains(&entry)) {
+                        return Err(crate::fork::Error::InvalidSnapshot.into());
+                    }
+                    tree.leaf_id = entry;
+                    continue;
+                }
             };
+            visited.insert(entry.id());
             if let SessionEntry::Label { entry, .. } = &entry {
                 latest_labels.insert(entry.target_id, entry.clone());
             }
@@ -11853,6 +12259,464 @@ impl Harness {
                 .filter(|label| label.label.is_some());
         }
         Ok(tree)
+    }
+
+    /// Move a settled session to the inclusive context of a recorded entry.
+    /// The previous branch remains in the session tree and can be revisited.
+    pub fn checkout_session_entry(&mut self, id: Uuid, entry_id: Uuid) -> Result<(), Error> {
+        self.move_session_entry(id, entry_id, false, None)
+            .map(|_| ())
+    }
+
+    /// Move to a recorded entry, or to the parent of a user input and return
+    /// that input as a draft. Selecting a root user input starts an empty path.
+    pub fn navigate_session_entry(
+        &mut self,
+        id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.move_session_entry(id, entry_id, true, None)
+    }
+
+    pub fn plan_session_branch_summary(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        use crate::fork::Error::InvalidCursor;
+
+        let (state, version) = self.load(id)?;
+        Self::ensure_session_can_checkout(&state)?;
+        let tree = self.session_tree(&self.session_entries_start(id)?)?;
+        let nodes: HashMap<_, _> = tree
+            .entries
+            .iter()
+            .map(|node| (node.entry.id(), node))
+            .collect();
+        let selected = nodes.get(&entry_id).ok_or(InvalidCursor)?;
+        let (mut current, _) = selected.navigation_target();
+        let mut retained_path = HashSet::new();
+        while let Some(entry) = current {
+            retained_path.insert(entry);
+            current = nodes.get(&entry).ok_or(InvalidCursor)?.parent_id;
+        }
+        current = tree.leaf_id;
+        let mut messages = Vec::new();
+        while let Some(entry) = current.filter(|entry| !retained_path.contains(entry)) {
+            let node = nodes.get(&entry).ok_or(InvalidCursor)?;
+            if let SessionEntry::Message(message) = &node.entry
+                && !matches!(message.message, Message::Tool { .. })
+            {
+                messages.push(message.clone());
+            }
+            current = node.parent_id;
+        }
+        messages.reverse();
+        Ok(SessionBranchSummaryPlan {
+            conversation: id,
+            target: entry_id,
+            version,
+            leaf: tree.leaf_id,
+            config: state.config,
+            messages,
+        })
+    }
+
+    pub fn finish_session_branch_summary(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        summary: Option<String>,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        let summary = match (plan.leaf, summary, plan.messages.is_empty()) {
+            (Some(from_id), Some(summary), false)
+                if !summary.trim().is_empty() && summary.len() <= 256 * 1024 =>
+            {
+                Some(SessionBranchSummary {
+                    id: Uuid::new_v4(),
+                    from_id,
+                    summary,
+                })
+            }
+            (_, None, true) => None,
+            _ => return Err(Error::Invalid("Invalid branch summary".into())),
+        };
+        self.move_session_entry(
+            plan.conversation,
+            plan.target,
+            true,
+            Some((plan.version, summary)),
+        )
+    }
+
+    fn active_branch_summaries(
+        &self,
+        state: &Conversation,
+    ) -> Result<std::collections::BTreeMap<usize, SessionBranchSummary>, Error> {
+        let mut summaries = std::collections::BTreeMap::new();
+        let is_candidate = |message: &Message| matches!(message, Message::User { content } if content.starts_with(SessionBranchSummary::PREFIX));
+        if !state.messages.iter().any(is_candidate) {
+            return Ok(summaries);
+        }
+        let Some(cursor) = &state.transcript else {
+            return Ok(summaries);
+        };
+        for (index, (message, history)) in self
+            .resolved_occurrences(state.id, cursor.clone())?
+            .into_iter()
+            .enumerate()
+        {
+            let Some(history) = history.filter(|_| is_candidate(&message)) else {
+                continue;
+            };
+            let observation = self.session_observation(history.origin, history.commit)?;
+            if let Some(summary) = observation.value.get("session_branch_summary") {
+                self.authenticate_fork_anchor(history.origin, history.commit)?;
+                let summary: SessionBranchSummary = serde_json::from_value(summary.clone())?;
+                if summary.id == history.id && summary.message() == message {
+                    summaries.insert(index, summary);
+                }
+            }
+        }
+        Ok(summaries)
+    }
+
+    fn ensure_session_can_checkout(state: &Conversation) -> Result<(), Error> {
+        if !matches!(state.phase, Phase::Idle | Phase::FailedIdle)
+            || state.input_run_active()
+            || state.abort_requested
+            || !state.pending_resets.is_empty()
+            || state.pending_independent_summary.is_some()
+            || state.active_manual_compaction.is_some()
+            || state
+                .manual_compactions
+                .iter()
+                .any(|operation| operation.status == ManualCompactionStatus::Running)
+            || state
+                .submissions
+                .iter()
+                .any(|input| matches!(input.status, Status::Queued | Status::Running))
+            || state
+                .application_writes
+                .iter()
+                .any(|write| !write.placed && !write.withdrawn)
+        {
+            return Err(crate::fork::Error::Unsettled.into());
+        }
+        Ok(())
+    }
+
+    fn move_session_entry(
+        &mut self,
+        id: Uuid,
+        entry_id: Uuid,
+        reedit_user: bool,
+        summary_plan: Option<(u64, Option<SessionBranchSummary>)>,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        use crate::fork::Error::{InvalidCursor, InvalidSnapshot};
+
+        let (mut state, version) = self.load(id)?;
+        Self::ensure_session_can_checkout(&state)?;
+        let summary = match summary_plan {
+            Some((expected, summary)) if expected == version => summary,
+            Some(_) => {
+                return Err(Error::Invalid(
+                    "Session changed during branch summarization".into(),
+                ));
+            }
+            None => None,
+        };
+        let tree = self.session_tree(&self.session_entries_start(id)?)?;
+        let selected = tree
+            .entries
+            .iter()
+            .find(|node| node.entry.id() == entry_id)
+            .ok_or(InvalidCursor)?;
+        let (target, draft) = if reedit_user {
+            selected.navigation_target()
+        } else {
+            (Some(entry_id), None)
+        };
+        let draft = draft.cloned();
+        if tree.leaf_id == target && summary.is_none() {
+            return Ok(draft);
+        }
+        let checks = if let Some(target) = target {
+            let entry = &tree
+                .entries
+                .iter()
+                .find(|node| node.entry.id() == target)
+                .ok_or(InvalidSnapshot)?
+                .entry;
+            self.load_checkout_context(&mut state, version, entry)?
+        } else {
+            state.messages.clear();
+            state.content_blocks.clear();
+            state.session_info = None;
+            state.tool_results.clear();
+            state.occurrence_epoch_proven = true;
+            state.session_checkout = Some(SessionCheckout::Root);
+            Vec::new()
+        };
+        state.phase = Phase::Idle;
+        state.run_failure = None;
+        state.context_generation = Some(Uuid::new_v4());
+        if let Some(summary) = summary {
+            state.messages.push(summary.message());
+            state.session_branch_summary = Some(summary);
+        }
+        let evidence = crate::task_store::OwnedBatch {
+            checks,
+            mutations: Vec::new(),
+        };
+        let merge = self.merge_admissions;
+        self.merge_admissions = false;
+        let result = self.save_composed_locked(
+            &state,
+            Expected::Version(version),
+            None,
+            &[],
+            &[],
+            Some(&evidence),
+        );
+        self.merge_admissions = merge;
+        result.map(|()| draft)
+    }
+
+    fn load_failure_reset_checkout(
+        &self,
+        state: &mut Conversation,
+        entry: Uuid,
+        source: &crate::transcript::Cursor,
+        observation: u64,
+        retain: Option<usize>,
+    ) -> Result<Vec<Check>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let origin = source.transcript_id();
+        let (mut cut, _, checks) = self.prove_failure_reset_cut(origin, source, observation)?;
+        let occurrences = self.resolved_occurrences(origin, source.clone())?;
+        if occurrences
+            .iter()
+            .map(|(message, _)| message)
+            .ne(cut.messages.iter())
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        let retain = retain.unwrap_or(occurrences.len());
+        let prefix = occurrences
+            .get(..retain)
+            .filter(|prefix| !prefix.is_empty())
+            .ok_or(InvalidSnapshot)?;
+        let prefix_histories = prefix
+            .iter()
+            .map(|(_, history)| history.clone())
+            .collect::<Vec<_>>();
+        if prefix_histories.iter().any(Option::is_none)
+            || prefix_histories
+                .last()
+                .and_then(Option::as_ref)
+                .map(|history| history.id)
+                != Some(entry)
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        let prefix_histories = (retain < cut.messages.len()).then_some(prefix_histories);
+        cut.messages.truncate(retain);
+        cut.content_blocks.retain(|index, _| *index < retain);
+        crate::fork::validate_context(&cut.messages)?;
+        state.messages = cut.messages;
+        state.content_blocks = cut.content_blocks;
+        state.session_info = cut.session_info;
+        state.tool_results = cut.tool_results;
+        state.occurrence_epoch_proven = cut.occurrence_epoch_proven;
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: entry,
+            source: source.clone(),
+            prefix_histories,
+        });
+        Ok(checks)
+    }
+
+    fn load_checkout_context(
+        &self,
+        state: &mut Conversation,
+        version: u64,
+        entry: &SessionEntry,
+    ) -> Result<Vec<Check>, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let _reads =
+            matches!(entry, SessionEntry::Custom { .. }).then(Self::display_entry_read_scope);
+        let (origin, observation, position, placement_checks) = match entry {
+            SessionEntry::Message(message) => {
+                let ViewCursor { cursor, remaining } =
+                    self.original_occurrence_position(&message.history, &message.message)?;
+                let interior = !message.history.commit_boundary && message.compaction.is_none();
+                (
+                    message.history.origin,
+                    crate::observer::Cursor(message.history.commit),
+                    Some((cursor, remaining.filter(|_| interior))),
+                    Vec::new(),
+                )
+            }
+            SessionEntry::SessionInfo {
+                origin,
+                observation,
+                ..
+            }
+            | SessionEntry::Label {
+                origin,
+                observation,
+                ..
+            } => (*origin, *observation, None, Vec::new()),
+            SessionEntry::Custom { entry, .. } => {
+                let mut cut = self.prepare_display_entry_cut(state.id, entry.id)?;
+                // The checkout saves this same root under its original CAS.
+                // Keep a conflicting version so it cannot be silently removed.
+                let checkout_root = Check {
+                    key: Self::key(state.id),
+                    expected: Expected::Version(version),
+                };
+                cut.checks.retain(|check| check != &checkout_root);
+                (cut.source, cut.observation, None, cut.checks)
+            }
+        };
+        let anchor = self.fork_anchor_checks(origin, observation.0)?;
+        let source = self
+            .session_observation_transcript(origin, observation.0)?
+            .ok_or(InvalidSnapshot)?;
+        if let Some((cursor, retain)) = position.as_ref().filter(|(cursor, _)| *cursor != source) {
+            return self.load_failure_reset_checkout(
+                state,
+                entry.id(),
+                cursor,
+                observation.0,
+                *retain,
+            );
+        }
+        let store = self.owner.store();
+        let snapshot = store.get(&anchor[1].key)?.ok_or(InvalidSnapshot)?;
+        let snapshot: serde_json::Value = serde_json::from_slice(&snapshot.value)?;
+        if snapshot.get("_transcript") != Some(&serde_json::to_value(&source)?) {
+            return Err(InvalidSnapshot.into());
+        }
+        let mut checks =
+            crate::transcript::Transcript::new(store, origin).fork_source_checks(&source)?;
+        let (mut messages, mut blocks) = self.read_transcript_blocks(origin, source.clone())?;
+        let mut occurrences = self.resolved_occurrences(origin, source.clone())?;
+        if occurrences
+            .iter()
+            .map(|(message, _)| message)
+            .ne(messages.iter())
+        {
+            return Err(InvalidSnapshot.into());
+        }
+        let prefix_histories = if let Some((_, Some(count))) = position {
+            let batch = self.checkout_batch(&source, observation.0, &mut checks)?;
+            let (retain, batch_len) = batch.prefix_lengths(count)?;
+            if batch_len != messages.len()
+                || occurrences[..retain]
+                    .iter()
+                    .any(|(_, history)| history.is_none())
+            {
+                return Err(InvalidSnapshot.into());
+            }
+            let previous = observation.0.checked_sub(1).ok_or(InvalidSnapshot)?;
+            let previous_anchor = self.fork_anchor_checks(origin, previous)?;
+            let revision = store.document_cut(&anchor[1].key)?.ok_or(InvalidSnapshot)?;
+            let unchanged = match batch {
+                CheckoutBatch::Append { .. } => self.append_documents_unchanged(
+                    &previous_anchor[1].key,
+                    &anchor[1].key,
+                    revision,
+                )?,
+                CheckoutBatch::BlockReset { .. } => {
+                    store.document_cut(&previous_anchor[1].key)? == Some(revision)
+                }
+            };
+            if !unchanged {
+                return Err(InvalidSnapshot.into());
+            }
+            checks.extend(previous_anchor);
+            messages.truncate(retain);
+            blocks.retain(|index, _| *index < retain);
+            occurrences.truncate(retain);
+            Some(
+                occurrences
+                    .into_iter()
+                    .map(|(_, history)| history)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        checks.extend(anchor);
+        if !placement_checks.is_empty() {
+            merge_reset_proof_checks(&mut checks, placement_checks);
+        }
+        crate::fork::validate_context(&messages)?;
+        state.messages = messages;
+        state.content_blocks = blocks;
+        state.session_info = serde_json::from_value(
+            snapshot
+                .pointer("/documents/pi-rs~1runtime~1session-info")
+                .cloned()
+                .unwrap_or_default(),
+        )?;
+        state.tool_results = snapshot
+            .pointer("/documents/pi-rs~1runtime~1tool-results")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        state.occurrence_epoch_proven = snapshot
+            .pointer("/documents/pi-rs~1runtime~1occurrence-epoch-proven")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        state.session_checkout = Some(SessionCheckout::Entry {
+            id: entry.id(),
+            source,
+            prefix_histories,
+        });
+        Ok(checks)
+    }
+
+    fn checkout_batch(
+        &self,
+        source: &crate::transcript::Cursor,
+        observation: u64,
+        checks: &mut Vec<Check>,
+    ) -> Result<CheckoutBatch, Error> {
+        use crate::fork::Error::InvalidSnapshot;
+
+        let transcript =
+            crate::transcript::Transcript::new(self.owner.store(), source.transcript_id());
+        let page = transcript.read_with_blocks(source, std::num::NonZeroUsize::MIN)?;
+        let entry = page.records.into_iter().next().ok_or(InvalidSnapshot)?;
+        match serde_json::from_value(entry.value)? {
+            TranscriptChange::AppendV3 {
+                stable_prefix,
+                messages,
+                ..
+            }
+            | TranscriptChange::AppendV4 {
+                stable_prefix,
+                messages,
+                ..
+            } => Ok(CheckoutBatch::Append {
+                stable_prefix,
+                added: messages.len(),
+            }),
+            TranscriptChange::ReplaceV2 { messages, .. } => {
+                let (_, evidence) = self
+                    .anchored_block_reset(source.transcript_id(), observation, source)?
+                    .ok_or(InvalidSnapshot)?;
+                checks.extend(evidence);
+                Ok(CheckoutBatch::BlockReset {
+                    messages: messages.len(),
+                })
+            }
+            _ => Err(InvalidSnapshot.into()),
+        }
     }
 
     /// Read result statuses at their original observations, even when the
@@ -12247,8 +13111,11 @@ impl Harness {
         let anchor: Option<crate::transcript::Cursor> =
             serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?;
         if anchor.as_ref() != Some(&position.cursor) {
-            let (state, _, _) =
+            let (mut state, _, _) =
                 self.prove_failure_reset_cut(source, &position.cursor, record.cursor.0)?;
+            if !message.history.commit_boundary {
+                Self::exclude_unreached_reset_writes(&mut state)?;
+            }
             let retained: HashSet<_> = state
                 .application_writes
                 .into_iter()
@@ -12256,7 +13123,25 @@ impl Harness {
                 .map(|write| write.id)
                 .collect();
             writes.retain(|entry| retained.contains(&entry.id()));
+        } else if !message.history.commit_boundary
+            && let Some((reset, _)) =
+                self.anchored_block_reset(source, record.cursor.0, &position.cursor)?
+        {
+            writes.retain(|entry| !matches!(entry, SessionEntry::Custom { entry, .. } if entry.after_reset == Some(reset)));
         }
+        Ok(())
+    }
+
+    fn exclude_unreached_reset_writes(cut: &mut Conversation) -> Result<(), Error> {
+        // A custom write placed after this reset follows all of its message
+        // occurrences. Earlier resets' writes remain visible.
+        let reset = cut
+            .resets
+            .last()
+            .ok_or(crate::fork::Error::InvalidSnapshot)?
+            .id;
+        cut.application_writes
+            .retain(|write| write.after_reset != Some(reset));
         Ok(())
     }
 
@@ -12330,6 +13215,12 @@ impl Harness {
         let message_cutoff = cutoff.is_some_and(|id| messages.iter().any(|entry| entry.id() == id));
         let mut messages = messages.into_iter();
         let mut events = Vec::new();
+        if let Some(checkout) = record.value.get("session_checkout") {
+            self.authenticate_fork_anchor(source, observation)?;
+            events.push(SessionTreeEvent::Checkout(serde_json::from_value(
+                checkout.clone(),
+            )?));
+        }
         let mut replacement_index = 0;
         for (starts_context, len) in layout {
             if starts_context {
@@ -12464,6 +13355,13 @@ impl Harness {
         record: &crate::observer::Record,
     ) -> Result<Vec<SessionMessageBatch>, Error> {
         let observation = record.cursor.0;
+        let summary: Option<SessionBranchSummary> = serde_json::from_value(
+            record
+                .value
+                .get("session_branch_summary")
+                .cloned()
+                .unwrap_or_default(),
+        )?;
         let Some(mut position): Option<crate::transcript::Cursor> =
             serde_json::from_value(record.value.get("_transcript").cloned().unwrap_or_default())?
         else {
@@ -12522,6 +13420,7 @@ impl Harness {
                             .and_then(Option::as_ref)
                             .map(|history| history.id),
                     }),
+                    branch_summary: None,
                 }]
             } else {
                 let (messages, base, metadata) = change.parts()?;
@@ -12536,19 +13435,26 @@ impl Harness {
                     .into_iter()
                     .zip(ids)
                     .enumerate()
-                    .map(|(index, (message, id))| SessionMessageEntry {
-                        history: MessageHistory {
-                            id,
-                            commit,
-                            origin,
-                            commit_boundary: index + 1 == len,
-                        },
-                        message,
-                        blocks: blocks_for(id),
-                        context_replacement: base,
-                        compaction: None,
+                    .map(|(index, (message, id))| {
+                        let branch_summary = summary.as_ref().filter(|summary| summary.id == id);
+                        if branch_summary.is_some_and(|summary| summary.message() != message) {
+                            return Err(crate::fork::Error::InvalidSnapshot);
+                        }
+                        Ok(SessionMessageEntry {
+                            history: MessageHistory {
+                                id,
+                                commit,
+                                origin,
+                                commit_boundary: index + 1 == len,
+                            },
+                            message,
+                            blocks: blocks_for(id),
+                            context_replacement: base,
+                            compaction: None,
+                            branch_summary: branch_summary.cloned().map(Box::new),
+                        })
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>, _>>()?
             };
             batches.push(SessionMessageBatch {
                 starts_context,
@@ -12561,6 +13467,14 @@ impl Harness {
         }
         if !batches.is_empty() {
             self.authenticate_fork_anchor(source, observation)?;
+        }
+        if summary.is_some()
+            && !batches
+                .iter()
+                .flat_map(|batch| &batch.entries)
+                .any(|entry| entry.branch_summary.is_some())
+        {
+            return Err(crate::fork::Error::InvalidSnapshot.into());
         }
         batches.reverse();
         Ok(batches)
@@ -12595,6 +13509,17 @@ impl Harness {
                     continue;
                 }
                 last_reference = Some(reference.clone());
+                if record.value.get("session_checkout").is_some() {
+                    // A normal checkout reuses another observation's transcript.
+                    // A summary checkout publishes one new, addressable occurrence.
+                    let Some(summary) = record.value.get("session_branch_summary") else {
+                        continue;
+                    };
+                    let summary: SessionBranchSummary = serde_json::from_value(summary.clone())?;
+                    if summary.id != entry_id {
+                        continue;
+                    }
+                }
                 let batch = transcript.read_with_blocks(&reference, std::num::NonZeroUsize::MIN)?;
                 let Some(batch) = batch.records.first() else {
                     continue;
@@ -13374,6 +14299,10 @@ impl Harness {
                         .value
                         .clone(),
                 )?;
+                let append_cut = matches!(
+                    source,
+                    TranscriptChange::AppendV3 { .. } | TranscriptChange::AppendV4 { .. }
+                );
                 let (stable_prefix, source_commit, source_origin, batch_len) = match source {
                     TranscriptChange::AppendV3 {
                         stable_prefix,
@@ -13389,6 +14318,29 @@ impl Harness {
                         messages,
                         ..
                     } => (stable_prefix, commit, origin, messages.len()),
+                    TranscriptChange::ReplaceV2 {
+                        commit,
+                        origin,
+                        messages,
+                        ..
+                    } => {
+                        let mut original = serde_json::to_value(&predecessor.next)?;
+                        original["transcript"] = serde_json::to_value(origin)?;
+                        let original = serde_json::from_value(original)?;
+                        if self
+                            .session_observation_transcript(origin, commit)?
+                            .as_ref()
+                            == Some(&original)
+                        {
+                            let (_, checks) = self
+                                .anchored_block_reset(origin, commit, &original)?
+                                .ok_or(crate::fork::Error::InvalidSnapshot)?;
+                            self.owner.store().commit(&checks, &[])?;
+                        } else {
+                            self.verify_failure_reset_cut(origin, &original, commit)?;
+                        }
+                        (0, commit, origin, messages.len())
+                    }
                     _ => return Err(crate::fork::Error::InvalidSnapshot.into()),
                 };
                 let current_key = format!("runtime/fork/{source_origin}/{source_commit:020}");
@@ -13401,7 +14353,16 @@ impl Harness {
                     .store()
                     .document_cut(current_key.as_bytes())?
                     .ok_or(crate::fork::Error::InvalidSnapshot)?;
-                if self.owner.store().document_cut(previous_key.as_bytes())? != Some(revision)
+                let unchanged = if append_cut {
+                    self.append_documents_unchanged(
+                        previous_key.as_bytes(),
+                        current_key.as_bytes(),
+                        revision,
+                    )?
+                } else {
+                    self.owner.store().document_cut(previous_key.as_bytes())? == Some(revision)
+                };
+                if !unchanged
                     || stable_prefix.checked_add(batch_len) != Some(active.len())
                     || messages.len() <= stable_prefix
                     || messages.len() >= active.len()
@@ -14563,6 +15524,10 @@ impl Harness {
     // A matching observer payload alone is not evidence of a runtime commit:
     // both reserved records must be the versions written by the same commit.
     fn authenticate_fork_anchor(&self, origin: Uuid, commit: u64) -> Result<(), Error> {
+        self.fork_anchor_checks(origin, commit).map(|_| ())
+    }
+
+    fn fork_anchor_checks(&self, origin: Uuid, commit: u64) -> Result<[Check; 2], Error> {
         if commit == 0 {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
@@ -14591,7 +15556,16 @@ impl Harness {
         if !store.runtime_snapshot_exact_at(root.as_bytes(), prefix.as_bytes(), &fork, sequence)? {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
-        Ok(())
+        Ok([
+            Check {
+                key: observation,
+                expected: Expected::Version(event.version),
+            },
+            Check {
+                key: fork,
+                expected: Expected::Version(snapshot.version),
+            },
+        ])
     }
 
     fn verify_occurrence_origin(
@@ -14640,12 +15614,33 @@ impl Harness {
         {
             return Err(crate::fork::Error::InvalidSnapshot.into());
         }
-        let mut rebound = serde_json::to_value(source)?;
+        let mut rebound = serde_json::to_value(&source)?;
         rebound["transcript"] = serde_json::to_value(transcript_id)?;
         if serde_json::from_value::<crate::transcript::Cursor>(rebound)? != *position {
             let mut original = serde_json::to_value(position)?;
             original["transcript"] = serde_json::to_value(origin)?;
             let original = serde_json::from_value(original)?;
+            if record.value.get("session_branch_summary").is_some() {
+                let transcript = crate::transcript::Transcript::new(self.owner.store(), origin);
+                let appended = transcript.read_with_blocks(&source, std::num::NonZeroUsize::MIN)?;
+                if appended.has_more && appended.next == original {
+                    let cut =
+                        transcript.read_with_blocks(&original, std::num::NonZeroUsize::MIN)?;
+                    if cut.has_more
+                        && cut
+                            .records
+                            .first()
+                            .is_some_and(|entry| entry.value.get("ForkCut").is_some())
+                    {
+                        transcript.verify_atomic_append(
+                            key.as_bytes(),
+                            &cut.next,
+                            &[original, source],
+                        )?;
+                        return Ok(());
+                    }
+                }
+            }
             self.verify_failure_reset_cut(origin, &original, commit)?;
         }
         Ok(())
@@ -28478,6 +29473,39 @@ impl Scheduler {
     pub fn session_tree(&self, capture: &SessionEntryCursor) -> Result<SessionTree, Error> {
         self.harness.session_tree(capture)
     }
+    pub fn checkout_session_entry(&mut self, id: Uuid, entry_id: Uuid) -> Result<(), Error> {
+        self.harness.checkout_session_entry(id, entry_id)
+    }
+    pub fn navigate_session_entry(
+        &mut self,
+        id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness.navigate_session_entry(id, entry_id)
+    }
+
+    pub fn plan_session_branch_summary(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.harness.plan_session_branch_summary(id, entry_id)
+    }
+
+    pub fn finish_session_branch_summary(
+        &mut self,
+        plan: SessionBranchSummaryPlan,
+        summary: Option<String>,
+    ) -> Result<Option<SessionMessageEntry>, Error> {
+        self.harness.finish_session_branch_summary(plan, summary)
+    }
+
+    pub fn active_branch_summaries(
+        &self,
+        state: &Conversation,
+    ) -> Result<std::collections::BTreeMap<usize, SessionBranchSummary>, Error> {
+        self.harness.active_branch_summaries(state)
+    }
 
     /// The history tree and statuses for its uniquely matched tool results.
     #[doc(hidden)]
@@ -41443,6 +42471,8 @@ mod scheduler_tests {
             last_session_label: None,
             has_session_labels: false,
             forked_session_labels: Vec::new(),
+            session_checkout: None,
+            session_branch_summary: None,
             queue_modes: QueueModes::default(),
             after_failed_run: AfterFailedRun::default(),
             extensions: vec![],

@@ -39,14 +39,18 @@ impl Task {
             input: Value::Null,
             state: TaskState::Ready,
             attempt_id: None,
+            nested_tool_subject: None,
+            nested_cancel_subject: None,
             retired_attempt_id: None,
             restarts: 0,
             restart_limit,
             delivered_signal: None,
             typed_wake: None,
             registry_wake: None,
+            registry_wait_deadline_millis: None,
             ended_children: None,
             wake_children: None,
+            child_wait_deadline_millis: None,
             kind: None,
             replay_safe: false,
             abort_requested: false,
@@ -85,10 +89,53 @@ impl Task {
         self.task_tool
     }
 
+    pub(crate) fn set_nested_tool_subject(
+        &mut self,
+        subject: Option<pi_rs_core::NestedToolSubject>,
+    ) {
+        self.nested_tool_subject = subject;
+    }
+
+    pub(crate) fn nested_tool_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if self.abort_requested
+            || !matches!(self.state, TaskState::Succeeded(_) | TaskState::Failed(_))
+        {
+            return None;
+        }
+        self.nested_tool_subject.as_ref()
+    }
+
+    pub(crate) fn set_nested_cancel_subject(
+        &mut self,
+        subject: Option<pi_rs_core::NestedToolSubject>,
+    ) {
+        debug_assert!(matches!(
+            self.state,
+            TaskState::Cancelled | TaskState::Failed(_)
+        ));
+        self.nested_cancel_subject = subject;
+    }
+
+    pub(crate) fn nested_cancel_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if !self.abort_requested
+            || !matches!(self.state, TaskState::Cancelled | TaskState::Failed(_))
+            || !matches!(self.owner, TaskOwner::Task(_))
+        {
+            return None;
+        }
+        self.nested_cancel_subject.as_ref()
+    }
+
     pub(crate) fn retain_task_children_on_success(mut self) -> Self {
         self.retain_task_children_on_success = true;
         self
     }
+    /// A timeout is a failed tool outcome even if the scheduler uses its
+    /// successful-result transport to record it.
+    pub(crate) fn cancel_task_children_on_completion(&mut self) {
+        self.retain_task_children_on_success = false;
+    }
+
     pub(crate) fn retains_task_children_on_success(&self) -> bool {
         self.task_tool && self.retain_task_children_on_success
     }
@@ -151,12 +198,16 @@ impl Task {
             && self.woken_interrupted_attempt.is_none()
             && self.restarts == 0
             && self.attempt_id.is_none()
+            && self.nested_tool_subject.is_none()
+            && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
             && self.registry_wake.is_none()
+            && self.registry_wait_deadline_millis.is_none()
             && self.ended_children.is_none()
             && self.wake_children.is_none()
+            && self.child_wait_deadline_millis.is_none()
     }
 
     pub(crate) fn request_abort(&mut self) -> Result<(), TransitionError> {
@@ -171,8 +222,10 @@ impl Task {
         }
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         if matches!(self.state, TaskState::Waiting(_)) {
             self.state = TaskState::Ready;
         }
@@ -219,6 +272,13 @@ impl Task {
         self.typed_wake = Some(wake);
     }
 
+    pub(crate) fn code_mode_submission_woke(&self) -> bool {
+        matches!(
+            self.typed_wake(),
+            Some(TypedWake::Submission(_) | TypedWake::SubmissionDeadline(_))
+        )
+    }
+
     /// Why the registry wait woke, retained if the resumed attempt is recovered.
     pub fn registry_wake(&self) -> Option<RegistryWake> {
         self.registry_wake
@@ -226,6 +286,14 @@ impl Task {
 
     pub(crate) fn set_registry_wake(&mut self, wake: RegistryWake) {
         self.registry_wake = Some(wake);
+    }
+
+    pub(crate) fn set_registry_wait_deadline(&mut self, deadline: i64) {
+        self.registry_wait_deadline_millis = Some(deadline);
+    }
+
+    pub(crate) fn registry_wait_deadline(&self) -> Option<i64> {
+        self.registry_wait_deadline_millis
     }
 
     /// Terminal direct-child IDs frozen at reservation after a child wait.
@@ -239,6 +307,27 @@ impl Task {
         self.ended_children = Some(ended);
     }
 
+    /// A registry or submission wake can occur with zero ended children. Keep
+    /// that distinct from an empty snapshot recording a script timeout.
+    pub(crate) fn set_mixed_child_wake(&mut self, on: Vec<Uuid>, ended: Vec<Uuid>) {
+        self.wake_children = Some(on);
+        self.ended_children = (!ended.is_empty()).then_some(ended);
+    }
+
+    pub(crate) fn set_child_wait_deadline(&mut self, until_millis: i64) {
+        self.child_wait_deadline_millis = Some(until_millis);
+    }
+
+    pub(crate) fn child_wait_deadline(&self) -> Option<i64> {
+        self.child_wait_deadline_millis
+    }
+
+    /// Whether a timed child wait reached its deadline without delivering a child.
+    pub fn child_wait_timed_out(&self) -> bool {
+        self.child_wait_deadline_millis.is_some()
+            && self.ended_children.as_ref().is_some_and(Vec::is_empty)
+    }
+
     pub(crate) fn wake_children(&self) -> Option<&[Uuid]> {
         self.wake_children.as_deref()
     }
@@ -246,6 +335,11 @@ impl Task {
     pub(crate) fn refresh_ended_children(&mut self, ended: Vec<Uuid>) {
         self.ended_children = Some(ended);
         // The first reservation freezes the wake for deterministic replay.
+        self.wake_children = None;
+    }
+
+    pub(crate) fn refresh_mixed_child_wake(&mut self, ended: Vec<Uuid>) {
+        self.ended_children = (!ended.is_empty()).then_some(ended);
         self.wake_children = None;
     }
 
@@ -342,8 +436,10 @@ impl Task {
         self.restarts = 0;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -361,11 +457,44 @@ impl Task {
         {
             return Err(TransitionError::InvalidWait);
         }
+        if let WaitFor::TasksAnyUntil { until_millis, .. } = &condition
+            && *until_millis < 0
+        {
+            return Err(TransitionError::InvalidWait);
+        }
         if let WaitFor::RegistryChange {
             observed,
             until_millis,
         } = &condition
             && (observed.is_nil() || *until_millis < 0)
+        {
+            return Err(TransitionError::InvalidWait);
+        }
+        if let WaitFor::TasksAnyOrRegistry {
+            observed,
+            registry_until_millis,
+            until_millis,
+            ..
+        } = &condition
+            && (observed.is_nil()
+                || *registry_until_millis < 0
+                || until_millis.is_some_and(|time| time < 0))
+        {
+            return Err(TransitionError::InvalidWait);
+        }
+        if let WaitFor::CodeModeWork {
+            children,
+            submissions,
+            submission_until_millis,
+            registry,
+            until_millis,
+        } = &condition
+            && (submissions.is_empty()
+                || children.len().saturating_add(submissions.len()) > 256
+                || until_millis.is_some_and(|at| at < 0)
+                || registry.is_some_and(|(epoch, at)| epoch.is_nil() || at < 0)
+                || submission_until_millis.is_some_and(|at| at < 0)
+                || !crate::task_store::valid_submission_wait_keys(submissions))
         {
             return Err(TransitionError::InvalidWait);
         }
@@ -385,8 +514,10 @@ impl Task {
         self.delivered_signal = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         if !self.abort_requested {
             self.restarts = 0;
         }
@@ -416,8 +547,10 @@ impl Task {
         self.attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -574,8 +707,10 @@ impl Task {
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
     pub(crate) fn hold_failure(&mut self, reason: String) -> Result<(), TransitionError> {
@@ -603,6 +738,7 @@ impl Task {
         if !matches!(self.state, TaskState::Completing(_)) {
             return Err(TransitionError::InvalidState);
         }
+        self.nested_tool_subject = None;
         self.state = TaskState::Failed(format!(
             "unsafe descendant {child} requires reconciliation; held success was not published"
         ));
@@ -611,12 +747,15 @@ impl Task {
 
     pub fn fail(&mut self, reason: String) -> Result<(), TransitionError> {
         self.require_running()?;
+        self.nested_tool_subject = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -627,8 +766,10 @@ impl Task {
         self.state = TaskState::Failed("abort restart limit".into());
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
@@ -661,8 +802,10 @@ impl Task {
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
+        self.registry_wait_deadline_millis = None;
         self.ended_children = None;
         self.wake_children = None;
+        self.child_wait_deadline_millis = None;
         Ok(())
     }
 
