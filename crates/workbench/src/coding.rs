@@ -1472,42 +1472,49 @@ impl MutationGuard {
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
             registration = REGISTRATION.lock() => registration,
         };
-        let (keys, targets) = tokio::task::spawn_blocking(move || {
+        let token = cancellation.clone();
+        // The worker owns registration until the in-flight probe settles,
+        // including when the caller drops its future.
+        let (turn, targets) = tokio::task::spawn_blocking(move || {
             let mut keys = Vec::with_capacity(paths.len());
             let mut targets = Vec::with_capacity(paths.len());
             let mut primary = None;
+            let primary_identity = std::cell::OnceCell::new();
             let has_alternates = paths.len() > 1;
             for (index, path) in paths.into_iter().enumerate() {
                 // A failed alternate is relevant only if lookup gets to it.
-                let target = canonical_local_target(&path);
+                let target = canonical_local_target(&path, &token);
+                check_mutation_cancelled(&token)?;
                 let (place, known) = match &target {
                     Ok((resolved, exists)) => (resolved, *exists),
                     Err(_) => (&path, false),
                 };
                 if index == 0 && has_alternates && known {
-                    primary = local_file_identity(place);
+                    primary = Some(place.to_path_buf());
                 }
+                // Only an unresolved alternate needs the primary's inode.
+                let unused_alternate = if index > 0 && !known {
+                    check_mutation_cancelled(&token)?;
+                    *primary_identity
+                        .get_or_init(|| primary.as_deref().and_then(local_file_identity))
+                } else {
+                    None
+                };
                 keys.push((MutationKey::local(place), MutationMode::Exclusive));
                 keys.extend(
                     MutationKey::spellings(None, place, known).map(|(key, mode)| {
-                        if index > 0
-                            && !known
-                            && let Some(identity) = primary
-                        {
-                            (key, MutationMode::UnusedAlternate(identity))
-                        } else {
-                            (key, mode)
-                        }
+                        (key, unused_alternate.map_or(mode, MutationMode::UnusedAlternate))
                     }),
                 );
                 targets.push(target.map(|(target, _)| target));
             }
-            (keys, targets)
+            check_mutation_cancelled(&token)?;
+            let turn = MutationTurn::register_with_modes(keys);
+            drop(registration);
+            Ok::<_, Error>((turn, targets))
         })
         .await
-        .map_err(|error| Error::Config(error.to_string()))?;
-        let turn = MutationTurn::register_with_modes(keys);
-        drop(registration);
+        .map_err(|error| Error::Config(error.to_string()))??;
         // Two existing, distinct first candidates can be checked in parallel
         // when the only overlap is a folded key for their unresolved alternates.
         turn.wait_for(cancellation, true).await?;
@@ -1547,12 +1554,37 @@ impl MutationGuard {
     }
 }
 
+#[cfg(test)]
+type LocalRegistrationProbe = Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+static LOCAL_REGISTRATION_PROBE: std::sync::Mutex<Option<(PathBuf, LocalRegistrationProbe)>> =
+    std::sync::Mutex::new(None);
+
 // The flag distinguishes an existing canonical name from a missing suffix.
-fn canonical_local_target(path: &Path) -> Result<(PathBuf, bool)> {
+fn canonical_local_target(
+    path: &Path,
+    cancellation: &pi_rs::CancellationToken,
+) -> Result<(PathBuf, bool)> {
     let mut ancestor = path;
     let mut missing = Vec::new();
     loop {
-        match ancestor.canonicalize() {
+        check_mutation_cancelled(cancellation)?;
+        let canonical = ancestor.canonicalize();
+        #[cfg(test)]
+        {
+            let hook = LOCAL_REGISTRATION_PROBE
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(root, _)| ancestor.starts_with(root))
+                .map(|(_, hook)| hook.clone());
+            if let Some(hook) = hook {
+                hook(ancestor);
+            }
+        }
+        check_mutation_cancelled(cancellation)?;
+        match canonical {
             Ok(mut resolved) => {
                 for part in missing.iter().rev() {
                     resolved.push(part);
@@ -1560,7 +1592,9 @@ fn canonical_local_target(path: &Path) -> Result<(PathBuf, bool)> {
                 return Ok((resolved, missing.is_empty()));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if let Ok(metadata) = std::fs::symlink_metadata(ancestor)
+                let metadata = std::fs::symlink_metadata(ancestor);
+                check_mutation_cancelled(cancellation)?;
+                if let Ok(metadata) = metadata
                     && metadata.file_type().is_symlink()
                 {
                     return Err(Error::Config(
@@ -1917,9 +1951,11 @@ impl EditOperations for LocalEditOperations {
         let content = content.as_bytes().to_vec();
         tokio::task::spawn_blocking(move || {
             // Resolve a symlink before replacement: the symlink itself remains intact.
-            let _file = open_local_edit_file(&path)?;
+            let file = open_local_edit_file(&path)?;
             let target = path.canonicalize()?;
             open_local_edit_file(&target)?;
+            // Windows can reject the replacement while the destination is open.
+            drop(file);
             atomic_write(&target, &content, &pi_rs::CancellationToken::new())
         })
         .await
@@ -5126,12 +5162,14 @@ impl Drop for MutationTurn {
 }
 
 fn mutation_lock(path: &Path, cancellation: &pi_rs::CancellationToken) -> Result<std::fs::File> {
+    check_mutation_cancelled(cancellation)?;
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .unwrap_or_default();
     let owner = Sha256::digest(home.as_encoded_bytes());
     let directory = std::env::temp_dir().join(format!("pi-rs-file-locks-{owner:x}"));
     std::fs::create_dir_all(&directory)?;
+    check_mutation_cancelled(cancellation)?;
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -6079,6 +6117,25 @@ mod tests {
             Err(Error::Cancelled)
         ));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[test]
+    fn atomic_write_preserves_directory_at_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("target");
+        std::fs::create_dir(&destination).unwrap();
+        let child = destination.join("child");
+        std::fs::write(&child, "original").unwrap();
+
+        let result = atomic_write(
+            &destination,
+            b"replacement",
+            &pi_rs::CancellationToken::new(),
+        );
+        // Windows can report AccessDenied when the destination is a directory.
+        assert!(matches!(&result, Err(Error::Io(_))), "{result:?}");
+        assert_eq!(std::fs::read_to_string(child).unwrap(), "original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[cfg(unix)]
@@ -8462,7 +8519,7 @@ mod tests {
         assert_ne!(write_path, preferred);
         assert!(!write_path.exists());
         assert!(!preferred.exists());
-        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
+        let fallback_key = MutationKey::local(&fallback.canonicalize().unwrap());
         let token = pi_rs::CancellationToken::new();
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -8501,6 +8558,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_mutation_cancellation_stops_registration_after_the_in_flight_probe() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let blocked = root.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let written = blocked.join("meeting\u{3000}notes.md");
+        let alternate = blocked.join("meeting notes.md");
+        let independent = root.join("independent.txt");
+        std::fs::write(&written, "original").unwrap();
+        std::fs::write(&alternate, "alternate").unwrap();
+
+        let (probe_tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, paused) = std::sync::mpsc::channel::<()>();
+        let paused = std::sync::Mutex::new(paused);
+        let paused_path = written.clone();
+        *LOCAL_REGISTRATION_PROBE.lock().unwrap() = Some((
+            blocked,
+            Arc::new(move |path| {
+                let _ = probe_tx.send(path.to_owned());
+                if path == paused_path.as_path() {
+                    let _ = paused.lock().unwrap().recv();
+                }
+            }),
+        ));
+
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let cancellation = pi_rs::CancellationToken::new();
+            let mut reservation = std::pin::pin!(MutationGuard::reserve_local(
+                vec![written.clone(), alternate],
+                &cancellation,
+            ));
+            tokio::select! {
+                path = probes.recv() => assert_eq!(path, Some(written)),
+                _ = &mut reservation => panic!("registration finished before its first probe"),
+            }
+
+            cancellation.cancel();
+            let independent_token = pi_rs::CancellationToken::new();
+            let mut next = std::pin::pin!(MutationGuard::reserve_local(
+                vec![independent],
+                &independent_token,
+            ));
+            tokio::select! {
+                biased;
+                _ = &mut reservation => panic!("registration finished before its probe settled"),
+                _ = &mut next => panic!("another mutation registered before the probe settled"),
+                () = std::future::ready(()) => {}
+            }
+            drop(resume);
+            assert!(matches!(reservation.await, Err(Error::Cancelled)));
+            assert!(next.await.is_ok());
+        })
+        .await;
+        *LOCAL_REGISTRATION_PROBE.lock().unwrap() = None;
+
+        result.expect("cancelled registration should release the registration lock");
+        assert_eq!(
+            probes.try_recv().ok(),
+            None,
+            "probed an alternate after cancellation"
+        );
+    }
+
+    #[tokio::test]
     async fn local_edit_cancellation_stops_after_the_in_flight_candidate_probe() {
         use crate::coding_paths::LOOKUP_PROBE_HOOK;
 
@@ -8520,7 +8641,7 @@ mod tests {
         let first = editor.root.join(given);
         let fallback = editor.root.join(plain);
         std::fs::write(&fallback, "before").unwrap();
-        let key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
+        let key = MutationKey::local(&fallback.canonicalize().unwrap());
 
         let (probe_tx, mut probes) = tokio::sync::mpsc::unbounded_channel();
         let (resume_probe, paused_probe) = std::sync::mpsc::channel::<()>();
@@ -8647,7 +8768,7 @@ mod tests {
             shell: ShellConfig::default(),
             kind: Kind::Write,
         };
-        let fallback_key = MutationKey::local(&canonical_local_target(&fallback).unwrap().0);
+        let fallback_key = MutationKey::local(&fallback.canonicalize().unwrap());
         let writer: Arc<dyn Tool> = if injected_write {
             create_write_tool(&root, Arc::new(LocalWriteOperations)).unwrap()
         } else {
@@ -8672,28 +8793,22 @@ mod tests {
                 json!({"path":plain,"content":"before replacement"}),
                 context(),
             ));
-            // Release the edit only after the write queues behind it or actually overtakes it.
-            let written = tokio::select! {
-                outcome = &mut write => Some(outcome),
+            // Keep the edit paused until the write has queued behind it.
+            tokio::select! {
+                outcome = &mut write => panic!("write overtook the paused edit: {outcome:?}"),
                 () = async {
-                    loop {
-                        if MUTATION_QUEUES
-                            .lock()
-                            .unwrap()
-                            .get(&fallback_key)
-                            .is_some_and(|queue| queue.len() == 2)
-                        {
-                            break;
-                        }
+                    while MUTATION_QUEUES
+                        .lock()
+                        .unwrap()
+                        .get(&fallback_key)
+                        .is_none_or(|queue| queue.len() != 2)
+                    {
                         tokio::task::yield_now().await;
                     }
-                } => None,
-            };
-            drop(pause);
-            match written {
-                Some(written) => (edit.await, written),
-                None => tokio::join!(edit, write),
+                } => {}
             }
+            drop(pause);
+            tokio::join!(edit, write)
         })
         .await
         .expect("edit and write should both finish");

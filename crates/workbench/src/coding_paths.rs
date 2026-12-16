@@ -10,7 +10,7 @@ pub(super) use normalize_plain as normalize;
 pub fn normalize_plain(value: &str) -> Result<PathBuf> {
     #[cfg(unix)]
     {
-        normalize_unix_path(value, |name| std::env::var_os(name), std::env::home_dir)
+        normalize_unix_path(value, |name| std::env::var_os(name), unix_account_home)
     }
     #[cfg(not(unix))]
     {
@@ -28,7 +28,7 @@ pub fn normalize_session_directory(value: &str) -> Result<PathBuf> {
     #[cfg(unix)]
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .or_else(std::env::home_dir);
+        .or_else(unix_account_home);
     #[cfg(not(unix))]
     let home = std::env::home_dir();
     if value == "~" {
@@ -128,6 +128,52 @@ fn normalize_unix_path(
         .map(PathBuf::from)
         .or_else(system_home);
     plain_input(value, home.as_deref())
+}
+
+#[cfg(unix)]
+pub fn unix_account_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    lookup_unix_account_home(|uid, buffer| {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        // On success pw_dir points into buffer. Copy it before buffer is reused.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                entry.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut result,
+            )
+        };
+        if status != 0 {
+            return Err(status);
+        }
+        if result.is_null() {
+            return Ok(None);
+        }
+        let dir = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) };
+        Ok(Some(OsString::from_vec(dir.to_bytes().to_vec())))
+    })
+}
+
+#[cfg(unix)]
+fn lookup_unix_account_home(
+    mut lookup: impl FnMut(
+        libc::uid_t,
+        &mut [u8],
+    ) -> std::result::Result<Option<OsString>, libc::c_int>,
+) -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let mut size = 1024;
+    loop {
+        match lookup(uid, &mut vec![0; size]) {
+            Ok(home) => return home.map(PathBuf::from),
+            Err(libc::ERANGE) if size < 1024 * 1024 => size *= 2,
+            Err(_) => return None,
+        }
+    }
 }
 
 #[cfg(not(unix))]
@@ -413,6 +459,34 @@ mod tests {
             );
             assert_eq!(path.unwrap(), Path::new(input));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_account_home_retries_the_effective_uid_lookup() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let uid = unsafe { libc::geteuid() };
+        let home = OsString::from_vec(b"/account/home-\xff".to_vec());
+        let mut sizes = Vec::new();
+        let resolved = normalize_unix_path(
+            "~/report.txt",
+            |_| None,
+            || {
+                lookup_unix_account_home(|queried_uid, buffer| {
+                    assert_eq!(queried_uid, uid);
+                    sizes.push(buffer.len());
+                    if sizes.len() == 1 {
+                        return Err(libc::ERANGE);
+                    }
+                    Ok(Some(home.clone()))
+                })
+            },
+        )
+        .unwrap();
+
+        assert_eq!(sizes, [1024, 2048]);
+        assert_eq!(resolved, PathBuf::from(home).join("report.txt"));
     }
 
     #[cfg(unix)]

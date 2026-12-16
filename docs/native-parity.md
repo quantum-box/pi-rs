@@ -5353,7 +5353,8 @@ keep their native outcome representation.
 
 The file tools preserve a leading `@`, spaces and the spelling of new names.
 They expand home-directory paths and file URLs. On Unix, local file tools use
-the account's home directory when both `HOME` and `USERPROFILE` are unset.
+the home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset, using the same account lookup as package resolution.
 Windows input also accepts drive paths written in Git Bash, Cygwin and WSL form,
 with case-insensitive `mnt` and `cygdrive` prefixes as in Pi. Dot segments resolve
 before file lookup. The workspace-scoped profile retains its canonical-path and
@@ -5369,8 +5370,9 @@ do not vary. Multiple spellings of the same resolved path are checked once.
 A missing entry permits a fallback. An inaccessible entry, an invalid parent
 or a dangling local symlink stops the search. The tool reports the selected
 name or the original spelling if none exists. `write` uses the supplied name.
-Built-in local `edit` checks cancellation before and after each candidate probe
-and holds its mutation queue until the in-flight probe returns.
+Local `edit` checks for cancellation during candidate registration and lookup.
+A filesystem probe already in progress can finish before the registration lock
+or mutation reservation is released. Cancellation stops further candidate probes.
 Local edits reserve all candidates before lookup. On Unix, edits to distinct
 existing names can check their exact candidates in parallel when only the
 folded keys for unresolved alternates overlap. Trying an alternate waits for
@@ -8605,7 +8607,8 @@ directory, including when a canceled component is missing. A shortened path
 that would start with a literal tilde component gains a leading `./` so it
 continues to refer to the workspace path. An explicit `~/` prefix lists the home
 directory and remains home-relative in the draft. On Unix, completion uses the
-account's home directory when both `HOME` and `USERPROFILE` are unset.
+home directory of the process's effective user ID when both `HOME` and
+`USERPROFILE` are unset.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as

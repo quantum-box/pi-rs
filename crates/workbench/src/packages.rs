@@ -846,35 +846,9 @@ fn extension_selected(path: &Path, root: &Path, filters: &[String]) -> bool {
 pub(super) fn filter_home_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     {
-        use std::os::unix::ffi::OsStringExt;
-        if let Some(home) = std::env::var_os("HOME") {
-            return Some(home.into());
-        }
-        let mut size = 1024;
-        loop {
-            let mut buffer = vec![0u8; size];
-            let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-            let mut result = std::ptr::null_mut();
-            // getpwuid_r owns no returned memory: pw_dir points into buffer.
-            let status = unsafe {
-                libc::getpwuid_r(
-                    libc::geteuid(),
-                    entry.as_mut_ptr(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut result,
-                )
-            };
-            if status == libc::ERANGE && size < 1024 * 1024 {
-                size *= 2;
-                continue;
-            }
-            if status != 0 || result.is_null() {
-                return None;
-            }
-            let dir = unsafe { std::ffi::CStr::from_ptr((*result).pw_dir) };
-            return Some(std::ffi::OsString::from_vec(dir.to_bytes().to_vec()).into());
-        }
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .or_else(pi_rs_workbench::unix_account_home)
     }
     #[cfg(windows)]
     {
