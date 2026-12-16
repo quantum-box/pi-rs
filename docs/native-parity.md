@@ -3214,15 +3214,11 @@ For results containing resource links the native client reserves
 `piRsLinkSource` on the result envelope for the original server and member.
 It replaces any value supplied by the server and leaves `content` and
 `structuredContent` unchanged. The journal retains the resource-reader and
-link-source fields for model projection and records which field the MCP adapter
-added. New Codemode runs use that evidence to omit the internal field from
-script responses. Untagged responses need a registered MCP namespace and a
-matching result shape before Codemode removes those fields. This preserves
-application fields from local extensions that use MCP-like tool names.
-During replay, Codemode uses the marker on the saved result or the saved
-namespace and matching result shape. For example, an untagged extension
-result saved outside an MCP namespace retains its response fields even when
-the tool name begins with `mcp__`. The model sees a read command
+link-source fields for model projection. For new calls and during replay,
+Codemode omits only the field identified by the MCP adapter's recorded
+`piRsMcpProjection` marker. Results without this marker retain their fields,
+including application fields from extensions registered in namespaces whose
+names begin with `mcp__`. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

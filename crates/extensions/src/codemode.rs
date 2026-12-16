@@ -1210,7 +1210,6 @@ struct RoundScriptContext<'a> {
     deadline: Option<ScriptDeadline>,
     output: &'a Mutex<Output>,
     model_call: Option<&'a str>,
-    tool_namespaces: &'a BTreeMap<String, String>,
 }
 
 async fn evaluate(
@@ -1305,10 +1304,6 @@ async fn evaluate(
         .as_ref()
         .map(|progress| (progress.clone(), host.clone()));
     let rounds = environment.rounds;
-    let round_namespaces = match &environment.catalog {
-        ScriptCatalog::Recorded(recorded) => recorded.clone(),
-        _ => recorded_namespaces(&namespaces),
-    };
     let model_queue = environment.model_queue.clone();
     let operation = javascript.async_with(async move |ctx| {
         let result: rquickjs::Result<Option<String>> = async {
@@ -1363,7 +1358,6 @@ async fn evaluate(
                         deadline,
                         output: sink.as_ref(),
                         model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
-                        tool_namespaces: &round_namespaces,
                     },
                 )
                 .await
@@ -1459,7 +1453,6 @@ async fn advance_script<'js>(
         deadline,
         output,
         model_call,
-        tool_namespaces,
     } = context;
     let clock: Function = queue.get("clock")?;
     let take: Function = queue.get("take")?;
@@ -1559,9 +1552,7 @@ async fn advance_script<'js>(
                     record_model_output(output, &outcome, *generates_images);
                     tool_value(outcome)
                 } else {
-                    nested_tool_value(name, outcome, || {
-                        tool_namespaces.get(name).map(String::as_str)
-                    })
+                    nested_tool_value(name, outcome)
                 };
                 clock.call::<_, ()>((at_millis as f64,))?;
                 deliver.call::<_, ()>((id, value.to_string()))?;
@@ -1636,8 +1627,6 @@ fn install_globals(
         ctx.json_parse(serde_json::to_string(&catalogue).unwrap())?,
     )?;
     globals.set("__initial_store", ctx.json_parse(store.to_string())?)?;
-    let namespaces = Arc::new(namespaces);
-    let call_namespaces = Arc::clone(&namespaces);
     let model_output = sink.clone();
     let model_progress = progress.clone();
     let tool_output = sink.clone();
@@ -1734,7 +1723,6 @@ fn install_globals(
         "__call_tool",
         Func::from(Async(move |name: String, arguments: String| {
             let host = host.clone();
-            let namespaces = Arc::clone(&call_namespaces);
             let output = tool_output.clone();
             let cancellation = cancellation.clone();
             let progress = progress.clone();
@@ -1781,9 +1769,7 @@ fn install_globals(
                                 )
                                 .await;
                         }
-                        nested_tool_value(&name, outcome, || {
-                            namespaces.get(&name).map(String::as_str)
-                        })
+                        nested_tool_value(&name, outcome)
                     }
                     Err(error) => json!({"ok":false,"error":error.to_string()}),
                 };
@@ -1930,11 +1916,7 @@ fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_imag
     }
 }
 
-fn nested_tool_value<'a>(
-    name: &str,
-    mut outcome: Outcome,
-    registered_namespace: impl FnOnce() -> Option<&'a str>,
-) -> Value {
+fn nested_tool_value(name: &str, mut outcome: Outcome) -> Value {
     let (data, projection) = match &mut outcome {
         Outcome::Structured { data, .. } => (data, None),
         Outcome::StructuredWithDetails { data, details, .. } => {
@@ -1943,15 +1925,9 @@ fn nested_tool_value<'a>(
         _ => return tool_value(outcome),
     };
     if let Some(fields) = data.as_object_mut() {
-        // The search snapshot does not establish the origin of response fields.
-        // Use the recorded adapter marker or a registered MCP namespace.
+        // The adapter marks the field it added for model projection.
         if let Some(field @ ("piRsResourceReader" | "piRsLinkSource")) = projection {
             fields.shift_remove(field);
-        } else if (fields.contains_key("piRsResourceReader")
-            || fields.contains_key("piRsLinkSource"))
-            && let Some(server) = registered_namespace().and_then(|ns| ns.strip_prefix("mcp__"))
-        {
-            strip_legacy_mcp_projection(fields, name, server);
         }
         // MCP call errors can carry recovery data.
         if name.starts_with("mcp__")
@@ -1962,41 +1938,6 @@ fn nested_tool_value<'a>(
         }
     }
     tool_value(outcome)
-}
-
-fn strip_legacy_mcp_projection(
-    fields: &mut serde_json::Map<String, Value>,
-    name: &str,
-    server: &str,
-) {
-    if fields.get("piRsResourceReader").and_then(Value::as_str) == Some(name)
-        && fields
-            .get("contents")
-            .and_then(Value::as_array)
-            .is_some_and(|items| {
-                items.iter().all(|item| {
-                    item["uri"].is_string()
-                        && (item["text"].is_string() || item["blob"].is_string())
-                })
-            })
-    {
-        fields.shift_remove("piRsResourceReader");
-    }
-    if fields
-        .get("piRsLinkSource")
-        .and_then(Value::as_array)
-        .is_some_and(|source| {
-            matches!(source.as_slice(), [origin, member]
-            if origin.as_str().is_some_and(|origin| origin.replace('-', "_") == server)
-                && member.as_str().is_some_and(|member| !member.is_empty()))
-        })
-        && fields
-            .get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "resource_link"))
-    {
-        fields.shift_remove("piRsLinkSource");
-    }
 }
 
 fn tool_value(outcome: Outcome) -> Value {
@@ -3990,13 +3931,15 @@ mod tests {
     }
 
     #[test]
-    fn codemode_hides_mcp_projection_metadata_in_live_and_saved_results() {
+    fn codemode_hides_only_marked_mcp_projection_fields() {
         let link = json!({
             "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
             "structuredContent":{"piRsLinkSource":"application data"},
+            "piRsResourceReader":"application reader",
         });
         let read = json!({
             "contents":[{"uri":"mock://notes","text":"Notes"}],
+            "piRsLinkSource":["application","lookup"],
         });
         let cases = [
             (
@@ -4032,50 +3975,23 @@ mod tests {
             };
             let saved: Outcome =
                 serde_json::from_value(serde_json::to_value(&live).unwrap()).unwrap();
-            let legacy = Outcome::Structured {
-                data: recorded.clone(),
-                attachments: vec![],
-            };
-            let untagged = Outcome::Structured {
-                data: expected.clone(),
-                attachments: vec![],
-            };
-            for (outcome, namespace) in [
-                (live, None),
-                (saved, None),
-                (legacy.clone(), Some("mcp__fixture")),
-                (untagged, None),
-            ] {
+            for outcome in [live, saved] {
                 assert_eq!(
-                    nested_tool_value(name, outcome, || namespace),
+                    nested_tool_value(name, outcome),
                     json!({"ok":true,"value":expected}),
                     "{name}",
                 );
             }
-            // Without MCP registration or the adapter's marker, current
-            // scripts retain even application data with the exact legacy shape.
-            for namespace in [None, Some("archive")] {
-                assert_eq!(
-                    nested_tool_value(name, legacy.clone(), || namespace),
-                    json!({"ok":true,"value":recorded}),
-                    "{name}",
-                );
-            }
+            let unmarked = Outcome::Structured {
+                data: recorded.clone(),
+                attachments: vec![],
+            };
+            assert_eq!(
+                nested_tool_value(name, unmarked),
+                json!({"ok":true,"value":recorded}),
+                "{name}",
+            );
         }
-
-        let mut custom = link;
-        custom["piRsLinkSource"] = json!("extension field");
-        assert_eq!(
-            nested_tool_value(
-                "mcp__fixture__lookup",
-                Outcome::Structured {
-                    data: custom.clone(),
-                    attachments: vec![],
-                },
-                || Some("mcp__fixture"),
-            ),
-            json!({"ok":true,"value":custom}),
-        );
     }
 
     #[tokio::test]
@@ -4532,11 +4448,7 @@ mod tests {
         #[async_trait::async_trait]
         impl ToolHost for DiscoveryHost {
             fn tools(&self) -> Vec<ToolSpec> {
-                vec![
-                    spec("mcp__archive__lookup"),
-                    spec("verify"),
-                    spec(SHORTENED),
-                ]
+                vec![spec("verify"), spec(SHORTENED)]
             }
 
             fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
@@ -4595,24 +4507,16 @@ mod tests {
                         assert_eq!(call.arguments, self.expected);
                         let start = self.start.lock().unwrap();
                         let start = start.as_ref().unwrap();
-                        let data = json!({
-                            "content":[
-                                {"type":"text","text":"replayed discovery"},
-                                {"type":"resource_link","uri":"mock://notes","name":"Notes"}
-                            ],
-                            "piRsLinkSource":["fixture","replay"],
-                        });
-                        let outcome = if start.registered_discovery {
-                            Outcome::StructuredWithDetails {
-                                data,
-                                attachments: vec![],
-                                details: json!({"piRsMcpProjection":"piRsLinkSource"}),
-                            }
-                        } else {
-                            Outcome::Structured {
-                                data,
-                                attachments: vec![],
-                            }
+                        let outcome = Outcome::StructuredWithDetails {
+                            data: json!({
+                                "content":[
+                                    {"type":"text","text":"replayed discovery"},
+                                    {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+                                ],
+                                "piRsLinkSource":["fixture","replay"],
+                            }),
+                            attachments: vec![],
+                            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
                         };
                         let saved = serde_json::to_value(outcome).unwrap();
                         let outcome: Outcome = serde_json::from_value(saved).unwrap();
@@ -4666,6 +4570,11 @@ mod tests {
 
         let namespaces = vec![
             pi_rs_core::CodeModeNamespace {
+                name: "mcp__archive".into(),
+                pending: false,
+                tools: vec![spec("mcp__archive__lookup")],
+            },
+            pi_rs_core::CodeModeNamespace {
                 name: "mcp__fixture".into(),
                 pending: false,
                 tools: vec![spec("mcp__fixture__replay")],
@@ -4692,7 +4601,7 @@ mod tests {
             "random_seed": 7,
             "timeout_millis": null,
             "max_output_tokens": 128,
-            "tools": [spec("mcp__archive__lookup"), spec("verify"), spec(SHORTENED)],
+            "tools": [spec("verify"), spec(SHORTENED)],
             "namespaces": &namespaces,
             "output_schemas": {},
             "store": {},
