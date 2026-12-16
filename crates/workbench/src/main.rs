@@ -2273,7 +2273,7 @@ impl Cli {
                     &model,
                 );
                 let retired_on_relay = retired && self.retirement_requires_relay_catalog(&provider);
-                if !self.model_explicit {
+                if !self.model_explicit && model_selection::is_qwen_token_plan(&provider) {
                     match self.resolve_saved_qwen_relay_model(&provider, &model) {
                         SavedQwenRelayModel::Unavailable => return true,
                         SavedQwenRelayModel::Advertised(alias) => {
