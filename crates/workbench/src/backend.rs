@@ -425,7 +425,11 @@ struct LiveModelRun {
     args: Cli,
     control: pi_rs::LiveModelControl,
     rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
-    latest: Option<(super::image_policy::WorkbenchModel, bool)>,
+    latest: Option<(
+        Arc<pi_rs::LiveModelSelection>,
+        super::image_policy::WorkbenchModel,
+        bool,
+    )>,
 }
 
 impl LiveModelRun {
@@ -4729,7 +4733,7 @@ fn settle_live_model(
         }
         return adopted.lock().expect("adopted RPC model").take();
     }
-    let (adapter, reported_thinking) = live.latest?;
+    let (_, adapter, reported_thinking) = live.latest?;
     let persist = |session: &mut Session| {
         if session.host_binding().is_some() {
             return Err(Error::Session(
@@ -4899,8 +4903,8 @@ async fn select_live_model(
         serde_json::Value::Null
     };
     live.control
-        .select_for_model(selection, args.saved_relay_model().map(str::to_owned));
-    live.latest = Some((adapter, reported_thinking));
+        .select_for_model(selection.clone(), args.saved_relay_model().map(str::to_owned));
+    live.latest = Some((selection, adapter, reported_thinking));
     live.args = args;
     // Keep the acknowledgement ordered before the run's settlement event.
     control_response("select_live_model", Some(json!(request_id)), Ok(response));
@@ -5181,7 +5185,7 @@ fn initialize_queue_modes_from_settings(
 }
 
 #[cfg(test)]
-mod live_model_tests {
+mod relay_live_model_tests {
     use super::*;
     use clap::Parser;
 
