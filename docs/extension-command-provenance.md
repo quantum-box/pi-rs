@@ -20,6 +20,9 @@ commands, its `sourceInfo` has the same fields as RPC `get_commands`.
 The `source` identifies the winning settings declaration, `scope` is `user` or
 `project`, `origin` is `package`, and `path` is the executable path. Git URL userinfo is redacted for
 display. The SDK catalog follows the registry installed at reload acceptance.
+When an enabled package and an explicit `-e` path resolve to the same executable,
+RPC retains the package declaration's source and scope and loads it once in its
+CLI position.
 
 The RPC catalog uses Pi-style `builtin:<id>` and `<inline:<id>>` synthetic paths
 for built-in and inline extensions. Inline sources use temporary scope and

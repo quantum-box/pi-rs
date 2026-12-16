@@ -172,7 +172,7 @@ pub(super) fn resolve(
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
-    resolve_with_package_selection(args, kind, packaged, explicit, warnings, |_| {})
+    resolve_with_package_selection(args, kind, packaged, explicit, warnings, |_, _| {})
 }
 
 pub(super) fn resolve_with_package_selection(
@@ -181,7 +181,7 @@ pub(super) fn resolve_with_package_selection(
     packaged: &[PathBuf],
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
-    mut selected_package: impl FnMut(&Path),
+    selected_package: impl FnMut(&Path, &Path),
 ) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
     let mut paths = Vec::new();
@@ -375,20 +375,17 @@ pub(super) fn resolve_with_package_selection(
             append(&mut paths, discovered);
         }
     }
-    let first_package = paths.len();
-    append(
+    // Report the package match even if the same file already has a load position.
+    append_with_selection(
         &mut paths,
         packaged
             .iter()
             .filter(|path| {
                 path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
             })
-            .cloned()
-            .collect(),
+            .cloned(),
+        selected_package,
     );
-    for path in &paths[first_package..] {
-        selected_package(path);
-    }
     append(&mut paths, additional_prompts);
     Ok(paths)
 }
@@ -481,9 +478,20 @@ fn auto_resources(root: &Path, kind: Kind, warnings: &mut Vec<String>) -> Result
     Ok(files)
 }
 fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
+    append_with_selection(paths, additions, |_, _| {});
+}
+
+fn append_with_selection(
+    paths: &mut Vec<PathBuf>,
+    additions: impl IntoIterator<Item = PathBuf>,
+    mut selected: impl FnMut(&Path, &Path),
+) {
     for path in additions {
         let key = path_key(&path);
-        if !paths.iter().any(|existing| path_key(existing) == key) {
+        if let Some(existing) = paths.iter().find(|existing| path_key(existing) == key) {
+            selected(existing, &path);
+        } else {
+            selected(&path, &path);
             paths.push(path);
         }
     }

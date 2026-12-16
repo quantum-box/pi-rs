@@ -330,9 +330,11 @@ impl Resources {
             &resources.packages.extensions,
             &explicit_extensions,
             &mut resources.warnings,
-            |path| {
-                if let Some(origin) = package_origins.get(path) {
-                    selected_origins.insert(path.to_owned(), origin.clone());
+            |load_path, package_path| {
+                if let Some(origin) = package_origins.get(package_path) {
+                    selected_origins
+                        .entry(load_path.to_owned())
+                        .or_insert_with(|| origin.clone());
                 }
             },
         )?;

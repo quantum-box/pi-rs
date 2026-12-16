@@ -265,10 +265,10 @@ async fn approved_local_install_uses_the_configured_spelling_for_absolute_filter
 #[cfg(unix)]
 #[tokio::test]
 async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
-    use std::io::Write;
     use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::Arc;
+    use std::time::Duration;
 
     use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
     use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
@@ -277,6 +277,9 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         prepare_configured_packages,
     };
     use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::process::{Child, ChildStdout, Command};
+    use tokio::time::timeout;
 
     struct UnusedModel;
 
@@ -302,45 +305,74 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    fn rpc_catalog(workspace: &Path, agent: &Path, path_only: &Path) -> Value {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(workspace)
-            .env("PI_RS_HOME", agent)
-            .args([
-                "--trust",
-                "--offline",
-                "--no-mcp",
-                "--no-session",
-                "--mode",
-                "rpc",
-                "-e",
-            ])
-            .arg(path_only)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        writeln!(
-            child.stdin.take().unwrap(),
-            "{}",
-            json!({"id":"commands","type":"get_commands"})
-        )
-        .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let response = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Value>(line).unwrap())
-            .find(|event| event["id"] == "commands")
-            .unwrap();
-        assert_eq!(response["success"], true, "{response}");
-        response["data"]["commands"].clone()
+    const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct Rpc {
+        child: Child,
+        output: Lines<BufReader<ChildStdout>>,
+    }
+
+    impl Rpc {
+        fn start(workspace: &Path, agent: &Path, extensions: &[&Path]) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(workspace)
+                .env("PI_RS_HOME", agent)
+                .args([
+                    "--trust",
+                    "--offline",
+                    "--no-mcp",
+                    "--no-session",
+                    "--mode",
+                    "rpc",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+            for path in extensions {
+                command.arg("-e").arg(path);
+            }
+            let mut child = command.spawn().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap()).lines();
+            Self { child, output }
+        }
+
+        async fn request(&mut self, kind: &str, id: &str) -> Value {
+            let request = format!("{}\n", json!({"id":id, "type":kind}));
+            timeout(RPC_TIMEOUT, async {
+                self.child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap();
+                loop {
+                    let Some(line) = self.output.next_line().await.unwrap() else {
+                        panic!("RPC closed stdout before responding to {id}");
+                    };
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if event["id"] == id {
+                        assert_eq!(event["success"], true, "{event}");
+                        return event["data"].clone();
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("RPC did not respond to {id} within {RPC_TIMEOUT:?}"))
+        }
+
+        async fn finish(mut self) {
+            drop(self.child.stdin.take());
+            let status = timeout(RPC_TIMEOUT, async {
+                while self.output.next_line().await.unwrap().is_some() {}
+                self.child.wait().await.unwrap()
+            })
+            .await
+            .expect("RPC did not exit after stdin closed");
+            assert!(status.success(), "RPC exited with {status}");
+        }
     }
 
     let fixture = tempfile::tempdir().unwrap();
@@ -460,7 +492,7 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         .registry(registry)
         .in_memory()
         .unwrap();
-    let assert_commands = |session: &pi_rs::AgentSession, root: &Path, source: &str, scope| {
+    let assert_sdk_commands = |session: &pi_rs::AgentSession, root: &Path, source: &str, scope| {
         let commands = session.registered_commands_with_source_info();
         assert_eq!(commands.len(), 2);
         assert_eq!(
@@ -479,23 +511,46 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
             info,
             json!({"path":path, "source":source, "scope":scope, "origin":"package"})
         );
-
-        let catalog = rpc_catalog(&workspace, &agent, &path_only);
-        let find = |name: &str| {
-            catalog
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["name"] == name)
-                .unwrap()
-        };
-        assert_eq!(find("inspect-package-origin:2")["sourceInfo"], info);
-        assert_eq!(
-            find("inspect-package-origin:1")["sourceInfo"],
-            json!({"path":path_only, "source":"local", "scope":"project", "origin":"top-level"})
-        );
+        info
     };
-    assert_commands(&session, &first, project_source, "project");
+    let path_only_info =
+        json!({"path":path_only, "source":"local", "scope":"project", "origin":"top-level"});
+    let assert_rpc_commands = |data: Value, expected: [&Value; 2]| {
+        let mut commands = data["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| {
+                command["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("inspect-package-origin"))
+            });
+        for (index, source_info) in expected.into_iter().enumerate() {
+            let command = commands.next().expect("missing fixture command");
+            assert_eq!(
+                command["name"],
+                format!("inspect-package-origin:{}", index + 1)
+            );
+            assert_eq!(&command["sourceInfo"], source_info);
+        }
+        assert!(commands.next().is_none(), "duplicate fixture command");
+    };
+
+    let first_info = assert_sdk_commands(&session, &first, project_source, "project");
+    let mut separate = Rpc::start(&workspace, &agent, &[&path_only]);
+    assert_rpc_commands(
+        separate.request("get_commands", "separate").await,
+        [&path_only_info, &first_info],
+    );
+    separate.finish().await;
+
+    // The first CLI entry resolves to the same file as the configured package.
+    let cli_package_executable = alias.join("extensions/native-addon");
+    let mut same_file = Rpc::start(&workspace, &agent, &[&cli_package_executable, &path_only]);
+    assert_rpc_commands(
+        same_file.request("get_commands", "same-file").await,
+        [&first_info, &path_only_info],
+    );
 
     fs::remove_file(&alias).unwrap();
     symlink(&second, &alias).unwrap();
@@ -509,7 +564,17 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         .reload_with_host_state(&update, &mut current, &mut replacement)
         .await
         .unwrap();
-    assert_commands(&session, &second, user_source, "user");
+    let second_info = assert_sdk_commands(&session, &second, user_source, "user");
+
+    // A new RPC session rebuilds the worker and resolves the same CLI spelling again.
+    let transition = same_file.request("new_session", "new-session").await;
+    assert_eq!(transition["cancelled"], false, "{transition}");
+    assert_rpc_commands(
+        same_file.request("get_commands", "reloaded").await,
+        [&second_info, &path_only_info],
+    );
+    same_file.finish().await;
+
     assert_eq!(
         current.snapshot.extension_candidates,
         [second.join("extensions/native-addon")]
