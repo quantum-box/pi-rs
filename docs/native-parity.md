@@ -920,7 +920,9 @@ to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
 while abort and extension UI responses remain available. After the worker
 reports startup complete, shutdown or stdin EOF starts a five-second input
 grace if an unacknowledged prompt, steering input, follow-up input, or clear
-precedes an unapplied mode in worker dispatch order. Stdin EOF also starts a
+precedes an unapplied mode in worker dispatch order. When this grace expires,
+RPC lets settings writes for previously applied modes finish before stopping
+the worker for that input. Stdin EOF also starts a
 five-second drain for pending clears, including deferred clears. On either
 exit path, the deadline ends once the input wait and any EOF clear have
 finished, provided RPC has yet to begin an explicit shutdown. If the mode has

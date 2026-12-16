@@ -489,8 +489,13 @@ pub(super) fn run(
                         Instant::now() + SHUTDOWN_INPUT_GRACE
                     });
                 }
+                // A prior mode may have applied while its settings write is
+                // still pending. Keep draining that write before stopping for
+                // a later input timeout. Its response can arrive independently.
+                let stop_for_input =
+                    input_pending_before_mode && !pending_modes.iter().any(|mode| mode.applied);
                 if (shutting_down && pending_inputs.is_empty())
-                    || ((shutting_down || eof_waiting_for_clear || input_pending_before_mode)
+                    || ((shutting_down || eof_waiting_for_clear || stop_for_input)
                         && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     // Use the exit drain for replies and committed shutdown entries.

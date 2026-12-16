@@ -718,6 +718,51 @@ fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
 
 #[cfg(unix)]
 #[test]
+fn deferred_shutdown_keeps_applied_mode_write_live_after_later_input_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("settings.lock"))
+        .unwrap();
+    settings_lock.lock().unwrap();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_state","id":"startup-state"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"first","mode":"all"}));
+    rpc.send(json!({"type":"get_state","id":"applied"}));
+    rpc.send(json!({"type":"steer","id":"input","message":"hold"}));
+    rpc.send(json!({"type":"set_follow_up_mode","id":"second","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"queued"}));
+    assert_eq!(rpc.response("queued")["success"], true);
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("applied")["data"]["steeringMode"], "all");
+    wait_for_callback_file(root, "input hook", "hook-entered", Duration::from_secs(20));
+
+    // The second mode is behind the hook. The first only needs a settings
+    // write. Abort must remain available while that write holds up shutdown.
+    std::thread::sleep(Duration::from_secs(6));
+    rpc.send(json!({"type":"abort_bash","id":"after-grace"}));
+    assert_eq!(rpc.response("after-grace")["success"], true);
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("input")["success"], true);
+    settings_lock.unlock().unwrap();
+    for id in ["first", "second", "stop"] {
+        assert_eq!(rpc.response(id)["success"], true, "{id}");
+    }
+    assert!(rpc.child.wait().unwrap().success());
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["steeringMode"], "all");
+    assert_eq!(settings["followUpMode"], "all");
+}
+
+#[cfg(unix)]
+#[test]
 fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
     restart_input_grace_after_mode_settings_wait(false);
 }
