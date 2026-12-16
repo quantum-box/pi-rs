@@ -1576,6 +1576,7 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
             &Default::default(),
             &args,
             &servers,
+            &[],
         )
         .unwrap();
         let cases = shortened.iter().zip(expected).chain(
