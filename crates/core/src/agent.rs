@@ -5720,7 +5720,7 @@ impl<'agent> Agent<'agent> {
                 .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
         if (aborted || cancelled_handoff)
             && let Err(error) = abandon_request_callback(session, RequestPurpose::Summary, observer)
-                .and_then(|()| recovery.record(session, &[summary_id], observer))
+                .and_then(|()| recovery.record(session, &[summary_id], true, observer))
         {
             result = Err(error);
             aborted = false;
