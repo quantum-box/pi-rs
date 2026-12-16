@@ -16823,6 +16823,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         edit_preview_preserves_eof_and_rewritten_patches_in_both_modes,
+        large_edit_keeps_both_sides_before_and_after_execution_in_both_modes,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
@@ -17081,7 +17082,7 @@ elif request["type"] == "tool_result":
                         "attachments":[],"details":details
                     }}
                 else:
-                    assert path == "structured-text.txt" and details.pop("diff")
+                    assert path == "structured-text.txt" and details["diff"]
                     result = {"status":"text_result_with_structured_content","detail":{
                         "output":"Structured text edit committed","is_error":False,
                         "structured_content":{"committed":True},"details":details
@@ -17292,6 +17293,7 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
                         && plain.contains("Structured edit committed")
                         && plain.contains("+1 hook-structured-after")
                         && plain.contains("Structured text edit committed")
+                        && plain.matches("+1 structured-text-after").count() == 1
                         && plain.contains("+1 hook-structured-text-after")
                         && plain.contains("more lines (ctrl+o to expand)")
                 })
@@ -17308,6 +17310,8 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
                 completed_frame(text, |frame| {
                     let plain = completion_terminal_text(frame);
                     plain.contains("Edit fixture finished")
+                        && plain.contains("Structured text edit committed")
+                        && plain.matches("+1 structured-text-after").count() == 1
                         && plain
                             .split_once(eof)
                             .is_some_and(|(_, tail)| tail.contains("+6 last-after"))
@@ -17325,6 +17329,67 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
                 format!("{stem}-after\n")
             );
         }
+        server.join().unwrap();
+    }
+}
+
+fn large_edit_keeps_both_sides_before_and_after_execution_in_both_modes() {
+    use serde_json::json;
+
+    let old = "old".to_owned() + &"x".repeat(60 * 1024);
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.txt");
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        let (endpoint, server) = edit_preview_model(
+            vec![json!({"path":"large.txt","oldText":old,"newText":"new-long-line"})],
+            1,
+        );
+        let mut command = edit_preview_command(root.path(), &endpoint);
+        command.args(["--tui-mode", mode, "--no-session"]);
+        // Fit the bounded excerpt in the transcript so both stages can be checked
+        // in complete frames without scrolling or relying on accumulated output.
+        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 480, 100);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"replace the large line\r").unwrap();
+
+        let has_one_diff = |text: &str| {
+            text.matches("-1 old").count() == 1
+                && text.matches("+1 new-long-line").count() == 1
+                && text.contains("[Output truncated at 50 KiB]")
+        };
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "large numbered diff before and after dispatch",
+            |text| {
+                let live = completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    !plain.contains("Edit fixture finished") && has_one_diff(&plain)
+                });
+                let settled = completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("Edit fixture finished") && has_one_diff(&plain)
+                });
+                live && settled
+            },
+            || format!("terminal mode: {mode}"),
+        );
+
+        master.write_all(b"\x0f").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(10),
+            "large numbered diff after expansion",
+            |text| {
+                completed_frame(text, |frame| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("Edit fixture finished") && has_one_diff(&plain)
+                })
+            },
+            || format!("terminal mode: {mode}"),
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "new-long-line\n");
         server.join().unwrap();
     }
 }
@@ -18748,14 +18813,18 @@ fn large_edit_preview_matches_the_full_execution_diff() {
                 let actual = execution_digest
                     .as_deref()
                     .expect("execution digest arrived before result");
+                assert_eq!(
+                    diff, excerpt,
+                    "preview and execution share the bounded excerpt"
+                );
+                assert!(
+                    diff.strip_suffix("\n[Output truncated at 50 KiB]")
+                        .is_some_and(|body| body.len() <= 50 * 1024)
+                );
                 if change_after_preview {
-                    assert_eq!(diff, excerpt, "both sides have the same excerpt");
                     assert_ne!(actual, preview_digest, "the full diff changed");
                 } else {
-                    assert!(
-                        !diff.contains("\n+1 new"),
-                        "execution uses its bounded prefix"
-                    );
+                    assert!(diff.contains("\n+1 new"));
                     assert_eq!(actual, preview_digest, "the full diff matches");
                 }
                 checked_result = true;

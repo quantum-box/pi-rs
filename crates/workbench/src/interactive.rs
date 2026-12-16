@@ -1947,7 +1947,7 @@ impl View {
                 failed: false,
                 finished: false,
                 parts: Vec::new(),
-                numbered_diff: false,
+                numbered_diff: None,
                 render_records: None,
                 render_call_id: None,
                 rendered: tool.rendered.clone(),
@@ -4541,7 +4541,7 @@ impl View {
                         failed: false,
                         finished: false,
                         parts: Vec::new(),
-                        numbered_diff: false,
+                        numbered_diff: None,
                         render_records: None,
                         render_call_id: None,
                         rendered: None,
@@ -4568,7 +4568,7 @@ impl View {
                             .map(ToolPart::TruncationNotice)
                             .into_iter()
                             .collect(),
-                        numbered_diff: false,
+                        numbered_diff: None,
                         render_records: None,
                         render_call_id: None,
                         rendered: None,
@@ -4709,7 +4709,7 @@ impl View {
             failed: false,
             finished: false,
             parts: Vec::new(),
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: record.map(|invocation| super::backend::ToolRenderRecords {
                 invocation,
                 started: None,
@@ -4797,7 +4797,7 @@ impl View {
                         })
                     })
                 });
-            *numbered_diff = diff.is_some();
+            *numbered_diff = diff.map(str::to_owned);
             *failed = !matches!(
                 outcome,
                 pi_rs::Outcome::Succeeded(_)
@@ -4832,14 +4832,22 @@ impl View {
                         *text == diagnostic
                     })
                 });
-            *output = diff.map_or_else(
-                || match structured_blocks {
-                    Some(blocks) => display_tool_blocks(blocks, omit_result_text),
-                    None if name == "edit" => outcome.tool_content(),
-                    None => display_tool_result(outcome),
-                },
-                str::to_owned,
-            );
+            *output = match structured_blocks {
+                Some(blocks) => display_tool_blocks(blocks, omit_result_text),
+                None if name != "edit" => display_tool_result(outcome),
+                // The numbered rows replace the ordinary edit status. Structured
+                // results can carry additional content alongside their diff.
+                None if diff.is_some()
+                    && matches!(
+                        outcome,
+                        pi_rs::Outcome::SucceededWithDetails { .. }
+                            | pi_rs::Outcome::TextResult { .. }
+                    ) =>
+                {
+                    String::new()
+                }
+                None => outcome.tool_content(),
+            };
             let mut rendered_parts = structured_blocks.map_or_else(Vec::new, |blocks| {
                 tool_result_parts(blocks, omit_result_text)
             });
@@ -4963,7 +4971,7 @@ impl View {
                     failed: false,
                     finished: false,
                     parts: Vec::new(),
-                    numbered_diff: false,
+                    numbered_diff: None,
                     render_records: None,
 render_call_id: None,
                     rendered: None,
@@ -5222,7 +5230,7 @@ render_call_id: None,
                                     failed: false,
                                     finished: false,
                                     parts: Vec::new(),
-                                    numbered_diff: false,
+                                    numbered_diff: None,
                                     render_records: value["record"]["id"].as_u64().map(|invocation| {
                                         super::backend::ToolRenderRecords { invocation, started: None, result: None, progress: 0, authorized_edit: false }
                                     }),
@@ -20164,10 +20172,17 @@ exit {exit}
                 },
                 None,
             );
-            let Entry::Tool { output, parts, .. } = &view.lines[0] else {
+            let Entry::Tool {
+                output,
+                numbered_diff,
+                parts,
+                ..
+            } = &view.lines[0]
+            else {
                 panic!("expected edit entry");
             };
-            assert_eq!(output, final_diff.unwrap_or("committed"));
+            assert_eq!(numbered_diff.as_deref(), final_diff);
+            assert_eq!(output, if final_diff.is_some() { "" } else { "committed" });
             let lines = view.lines[0].render(
                 &Theme::system(),
                 80,
@@ -20412,10 +20427,10 @@ exit {exit}
             view.receive(&json!({"type":"record","record":{"event":{"type":"tool_finished","operation_id":id,"outcome":{"status":"text_result","detail":{"output":"exact", "details":{"diff":"diff output"}, "is_error":is_error}}}}}));
         }
         assert!(
-            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: true, .. } if output == "diff output")
+            matches!(&view.lines[0], Entry::Tool { failed: false, finished: true, output, numbered_diff: Some(diff), .. } if output.is_empty() && diff == "diff output")
         );
         assert!(
-            matches!(&view.lines[1], Entry::Tool { failed: true, finished: true, output, numbered_diff: false, .. } if output == "exact")
+            matches!(&view.lines[1], Entry::Tool { failed: true, finished: true, output, numbered_diff: None, .. } if output == "exact")
         );
     }
 

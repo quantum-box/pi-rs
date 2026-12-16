@@ -4067,8 +4067,9 @@ acknowledgement. With the transcript in focus, a one- or two-row fullscreen
 frame reserves its rows for input and leaves the edit waiting for a larger
 frame, timeout, or cancellation.
 If the diff exceeds the space beneath its heading, the live frame shows a
-numbered excerpt including both additions and deletions when present. The 50 KiB preview limit also retains both kinds of changes when
-present. The user's scroll position is preserved. A picker,
+numbered excerpt including both additions and deletions when present. The
+preview and execution result share the 50 KiB numbered diff limit and retain
+both kinds of changes when present. The user's scroll position is preserved. A picker,
 dialog, or active fullscreen transcript search lets a covered edit proceed
 after the frontend draws the current view. Fresh scrollback rows can still show
 the preview in regular mode. If the frontend does not respond within two seconds,
@@ -4083,9 +4084,10 @@ operation. A complete, verified numbered diff from either source can stand in
 for the unchanged built-in patch when the patch has no end-of-file newline
 markers. The standard rows retain the patch alongside the numbered rows when
 equivalence cannot be verified, including when a hook rewrites the patch or the
-patch contains newline markers. This also applies to structured results with
-details and text results with structured content. Use Ctrl+O to expand a patch
-whose remaining lines are hidden by the ordinary tool output limit.
+patch contains newline markers. Structured results with details and text
+results with structured content show their result content alongside the
+numbered diff. Use Ctrl+O to expand result text and retained patch lines
+hidden by the ordinary tool output limit.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
 or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),

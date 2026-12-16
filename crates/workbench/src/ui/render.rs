@@ -521,7 +521,7 @@ pub enum Entry {
         failed: bool,
         finished: bool,
         parts: Vec<ToolPart>,
-        numbered_diff: bool,
+        numbered_diff: Option<String>,
         render_records: Option<crate::backend::ToolRenderRecords>,
         render_call_id: Option<String>,
         rendered: Option<std::sync::Arc<pi_rs::RenderedTool>>,
@@ -548,12 +548,8 @@ impl Entry {
             Self::Image(image) => image.is_renderable(),
             Self::CustomMessage { images, .. } => images.iter().any(|image| image.is_renderable()),
             Self::Tool {
-                parts,
-                numbered_diff,
-                rendered,
-                ..
-            } if rendered.as_ref().is_some_and(|tool| tool.result.is_some())
-                || (expand_tools && !numbered_diff) =>
+                parts, rendered, ..
+            } if expand_tools || rendered.as_ref().is_some_and(|tool| tool.result.is_some()) =>
             {
                 parts
                     .iter()
@@ -1074,7 +1070,7 @@ impl Entry {
                 let has_custom_call = custom_call.is_some();
                 let mut lines = match custom_call {
                     Some(rows) => rows,
-                    None if *numbered_diff || preview.is_some() => {
+                    None if numbered_diff.is_some() || preview.is_some() => {
                         let mut tool = Span::themed(name, theme, "toolTitle");
                         tool.bold = true;
                         let path = edit_path
@@ -1171,25 +1167,22 @@ impl Entry {
                         }
                     }
                 } else {
-                    let text = if *numbered_diff {
-                        lines.extend(super::diff::render_numbered(output, theme, inner));
+                    if let Some(diff) = numbered_diff {
+                        lines.extend(super::diff::render_numbered(diff, theme, inner));
                         lines.push(Line::default());
-                        ""
-                    } else {
-                        output
-                    };
+                    }
                     let patch = parts.iter().find_map(|part| match part {
                         ToolPart::EditPatch(patch) => Some(patch.as_str()),
                         _ => None,
                     });
                     let combined;
                     let output: &str = match patch {
-                        Some(patch) if text.is_empty() => patch,
+                        Some(patch) if output.is_empty() => patch,
                         Some(patch) => {
-                            combined = format!("{text}\n{patch}");
+                            combined = format!("{output}\n{patch}");
                             &combined
                         }
-                        None => text,
+                        None => output,
                     };
                     let output_lines: Vec<_> = output.lines().collect();
                     let has_warning = parts
@@ -1221,7 +1214,6 @@ impl Entry {
                         }
                     };
                     if expand_tools
-                        && !*numbered_diff
                         && parts
                             .iter()
                             .any(|part| matches!(part, ToolPart::Text(_) | ToolPart::Image(_)))
@@ -8053,7 +8045,7 @@ mod tests {
             output: "fallback result".into(),
             failed: true,
             finished: true,
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: None,
             render_call_id: None,
             rendered: Some(std::sync::Arc::new(rendered)),
@@ -8107,7 +8099,7 @@ mod tests {
                 output: String::new(),
                 failed: false,
                 finished: false,
-                numbered_diff: false,
+                numbered_diff: None,
                 render_records: None,
                 render_call_id: None,
                 rendered: Some(std::sync::Arc::new(pi_rs::RenderedTool {
@@ -8189,10 +8181,10 @@ mod tests {
             call_id: None,
             name: "edit".into(),
             arguments: r#"{"file_path":"sample.txt"}"#.into(),
-            output,
+            output: String::new(),
             failed: false,
             finished: true,
-            numbered_diff: true,
+            numbered_diff: Some(output),
             render_records: None,
             render_call_id: None,
             rendered: None,
@@ -8269,7 +8261,7 @@ mod tests {
             output: "before\n[image]\nafter".into(),
             failed: false,
             finished: true,
-            numbered_diff: false,
+            numbered_diff: None,
             render_records: None,
             render_call_id: None,
             rendered: None,

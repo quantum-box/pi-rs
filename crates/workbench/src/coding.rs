@@ -1927,7 +1927,7 @@ fn edit_success(
     observe_diff(&display, &patch);
     Outcome::SucceededWithDetails {
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
-        details: json!({"diff":bounded(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
+        details: json!({"diff":bounded_numbered_edit_diff(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
     }
 }
 
@@ -1947,7 +1947,7 @@ pub fn preview_local_edit(
     root: &Path,
     args: &Value,
 ) -> Option<std::result::Result<String, String>> {
-    local_edit_preview_diff(root, args).map(|result| result.map(bounded_edit_preview))
+    local_edit_preview_diff(root, args).map(|result| result.map(bounded_numbered_edit_diff))
 }
 
 #[doc(hidden)]
@@ -1965,7 +1965,7 @@ pub fn preview_local_edit_with_digest(
     local_edit_preview_diff(root, args).map(|result| {
         result.map(|diff| LocalEditPreview {
             diff_sha256: edit_diff_sha256(&diff),
-            text: bounded_edit_preview(diff),
+            text: bounded_numbered_edit_diff(diff),
         })
     })
 }
@@ -4811,7 +4811,7 @@ fn bounded(mut output: String) -> String {
     output
 }
 
-fn bounded_edit_preview(diff: String) -> String {
+fn bounded_numbered_edit_diff(diff: String) -> String {
     if diff.len() <= MAX_OUTPUT_BYTES {
         return diff;
     }
@@ -7984,12 +7984,12 @@ mod tests {
     }
 
     #[test]
-    fn large_edit_preview_payload_keeps_first_removed_and_added_rows() {
+    fn large_numbered_edit_diff_keeps_first_removed_and_added_rows() {
         // Even one changed line can fill the byte budget before the other side starts.
         for (first, second) in [('-', '+'), ('+', '-')] {
             let long = "猫".repeat(MAX_OUTPUT_BYTES / 2);
             let diff = format!("{first}1 {long}\n{second}1 short side");
-            let preview = bounded_edit_preview(diff);
+            let preview = bounded_numbered_edit_diff(diff);
             assert!(preview.starts_with(&format!("{first}1 猫")));
             assert!(preview.contains(&format!("\n{second}1 short side")));
             assert!(preview.ends_with(OUTPUT_TRUNCATED));
@@ -7997,7 +7997,7 @@ mod tests {
         }
 
         let diff = format!(" 1 {}\n+2 added", "context".repeat(MAX_OUTPUT_BYTES));
-        let preview = bounded_edit_preview(diff);
+        let preview = bounded_numbered_edit_diff(diff);
         assert!(preview.contains("\n+2 added"));
         assert!(preview.ends_with(OUTPUT_TRUNCATED));
         assert!(preview.len() <= MAX_OUTPUT_BYTES + OUTPUT_TRUNCATED.len());
