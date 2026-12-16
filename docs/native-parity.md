@@ -3677,7 +3677,8 @@ scope. In `/scoped-models`, Ctrl+C with a nonempty query clears the query and
 clamps the selected row to the restored list. Ctrl+C on an empty query closes
 the picker. If model discovery fails, the picker uses the running scope and
 any cached catalog. An OpenRouter search with cached matches opens while
-discovery runs. A provider-qualified OpenRouter search without cached matches
+discovery runs. An unqualified search ranks visible matches across providers.
+A provider-qualified OpenRouter search without cached matches
 waits for a pending account catalog refresh before falling back to a custom
 ID. Refresh preserves the current query, caret, visible scope and selected
 model when it is still visible. If the refreshed scope has no matches, Enter
@@ -8214,10 +8215,12 @@ changes.
 When interactive startup needs to select an OpenRouter default and there is
 no matching nonempty snapshot, it refreshes the current account before
 choosing the model. A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
-can still supply models through ordinary `/models` discovery. Removing a
-previously applied account filter restarts ordinary discovery in the
-interactive session, including at startup with the pickers closed. The
-result restores matching relay-only IDs to the active model scope. Other
+can still supply models through ordinary `/models` discovery. An HTTP 404 from
+`/models/user` leaves an unfiltered discovery request in flight, including
+during a retry. Removing a previously applied account filter restarts
+ordinary discovery in the interactive session, including at startup with the
+pickers closed. The result restores matching relay-only IDs to the active
+model scope. Other
 failures leave the previous list available. A cancelled picker cannot publish
 its own pending refresh.
 

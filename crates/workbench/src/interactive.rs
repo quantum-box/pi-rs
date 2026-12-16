@@ -20275,6 +20275,9 @@ exit {exit}
         use super::*;
         use clap::Parser;
 
+        // Use a distinctive bundled model so the bare query can rank it first
+        // even when other providers have available models.
+        let model = "openrouter/pareto-code";
         let mut args = Cli::parse_from([
             "pi",
             "--offline",
@@ -20283,14 +20286,16 @@ exit {exit}
             "--api-key",
             "fixture",
             "--model",
-            "openai/gpt-6.2-sol",
+            model,
         ]);
         args.model_profiles = super::super::model_profiles::Profiles::default()
-            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .with_openrouter_catalog(Some(&json!({(model): {}})))
             .unwrap();
         args.provider = args.model_profiles.provider("openrouter").unwrap();
         args.endpoint = args.model_profiles.endpoint(&args.provider).into();
-        let expected = "openrouter/openai/gpt-6.2-sol";
+        // CLI startup binds the inline key to the resolved provider and endpoint.
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        let expected = "openrouter/openrouter/pareto-code";
 
         for (intent, search) in [
             (
@@ -20301,15 +20306,15 @@ exit {exit}
             ),
             (
                 ModelListIntent::Select {
-                    query: "gpt-6.2".into(),
+                    query: "pareto-code".into(),
                 },
-                "gpt-6.2",
+                "pareto-code",
             ),
             (
                 ModelListIntent::Select {
-                    query: "openrouter/openai/gpt-6.2".into(),
+                    query: "openrouter/openrouter/pareto".into(),
                 },
-                "openrouter/openai/gpt-6.2",
+                "openrouter/openrouter/pareto",
             ),
             (ModelListIntent::Scope, ""),
         ] {
@@ -20331,16 +20336,28 @@ exit {exit}
             };
 
             start_model_picker(&args, &mut view, intent);
+            let active = view.model_choice(&args);
+            assert_eq!(active.provider.id(), "openrouter");
+            assert_eq!(active.model, model);
             let picker = view.picker.as_ref().expect("cached picker");
             if let Some((catalog, enabled)) = picker.model_scope() {
                 assert!(catalog.iter().any(|model| model == expected));
                 assert_eq!(enabled, catalog);
             } else {
-                assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == expected));
+                let Some(Selection::Model(selected)) = picker.selected() else {
+                    panic!("expected a cached model selection for {search:?}");
+                };
+                assert_eq!(selected, expected, "query {search:?}");
                 let lines = picker.render(&Theme::system(), 80, 10, &Keys::default());
-                let heading: String =
-                    lines[0].spans.iter().map(|span| span.text.as_str()).collect();
-                assert_eq!(heading.trim_end(), format!("Select model · {search}").trim_end());
+                let heading: String = lines[0]
+                    .spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect();
+                assert_eq!(
+                    heading.trim_end(),
+                    format!("Select model · {search}").trim_end()
+                );
             }
             assert!(view.model_list.is_some());
             assert!(view.openrouter_refresh.is_some());
@@ -20444,12 +20461,20 @@ exit {exit}
         use super::*;
         use clap::Parser;
 
-        let mut args = Cli::parse_from(["pi", "--provider", "openrouter"]);
+        let current = "openai/gpt-6.2-sol";
+        let mut args = Cli::parse_from(["pi", "--provider", "openrouter", "--model", current]);
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {"openrouter": {"baseUrl": "https://relay.example/v1", "apiKey": "fixture"}}
         }))
         .unwrap();
         args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        assert_eq!(
+            args.model_profiles
+                .configured_api_key(&args.provider, &args.endpoint),
+            Some("fixture")
+        );
         let mut view = View::default();
 
         for (query, model) in [
@@ -20457,14 +20482,21 @@ exit {exit}
                 "openrouter/fixture/relay-first",
                 "openrouter/fixture/relay-first-only",
             ),
+            // The first result remains cached. Its repeated search text can
+            // match "relay-retry" as a subsequence, so use a distinct token.
             (
-                "openrouter/fixture/relay-retry",
-                "openrouter/fixture/relay-retry-only",
+                "openrouter/fixture/relay-zeta",
+                "openrouter/fixture/relay-zeta-only",
             ),
         ] {
-            let intent = ModelListIntent::Select { query: query.into() };
+            let intent = ModelListIntent::Select {
+                query: query.into(),
+            };
             view.open_cached_model_picker(&args, &intent);
-            assert!(view.picker.is_none());
+            assert!(
+                view.picker.is_none(),
+                "unexpected cached match for {query:?}"
+            );
 
             let (sender, receiver) = std::sync::mpsc::channel();
             view.model_list = Some(ModelDiscovery {
@@ -20473,6 +20505,7 @@ exit {exit}
                 rebase_openrouter: false,
             });
             let was_filtered = args.model_profiles.has_openrouter_catalog();
+            assert!(!was_filtered);
             // /models/user returned 404 before the relay's /models response.
             args.model_profiles = args.model_profiles.with_openrouter_catalog(None).unwrap();
             assert!(
@@ -20502,6 +20535,10 @@ exit {exit}
                 view.picker.take().and_then(|picker| picker.selected()),
                 Some(Selection::Model(id)) if id == model
             ));
+            assert_eq!(view.available_models, [model]);
+            let active = view.model_choice(&args);
+            assert_eq!(active.provider.id(), "openrouter");
+            assert_eq!(active.model, current);
             view.cancel_model_discovery();
         }
     }
