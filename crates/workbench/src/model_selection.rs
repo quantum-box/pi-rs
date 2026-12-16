@@ -444,6 +444,8 @@ pub struct Catalog {
     pub provider: Provider,
     client: Option<super::providers::Client>,
     pub models: Vec<String>,
+    // Alternate routes selectable by literal ID during scope resolution.
+    pub(super) scope_literal_models: Vec<String>,
     aliases: Vec<(String, String)>,
     ranks: BTreeMap<String, f64>,
     pub(super) llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
@@ -459,12 +461,21 @@ impl Catalog {
             provider,
             client: None,
             models,
+            scope_literal_models: Vec::new(),
             aliases,
             ranks,
             llama_chat: Default::default(),
             probe_details: false,
             advertised_models: None,
         }
+    }
+
+    fn exact_scope_id(&self, id: &str) -> Option<&String> {
+        self.models
+            .iter()
+            .chain(&self.scope_literal_models)
+            .filter(|model| model.eq_ignore_ascii_case(id))
+            .min_by_key(|model| is_qwen_token_plan(&self.provider) && model.as_str() != id)
     }
 
     pub(super) async fn discovered_radius_catalog(
@@ -596,7 +607,11 @@ pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Cata
     .await
 }
 
-pub(super) async fn listing_catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
+pub(super) async fn listing_catalog(
+    args: &Cli,
+    provider: Provider,
+    probe: bool,
+) -> Result<Catalog> {
     catalog_with_lookup(
         args,
         provider,
@@ -680,7 +695,8 @@ async fn connected_catalog_with_lookup(
 }
 
 pub(super) async fn workspace_ollama_catalog(args: &Cli) -> Result<Catalog> {
-    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama).await
+    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama)
+        .await
 }
 
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
@@ -855,6 +871,7 @@ async fn catalog_with_client(
         provider,
         client,
         models,
+        scope_literal_models: Vec::new(),
         aliases,
         ranks,
         llama_chat,
@@ -864,12 +881,7 @@ async fn catalog_with_client(
 }
 
 pub async fn catalogs(args: &Cli, automatic: bool) -> Result<Vec<Catalog>> {
-    catalogs_with_llama_cache(
-        args,
-        automatic,
-        LlamaCachePolicy::ReadWrite,
-    )
-    .await
+    catalogs_with_llama_cache(args, automatic, LlamaCachePolicy::ReadWrite).await
 }
 
 pub(super) async fn catalogs_with_llama_cache(
@@ -888,7 +900,11 @@ pub(super) async fn listing_catalogs(
     query_catalogs(args, automatic, CatalogLookup::Listing(llama_cache)).await
 }
 
-async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> Result<Vec<Catalog>> {
+async fn query_catalogs(
+    args: &Cli,
+    automatic: bool,
+    lookup: CatalogLookup,
+) -> Result<Vec<Catalog>> {
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -1060,6 +1076,7 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 provider,
                 client,
                 models,
+                scope_literal_models: Vec::new(),
                 aliases,
                 ranks,
                 llama_chat,
@@ -1089,23 +1106,19 @@ fn exact_scope_matches<'a>(
     qualified: Option<&'a Catalog>,
     catalogs: &'a [Catalog],
 ) -> Vec<(&'a Catalog, &'a str)> {
-    let find_model = |catalog: &'a Catalog, model: &str| {
-        catalog
-            .models
-            .iter()
-            .filter(|id| id.eq_ignore_ascii_case(model))
-            .min_by_key(|id| is_qwen_token_plan(&catalog.provider) && id.as_str() != model)
-            .map(String::as_str)
-    };
     if let Some(catalog) = qualified {
         let id = unqualified(model, catalog.provider.id());
-        if let Some(matched) = find_model(catalog, id) {
-            return vec![(catalog, matched)];
+        if let Some(matched) = catalog.exact_scope_id(id) {
+            return vec![(catalog, matched.as_str())];
         }
     }
     catalogs
         .iter()
-        .filter_map(|catalog| find_model(catalog, model).map(|id| (catalog, id)))
+        .filter_map(|catalog| {
+            catalog
+                .exact_scope_id(model)
+                .map(|id| (catalog, id.as_str()))
+        })
         .collect()
 }
 
@@ -1341,6 +1354,11 @@ pub fn scoped_choices<'a>(
                 &catalog.aliases,
                 catalog.provider.id(),
                 |id| catalog.rank(id),
+                |reference| {
+                    catalog
+                        .exact_scope_id(unqualified(reference, catalog.provider.id()))
+                        .or_else(|| catalog.exact_scope_id(reference))
+                },
             );
             if resolved.choices.is_empty() {
                 continue;
@@ -1807,21 +1825,17 @@ fn provider_fuzzy_match<'a>(
         .map(|(_, _, id)| id)
 }
 
-fn catalog_choice(
+fn catalog_choice<'a>(
     value: &str,
-    available: &[String],
-    names: &[(String, String)],
     lenient: bool,
-    provider: &str,
-    rank: impl Fn(&str) -> f64,
+    find_exact: impl Fn(&str) -> Option<&'a String>,
+    find_fuzzy: impl Fn(&str) -> Option<&'a String>,
 ) -> Option<(Choice, Option<String>)> {
     let mut text = value.trim();
     let mut thinking = None;
     let mut warning = None;
     loop {
-        if let Some(model) = exact(text, available, provider)
-            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank, |_| true))
-        {
+        if let Some(model) = find_exact(text).or_else(|| find_fuzzy(text)) {
             return Some((
                 Choice {
                     model: model.clone(),
@@ -1857,7 +1871,12 @@ fn split(
     if named.is_empty() {
         return Err(Error::Config("model ID is required".into()));
     }
-    if let Some((choice, _)) = catalog_choice(value, available, names, false, provider, rank) {
+    if let Some((choice, _)) = catalog_choice(
+        value,
+        false,
+        |text| exact(text, available, provider),
+        |text| provider_fuzzy_match(text, available, names, provider, &rank, |_| true),
+    ) {
         return Ok(choice);
     }
     literal_choice(named, true)
@@ -1886,12 +1905,13 @@ pub struct Scope {
     pub warnings: Vec<String>,
 }
 
-fn scope<'a>(
+fn scope<'a, 'model>(
     patterns: impl IntoIterator<Item = &'a str>,
-    available: &[String],
-    names: &[(String, String)],
+    available: &'model [String],
+    names: &'model [(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
+    find_exact: impl Fn(&str) -> Option<&'model String>,
 ) -> Scope {
     let mut scope = Scope::default();
     for pattern in patterns
@@ -1928,9 +1948,9 @@ fn scope<'a>(
                     thinking: thinking.map(str::to_owned),
                 })
                 .collect()
-        } else if let Some((choice, warning)) =
-            catalog_choice(pattern, available, names, true, provider, &rank)
-        {
+        } else if let Some((choice, warning)) = catalog_choice(pattern, true, &find_exact, |text| {
+            provider_fuzzy_match(text, available, names, provider, &rank, |_| true)
+        }) {
             scope.warnings.extend(warning);
             vec![choice]
         } else {
@@ -2076,7 +2096,9 @@ mod tests {
             ("ollama".into(), "fixture-other-provider".into()),
         ];
 
-        let catalog = super::listing_catalog(&args, provider, false).await.unwrap();
+        let catalog = super::listing_catalog(&args, provider, false)
+            .await
+            .unwrap();
         for id in ["claude-opus-4-6", "fixture-account-model"] {
             let count = catalog.models.iter().filter(|model| *model == id).count();
             assert_eq!(count, 1, "{id}");
@@ -2135,6 +2157,7 @@ mod tests {
                 ]
                 .map(str::to_owned)
                 .to_vec(),
+                scope_literal_models: Vec::new(),
                 aliases: Vec::new(),
                 ranks: Default::default(),
                 llama_chat: Default::default(),
@@ -2154,6 +2177,7 @@ mod tests {
                 ]
                 .map(str::to_owned)
                 .to_vec(),
+                scope_literal_models: Vec::new(),
                 aliases: vec![("exact".into(), "alias".into())],
                 ranks: Default::default(),
                 llama_chat: Default::default(),
@@ -2262,6 +2286,87 @@ mod tests {
     }
 
     #[test]
+    fn qwen_alternate_routes_use_literal_scope_matching() {
+        use super::{Catalog, Cli, Provider, scoped_choices};
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let provider = Provider::named("qwen-token-plan-individual").unwrap();
+        let mut relay = Catalog::static_models(
+            &args,
+            provider,
+            ["qwen4-max", "bracket1"].map(str::to_owned).to_vec(),
+        );
+        relay
+            .aliases
+            .push(("qwen4-max".into(), "Qwen display name".into()));
+        relay.scope_literal_models = [
+            "QWEN4-MAX",
+            "Project-Only",
+            "Bracket[1m]",
+            "Tagged",
+            "Tagged:high",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let local = Catalog::static_models(&args, Provider::Ollama, vec!["project-only".into()]);
+        let catalogs = [relay, local];
+
+        let (choices, warnings) = scoped_choices(
+            [
+                "qwen-token-plan-individual/qwen*:off",
+                "qwen-token-plan-individual/QWEN4-MAX:low",
+                "qwen-token-plan-individual/project-only:high",
+                "qwen-token-plan-individual/bracket[1m]:low",
+                "qwen-token-plan-individual/tagged:high",
+                "qwen-token-plan-individual/tagged:max",
+            ],
+            &catalogs,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            choices
+                .iter()
+                .map(super::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            [
+                "qwen-token-plan-individual/qwen4-max:off",
+                "qwen-token-plan-individual/QWEN4-MAX:low",
+                "qwen-token-plan-individual/Project-Only:high",
+                "qwen-token-plan-individual/Bracket[1m]:low",
+                "qwen-token-plan-individual/Tagged:high",
+                "qwen-token-plan-individual/Tagged:max",
+            ]
+        );
+        assert_eq!(choices[4].model, "Tagged:high");
+        assert_eq!(choices[4].thinking, None);
+
+        let (choices, warnings) = scoped_choices(
+            ["Qwen display name", "qwen-token-plan-individual/project"],
+            &catalogs,
+        );
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "qwen4-max");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("No models match pattern"));
+
+        let (choices, warnings) =
+            scoped_choices(["qwen-token-plan-individual/tagged:invalid"], &catalogs);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "Tagged");
+        assert_eq!(choices[0].thinking, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Invalid thinking level"));
+
+        let (choices, warnings) = scoped_choices(["project-only"], &catalogs);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].model, "Project-Only");
+        assert_eq!(choices[1].provider, Provider::Ollama);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("matches several providers"));
+    }
+
+    #[test]
     fn qwen_relay_fallback_keeps_configured_route_ownership_for_each_advertised_id() {
         use clap::Parser;
         use serde_json::json;
@@ -2297,7 +2402,10 @@ mod tests {
                 models: Some(advertised.into_iter().map(str::to_owned).collect()),
                 generation: generation as u64,
             });
-            assert_eq!(args.relay_fallback_models(&provider, false).unwrap(), expected);
+            assert_eq!(
+                args.relay_fallback_models(&provider, false).unwrap(),
+                expected
+            );
         }
     }
 
@@ -2339,9 +2447,7 @@ mod tests {
                 models: Some(advertised.clone()),
                 generation: 0,
             });
-            let models = args
-                .relay_fallback_models(&args.provider, true)
-                .unwrap();
+            let models = args.relay_fallback_models(&args.provider, true).unwrap();
             assert!(
                 !models
                     .iter()
@@ -2365,9 +2471,7 @@ mod tests {
                     .iter()
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
-            let preferred = args
-                .relay_fallback_models(&args.provider, false)
-                .unwrap();
+            let preferred = args.relay_fallback_models(&args.provider, false).unwrap();
             assert!(
                 !preferred
                     .iter()
@@ -2375,10 +2479,7 @@ mod tests {
             );
         }
         args.complete_catalogs.clear();
-        assert!(
-            args.relay_fallback_models(&args.provider, true)
-                .is_none()
-        );
+        assert!(args.relay_fallback_models(&args.provider, true).is_none());
     }
 
     #[test]
@@ -2758,7 +2859,14 @@ mod tests {
     }
 
     fn scope<'a>(patterns: impl IntoIterator<Item = &'a str>, available: &[String]) -> Scope {
-        super::scope(patterns, available, &[], "ollama", |_| 0.0)
+        super::scope(
+            patterns,
+            available,
+            &[],
+            "ollama",
+            |_| 0.0,
+            |text| super::exact(text, available, "ollama"),
+        )
     }
     #[test]
     fn cycling_starts_at_the_first_or_last_choice_when_current_model_is_missing() {

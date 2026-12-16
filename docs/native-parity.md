@@ -604,8 +604,10 @@ authorization keeps the scoped choice available.
 If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. A literal ID in `--models` or
 `enabledModels` can select its configured model-specific URL and settings.
-The automatic relay fallback stays on the provider URL. Exact scope matches
-preserve distinct spellings advertised by the relay on the selected route. When discovery
+Literal matching prefers the exact spelling and accepts a case-insensitive
+match when no exact spelling exists. The automatic relay fallback stays on the
+provider URL. Exact scope matches preserve distinct spellings advertised by
+the relay on the selected route. When discovery
 remains unavailable, RPC `set_model` can return to a retired relay model
 retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking

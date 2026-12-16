@@ -1505,7 +1505,11 @@ impl Cli {
     }
 
     fn activate_initial_selection(&mut self) {
-        let Some(selection) = self.cli_selection.as_ref().or(self.initial_selection.as_ref()) else {
+        let Some(selection) = self
+            .cli_selection
+            .as_ref()
+            .or(self.initial_selection.as_ref())
+        else {
             return;
         };
         self.provider.clone_from(&selection.provider);
@@ -1605,7 +1609,10 @@ impl Cli {
             && let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
-            && !catalog.models.iter().any(|id| id.eq_ignore_ascii_case(model))
+            && !catalog
+                .models
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(model))
         {
             // The bundled models can resolve a scope when relay discovery fails.
             // Include the saved ID in that resolution without treating it as discovered.
@@ -1805,34 +1812,23 @@ impl Cli {
         &self,
         provider: &Provider,
         catalogs: &mut Vec<model_selection::Catalog>,
-        patterns: &[String],
     ) -> (Option<Vec<String>>, Option<Vec<String>>) {
         let preferred = self.relay_fallback_models(provider, false);
         if self.cli_selection.is_none()
             && model_selection::is_qwen_token_plan(provider)
             && let Some(models) = &preferred
         {
-            // The relay only confirms availability on its own route. Keep
-            // model-specific routes explicitly named in the scope.
-            let mut scoped = models.clone();
-            scoped.extend(
+            let mut confirmed =
+                model_selection::Catalog::static_models(self, provider.clone(), models.clone());
+            // A provider-wide model list cannot confirm a separate route.
+            confirmed.scope_literal_models.extend(
                 self.model_profiles
                     .configured_model_ids(provider)
                     .filter(|id| {
                         self.model_endpoint_for(provider, Some(id)) != self.endpoint_for(provider)
                     })
-                    .filter(|id| {
-                        patterns.iter().any(|pattern| {
-                            let reference = model_selection::unqualified(pattern, provider.id());
-                            reference == *id
-                                || model_selection::thinking_suffix(reference)
-                                    .is_some_and(|(base, _)| base == *id)
-                        })
-                    })
                     .map(str::to_owned),
             );
-            let confirmed =
-                model_selection::Catalog::static_models(self, provider.clone(), scoped);
             if let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
@@ -2364,37 +2360,42 @@ impl Cli {
                         let workspace_probe =
                             refresh && (in_scope || needs_default || retired_default);
                         if (workspace_probe || saved_relay)
-                            && !selected.iter().any(|(selected, _, _)| selected == &provider)
+                            && !selected
+                                .iter()
+                                .any(|(selected, _, _)| selected == &provider)
                             && args.allow_endpoint_probes(args.endpoint_for(&provider))
                         {
-                            selected.push((provider, workspace_probe, retired_default || saved_relay));
+                            selected.push((
+                                provider,
+                                workspace_probe,
+                                retired_default || saved_relay,
+                            ));
                         }
                     }
                     Ok::<_, Error>(
-                        futures_util::future::join_all(selected.into_iter().map(|(
-                            provider,
-                            workspace_probe,
-                            refresh_relay,
-                        )| {
-                            let args = &args;
-                            async move {
-                                let result = tokio::time::timeout(timeout, async {
-                                    if refresh_relay {
-                                        model_selection::workspace_relay_catalog(
-                                            args,
-                                            provider.clone(),
-                                        )
-                                        .await
-                                    } else if provider == Provider::Ollama {
-                                        model_selection::workspace_ollama_catalog(args).await
-                                    } else {
-                                        model_selection::catalog(args, provider.clone(), true).await
-                                    }
-                                })
-                                .await;
-                                (provider, workspace_probe, result)
-                            }
-                        }))
+                        futures_util::future::join_all(selected.into_iter().map(
+                            |(provider, workspace_probe, refresh_relay)| {
+                                let args = &args;
+                                async move {
+                                    let result = tokio::time::timeout(timeout, async {
+                                        if refresh_relay {
+                                            model_selection::workspace_relay_catalog(
+                                                args,
+                                                provider.clone(),
+                                            )
+                                            .await
+                                        } else if provider == Provider::Ollama {
+                                            model_selection::workspace_ollama_catalog(args).await
+                                        } else {
+                                            model_selection::catalog(args, provider.clone(), true)
+                                                .await
+                                        }
+                                    })
+                                    .await;
+                                    (provider, workspace_probe, result)
+                                }
+                            },
+                        ))
                         .await,
                     )
                 })
@@ -2551,7 +2552,7 @@ impl Cli {
             && configured_model
                 .is_some_and(|model| self.retired_model_is_missing(&provider, model));
         let (custom_fallback, preferred_fallback) = if missing_retired_default {
-            self.relay_retirement_fallbacks(&provider, &mut catalogs, &patterns)
+            self.relay_retirement_fallbacks(&provider, &mut catalogs)
         } else {
             (None, None)
         };
@@ -2593,11 +2594,14 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
-        let advertised_model = verified_model
-            .and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
-        let relay_model_override = verified_model
-            .zip(advertised_model)
-            .and_then(|(saved, advertised)| self.relay_model_override(&provider, saved, advertised));
+        let advertised_model =
+            verified_model.and_then(|saved| self.advertised_retired_qwen_model(&provider, saved));
+        let relay_model_override =
+            verified_model
+                .zip(advertised_model)
+                .and_then(|(saved, advertised)| {
+                    self.relay_model_override(&provider, saved, advertised)
+                });
         let unverified_default = degraded && configured_model.is_some() && verified_model.is_none();
         let model = if unverified_default {
             None
@@ -2628,16 +2632,13 @@ impl Cli {
                 && verified_model.is_some()
                 && self.explicit_endpoint_for(&provider).is_some());
         self.resolve_model_scope(patterns, &catalogs);
-        let mut choices = self
-            .model_scope
-            .iter()
-            .filter(|choice| {
-                self.scoped_relay_fallback_allowed(
-                    choice,
-                    requested_provider,
-                    custom_fallback.as_deref(),
-                )
-            });
+        let mut choices = self.model_scope.iter().filter(|choice| {
+            self.scoped_relay_fallback_allowed(
+                choice,
+                requested_provider,
+                custom_fallback.as_deref(),
+            )
+        });
         let chosen = if explicit_scope
             || (preferred_fallback.is_some()
                 && model_selection::is_qwen_token_plan(requested_provider))
@@ -3691,7 +3692,7 @@ async fn execute(
     let missing_retired_default =
         retired_default && args.retired_model_is_missing(&args.provider, &saved_model);
     let (custom_fallback, preferred_fallback) = if missing_retired_default {
-        args.relay_retirement_fallbacks(&args.provider, &mut catalogs, &patterns)
+        args.relay_retirement_fallbacks(&args.provider, &mut catalogs)
     } else {
         (None, None)
     };
@@ -3752,8 +3753,8 @@ async fn execute(
             let Some(id) = model_selection::exact(value, advertised, provider) else {
                 return model_selection::exact(value, available, provider).map(String::as_str);
             };
-            let configured = model_selection::exact(value, configured_ids(), provider)
-                .filter(|configured| {
+            let configured =
+                model_selection::exact(value, configured_ids(), provider).filter(|configured| {
                     configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
                 });
             Some(configured.unwrap_or(id))

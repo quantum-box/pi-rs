@@ -14990,9 +14990,14 @@ fn qwen_relay_retirement_uses_an_alternate_route_only_when_explicitly_scoped() {
     const PROVIDER: &str = "qwen-token-plan-individual";
     const LOWER: &str = "qwen4-max";
     const UPPER: &str = "QWEN4-MAX";
-    let scope = format!("{PROVIDER}/{UPPER}:low");
-
-    for (flag_scope, saved_scope) in [(false, false), (true, false), (false, true)] {
+    for (flag_scope, saved_scope, alternate, reference) in [
+        (false, false, UPPER, UPPER),
+        (true, false, UPPER, UPPER),
+        (false, true, UPPER, UPPER),
+        (true, false, "Project-Only", "project-only"),
+        (false, true, "Project-Only", "project-only"),
+    ] {
+        let scope = format!("{PROVIDER}/{reference}:low");
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -15008,7 +15013,7 @@ fn qwen_relay_retirement_uses_an_alternate_route_only_when_explicitly_scoped() {
             json!({"providers":{(PROVIDER):{
                 "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
                 "models":[{
-                    "id":UPPER, "baseUrl":format!("{origin}/alternate/v1"),
+                    "id":alternate, "baseUrl":format!("{origin}/alternate/v1"),
                     "headers":{"Authorization":"Bearer fixture-alternate"},
                     "maxTokens":4096,
                 }],
@@ -15023,7 +15028,7 @@ fn qwen_relay_retirement_uses_an_alternate_route_only_when_explicitly_scoped() {
             flags.extend(["--models", scope.as_str()]);
         }
         let (expected, path_prefix, credential, max_tokens) = if flag_scope || saved_scope {
-            (UPPER, "/alternate/v1", "Bearer fixture-alternate", 4096)
+            (alternate, "/alternate/v1", "Bearer fixture-alternate", 4096)
         } else {
             (LOWER, "/v1", "Bearer fixture-relay", 8192)
         };
