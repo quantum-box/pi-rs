@@ -789,7 +789,62 @@ struct HookCheckpoint {
     invalid_execution_park: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_park_progress: Option<InvalidParkProgress>,
 }
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvalidParkProgress {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_details",
+        skip_serializing_if = "Option::is_none"
+    )]
+    details: Option<serde_json::Value>,
+    diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+}
+
+fn deserialize_present_details<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+impl HookCheckpoint {
+    fn size_limit(&self) -> usize {
+        // Execution arguments and reported metadata have independent budgets.
+        if self.invalid_park_progress.is_some() {
+            65536 + super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        } else {
+            65536
+        }
+    }
+}
+
+fn decode_after_checkpoint(data: &serde_json::Value) -> Result<HookCheckpoint, String> {
+    let checkpoint: HookCheckpoint =
+        serde_json::from_value(data.clone()).map_err(|_| "invalid after checkpoint")?;
+    if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > checkpoint.size_limit() {
+        return Err("after checkpoint exceeds limit".into());
+    }
+    if checkpoint.invalid_execution_park && checkpoint.host_error.as_deref() != Some("invalid_park")
+    {
+        return Err("invalid execution park checkpoint".into());
+    }
+    if let Some(progress) = &checkpoint.invalid_park_progress
+        && (!checkpoint.invalid_execution_park
+            || !valid_reported_diagnostics(&progress.diagnostics)
+            || serde_json::to_vec(progress)
+                .map_err(|e| e.to_string())?
+                .len()
+                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES)
+    {
+        return Err("invalid execution park progress".into());
+    }
+    Ok(checkpoint)
+}
+
 pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
     let data = serde_json::to_value(HookCheckpoint {
         version: 1,
@@ -800,6 +855,7 @@ pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
         host_error: Some("invalid_arguments".into()),
         invalid_execution_park: false,
         diagnostics: Vec::new(),
+        invalid_park_progress: None,
     })
     .map_err(|error| error.to_string())?;
     Ok(Checkpoint {
@@ -842,11 +898,7 @@ pub(crate) fn replay_safe_after_result_matches(task: &Task, result: &[u8]) -> bo
 fn checked_after_checkpoint_evidence(
     data: &serde_json::Value,
 ) -> Result<(super::ReplaySafeAfterEvidence, bool), String> {
-    if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > 65536 {
-        return Err("after checkpoint exceeds limit".into());
-    }
-    let checkpoint: HookCheckpoint =
-        serde_json::from_value(data.clone()).map_err(|_| "invalid after checkpoint")?;
+    let checkpoint = decode_after_checkpoint(data)?;
     if checkpoint.version != 1
         || !checkpoint.arguments.is_object()
         || serde_json::to_vec(&checkpoint.arguments)
@@ -859,10 +911,6 @@ fn checked_after_checkpoint_evidence(
     let outcome = checkpoint.outcome.ok_or("missing after outcome")?;
     if matches!(outcome, Outcome::Unknown(_) | Outcome::Pending { .. }) {
         return Err("uncertain after outcome".into());
-    }
-    if checkpoint.invalid_execution_park && checkpoint.host_error.as_deref() != Some("invalid_park")
-    {
-        return Err("invalid execution park checkpoint".into());
     }
     match checkpoint.host_error {
         Some(code)
@@ -2429,7 +2477,7 @@ impl Executor {
         code: &str,
         reason: &str,
     ) -> Result<Step, String> {
-        self.host_result_checkpoint_for_phase(args, code, reason, false)
+        self.host_result_checkpoint_for_phase(args, code, reason, None)
     }
 
     fn host_result_checkpoint_for_phase(
@@ -2437,9 +2485,10 @@ impl Executor {
         args: serde_json::Value,
         code: &str,
         reason: &str,
-        invalid_execution_park: bool,
+        invalid_park_progress: Option<DurableToolProgress>,
     ) -> Result<Step, String> {
         self.bounded_hook_arguments(&args)?;
+        let invalid_execution_park = invalid_park_progress.is_some();
         if !matches!(
             code,
             "blocked" | "invalid_arguments" | "invalid_park" | "tool_unavailable"
@@ -2462,16 +2511,23 @@ impl Executor {
             "tool_unavailable" => format!("Tool {reason} is not available"),
             _ => format!("Invalid tool arguments: {reason}"),
         };
-        let data = serde_json::to_value(HookCheckpoint {
+        let checkpoint = HookCheckpoint {
             version: 1,
             arguments: args,
             outcome: Some(Outcome::Failed(message)),
             host_error: Some(code.into()),
             invalid_execution_park,
             diagnostics: Vec::new(),
-        })
-        .map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
+            invalid_park_progress: invalid_park_progress
+                .filter(|progress| progress.details.is_some() || !progress.diagnostics.is_empty())
+                .map(|progress| InvalidParkProgress {
+                    details: progress.details,
+                    diagnostics: progress.diagnostics,
+                }),
+        };
+        let limit = checkpoint.size_limit();
+        let data = serde_json::to_value(checkpoint).map_err(|e| e.to_string())?;
+        if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > limit {
             return Err("host result checkpoint too large".into());
         }
         Ok(Step::Continue(Checkpoint {
@@ -2652,6 +2708,7 @@ impl Executor {
             host_error: None,
             invalid_execution_park: false,
             diagnostics: Vec::new(),
+            invalid_park_progress: None,
         })
         .map_err(|e| e.to_string())?;
         if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
@@ -2758,6 +2815,7 @@ impl Executor {
             host_error,
             invalid_execution_park,
             mut diagnostics,
+            invalid_park_progress,
             ..
         } = stored;
         let outcome = outcome.ok_or("missing completed outcome")?;
@@ -2787,6 +2845,12 @@ impl Executor {
                 );
             }
             _ => (),
+        }
+        if let Some(progress) = invalid_park_progress {
+            if let Some(details) = progress.details {
+                extra.insert("details".into(), details);
+            }
+            diagnostics.extend(progress.diagnostics);
         }
         let required = if let Some(code) = &host_error {
             let Outcome::Failed(message) = &outcome else {
@@ -2979,8 +3043,7 @@ impl Executor {
         cancel: &pi_rs_core::CancellationToken,
     ) -> Result<Step, HookFenceError> {
         admission.replay_safe_durable_check(cancel)?;
-        let stored: HookCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
-            .map_err(|_| "invalid after checkpoint")?;
+        let stored = decode_after_checkpoint(&task.checkpoint().data)?;
         if stored.version != 1 {
             return Err("invalid after checkpoint version".into());
         }
@@ -2988,10 +3051,7 @@ impl Executor {
         if self.unavailable != (stored.host_error.as_deref() == Some("tool_unavailable")) {
             return Err("unavailable checkpoint identity mismatch".into());
         }
-        if stored.invalid_execution_park
-            && (stored.host_error.as_deref() != Some("invalid_park")
-                || !self.uses_nested_invalid_park_after(task, admission))
-        {
+        if stored.invalid_execution_park && !self.uses_nested_invalid_park_after(task, admission) {
             return Err("invalid execution park checkpoint".into());
         }
         if stored.host_error.is_none() || stored.invalid_execution_park {
@@ -3692,9 +3752,8 @@ impl Handler for Executor {
                         nested_subject: None,
                         after_result,
                     };
-                    if nested
-                        && let Some(check) = snapshot.as_ref()
-                        && admission
+                    let reservation = if nested && let Some(check) = snapshot.as_ref() {
+                        admission
                             .reserve_woken_conversation_cancel_subject(
                                 self,
                                 &receipt,
@@ -3703,23 +3762,28 @@ impl Handler for Executor {
                                 &marker,
                                 check,
                             )
-                            .is_ok()
-                    {
-                        receipt.nested_subject = self.nested_subject(task, &after_arguments);
-                    }
+                            .map(|()| {
+                                receipt.nested_subject =
+                                    self.nested_subject(task, &after_arguments);
+                            })
+                    } else {
+                        Ok(())
+                    };
                     let graph_start_boundary =
                         admission.cancel_receipt_boundary(graph_start_boundary, final_abort)?;
                     let receipt_admission =
                         admission.with_graph_start_boundary(graph_start_boundary);
-                    let saved = receipt_admission.store_woken_conversation_cancel_completion(
-                        self,
-                        &receipt,
-                        &_identity_lease,
-                        expected,
-                        &marker,
-                        snapshot.as_ref(),
-                        final_abort,
-                    );
+                    let saved = reservation.and_then(|()| {
+                        receipt_admission.store_woken_conversation_cancel_completion(
+                            self,
+                            &receipt,
+                            &_identity_lease,
+                            expected,
+                            &marker,
+                            snapshot.as_ref(),
+                            final_abort,
+                        )
+                    });
                     if let Err(error) = saved {
                         if snapshot.is_some()
                             || skip_after
@@ -4924,6 +4988,7 @@ impl Handler for Executor {
                     } else {
                         Vec::new()
                     },
+                    invalid_park_progress: None,
                 })
                 .map_err(|e| e.to_string())?;
                 if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
@@ -5029,8 +5094,17 @@ impl Handler for Executor {
                 if invalid_wait && self.uses_nested_invalid_park_after(task, admission) {
                     // A rejected park cannot commit the effects staged for that park.
                     docs.discard_staged();
-                    let step =
-                        self.host_result_checkpoint_for_phase(args, "invalid_park", &reason, true)?;
+                    let progress = host
+                        .progress
+                        .into_inner()
+                        .map_err(|error| error.to_string())?
+                        .replacement;
+                    let step = self.host_result_checkpoint_for_phase(
+                        args,
+                        "invalid_park",
+                        &reason,
+                        Some(progress),
+                    )?;
                     let Step::Continue(checkpoint) = &step else {
                         return Err("invalid after checkpoint step".into());
                     };
@@ -5195,6 +5269,7 @@ mod evidence_tests {
                 host_error: host_error.map(str::to_owned),
                 invalid_execution_park: false,
                 diagnostics: Vec::new(),
+                invalid_park_progress: None,
             })
             .unwrap()
         };

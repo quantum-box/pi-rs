@@ -1713,7 +1713,7 @@ fn subject_reservation_key(task: Uuid, attempt: Uuid) -> Vec<u8> {
 enum WokenCancelWrite<'a> {
     Receipt,
     Memo(&'a str, Option<Value>),
-    ReserveSubject,
+    ReserveSubject(&'a mut Option<Vec<durable_store::Check>>),
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3381,6 +3381,7 @@ pub struct InvocationLease {
     state: Arc<Mutex<InvocationState>>,
     failure_fence: Arc<Mutex<()>>,
     scheduler_poison: Arc<std::sync::atomic::AtomicBool>,
+    reservation_stop: Arc<std::sync::atomic::AtomicBool>,
     id: Uuid,
     token: Uuid,
     retired: bool,
@@ -5293,10 +5294,10 @@ impl AdmissionHandle<'_> {
 
     fn lock_cancel_receipt_task_gate(
         &self,
-        final_abort: bool,
+        no_wait: bool,
     ) -> Result<durable_store::controls::PollGateGuard<'_>, HookFenceError> {
         let gate = self.lease.attachment.owner.task_gate();
-        if final_abort {
+        if no_wait {
             gate.try_lock().map_err(|error| match error {
                 durable_store::controls::PollGateError::Busy => HookFenceError::WriteLockBusy,
                 other => other.to_string().into(),
@@ -5306,19 +5307,19 @@ impl AdmissionHandle<'_> {
         }
     }
 
+    const CANCEL_RECEIPT_PREFIXES: [&'static [u8]; 3] = [
+        task_store::PREFIX,
+        crate::ownership_edge::PREFIX,
+        b"runtime/conversation/",
+    ];
+
     fn commit_cancel_receipt(
         &self,
-        mut checks: Vec<durable_store::Check>,
+        checks: Vec<durable_store::Check>,
         mutations: &[durable_store::Mutation],
         boundary: u64,
         final_abort: bool,
     ) -> Result<(), durable_store::Error> {
-        let prefixes = [
-            task_store::PREFIX,
-            crate::ownership_edge::PREFIX,
-            b"runtime/conversation/".as_slice(),
-        ];
-        let store = self.owner_store();
         if final_abort {
             let boundary = if cfg!(feature = "experimental-graph-scope") {
                 boundary
@@ -5326,14 +5327,31 @@ impl AdmissionHandle<'_> {
                 self.graph_start_boundary
                     .ok_or(durable_store::Error::InvalidSnapshot)?
             };
-            checks.extend(prefixes.map(|prefix| durable_store::Check {
+            self.try_commit_cancel_receipt(checks, mutations, boundary)
+        } else {
+            self.owner_store().commit_with_prefix_put_fence(
+                &checks,
+                mutations,
+                &Self::CANCEL_RECEIPT_PREFIXES,
+                boundary,
+            )
+        }
+    }
+
+    fn try_commit_cancel_receipt(
+        &self,
+        mut checks: Vec<durable_store::Check>,
+        mutations: &[durable_store::Mutation],
+        boundary: u64,
+    ) -> Result<(), durable_store::Error> {
+        checks.extend(
+            Self::CANCEL_RECEIPT_PREFIXES.map(|prefix| durable_store::Check {
                 key: prefix.to_vec(),
                 expected: durable_store::Expected::PrefixUnchangedSince(boundary),
-            }));
-            store.try_commit_with_cancel_check(&checks, mutations, &|| false)
-        } else {
-            store.commit_with_prefix_put_fence(&checks, mutations, &prefixes, boundary)
-        }
+            }),
+        );
+        self.owner_store()
+            .try_commit_with_cancel_check(&checks, mutations, &|| false)
     }
 
     fn graph_start_checks(&self) -> Vec<durable_store::Check> {
@@ -7077,17 +7095,33 @@ impl AdmissionHandle<'_> {
         marker: &[u8],
         snapshot: &durable_store::Check,
     ) -> Result<(), HookFenceError> {
-        self.store_woken_conversation_cancel_receipt_inner(
-            handler,
-            receipt,
-            identity_lease,
-            expected_identity,
-            marker,
-            Some(snapshot),
-            WokenCancelWrite::ReserveSubject,
-            false,
-        )
-        .map(|_| ())
+        let mut original_checks = None;
+        loop {
+            match self.store_woken_conversation_cancel_receipt_inner(
+                handler,
+                receipt,
+                identity_lease,
+                expected_identity,
+                marker,
+                Some(snapshot),
+                WokenCancelWrite::ReserveSubject(&mut original_checks),
+                false,
+            ) {
+                Err(HookFenceError::WriteLockBusy) => {
+                    if self
+                        .lease
+                        .reservation_stop
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Err("scheduler stopped while reserving woken subject".into());
+                    }
+                    // The write never started. Release all gates between attempts
+                    // while retaining the completed after result and identity lease.
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result.map(|_| ()),
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -7140,7 +7174,7 @@ impl AdmissionHandle<'_> {
         final_abort: bool,
     ) -> Result<Option<Value>, HookFenceError> {
         let receipt_commit = matches!(&write, WokenCancelWrite::Receipt);
-        let reserve_subject = matches!(&write, WokenCancelWrite::ReserveSubject);
+        let reserve_subject = matches!(&write, WokenCancelWrite::ReserveSubject(_));
         if !valid_cancel_subject(
             receipt.nested_subject.as_ref(),
             matches!(self.running.task.owner(), TaskOwner::Task(_)),
@@ -7156,11 +7190,12 @@ impl AdmissionHandle<'_> {
         }
         let attempt = self.running.task.attempt_id().ok_or("missing attempt")?;
         let owner = &self.lease.attachment.owner;
-        let _gate = self.lock_cancel_receipt_task_gate(final_abort)?;
+        let no_wait = final_abort || reserve_subject;
+        let _gate = self.lock_cancel_receipt_task_gate(no_wait)?;
         let selection_gate = self.validator.map(|h| h.checkpointable_extension_gate());
         let _selection = selection_gate
             .as_ref()
-            .map(|gate| checkpointable_selection_fence(gate, final_abort))
+            .map(|gate| checkpointable_selection_fence(gate, no_wait))
             .transpose()?;
         let state = self.lease.state.lock().map_err(|e| e.to_string())?;
         let boundary = owner.store().put_version().map_err(|e| e.to_string())?;
@@ -7380,37 +7415,38 @@ impl AdmissionHandle<'_> {
                 mutations.extend(task_finish.mutations);
             }
         }
-        let memo_result = if let WokenCancelWrite::Memo(memo_key, value) = write {
-            let key =
-                format!("runtime/extension-memo/{}/{}", current.task.id(), memo_key).into_bytes();
-            let entry = owner.store().get(&key).map_err(|e| e.to_string())?;
-            checks.push(durable_store::Check {
-                key: key.clone(),
-                expected: entry
-                    .as_ref()
-                    .map_or(durable_store::Expected::Missing, |e| {
-                        durable_store::Expected::Version(e.version)
-                    }),
-            });
-            match (entry, value) {
-                (Some(entry), _) => {
-                    Some(serde_json::from_slice(&entry.value).map_err(|e| e.to_string())?)
-                }
-                (None, Some(value)) => {
-                    let encoded = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-                    if encoded.len() > 65536 {
-                        return Err("memo value exceeds 64 KiB".into());
+        let memo_result = match write {
+            WokenCancelWrite::Memo(memo_key, value) => {
+                let key = format!("runtime/extension-memo/{}/{}", current.task.id(), memo_key)
+                    .into_bytes();
+                let entry = owner.store().get(&key).map_err(|e| e.to_string())?;
+                checks.push(durable_store::Check {
+                    key: key.clone(),
+                    expected: entry
+                        .as_ref()
+                        .map_or(durable_store::Expected::Missing, |e| {
+                            durable_store::Expected::Version(e.version)
+                        }),
+                });
+                match (entry, value) {
+                    (Some(entry), _) => {
+                        Some(serde_json::from_slice(&entry.value).map_err(|e| e.to_string())?)
                     }
-                    mutations.push(durable_store::Mutation::Put {
-                        key,
-                        value: encoded,
-                    });
-                    Some(value)
+                    (None, Some(value)) => {
+                        let encoded = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+                        if encoded.len() > 65536 {
+                            return Err("memo value exceeds 64 KiB".into());
+                        }
+                        mutations.push(durable_store::Mutation::Put {
+                            key,
+                            value: encoded,
+                        });
+                        Some(value)
+                    }
+                    (None, None) => None,
                 }
-                (None, None) => None,
             }
-        } else {
-            if reserve_subject {
+            WokenCancelWrite::ReserveSubject(original) => {
                 let snapshot_version = receipt.snapshot_version.ok_or("missing after snapshot")?;
                 if !nested
                     || current.task.is_final_abort_attempt()
@@ -7434,31 +7470,44 @@ impl AdmissionHandle<'_> {
                     key,
                     value: serde_json::to_vec(&reservation).map_err(|e| e.to_string())?,
                 });
-            }
-            None
-        };
-        #[cfg(test)]
-        if receipt_commit {
-            invoke_boundary(
-                conversation_receipt_before_commit_hooks(),
-                current.task.id(),
-            );
-        }
-        if receipt_commit || reserve_subject {
-            checks.extend(self.graph_start_checks());
-        }
-        self.commit_cancel_receipt(checks, &mutations, boundary, final_abort)
-            .map_err(|e| match e {
-                durable_store::Error::WriteLockBusy(_) => {
-                    #[cfg(test)]
-                    if receipt_commit {
-                        invoke_boundary(woken_conversation_receipt_busy_hooks(), current.task.id());
-                    }
-                    HookFenceError::WriteLockBusy
+                checks.extend(self.graph_start_checks());
+                // Revalidate the original proof along with the fresh checks.
+                // The watermark for the graph-wide scan can advance independently.
+                if let Some(original) = original {
+                    checks.extend_from_slice(original);
+                } else {
+                    *original = Some(checks.clone());
                 }
-                durable_store::Error::Conflict { .. } => HookFenceError::Conflict,
-                other => HookFenceError::Other(other.to_string()),
-            })?;
+                None
+            }
+            WokenCancelWrite::Receipt => {
+                #[cfg(test)]
+                invoke_boundary(
+                    conversation_receipt_before_commit_hooks(),
+                    current.task.id(),
+                );
+                checks.extend(self.graph_start_checks());
+                None
+            }
+        };
+        let committed = if reserve_subject {
+            #[cfg(test)]
+            hook_fence_test_hook::run(current.task.id(), "woken-subject-reservation");
+            self.try_commit_cancel_receipt(checks, &mutations, boundary)
+        } else {
+            self.commit_cancel_receipt(checks, &mutations, boundary, final_abort)
+        };
+        committed.map_err(|e| match e {
+            durable_store::Error::WriteLockBusy(_) => {
+                #[cfg(test)]
+                if receipt_commit {
+                    invoke_boundary(woken_conversation_receipt_busy_hooks(), current.task.id());
+                }
+                HookFenceError::WriteLockBusy
+            }
+            durable_store::Error::Conflict { .. } => HookFenceError::Conflict,
+            other => HookFenceError::Other(other.to_string()),
+        })?;
         Ok(memo_result)
     }
 
@@ -11950,6 +11999,7 @@ impl Scheduler {
                 state: self.live_invocations.clone(),
                 failure_fence: self.failure_fence.clone(),
                 scheduler_poison: self.poisoned.clone(),
+                reservation_stop: self.reservation_stop.clone(),
                 id,
                 token,
                 retired: false,

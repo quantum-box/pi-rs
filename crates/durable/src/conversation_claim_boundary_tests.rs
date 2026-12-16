@@ -894,28 +894,53 @@ fn contend_for_cancel_receipt(
     task: uuid::Uuid,
     db: &std::path::Path,
 ) -> Arc<std::sync::atomic::AtomicUsize> {
+    contend_for_checked_write(
+        task,
+        db,
+        crate::task_scheduler::on_conversation_receipt_before_commit,
+    )
+}
+
+type WriteBoundary = fn(uuid::Uuid, Box<dyn FnOnce() + Send>);
+
+fn contend_for_checked_write(
+    task: uuid::Uuid,
+    db: &std::path::Path,
+    before_write: WriteBoundary,
+) -> Arc<std::sync::atomic::AtomicUsize> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn keep_writer(task: uuid::Uuid, writer: rusqlite::Connection, attempts: Arc<AtomicUsize>) {
-        crate::task_scheduler::on_conversation_receipt_before_commit(task, move || {
-            let already_attempted = attempts.fetch_add(1, Ordering::SeqCst);
-            if already_attempted == BUSY_RECEIPT_ATTEMPTS {
-                writer.execute_batch("ROLLBACK").unwrap();
-            } else {
-                keep_writer(task, writer, attempts);
-            }
-        });
+    fn keep_writer(
+        task: uuid::Uuid,
+        writer: rusqlite::Connection,
+        attempts: Arc<AtomicUsize>,
+        before_write: WriteBoundary,
+    ) {
+        before_write(
+            task,
+            Box::new(move || {
+                let already_attempted = attempts.fetch_add(1, Ordering::SeqCst);
+                if already_attempted == BUSY_RECEIPT_ATTEMPTS {
+                    writer.execute_batch("ROLLBACK").unwrap();
+                } else {
+                    keep_writer(task, writer, attempts, before_write);
+                }
+            }),
+        );
     }
 
     let attempts = Arc::new(AtomicUsize::new(0));
     let observed = attempts.clone();
     let db = db.to_owned();
-    crate::task_scheduler::on_conversation_receipt_before_commit(task, move || {
-        let writer = rusqlite::Connection::open(db).unwrap();
-        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-        attempts.fetch_add(1, Ordering::SeqCst);
-        keep_writer(task, writer, attempts);
-    });
+    before_write(
+        task,
+        Box::new(move || {
+            let writer = rusqlite::Connection::open(db).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            attempts.fetch_add(1, Ordering::SeqCst);
+            keep_writer(task, writer, attempts, before_write);
+        }),
+    );
     observed
 }
 
@@ -12033,6 +12058,38 @@ async fn nested_woken_evidence_worker() {
             });
         }
     }
+    let subject_reservation_retried = dir.join("woken-subject-reservation-retried");
+    if dir.join("contend-woken-subject-reservation").exists()
+        && !subject_reservation_retried.exists()
+        && std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some()
+    {
+        let path = dir.join("db");
+        let store = durable_store::Store::open(&path).unwrap();
+        let child = crate::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                matches!(record.task.owner(), crate::task::TaskOwner::Task(_))
+                    && !record.task.replay_safe()
+                    && record.task.state() == &TaskState::Running
+            })
+            .expect("missing interrupted woken child");
+        let attempts = contend_for_checked_write(child.task.id(), &path, |task, hook| {
+            crate::task_scheduler::hook_fence_test_hook::install(
+                task,
+                "woken-subject-reservation",
+                hook,
+            );
+        });
+        crate::task_scheduler::on_conversation_receipt_before_commit(child.task.id(), move || {
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                BUSY_RECEIPT_ATTEMPTS + 1
+            );
+            publish_ready_marker(subject_reservation_retried, b"ready");
+        });
+    }
     let _driver = scheduler.start_tasks(registry).unwrap();
     if dir.join("pending-control").exists()
         && std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some()
@@ -13194,6 +13251,13 @@ async fn selected_nested_woken_live_receipt_settles_without_restart() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn selected_nested_woken_subject_reservation_retries_busy_writer() {
+    exercise_nested_woken_live_receipt(true, NestedWokenSettlement::LiveWithBusySubjectReservation)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn nested_woken_subject_survives_recovery_without_after() {
     exercise_nested_woken_live_receipt(false, NestedWokenSettlement::Recover).await;
 }
@@ -13238,7 +13302,9 @@ async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_subjec
 async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_live_subject_crash() {
     exercise_nested_woken_live_receipt(
         false,
-        NestedWokenSettlement::LiveSubjectCrashWithEvidenceChange,
+        NestedWokenSettlement::LiveSubjectCrash {
+            change_evidence: true,
+        },
     )
     .await;
 }
@@ -13246,11 +13312,13 @@ async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_live_s
 #[cfg(unix)]
 #[tokio::test]
 async fn selected_nested_woken_subject_is_not_repeated_after_live_subject_crash() {
-    exercise_nested_woken_live_receipt(
-        true,
-        NestedWokenSettlement::LiveSubjectCrashWithEvidenceChange,
-    )
-    .await;
+    for change_evidence in [false, true] {
+        exercise_nested_woken_live_receipt(
+            true,
+            NestedWokenSettlement::LiveSubjectCrash { change_evidence },
+        )
+        .await;
+    }
 }
 
 fn nested_woken_root_conversation(store: &durable_store::Store) -> uuid::Uuid {
@@ -13289,33 +13357,40 @@ fn rewrite_nested_woken_conversation(store: &durable_store::Store, id: uuid::Uui
 
 enum NestedWokenSettlement {
     Live,
+    LiveWithBusySubjectReservation,
     Recover,
     RecoverWithBusyWriter,
     RecoverAfterSubjectCrash,
     RecoverAfterGraphWrite { related: bool },
     RecoverAfterSubjectCrashWithEvidenceChange,
-    LiveSubjectCrashWithEvidenceChange,
+    LiveSubjectCrash { change_evidence: bool },
 }
 
 async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
     use NestedWokenSettlement::*;
 
     let contend_recovery = matches!(settlement, RecoverWithBusyWriter);
+    let contend_subject_reservation = matches!(settlement, LiveWithBusySubjectReservation);
     let small_budget = matches!(settlement, RecoverWithBusyWriter | RecoverAfterSubjectCrash);
+    let live_subject_crash = matches!(settlement, LiveSubjectCrash { .. });
     let changed_after_crash = matches!(
         settlement,
-        RecoverAfterSubjectCrashWithEvidenceChange | LiveSubjectCrashWithEvidenceChange
+        RecoverAfterSubjectCrashWithEvidenceChange
+            | LiveSubjectCrash {
+                change_evidence: true
+            }
     );
-    let interrupt_subject = matches!(settlement, RecoverAfterSubjectCrash) || changed_after_crash;
+    let interrupt_subject =
+        matches!(settlement, RecoverAfterSubjectCrash) || live_subject_crash || changed_after_crash;
     let graph_write = match settlement {
         RecoverAfterGraphWrite { related } => Some(related),
         _ => None,
     };
-    let count_subjects = small_budget || graph_write.is_some() || changed_after_crash;
+    let count_subjects =
+        small_budget || graph_write.is_some() || interrupt_subject || contend_subject_reservation;
     let keep_subject = !interrupt_subject && graph_write != Some(true);
     // The selected path evaluates its subject before writing the after receipt.
-    let selected_pre_receipt_crash =
-        selected && matches!(settlement, LiveSubjectCrashWithEvidenceChange);
+    let selected_pre_receipt_crash = selected && live_subject_crash;
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     if count_subjects {
@@ -13326,6 +13401,9 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     }
     if selected {
         std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
+    }
+    if contend_subject_reservation {
+        std::fs::write(dir.path().join("contend-woken-subject-reservation"), b"yes").unwrap();
     }
     let launch = |resume: bool, hold_receipt: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -13370,7 +13448,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         assert!(!child.task.abort_requested());
         assert_eq!(child.task.state(), &crate::task::TaskState::Running);
     }
-    if !matches!(settlement, Live | LiveSubjectCrashWithEvidenceChange) {
+    if !live_subject_crash && !matches!(settlement, Live | LiveWithBusySubjectReservation) {
         let mut stopped = launch(true, true);
         let saved = tokio::time::timeout(Duration::from_secs(10), async {
             while !dir.path().join("woken-receipt").exists() {
@@ -13409,9 +13487,35 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         stopped.kill().unwrap();
         stopped.wait().unwrap();
         entered.expect("worker did not enter woken subject evaluation");
-        if changed_after_crash {
+        if selected_pre_receipt_crash || changed_after_crash {
             let store = durable_store::Store::open(dir.path().join("db")).unwrap();
-            rewrite_nested_woken_conversation(&store, nested_woken_root_conversation(&store));
+            if selected_pre_receipt_crash {
+                let records = crate::task_store::TaskStore::new(&store).list().unwrap();
+                let child = records
+                    .iter()
+                    .find(|record| {
+                        matches!(record.task.owner(), crate::task::TaskOwner::Task(_))
+                            && record.task.woken_interrupted_attempt().is_some()
+                    })
+                    .expect("missing woken cleanup attempt");
+                let id = child.task.id();
+                let attempt = child.task.attempt_id().unwrap();
+                let key = format!(
+                    "durable/checkpointable-cancel-subject/{id}/{attempt}/recovery-attempts"
+                );
+                let reservation = store.get(key.as_bytes()).unwrap().unwrap();
+                let reservation: Value = serde_json::from_slice(&reservation.value).unwrap();
+                assert!(reservation["selected_woken_claim"].is_string());
+                assert!(
+                    store
+                        .get(&crate::task_scheduler::woken_conversation_receipt_key(id))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            if changed_after_crash {
+                rewrite_nested_woken_conversation(&store, nested_woken_root_conversation(&store));
+            }
         }
         std::fs::remove_file(pause).unwrap();
     }
@@ -13487,7 +13591,12 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
                         );
                         let budget = store.get(key.as_bytes()).unwrap().unwrap();
                         let reservation: Value = serde_json::from_slice(&budget.value).unwrap();
-                        assert_eq!(reservation["attempts"], 1);
+                        if selected {
+                            assert_eq!(reservation["selected_woken_claim"], receipt["claim"]["claim_id"]);
+                            assert_eq!(reservation["snapshot_version"], receipt["snapshot_version"]);
+                        } else {
+                            assert_eq!(reservation["attempts"], 1);
+                        }
                     }
                     break (
                         child.task.id(),
@@ -13606,7 +13715,14 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
             "called\n"
         );
     }
-    if selected_pre_receipt_crash {
+    if contend_subject_reservation {
+        assert!(
+            dir.path()
+                .join("woken-subject-reservation-retried")
+                .exists()
+        );
+    }
+    if selected_pre_receipt_crash || contend_subject_reservation {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("child-after")).unwrap(),
             "called\n"

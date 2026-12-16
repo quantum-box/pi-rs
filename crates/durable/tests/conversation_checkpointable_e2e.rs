@@ -1061,6 +1061,17 @@ async fn empty_nested_wait_runs_selected_after_with_invalid_park() {
 }
 
 #[tokio::test]
+async fn empty_nested_wait_preserves_reported_metadata_for_selected_after_and_parent() {
+    exercise_failed_nested_child(
+        FailedChildStep::EmptyWaitWithProgress,
+        "validated/target",
+        None,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn missing_nested_wait_target_runs_selected_after_with_invalid_park() {
     exercise_failed_nested_child(
         FailedChildStep::MissingWaitTarget,
@@ -1099,6 +1110,7 @@ const INVALID_PARK_EXTENSION: &str = "invalid-park-after";
 enum FailedChildStep {
     ExecutionError,
     EmptyWait,
+    EmptyWaitWithProgress,
     MissingWaitTarget,
     ForeignWaitTarget,
     InvalidRegistryWait,
@@ -1108,7 +1120,7 @@ impl FailedChildStep {
     fn reason(self) -> &'static str {
         match self {
             Self::ExecutionError => "fixture execution failed",
-            Self::EmptyWait => "invalid wait size",
+            Self::EmptyWait | Self::EmptyWaitWithProgress => "invalid wait size",
             Self::MissingWaitTarget => "owned child missing",
             Self::ForeignWaitTarget => "task is not a direct child",
             Self::InvalidRegistryWait => "invalid registry wait",
@@ -1124,9 +1136,30 @@ async fn exercise_failed_nested_child(
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    fn reported_progress() -> DurableToolProgress {
+        DurableToolProgress {
+            details: Some(json!({"stage": "before park"})),
+            diagnostics: vec![pi_rs_durable::runtime::ToolDiagnostic {
+                severity: pi_rs_durable::runtime::DiagnosticSeverity::Warn,
+                code: Some("fixture_warning".into()),
+                message: "warning before park".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn assert_reported_metadata(result: &ToolBlockResult) {
+        let progress = reported_progress();
+        assert_eq!(result.extra.get("details"), progress.details.as_ref());
+        assert_eq!(result.diagnostics.len(), 2);
+        assert_eq!(result.diagnostics[0], progress.diagnostics[0]);
+        assert_eq!(result.diagnostics[1].code.as_deref(), Some("invalid_park"));
+    }
+
     struct ObserveInvalidPark {
         validated_path: String,
         reason: &'static str,
+        expects_progress: bool,
         calls: Arc<AtomicUsize>,
     }
 
@@ -1153,6 +1186,9 @@ async fn exercise_failed_nested_child(
                     )
                     && diagnostic.message.contains(self.reason)
             }));
+            if self.expects_progress {
+                assert_reported_metadata(result);
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             let mut result = result.clone();
             result.output = vec![json!({"type": "text", "text": "invalid park observed"})];
@@ -1226,6 +1262,10 @@ async fn exercise_failed_nested_child(
                 let wait = match self.step {
                     FailedChildStep::ExecutionError => return Err(self.step.reason().into()),
                     FailedChildStep::EmptyWait => DurableWait::All(vec![]),
+                    FailedChildStep::EmptyWaitWithProgress => {
+                        host.report_progress(reported_progress()).await?;
+                        DurableWait::All(vec![])
+                    }
                     FailedChildStep::MissingWaitTarget => DurableWait::All(vec![restore_call(
                         context.operation_id,
                         uuid::Uuid::new_v4(),
@@ -1277,6 +1317,9 @@ async fn exercise_failed_nested_child(
                         diagnostic.code.as_deref() == Some("invalid_park")
                             && diagnostic.message.contains(self.step.reason())
                     }));
+                    if matches!(self.step, FailedChildStep::EmptyWaitWithProgress) {
+                        assert_reported_metadata(&result);
+                    }
                 } else {
                     assert_eq!(
                         result,
@@ -1335,6 +1378,7 @@ async fn exercise_failed_nested_child(
                     hooks: vec![Arc::new(ObserveInvalidPark {
                         validated_path: validated_path.into(),
                         reason: step.reason(),
+                        expects_progress: matches!(step, FailedChildStep::EmptyWaitWithProgress),
                         calls: after_calls.clone(),
                     })],
                     ..Default::default()
@@ -3294,6 +3338,7 @@ async fn abort_of_recovered_initial_children_uses_only_verified_execution_argume
 enum CrashEvidence {
     Original,
     ChangedArguments,
+    MissingLeftDispatch,
     SavedReceipts,
     UnprovenReceipts,
 }
@@ -3435,6 +3480,18 @@ async fn interrupted_unsafe_parents_do_not_restore_unverified_child_subjects() {
 }
 
 #[tokio::test]
+async fn interrupted_siblings_account_for_dispatch_evidence_independently() {
+    exercise_live_children_recovery(
+        false,
+        true,
+        false,
+        false,
+        CrashEvidence::MissingLeftDispatch,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn keyed_ordinary_parent_reuses_child_results_after_process_loss() {
     exercise_live_children_recovery(false, false, true, false, CrashEvidence::Original).await;
 }
@@ -3571,10 +3628,16 @@ async fn exercise_live_children_recovery(
             }
         }
     }
-    if evidence == CrashEvidence::ChangedArguments {
+    if matches!(
+        evidence,
+        CrashEvidence::ChangedArguments | CrashEvidence::MissingLeftDispatch
+    ) {
         let store = durable_store::Store::open(dir.path().join("db")).unwrap();
         for record in TaskStore::new(&store).list().unwrap() {
-            if !matches!(record.task.owner(), TaskOwner::Task(_)) {
+            if !matches!(record.task.owner(), TaskOwner::Task(_))
+                || (evidence == CrashEvidence::MissingLeftDispatch
+                    && record.task.input()["value"] != "left")
+            {
                 continue;
             }
             let id = record.task.id();
@@ -3714,19 +3777,22 @@ async fn exercise_live_children_recovery(
             assert!(child.task.replay_safe());
             assert_eq!(child.task.state(), &TaskState::Cancelled);
             assert_eq!(child.task.restart_limit(), 2);
-            assert_eq!(child.task.restarts(), 0);
             let stored = serde_json::to_value(&child.task).unwrap();
-            let expected = match (evidence, child.task.input()["value"].as_str()) {
-                (CrashEvidence::ChangedArguments, _) => Value::Null,
+            // Only a dispatch recorded with the original arguments proves
+            // that this attempt ran the tool rather than an abort handler.
+            let (restarts, expected) = match (evidence, child.task.input()["value"].as_str()) {
+                (CrashEvidence::ChangedArguments, Some("left" | "right"))
+                | (CrashEvidence::MissingLeftDispatch, Some("left")) => (1, Value::Null),
                 (CrashEvidence::Original, Some("left")) => {
                     warned_child = Some(child.task.id());
-                    json!({"Err":"leaf subject unavailable"})
+                    (0, json!({"Err":"leaf subject unavailable"}))
                 }
-                (CrashEvidence::Original, Some("right")) => {
-                    json!({"Ok":{"path":"normalized/path"}})
+                (CrashEvidence::Original | CrashEvidence::MissingLeftDispatch, Some("right")) => {
+                    (0, json!({"Ok":{"path":"normalized/path"}}))
                 }
                 (_, value) => panic!("unexpected child input or recovery evidence: {value:?}"),
             };
+            assert_eq!(child.task.restarts(), restarts);
             assert_eq!(stored["nested_tool_subject"], expected);
             assert!(stored["nested_cancel_subject"].is_null());
         }

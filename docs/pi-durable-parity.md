@@ -648,12 +648,15 @@ the executor rejects its park after execution. For a replay-safe conversation
 child with selected hooks, an invalid direct-child wait or registry wait
 commits an after checkpoint with an `invalid_park` error. Both `All` and `Any`
 reject missing tasks and tasks owned elsewhere, matching the
-[upstream tool wait ownership check](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/durable/src/harness/tool.ts#L977-L983).
-Storage and task decoding errors take the host failure path. Recovery can run
-the selected after chain from the invalid park checkpoint. The parent receives
-the rich error result with the subject derived from the validated execution
-arguments. pi-rs uses the task result to carry that error and cancels
-outstanding descendants.
+[upstream tool wait ownership check](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L977-L983).
+Storage and task decoding errors take the host failure path. The invalid park
+checkpoint retains the details and diagnostics reported during the rejected
+attempt. The selected `afterTool` chain receives those details and the reported
+diagnostics followed by `invalid_park`, including when it runs after recovery.
+This follows [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
+The parent receives the rich result from the hooks with the subject derived
+from the validated execution arguments. pi-rs uses the task result to carry
+that error and cancels outstanding descendants.
 An invalid park from a replay-unsafe child still requires outcome
 reconciliation.
 A successful script retains that metadata separately from its model-facing
@@ -747,10 +750,12 @@ change to the saved evidence prevents both reuse and reevaluation. Live woken
 settlement also reserves its subject evaluation with the original checks before
 calling the tool's subject callback, so reopening can verify the same evidence.
 With selected hooks, a checked reservation records that the cleanup attempt
-reached subject evaluation after `afterTool` returned. A process stop before
-the after receipt commits spends that attempt's subject evaluation and leaves
-the interrupted Tool outcome pending reconciliation. Publishing the selected
-after result still requires its committed receipt.
+reached subject evaluation after `afterTool` returned. If the writer is busy
+before the reservation commits, the live attempt retains the selected result
+and retries the reservation against the original evidence. A process stop after
+reservation and before the after receipt commits spends that attempt's subject
+evaluation and leaves the interrupted Tool outcome pending reconciliation.
+Publishing the selected after result still requires its committed receipt.
 With legacy graph tracking, changes under the fenced graph prefixes after
 receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
