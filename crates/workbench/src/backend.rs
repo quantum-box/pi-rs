@@ -102,6 +102,10 @@ enum Request {
         args: serde_json::Value,
         options: ToolRenderOptions,
     },
+    #[serde(alias = "edit_preview_presented")]
+    EditPreviewReady {
+        operation_id: Uuid,
+    },
     HttpIdleTimeoutChanged,
     RenderTranscriptExtension {
         id: Uuid,
@@ -326,6 +330,8 @@ pub(super) struct ToolRenderRecords {
     pub result: Option<u64>,
     #[serde(default)]
     pub progress: u64,
+    #[serde(default)]
+    pub authorized_edit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +372,7 @@ struct ReaderControls {
     rpc_phase: Option<Arc<super::process::RpcPhase>>,
     trace: bool,
     terminal_managed: bool,
+    edit_preview: Option<Arc<runtime::EditPreviewState>>,
     shell: ShellRunner,
 }
 
@@ -662,29 +669,52 @@ impl SessionSnapshot {
         ]
     }
 
+    fn tool_render_invocation(
+        operation: Uuid,
+        record: &pi_rs::Record,
+    ) -> Option<&pi_rs::Invocation> {
+        match &record.event {
+            pi_rs::Event::Assistant { invocations, .. } => invocations
+                .iter()
+                .find(|call| call.operation_id == operation),
+            pi_rs::Event::ToolPlanned { invocation, .. }
+                if invocation.operation_id == operation =>
+            {
+                Some(invocation)
+            }
+            _ => None,
+        }
+    }
+
+    fn authorized_edit_render_shell(
+        operation: Uuid,
+        invocation: Option<&pi_rs::Record>,
+        shell: Option<pi_rs::ToolRenderShell>,
+    ) -> Option<pi_rs::RenderedTool> {
+        let shell = shell?;
+        let invocation = Self::tool_render_invocation(operation, invocation?)?;
+        (invocation.call.name == "edit").then_some(pi_rs::RenderedTool {
+            shell,
+            ..Default::default()
+        })
+    }
+
     fn tool_render_context(
         operation: Uuid,
         [invocation, started, result]: [Option<Arc<pi_rs::Record>>; 3],
         options: ToolRenderOptions,
         cwd: &std::path::Path,
+        authorized_edit: Option<serde_json::Value>,
     ) -> Option<pi_rs::ToolRenderContext> {
-        let invocation = match &invocation.as_deref()?.event {
-            pi_rs::Event::Assistant { invocations, .. } => invocations
-                .iter()
-                .find(|call| call.operation_id == operation)?,
-            pi_rs::Event::ToolPlanned { invocation, .. }
-                if invocation.operation_id == operation =>
-            {
-                invocation
-            }
-            _ => return None,
-        };
-        let mut context = pi_rs::ToolRenderContext::new(
-            &invocation.call.name,
-            &invocation.call.id,
-            pi_rs::parse_tool_arguments(&invocation.call.arguments).unwrap_or_else(|_| json!({})),
-            cwd,
-        );
+        let invocation = Self::tool_render_invocation(operation, invocation.as_deref()?)?;
+        let args = authorized_edit
+            .filter(|_| invocation.call.name == "edit")
+            .unwrap_or_else(|| {
+                pi_rs::parse_tool_arguments(&invocation.call.arguments)
+                    .unwrap_or_else(|_| json!({}))
+            });
+        let mut context =
+            pi_rs::ToolRenderContext::new(&invocation.call.name, &invocation.call.id, args, cwd);
         let started = started.as_deref().filter(|record| {
             matches!(&record.event, pi_rs::Event::ToolStarted { operation_id, .. } if *operation_id == operation)
         });
@@ -1466,6 +1496,22 @@ async fn run_worker(
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
+    let edit_preview = (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
+        .then(|| {
+            let renderers = runtime.registry.tool_renderers().resolve("edit", &|| None);
+            let shell = renderers.as_ref().map(|renderers| renderers.shell);
+            let has_edit_callbacks = renderers
+                .is_some_and(|renderers| renderers.call.is_some() || renderers.result.is_some());
+            Arc::new(runtime::EditPreviewState::new(shell, has_edit_callbacks))
+        });
+    if let Some(frames) = &edit_preview {
+        runtime
+            .registry
+            .set_authorized_tool_preview(Arc::new(runtime::EditPreview::new(
+                runtime.coding_workspace.clone(),
+                frames.clone(),
+            )));
+    }
     let active = Arc::new(Mutex::new(ControlState::default()));
     let stopping = Arc::new(AtomicBool::new(false));
     let (commands, mut requests) = mpsc::channel(32);
@@ -1520,6 +1566,7 @@ async fn run_worker(
             rpc_phase: rpc_phase.clone(),
             trace: args.trace,
             terminal_managed: args.terminal_managed_worker,
+            edit_preview,
             shell: ShellRunner {
                 cwd: args.workspace.clone(),
                 tools: Arc::new(
@@ -3865,6 +3912,7 @@ fn read_requests(
         rpc_phase,
         trace,
         terminal_managed,
+        edit_preview,
         snapshot,
         render_transcript,
         shell,
@@ -3992,14 +4040,35 @@ fn read_requests(
                             .lock()
                             .expect("tool renderer registry")
                             .tool_renderers();
+                        let preview = edit_preview.as_ref().filter(|_| records.authorized_edit);
+                        let authorized_edit =
+                            preview.and_then(|preview| preview.arguments(operation));
+                        let edit_shell = preview.and_then(|preview| preview.shell());
                         runtime.spawn(async move {
+                            let authorized_edit = authorized_edit.as_deref()
+                                .and_then(|args| serde_json::from_slice(args).ok());
+                            if records.authorized_edit && authorized_edit.is_none() {
+                                // The shell needs no arguments. Skip callbacks that would
+                                // otherwise see the original, pre-authorization edit.
+                                let rendered = SessionSnapshot::authorized_edit_render_shell(
+                                    operation, source[0].as_deref(), edit_shell,
+                                );
+                                drop(slot);
+                                let available = source[0].is_some().then_some(rendered.is_some());
+                                output(json!({"type":"tool_rendered","id":id,"available":available,"rendered":rendered}));
+                                return;
+                            }
                             let missing = records.started.is_some() && source[1].is_none()
                                 || records.result.is_some() && source[2].is_none();
                             let mut context = if missing {
                                 None
                             } else {
                                 SessionSnapshot::tool_render_context(
-                                    operation, source, options, &cwd,
+                                    operation,
+                                    source,
+                                    options,
+                                    &cwd,
+                                    authorized_edit,
                                 )
                             };
                             if let Some(context) = &mut context
@@ -4389,6 +4458,11 @@ fn read_requests(
                         queue_requests.submit(Request::ClearQueue(clear), None);
                     } else {
                         runtime.block_on(processor.handle(Request::ClearQueue(clear), None));
+                    }
+                }
+                Request::EditPreviewReady { operation_id } => {
+                    if let Some(frames) = &edit_preview {
+                        frames.release(operation_id);
                     }
                 }
                 request @ (Request::Steer { .. }
@@ -5045,7 +5119,7 @@ mod share_context_tests {
                             operation_id: operation,
                             call: pi_rs::ToolCall {
                                 id: "native-id".into(),
-                                name: "lookup".into(),
+                                name: "edit".into(),
                                 arguments: r#"{"path":"example"}"#.into(),
                             },
                         }],
@@ -5086,12 +5160,14 @@ mod share_context_tests {
             started: Some(2),
             result: Some(3),
             progress: 0,
+            authorized_edit: false,
         };
         let context = SessionSnapshot::tool_render_context(
             operation,
             snapshot.tool_render_records(records),
             options.clone(),
             std::path::Path::new("."),
+            None,
         )
         .unwrap();
         assert_eq!(context.tool_call_id, "native-id");
@@ -5102,12 +5178,54 @@ mod share_context_tests {
         assert_eq!(result.details.unwrap()["label"], "from journal");
         assert_eq!(result.duration_ms, Some(425));
 
+        let invocation = snapshot.tool_render_records(records);
+        let shell = Some(pi_rs::ToolRenderShell::SelfFramed);
+        let rendered = SessionSnapshot::authorized_edit_render_shell(
+            operation,
+            invocation[0].as_deref(),
+            shell,
+        )
+        .unwrap();
+        assert_eq!(rendered.shell, pi_rs::ToolRenderShell::SelfFramed);
+        assert!(rendered.call.is_none() && rendered.result.is_none());
+        assert!(
+            SessionSnapshot::authorized_edit_render_shell(
+                Uuid::new_v4(),
+                invocation[0].as_deref(),
+                shell,
+            )
+            .is_none()
+        );
+
+        let authorized = json!({
+            "path":"rewritten",
+            "edits":[{"oldText":"before","newText":"after"}],
+        });
+        for result in [None, Some(3)] {
+            let context = SessionSnapshot::tool_render_context(
+                operation,
+                snapshot.tool_render_records(ToolRenderRecords {
+                    started: result.map(|_| 2),
+                    result,
+                    ..records
+                }),
+                options.clone(),
+                std::path::Path::new("."),
+                Some(authorized.clone()),
+            )
+            .unwrap();
+            assert_eq!(context.args, authorized);
+            assert_eq!(context.execution_started, result.is_some());
+            assert_eq!(context.result.is_some(), result.is_some());
+        }
+
         assert!(
             SessionSnapshot::tool_render_context(
                 Uuid::new_v4(),
                 snapshot.tool_render_records(records),
                 options,
                 std::path::Path::new("."),
+                None,
             )
             .is_none()
         );

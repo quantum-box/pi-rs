@@ -1,5 +1,8 @@
 //! Render native unified edit results with line numbers and word-level changes.
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::{
+    cell_width::{grapheme_width, text_width},
     render::{Line, Span, wrap, wrap_words},
     theme::Theme,
 };
@@ -114,10 +117,204 @@ pub fn render(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
         .unwrap_or(1)
         .to_string()
         .len();
-    render_rows(&rows, digits, theme, width, wrap)
+    render_rows(&rows, digits, theme, width, wrap, |_, _| {})
 }
 
 pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
+    render_rows(&numbered_rows(text), 1, theme, width, wrap_words, |_, _| {})
+}
+
+pub(super) fn render_numbered_preview(
+    text: &str,
+    theme: &Theme,
+    width: usize,
+    height: usize,
+) -> Vec<Line> {
+    let rows = numbered_rows(text);
+    let (mut removed, mut added) = (None, None);
+    let lines = render_rows(&rows, 1, theme, width, wrap_words, |index, start| {
+        match rows[index].kind {
+            Kind::Removed => removed.get_or_insert((index, start)),
+            Kind::Added => added.get_or_insert((index, start)),
+            _ => return,
+        };
+    });
+    if lines.len() <= height {
+        return lines;
+    }
+    if height == 0 {
+        return Vec::new();
+    }
+    let gap = || Line::themed("...", theme, "toolDiffContext");
+    let focused = match (removed, added) {
+        (Some((old, old_start)), Some((new, new_start)))
+            if height >= 2
+                && new > old
+                && (rows[old..new].iter().all(|row| row.kind == Kind::Removed)
+                    || (new == old + 2
+                        && rows[old + 1].kind == Kind::Text
+                        && rows[old + 1].text == " ..."
+                        && rows[old].prefix(1)[1..].trim() == rows[new].prefix(1)[1..].trim())) =>
+        {
+            let shared = rows[old]
+                .text
+                .graphemes(true)
+                .zip(rows[new].text.graphemes(true))
+                .take_while(|(old, new)| old == new)
+                .map(|(glyph, _)| glyph.len())
+                .sum();
+            focus_wrapped_changes(
+                &[
+                    (&rows[old], &lines[old_start]),
+                    (&rows[new], &lines[new_start]),
+                ],
+                shared,
+                width,
+            )
+        }
+        (Some((index, start)), None) | (None, Some((index, start))) => {
+            let row = &rows[index];
+            let first_text = row
+                .text
+                .grapheme_indices(true)
+                .find(|(_, glyph)| !glyph.trim().is_empty())
+                .map_or(0, |(offset, _)| offset);
+            // A one-sided diff has room for height - 1 lines before the gap.
+            // Keep that window when the wrapped text is already visible so
+            // later edits and context retain all of their available rows.
+            let continuation_visible = lines[start + 1..]
+                .iter()
+                .take(height.saturating_sub(2))
+                .any(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()));
+            if continuation_visible {
+                None
+            } else {
+                focus_wrapped_changes(&[(row, &lines[start])], first_text, width)
+            }
+        }
+        _ => None,
+    };
+    if let Some(focused) = focused {
+        let mut excerpt = render_rows(&focused, 1, theme, width, wrap_words, |_, _| {});
+        if height > focused.len() {
+            excerpt.push(gap());
+        }
+        return excerpt;
+    }
+
+    let mut changes = [
+        removed.map(|(_, start)| start),
+        added.map(|(_, start)| start),
+    ];
+    changes.sort_unstable();
+    let mut changes = changes.into_iter().flatten();
+    let first = changes.next().unwrap_or(0);
+    let second = changes.next();
+    let show_gap = height > 1 + usize::from(second.is_some());
+    let count = height - usize::from(show_gap);
+    if let Some(second) = second.filter(|&second| second - first >= count)
+        && count >= 2
+    {
+        // These changes cannot share a contiguous window. Sample both sides in order.
+        let tail = (count / 2).min(lines.len() - second);
+        let mut excerpt = Vec::with_capacity(height);
+        excerpt.extend_from_slice(&lines[first..first + count - tail]);
+        if show_gap {
+            excerpt.push(gap());
+        }
+        excerpt.extend_from_slice(&lines[second..second + tail]);
+        return excerpt;
+    }
+
+    let start = first.min(lines.len() - count);
+    let end = start + count;
+    let mut excerpt = lines[start..end].to_vec();
+    if show_gap {
+        if end < lines.len() {
+            excerpt.push(gap());
+        } else {
+            excerpt.insert(0, gap());
+        }
+    }
+    excerpt
+}
+
+fn focus_wrapped_changes(sides: &[(&Row, &Line)], change: usize, width: usize) -> Option<Vec<Row>> {
+    // A word can wrap as a unit even when its first changed grapheme would
+    // fit beside the gutter. Check the rows that the excerpt would show.
+    if sides.iter().all(|&(row, first_line)| {
+        let change_end = row.text[change..]
+            .graphemes(true)
+            .next()
+            .map_or(change, |glyph| change + glyph.len());
+        if change_end == 0 {
+            return true;
+        }
+        let visible: String = first_line
+            .spans
+            .iter()
+            .map(|span| span.text.as_str())
+            .collect();
+        visible
+            .strip_prefix(row.prefix(1).as_str())
+            .is_some_and(|text| text.starts_with(&row.text[..change_end]))
+    }) {
+        return None;
+    }
+
+    let change_width = sides
+        .iter()
+        .filter_map(|(row, _)| row.text[change..].graphemes(true).next())
+        .map(grapheme_width)
+        .max()?;
+    // Leave enough cells for the first changed grapheme on each side.
+    let gutter = sides
+        .iter()
+        .map(|(row, _)| text_width(&row.prefix(1)))
+        .max()?;
+    let available = width.checked_sub(gutter)?;
+    let marker = if change > 0 && available >= change_width + text_width("… ") {
+        "… "
+    } else {
+        ""
+    };
+    let available = available - text_width(marker);
+    let context_width = (available.checked_sub(change_width)? / 3).min(12);
+    let mut cells = 0;
+    let mut start = change;
+    for (offset, glyph) in sides.first()?.0.text[..change].grapheme_indices(true).rev() {
+        cells += grapheme_width(glyph);
+        if cells > context_width {
+            break;
+        }
+        start = offset;
+    }
+
+    let excerpt = |row: &Row| {
+        let mut text = marker.to_owned();
+        let mut cells = 0;
+        for glyph in row.text[start..].graphemes(true) {
+            let size = grapheme_width(glyph);
+            if cells + size > available {
+                if cells < available {
+                    text.push('…');
+                }
+                break;
+            }
+            cells += size;
+            text.push_str(glyph);
+        }
+        Row {
+            kind: row.kind,
+            number: row.number,
+            text,
+            explicit_prefix: row.explicit_prefix.clone(),
+        }
+    };
+    Some(sides.iter().map(|(row, _)| excerpt(row)).collect())
+}
+
+fn numbered_rows(text: &str) -> Vec<Row> {
     // Pi parses the display gutter on each line independently, including empty
     // line numbers. Preserve that gutter instead of normalizing its padding.
     // JavaScript's \s includes the BOM and excludes U+0085; its dot also
@@ -130,8 +327,7 @@ pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
             r"([^\r\n\x{2028}\x{2029}]*)$"
         )).unwrap()
     });
-    let rows: Vec<_> = text
-        .split('\n')
+    text.split('\n')
         .map(|line| {
             if let Some(captures) = DIFF_LINE.captures(line) {
                 let marker = &captures[1];
@@ -155,8 +351,7 @@ pub fn render_numbered(text: &str, theme: &Theme, width: usize) -> Vec<Line> {
                 text: line.into(),
             }
         })
-        .collect();
-    render_rows(&rows, 1, theme, width, wrap_words)
+        .collect()
 }
 
 fn render_rows(
@@ -165,12 +360,14 @@ fn render_rows(
     theme: &Theme,
     width: usize,
     wrap_row: fn(&[Span], usize) -> Vec<Line>,
+    mut on_row: impl FnMut(usize, usize),
 ) -> Vec<Line> {
     let mut lines = Vec::new();
     let mut index = 0;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
     while index < rows.len() {
         let row = &rows[index];
+        on_row(index, lines.len());
         let paired = std::time::Instant::now() < deadline
             && row.kind == Kind::Removed
             && rows
@@ -223,6 +420,7 @@ fn render_rows(
                 }
             }
             lines.extend(wrap_row(&removed_spans, width));
+            on_row(index + 1, lines.len());
             lines.extend(wrap_row(&added_spans, width));
             index += 2;
         } else {
@@ -243,6 +441,128 @@ fn render_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numbered_edit_preview_keeps_both_change_markers_when_a_line_wraps() {
+        let theme = Theme::system();
+        let preview = "-1 removed-content-that-wraps\n+1 added-content-that-wraps";
+        let rows = render_numbered_preview(preview, &theme, 12, 2);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].spans[0].text.starts_with("-1"));
+        assert!(rows[1].spans[0].text.starts_with("+1"));
+
+        let preview = " 1 context-that-wraps\n+2 added-content-that-wraps";
+        let rows = render_numbered_preview(preview, &theme, 12, 2);
+        assert!(rows[0].spans[0].text.starts_with("+2"));
+    }
+
+    #[test]
+    fn clipped_numbered_preview_shows_the_two_changes_after_a_common_prefix() {
+        let theme = Theme::system();
+        let prefix = "猫e\u{301}".repeat(512);
+        for (between, after) in [
+            ("", ""),
+            (" ...\n", ""),
+            ("- 2 second-before\n", "\n+ 2 second-after"),
+        ] {
+            let diff = format!("- 1 {prefix}前suffix\n{between}+ 1 {prefix}後suffix{after}");
+            let rows = render_numbered_preview(&diff, &theme, 24, 2);
+            let text = |row: &Line| {
+                row.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            };
+            assert_eq!(rows.len(), 2);
+            let old = text(&rows[0]);
+            let new = text(&rows[1]);
+            assert!(old.starts_with("- 1 … ") && old.contains("前"), "{old}");
+            assert!(new.starts_with("+ 1 … ") && new.contains("後"), "{new}");
+            assert!(text_width(&old) <= 24 && text_width(&new) <= 24);
+            assert!(!old.contains('\u{fffd}') && !new.contains('\u{fffd}'));
+
+            let full = render_numbered(&diff, &theme, 24);
+            let fitting = render_numbered_preview(&diff, &theme, 24, full.len());
+            assert_eq!(
+                fitting.iter().map(text).collect::<Vec<_>>(),
+                full.iter().map(text).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_numbered_preview_shows_changes_in_unbroken_words() {
+        let theme = Theme::system();
+        let prefix = "x".repeat(20);
+        let suffix = "x".repeat(100);
+        for (between, after) in [("", ""), ("-2 second-before\n", "\n+2 second-after")] {
+            let diff = format!("-1 {prefix}A{suffix}\n{between}+1 {prefix}B{suffix}{after}");
+            let text = |row: &Line| -> String {
+                row.spans.iter().map(|span| span.text.as_str()).collect()
+            };
+            let full = render_numbered(&diff, &theme, 77);
+            assert_eq!(text(&full[0]), "-1");
+            assert!(full.iter().any(|row| text(row) == "+1"));
+
+            let preview = render_numbered_preview(&diff, &theme, 77, 2);
+            assert_eq!(preview.len(), 2);
+            let old = text(&preview[0]);
+            let new = text(&preview[1]);
+            assert!(old.starts_with("-1 ") && old.contains('A'), "{old}");
+            assert!(new.starts_with("+1 ") && new.contains('B'), "{new}");
+
+            let narrow = render_numbered_preview(&diff, &theme, 4, 2);
+            assert_eq!(
+                narrow.iter().map(text).collect::<Vec<_>>(),
+                ["-1 A", "+1 B"]
+            );
+        }
+    }
+
+    #[test]
+    fn clipped_numbered_preview_shows_text_in_one_sided_edits() {
+        let theme = Theme::system();
+        let text =
+            |row: &Line| -> String { row.spans.iter().map(|span| span.text.as_str()).collect() };
+        for (gutter, start) in [("+2", "added"), ("-2", "removed")] {
+            for indent in ["", "   "] {
+                let diff = format!(" 1 anchor\n{gutter} {indent}{start}{}", "x".repeat(120));
+                let full = render_numbered(&diff, &theme, 77);
+                assert_eq!(text(&full[1]), gutter);
+
+                for height in [1, 2] {
+                    let preview = render_numbered_preview(&diff, &theme, 77, height);
+                    let first = text(&preview[0]);
+                    assert_eq!(preview.len(), height);
+                    assert!(
+                        first.starts_with(gutter) && first.contains(start),
+                        "{first}"
+                    );
+                    assert!(text_width(&first) <= 77, "{first}");
+                }
+
+                let narrow = render_numbered_preview(&diff, &theme, 4, 1);
+                assert_eq!(text(&narrow[0]), format!("{gutter} {}", &start[..1]));
+            }
+        }
+    }
+
+    #[test]
+    fn one_sided_preview_keeps_edits_after_a_wrapped_line() {
+        let theme = Theme::system();
+        let text =
+            |row: &Line| -> String { row.spans.iter().map(|span| span.text.as_str()).collect() };
+        for sign in ['+', '-'] {
+            let long = "x".repeat(75);
+            let diff = format!(" 1 anchor\n{sign}2 {long}\n{sign}3 important\n 4 tail");
+            let preview = render_numbered_preview(&diff, &theme, 77, 4);
+            assert_eq!(preview.len(), 4);
+            assert_eq!(text(&preview[0]), format!("{sign}2"));
+            assert_eq!(text(&preview[1]).trim(), long);
+            assert_eq!(text(&preview[2]), format!("{sign}3 important"));
+            assert_eq!(text(&preview[3]), "...");
+        }
+    }
+
     #[test]
     fn numbered_diff_wraps_words_and_keeps_highlighting_across_rows() {
         let theme = Theme::system();
