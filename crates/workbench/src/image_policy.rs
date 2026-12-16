@@ -1225,7 +1225,7 @@ mod tests {
                 (false, 0 | 1) => vec![ToolCall {
                     id: "read".into(),
                     name: READER.into(),
-                    arguments: json!({"uri": ["mock://small", "mock://large"][results]})
+                    arguments: json!({"uri": (["mock://small", "mock://large"][results])})
                         .to_string(),
                 }],
                 (false, 2) | (true, 1) => {
