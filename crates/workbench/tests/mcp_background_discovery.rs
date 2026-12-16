@@ -88,6 +88,17 @@ fn codemode_withdrawal_prevents_a_later_model_call_in_the_same_reply() {
 }
 
 #[test]
+fn codemode_withdrawal_omits_advice_for_a_later_undeclared_model_call() {
+    run_fixture("codemode-withdraws-model-advice");
+}
+
+#[cfg(unix)]
+#[test]
+fn codemode_withdrawal_skips_authorization_for_a_later_model_call() {
+    run_fixture("codemode-withdraws-model-authorization");
+}
+
+#[test]
 fn codemode_registration_alias_keeps_its_owner_after_publication() {
     run_fixture("codemode-registration-alias");
 }

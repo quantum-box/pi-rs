@@ -2338,6 +2338,12 @@ impl Agent<'_> {
             }
         };
         let call = &invocation.call;
+        if !nested && registry.script_mcp_tool_is_withdrawn(&call.name) {
+            return Ok(TurnPreparation::Skipped(format!(
+                "no callable tool named {}",
+                call.name
+            )));
+        }
         let cancellation = cancel.child_token();
         let guard = cancellation.clone().drop_guard();
         let context = ToolContext {
@@ -3413,14 +3419,11 @@ impl Agent<'_> {
                                     continue;
                                 }
                                 let registry = call_registry(&calls[index], &dispatch_registry);
-                                // Codemode can withdraw a name after the model's tool list was captured.
+                                // The live selection can change while authorization is pending.
                                 let name = &calls[index].invocation.call.name;
                                 let prepared = if calls[index].lane.is_none()
                                     && matches!(&prepared, TurnPreparation::Ready { .. })
-                                    && name.starts_with("mcp__")
-                                    && registry.refresher().is_some_and(|refresher| {
-                                        refresher.withdrawn_script_mcp_tools(&registry).contains(name)
-                                    })
+                                    && registry.script_mcp_tool_is_withdrawn(name)
                                 {
                                     TurnPreparation::Skipped(format!("no callable tool named {name}"))
                                 } else {
