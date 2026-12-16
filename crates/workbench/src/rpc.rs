@@ -24,7 +24,7 @@ struct PreparedTransition {
 }
 
 enum TransitionPreparation {
-    WaitingForCatalog(Option<PathBuf>),
+    WaitingForCatalog,
     Running(mpsc::Receiver<Result<PreparedTransition>>),
 }
 
@@ -44,20 +44,16 @@ impl TransitionPreparation {
         Self::Running(receiver)
     }
 
-    fn poll(&mut self, args: &Cli, listing_pending: bool) -> Option<Result<PreparedTransition>> {
-        match self {
-            Self::WaitingForCatalog(path) if !listing_pending => {
-                *self = Self::start(args, path.take());
-                None
-            }
-            Self::WaitingForCatalog(_) => None,
-            Self::Running(receiver) => match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
-                    "session transition worker stopped".into(),
-                ))),
-                Err(mpsc::TryRecvError::Empty) => None,
-            },
+    fn poll(&self) -> Option<Result<PreparedTransition>> {
+        let Self::Running(receiver) = self else {
+            return None;
+        };
+        match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
+                "session transition worker stopped".into(),
+            ))),
+            Err(mpsc::TryRecvError::Empty) => None,
         }
     }
 }
@@ -197,8 +193,19 @@ pub(super) fn run(
                 defer_transition_request(request, &mut deferred)?;
             }
         }
-        if let Some((_, preparation)) = &mut transition {
-            let result = preparation.poll(&args, !model_queries.is_empty());
+        if model_queries.is_empty()
+            && matches!(
+                &transition,
+                Some((_, TransitionPreparation::WaitingForCatalog))
+            )
+        {
+            // The listing replies have been emitted. Recheck idleness before
+            // running the hook and keep the transition ahead of later commands.
+            let (request, _) = transition.take().expect("pending transition");
+            deferred.push_front(request);
+        }
+        if let Some((_, preparation)) = &transition {
+            let result = preparation.poll();
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
                 let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
@@ -767,6 +774,11 @@ pub(super) fn run(
                     }
                     Some(_) => None,
                 };
+                // Reserve the transition for cancellation without running its
+                // hook until the pending model listings have been answered.
+                if !model_queries.is_empty() && transition_uses_model_catalog(&args) {
+                    return Ok(Some(TransitionPreparation::WaitingForCatalog));
+                }
                 if Worker::check_session_transition_cancellable(
                     Some(&cancelled),
                     Some(&mut worker),
@@ -782,15 +794,7 @@ pub(super) fn run(
                 )? {
                     return Ok(None);
                 }
-                // Accept the transition while idle so abort and shutdown can
-                // cancel it even before its catalog is ready.
-                let preparation =
-                    if !model_queries.is_empty() && transition_uses_model_catalog(&args) {
-                        TransitionPreparation::WaitingForCatalog(path)
-                    } else {
-                        TransitionPreparation::start(&args, path)
-                    };
-                Ok(Some(preparation))
+                Ok(Some(TransitionPreparation::start(&args, path)))
             })();
             match prepared {
                 Ok(Some(preparation)) => transition = Some((request, preparation)),

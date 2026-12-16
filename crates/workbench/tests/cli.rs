@@ -5974,11 +5974,12 @@ fn write_selection_usage_extension(directory: &std::path::Path) -> std::path::Pa
     use std::os::unix::fs::PermissionsExt;
     let extension = directory.join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, socket, sys
+import json, os, socket, sys, time
 duplex = '--pi-rs-extension-v1' not in sys.argv
 frame = json.loads(sys.stdin.readline()) if duplex else None
 request = frame['request'] if duplex else json.load(sys.stdin)
 mixed_entries = os.environ.get('PI_RS_TEST_MIXED_TRANSITION_ENTRIES') == '1'
+transition_gate = os.environ.get('PI_RS_TEST_SESSION_TRANSITION_GATE')
 
 def append_usage(note):
     assert frame['has_usage_records']
@@ -5994,6 +5995,12 @@ if request['type'] == 'describe':
               'lifecycle_host_calls':True, 'session_transition_hook':True,
               'transition_hook_host_calls':mixed_entries}
 elif request['type'] == 'before_session_transition':
+    if transition_gate:
+        open(os.path.join(transition_gate, 'hook-entered'), 'w').close()
+        release = os.path.join(transition_gate, 'release-hook')
+        deadline = time.monotonic() + 12
+        while not os.path.exists(release) and time.monotonic() < deadline:
+            time.sleep(0.01)
     event = request['event']
     target_key = 'targetSessionFile' if duplex else 'target_session_file'
     target = event[target_key] if event['type'] == 'session_before_switch' else None
@@ -8707,6 +8714,156 @@ async fn rpc_model_listing_preserves_switch_rejection_and_shutdown() {
     drop(input);
     drop(listing);
     server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    for shutdown_while_listing in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.jsonl");
+        Session::open(&target)
+            .unwrap()
+            .set_working_directory(root.path())
+            .unwrap();
+        let hook_entered = root.path().join("hook-entered");
+        let extension = write_selection_usage_extension(root.path());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (list_socket, list_ready) = tokio::sync::oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let socket = handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    return Some(socket);
+                }
+                assert!(first.starts_with("GET /api/ps "), "{first}");
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                None
+            });
+            list_socket.send(socket).unwrap();
+        });
+
+        let mut child = tokio::process::Command::from(relay_fixture_cli(root.path(), false))
+            .env("PI_RS_TEST_SESSION_TRANSITION_GATE", root.path())
+            .args([
+                "--mode",
+                "rpc",
+                "--provider",
+                "ollama",
+                "--model",
+                "fixture-model",
+                "--thinking",
+                "off",
+                "--endpoint",
+                &endpoint,
+                "--extension",
+            ])
+            .arg(extension)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut next_reply = async || -> Value {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let line = lines.next_line().await.unwrap().expect("RPC stdout closed");
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if event["type"] == "response" {
+                        return event;
+                    }
+                }
+            })
+            .await
+            .expect("RPC response timed out")
+        };
+
+        input
+            .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
+            .await
+            .unwrap();
+        let ready = next_reply().await;
+        assert_eq!(ready["id"], "ready", "{ready}");
+        assert_eq!(ready["success"], true, "{ready}");
+
+        input
+            .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
+            .await
+            .unwrap();
+        let mut listing = tokio::time::timeout(Duration::from_secs(5), list_ready)
+            .await
+            .expect("model listing request timed out")
+            .unwrap();
+        let switch = json!({"type":"switch_session","id":"switch","sessionPath":target});
+        // The abort_bash reply acknowledges that RPC has routed the earlier switch.
+        input
+            .write_all(format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n").as_bytes())
+            .await
+            .unwrap();
+        let barrier = next_reply().await;
+        assert_eq!(barrier["id"], "barrier", "{barrier}");
+        assert_eq!(barrier["success"], true, "{barrier}");
+        assert!(!hook_entered.exists());
+
+        let shutdown = b"{\"type\":\"shutdown\",\"id\":\"stop\"}\n";
+        if shutdown_while_listing {
+            input.write_all(shutdown).await.unwrap();
+        } else {
+            let body = r#"{"data":[]}"#;
+            write!(
+                listing,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            let list = next_reply().await;
+            assert_eq!(list["id"], "list", "{list}");
+            assert_eq!(list["success"], true, "{list}");
+            std::fs::write(root.path().join("release-hook"), "").unwrap();
+        }
+
+        let switched = next_reply().await;
+        assert_eq!(switched["id"], "switch", "{switched}");
+        assert_eq!(switched["success"], true, "{switched}");
+        assert_eq!(switched["data"]["cancelled"], shutdown_while_listing);
+        assert_eq!(hook_entered.exists(), !shutdown_while_listing);
+
+        if !shutdown_while_listing {
+            input.write_all(shutdown).await.unwrap();
+        }
+        let stopped = next_reply().await;
+        assert_eq!(stopped["id"], "stop", "{stopped}");
+        assert_eq!(stopped["success"], true, "{stopped}");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .expect("explicit shutdown waited for the model listing or the switch hook")
+                .unwrap()
+                .success()
+        );
+        assert_eq!(hook_entered.exists(), !shutdown_while_listing);
+        drop(input);
+        drop(listing);
+        server.join().unwrap();
+    }
 }
 
 #[test]
