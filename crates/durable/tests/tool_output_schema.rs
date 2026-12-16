@@ -208,7 +208,7 @@ async fn oversized_structured_metadata_reports_limit_without_false_schema_failur
     assert!(c.messages.iter().any(|message| matches!(
         message,
         Message::Tool { is_structured: Some(false), content, .. }
-            if content.contains("metadata_truncated")
+            if content.contains("[warn] tool result metadata exceeded 65536 bytes")
     )));
     assert!(
         result
@@ -312,7 +312,16 @@ async fn block_backed_output_type_survives_truncated_details_and_reopen() {
         if !structured {
             assert!(text.starts_with(IMAGE_SHAPED_TEXT), "{text}");
         }
-        assert!(text.contains("metadata_truncated"), "{text}");
+        assert!(
+            text.contains("[warn] tool result metadata exceeded 65536 bytes"),
+            "{text}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { diagnostic.code.as_deref() == Some("metadata_truncated") })
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
@@ -635,7 +644,7 @@ async fn checkpointable_string_replacement_validates_schema_after_resume() {
         let names = ["replace-result".to_owned()];
         let mut extensions = pi_rs_durable::extension::Registry::default();
         extensions
-            .install_identified(make_extension(), identity.clone())
+            .install_identified(make_extension(), identity)
             .unwrap();
         let mut registry = pi_rs_durable::task_scheduler::Registry::default();
         let adapter = register_conversation_replay_safe_durable_tool_with_selected_hooks(
@@ -659,10 +668,7 @@ async fn checkpointable_string_replacement_validates_schema_after_resume() {
         let open = || {
             let mut options = opts(model.clone(), mode, calls.clone());
             options.tools = vec![adapter.register()];
-            let h = Harness::open_paused(&path, options).unwrap();
-            h.install_identified_extension(make_extension(), identity.clone())
-                .unwrap();
-            h
+            Harness::open_paused_with_extensions(&path, options, extensions.clone()).unwrap()
         };
         let id;
         {

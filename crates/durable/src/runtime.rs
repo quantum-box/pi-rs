@@ -6652,6 +6652,19 @@ impl Harness {
         Self::open_paused_checked(path, options, |_| Ok(()))
     }
 
+    /// Open without starting workers, retaining the registrations used to bind
+    /// checkpointable tools. Pass a clone of the registry that supplied the
+    /// tool's selection snapshot. Reinstalling by name creates new registrations.
+    pub fn open_paused_with_extensions(
+        path: impl AsRef<Path>,
+        options: Options,
+        registry: crate::extension::Registry,
+    ) -> Result<Self, Error> {
+        let harness = Self::open_paused(path, options)?;
+        *harness.extensions.write().map_err(|_| Error::Failed)? = registry;
+        Ok(harness)
+    }
+
     fn open_paused_checked(
         path: impl AsRef<Path>,
         options: Options,
@@ -29298,14 +29311,13 @@ impl Scheduler {
         {
             return Err(Error::Invalid("invalid summary provider identity".into()));
         }
-        let mut harness = Harness::open_paused(path, options)?;
+        let mut harness = Harness::open_paused_with_extensions(path, options, registry)?;
         if let Some(adapter) = adapter {
             harness.install_provider_adapter(adapter)?;
         }
         if pin_adapter {
             harness.pin_provider_adapter()?;
         }
-        *harness.extensions.write().map_err(|_| Error::Failed)? = registry;
         harness.summary_provider = summary_provider.clone();
         if let Some((parent, config, allowed_tools)) = management {
             harness.conversation(parent)?;
