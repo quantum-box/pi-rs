@@ -9482,7 +9482,10 @@ if '--pi-rs-extension-v1' in sys.argv:
     descriptor = dict(id=extension, dependencies=[], commands=[], tools=[],
                       lifecycle_hook=True, lifecycle_host_calls=opted_in,
                       mcp_registry_host_calls=not opted_in)
-    print(json.dumps({'version':1,'response':{'Ok':descriptor if request['type']=='describe' else None}}))
+    result = descriptor if request['type'] == 'describe' else None
+    if request['type'] in ('context', 'before_request'):
+        result = request['request']
+    print(json.dumps({'version':1,'response':{'Ok':result}}))
 else:
     frame = json.loads(sys.stdin.readline())
     kind = frame['request']['event']['type']

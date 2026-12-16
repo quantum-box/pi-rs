@@ -18756,6 +18756,19 @@ mod tests {
                     }))
                     .unwrap();
                     host.append_usage(usage).await?;
+                    // This fits the JSON reader's limit as a standalone
+                    // entry but exceeds it inside the native journal record.
+                    let data = (0..125).fold(serde_json::Value::Null, |data, _| {
+                        serde_json::Value::Array(vec![data])
+                    });
+                    let error = host
+                        .append_entry(CustomEntry {
+                            custom_type: "unreadable".into(),
+                            data: Some(data),
+                        })
+                        .await
+                        .unwrap_err();
+                    assert!(error.contains("custom entry cannot be read from the journal"));
                 }
                 let data = Some(serde_json::json!({"private_plan_state": self.id}));
                 host.append_entry(CustomEntry {
@@ -18834,6 +18847,15 @@ mod tests {
         let mut reopened = SessionBuilder::new(model, "fixture").open(&path).unwrap();
         {
             let journal = reopened.journal().unwrap();
+            assert_eq!(
+                journal
+                    .records()
+                    .iter()
+                    .filter(|record| matches!(record.event, Event::CustomEntry { .. }))
+                    .map(|record| record.id)
+                    .collect::<Vec<_>>(),
+                entry_ids,
+            );
             let branch = journal.branch();
             let entries: Vec<_> = branch
                 .iter()

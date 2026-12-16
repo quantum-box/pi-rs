@@ -52,8 +52,11 @@ Executable extensions opt in with `lifecycle_host_calls` and receive
 `has_custom_entries` for this callback. The entry is saved on the active
 branch without adding model context. Each successful write emits one
 `SessionEvent::Record` to SDK subscribers before acknowledgement. The write
-must be admitted while the callback is live. A later callback error or
-cancellation leaves admitted, committed entries intact.
+must be admitted while the callback is live and before its deadline. A later
+callback error or cancellation leaves admitted, committed entries intact.
+Custom entry data must fit the native journal's JSON nesting limit, which
+includes the enclosing record and event. An entry that exceeds the limit is
+rejected before it is written.
 
 Other callback and tool paths do not yet all expose these operations. See
 the [native parity details](native-parity.md#active-run-native-custom-messages).

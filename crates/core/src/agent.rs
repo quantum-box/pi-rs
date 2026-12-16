@@ -23336,7 +23336,7 @@ mod queue_tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn turn_end_entry_writes_require_a_live_callback_and_a_writable_journal() {
         struct RejectEntry(crate::MemoryStore);
         impl crate::SessionStore for RejectEntry {
@@ -23352,7 +23352,12 @@ mod queue_tests {
             }
         }
 
-        for (cancel_run, end_callback) in [(true, false), (false, true), (false, false)] {
+        for (cancel_run, end_callback, expire) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
             let mut session =
                 Session::with_store(RejectEntry(crate::MemoryStore::default())).unwrap();
             let before = session.head();
@@ -23360,11 +23365,12 @@ mod queue_tests {
             let root = callback_root_host(None, sender, Uuid::new_v4(), "turn_end:0");
             let lifetime = CancellationToken::new();
             let run = CancellationToken::new();
+            let budget = Duration::from_secs(5);
             let host = root.for_turn_end(
                 "fixture",
                 lifetime.clone(),
                 run.clone(),
-                platform_time::Instant::now() + Duration::from_secs(5),
+                platform_time::Instant::now() + budget,
             );
             let mut write = Box::pin(host.append_entry(crate::CustomEntry {
                 custom_type: "plan-mode".into(),
@@ -23378,7 +23384,12 @@ mod queue_tests {
             if end_callback {
                 lifetime.cancel();
             }
-            let revoked = cancel_run || end_callback;
+            if expire {
+                // The queued write reached the owner at the deadline with
+                // both cancellation tokens still live.
+                tokio::time::advance(budget).await;
+            }
+            let revoked = cancel_run || end_callback || expire;
             assert_eq!(host.supports_custom_entries(), !revoked);
             let result = request.acknowledge(
                 &mut session,
