@@ -1896,6 +1896,9 @@ manager shows the connection progress and the latest failure. Exposure
 changes saved in the manager apply to the pending connection. The catalog checks the current
 configuration before adopting the connection. Disabling a pending server
 cancels its connection attempt and removes it from the model's catalog.
+If an initialized stdio server is still listing tools when disabled, enabling
+it again waits for the previous child process to exit. A runtime configuration
+error cancels pending discovery and waits for startup cleanup before returning.
 
 Native gives the outstanding catalog up to ten seconds
 (capped by the model timeout) after argument preparation and authorization for
@@ -2959,11 +2962,13 @@ the published spelling selects the tool. If two overlength names coincide,
 select by published name. Late Codemode discovery checks for this ambiguity
 across all published servers with current configurations. Exact and wildcard exclusions also match the shared
 unshortened name when tools on one server collide after normalization and need
-shortening. An exclusion of a shared key excludes every matching tool.
-`--exclude-tools` also matches names published before UTF-16 normalization,
-including the earlier collision suffix when applicable.
-`tool_search` ranks shortened names using their unshortened names as additional
-search terms and returns the registered name for the next model call.
+shortening. Published names and each owner's individual and shared exclusion
+keys survive catalog changes during the session. This includes names published
+before UTF-16 normalization and their earlier collision suffixes.
+`tool_search` ranks shortened names using their normalized unshortened names as
+additional search terms, including the shared spelling of colliding tools. Exact
+MCP name queries use Pi's UTF-16 normalization and return the registered name
+for the next model call.
 Existing legacy `read_text`/`count_lines` integrations remain available, and
 `count_lines` retains its explicit command-policy flag.
 
@@ -3336,7 +3341,12 @@ a legacy resource-read name and matching response shape restore its contents.
 For results containing resource links the native client reserves
 `piRsLinkSource` on the result envelope for the original server and member.
 It replaces any value supplied by the server and leaves `content` and
-`structuredContent` unchanged. The model sees a read command
+`structuredContent` unchanged. The journal retains the resource-reader and
+link-source fields for model projection and records which field the MCP adapter
+added. Codemode uses that evidence to omit the internal field from live and
+replayed responses. For older saved results it requires a registered MCP
+namespace and a matching result shape. Extension response fields are preserved
+when there is no evidence of MCP provenance. The model sees a read command
 only when that recorded pair matches the assignment of the public tool name
 and its reader is visible. Assignments survive removal during the current
 session. Older journals and reused names keep the link without suggesting

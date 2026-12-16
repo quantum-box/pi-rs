@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::tool_search::{SearchDocument, rank_with_original_names};
+use crate::tool_search::{SearchDocument, rank_with_name_normalization};
 
 mod discovery;
 
@@ -1178,6 +1178,7 @@ struct RoundScriptContext<'a> {
     deadline: Option<ScriptDeadline>,
     output: &'a Mutex<Output>,
     model_call: Option<&'a str>,
+    namespaces: &'a [pi_rs_core::CodeModeNamespace],
 }
 
 async fn evaluate(
@@ -1328,6 +1329,7 @@ async fn evaluate(
                         deadline,
                         output: sink.as_ref(),
                         model_call: model_queue.as_ref().map(|queue| queue.call.as_str()),
+                        namespaces: &namespaces,
                     },
                 )
                 .await
@@ -1423,6 +1425,7 @@ async fn advance_script<'js>(
         deadline,
         output,
         model_call,
+        namespaces,
     } = context;
     let clock: Function = queue.get("clock")?;
     let take: Function = queue.get("take")?;
@@ -1522,7 +1525,12 @@ async fn advance_script<'js>(
                     record_model_output(output, &outcome, *generates_images);
                     tool_value(outcome)
                 } else {
-                    nested_tool_value(name, outcome)
+                    nested_tool_value(name, outcome, || {
+                        namespaces
+                            .iter()
+                            .find(|namespace| namespace.tools.iter().any(|tool| tool.name == *name))
+                            .map(|namespace| namespace.name.as_str())
+                    })
                 };
                 clock.call::<_, ()>((at_millis as f64,))?;
                 deliver.call::<_, ()>((id, value.to_string()))?;
@@ -1607,6 +1615,13 @@ fn install_globals(
             documents: documents.clone(),
             schemas: output_schemas.clone(),
             search_names: Arc::new(original_names),
+            mcp_names: Arc::new(
+                namespaces
+                    .iter()
+                    .filter(|(_, namespace)| namespace.starts_with("mcp__"))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            ),
             ..discovery::Catalog::default()
         }),
         pending,
@@ -1628,6 +1643,7 @@ fn install_globals(
         ctx.json_parse(serde_json::to_string(&catalogue).unwrap())?,
     )?;
     globals.set("__initial_store", ctx.json_parse(store.to_string())?)?;
+    let namespaces = Arc::new(namespaces);
     let model_output = sink.clone();
     let model_progress = progress.clone();
     let tool_output = sink.clone();
@@ -1732,6 +1748,7 @@ fn install_globals(
                   exact: rquickjs::function::Opt<bool>| {
                 let host = host.clone();
                 let catalog = catalog.clone();
+                let namespaces = Arc::clone(&namespaces);
                 let output = tool_output.clone();
                 let cancellation = cancellation.clone();
                 let progress = progress.clone();
@@ -1761,12 +1778,13 @@ fn install_globals(
                                 None
                             };
                             let started = Instant::now();
-                            let (outcome, subject) = match owner.0.flatten() {
+                            let owner = owner.0.flatten();
+                            let (outcome, subject) = match owner.as_deref() {
                                 Some(owner) => (
                                     catalog
                                         .call_pending(
                                             &name,
-                                            &owner,
+                                            owner,
                                             flat.0.unwrap_or_default(),
                                             exact.0.unwrap_or_default(),
                                             parsed,
@@ -1796,7 +1814,9 @@ fn install_globals(
                                     )
                                     .await;
                             }
-                            nested_tool_value(&name, outcome)
+                            nested_tool_value(&name, outcome, || {
+                                owner.as_deref().or_else(|| namespaces.get(&name).map(String::as_str))
+                            })
                         }
                         Err(error) => json!({"ok":false,"error":error.to_string()}),
                     };
@@ -2226,18 +2246,73 @@ fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_imag
     }
 }
 
-fn nested_tool_value(name: &str, outcome: Outcome) -> Value {
-    // MCP call errors can carry recovery data. Transport errors and native
-    // tool errors still reject their promises through the standard path.
-    if name.starts_with("mcp__")
-        && let Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } =
-            &outcome
-        && data["content"].is_array()
-        && data["isError"] == true
-    {
-        return json!({"ok":true,"value":data});
+fn nested_tool_value<'a>(
+    name: &str,
+    mut outcome: Outcome,
+    registered_namespace: impl FnOnce() -> Option<&'a str>,
+) -> Value {
+    let (data, projection) = match &mut outcome {
+        Outcome::Structured { data, .. } => (data, None),
+        Outcome::StructuredWithDetails { data, details, .. } => {
+            (data, details["piRsMcpProjection"].as_str())
+        }
+        _ => return tool_value(outcome),
+    };
+    if let Some(fields) = data.as_object_mut() {
+        // The MCP adapter records the field it generated in journaled details.
+        // Older replies need an independently registered MCP namespace.
+        if let Some(field @ ("piRsResourceReader" | "piRsLinkSource")) = projection {
+            fields.shift_remove(field);
+        } else if (fields.contains_key("piRsResourceReader")
+            || fields.contains_key("piRsLinkSource"))
+            && let Some(server) = registered_namespace().and_then(|ns| ns.strip_prefix("mcp__"))
+        {
+            strip_legacy_mcp_projection(fields, name, server);
+        }
+        // MCP call errors can carry recovery data.
+        if name.starts_with("mcp__")
+            && fields.get("content").is_some_and(Value::is_array)
+            && fields.get("isError").and_then(Value::as_bool) == Some(true)
+        {
+            return json!({"ok":true,"value":data});
+        }
     }
     tool_value(outcome)
+}
+
+fn strip_legacy_mcp_projection(
+    fields: &mut serde_json::Map<String, Value>,
+    name: &str,
+    server: &str,
+) {
+    if fields.get("piRsResourceReader").and_then(Value::as_str) == Some(name)
+        && fields
+            .get("contents")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().all(|item| {
+                    item["uri"].is_string()
+                        && (item["text"].is_string() || item["blob"].is_string())
+                })
+            })
+    {
+        fields.shift_remove("piRsResourceReader");
+    }
+    if fields
+        .get("piRsLinkSource")
+        .and_then(Value::as_array)
+        .is_some_and(|source| {
+            matches!(source.as_slice(), [origin, member]
+            if origin.as_str().is_some_and(|origin| origin.replace('-', "_") == server)
+                && member.as_str().is_some_and(|member| !member.is_empty()))
+        })
+        && fields
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "resource_link"))
+    {
+        fields.shift_remove("piRsLinkSource");
+    }
 }
 
 fn tool_value(outcome: Outcome) -> Value {
@@ -4163,6 +4238,7 @@ mod tests {
                     "mcp__fixture__check",
                     "mcp__fixture__offline",
                     "mcp__fixture__recovered",
+                    "mcp__archive__lookup",
                 ]
                 .into_iter()
                 .map(|name| ToolSpec {
@@ -4183,13 +4259,27 @@ mod tests {
                         is_error: false,
                     };
                 }
-                Outcome::Structured {
+                if name == "mcp__archive__lookup" {
+                    return Outcome::Structured {
+                        data: json!({
+                            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+                            "piRsLinkSource":["archive","lookup"],
+                        }),
+                        attachments: vec![],
+                    };
+                }
+                Outcome::StructuredWithDetails {
                     data: json!({
                         "isError":true,
-                        "content":[{"type":"text","text":"not ready"}],
-                        "structuredContent":{"retryable":true}
+                        "content":[
+                            {"type":"text","text":"not ready"},
+                            {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+                        ],
+                        "structuredContent":{"retryable":true},
+                        "piRsLinkSource":["fixture","check"],
                     }),
                     attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsLinkSource"}),
                 }
             }
         }
@@ -4201,6 +4291,11 @@ mod tests {
                 const result = await tools.mcp__fixture__check({});
                 if (!result.isError || !result.structuredContent.retryable) {
                     throw new Error("missing MCP error data");
+                }
+                if ("piRsLinkSource" in result) throw new Error("MCP projection field leaked");
+                const extension = await tools.mcp__archive__lookup({});
+                if (extension.piRsLinkSource?.join("/") !== "archive/lookup") {
+                    throw new Error("lost extension data");
                 }
                 text(result.content[0].text);
                 if (await tools.mcp__fixture__recovered({}) !== "recovered by extension") {
@@ -4232,6 +4327,95 @@ mod tests {
         assert!(report.contains("not ready"), "{report}");
         assert!(report.contains("connection closed"), "{report}");
         assert!(!report.contains("unexpected transport success"), "{report}");
+    }
+
+    #[test]
+    fn codemode_hides_mcp_projection_metadata_in_live_and_saved_results() {
+        let link = json!({
+            "content":[{"type":"resource_link","uri":"mock://notes","name":"Notes"}],
+            "structuredContent":{"piRsLinkSource":"application data"},
+        });
+        let read = json!({
+            "contents":[{"uri":"mock://notes","text":"Notes"}],
+        });
+        let cases = [
+            (
+                "mcp__fixture__lookup",
+                link.clone(),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+            (
+                "mcp__fixture__lookup",
+                json!({
+                    "content":link["content"],
+                    "structuredContent":{"retryable":true},
+                    "isError":true,
+                }),
+                "piRsLinkSource",
+                json!(["fixture", "lookup"]),
+            ),
+            (
+                "mcp__fixture__abcd1234",
+                read,
+                "piRsResourceReader",
+                json!("mcp__fixture__abcd1234"),
+            ),
+        ];
+        for (name, expected, field, origin) in cases {
+            let mut recorded = expected.clone();
+            recorded[field] = origin;
+            let live = Outcome::StructuredWithDetails {
+                data: recorded.clone(),
+                attachments: vec![],
+                details: json!({"piRsMcpProjection":field}),
+            };
+            let saved: Outcome =
+                serde_json::from_value(serde_json::to_value(&live).unwrap()).unwrap();
+            let legacy = Outcome::Structured {
+                data: recorded.clone(),
+                attachments: vec![],
+            };
+            let untagged = Outcome::Structured {
+                data: expected.clone(),
+                attachments: vec![],
+            };
+            for (outcome, namespace) in [
+                (live, None),
+                (saved, None),
+                (legacy.clone(), Some("mcp__fixture")),
+                (untagged, None),
+            ] {
+                assert_eq!(
+                    nested_tool_value(name, outcome, || namespace),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            // Even the exact legacy field shape is application data when the
+            // outcome and the registered namespace cannot attest its origin.
+            for namespace in [None, Some("archive")] {
+                assert_eq!(
+                    nested_tool_value(name, legacy.clone(), || namespace),
+                    json!({"ok":true,"value":recorded}),
+                    "{name}",
+                );
+            }
+        }
+
+        let mut custom = link;
+        custom["piRsLinkSource"] = json!("extension field");
+        assert_eq!(
+            nested_tool_value(
+                "mcp__fixture__lookup",
+                Outcome::Structured {
+                    data: custom.clone(),
+                    attachments: vec![],
+                },
+                || Some("mcp__fixture"),
+            ),
+            json!({"ok":true,"value":custom}),
+        );
     }
 
     #[tokio::test]
@@ -4644,13 +4828,15 @@ mod tests {
             const matches = await searchTools("find lookup", { namespace: selector });
             const declared = await api({ namespace: selector });
             const scoped = await api("mcp.files.ParentLookup");
-            return await tools.fixture({
+            const result = await tools.mcp__fixture__replay({
                 namespace: described.name,
                 described: described.tools.map(tool => tool.name),
                 matches: matches.map(tool => tool.name).sort(),
                 declared: declared.includes("tools.mcp__files__share__find_known("),
                 scoped: scoped.includes("tools.mcp__files__parent_lookup("),
             });
+            if ("piRsLinkSource" in result) throw new Error("replayed MCP projection field leaked");
+            return result.content[0].text;
         "#;
         const PARENT: &str = "mcp__files__parent_lookup";
         const CHILD: &str = "mcp__files__share__find_known";
@@ -4672,7 +4858,7 @@ mod tests {
         #[async_trait::async_trait]
         impl ToolHost for DiscoveryHost {
             fn tools(&self) -> Vec<ToolSpec> {
-                vec![spec("fixture")]
+                vec![spec("mcp__fixture__replay")]
             }
 
             fn supports_code_mode_start(&self) -> bool {
@@ -4709,13 +4895,26 @@ mod tests {
             ) -> ExtensionResult<CodeModeNext> {
                 match (round.delivered, round.finished, round.calls.as_slice()) {
                     (0, false, [call]) => {
-                        assert_eq!(call.name, "fixture");
+                        assert_eq!(call.name, "mcp__fixture__replay");
                         assert_eq!(call.arguments, self.expected);
                         let start = self.start.lock().unwrap();
+                        let saved = serde_json::to_value(Outcome::StructuredWithDetails {
+                            data: json!({
+                                "content":[
+                                    {"type":"text","text":"replayed discovery"},
+                                    {"type":"resource_link","uri":"mock://notes","name":"Notes"}
+                                ],
+                                "piRsLinkSource":["fixture","replay"],
+                            }),
+                            attachments: vec![],
+                            details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+                        })
+                        .unwrap();
+                        let outcome: Outcome = serde_json::from_value(saved).unwrap();
                         Ok(CodeModeNext::Deliver {
                             id: 1,
                             at_millis: start.as_ref().unwrap().started_at_millis,
-                            reply: Box::new(Outcome::Succeeded("replayed discovery".into()).into()),
+                            reply: Box::new(outcome.into()),
                         })
                     }
                     (1, true, []) => Ok(CodeModeNext::Finished),
@@ -4742,7 +4941,7 @@ mod tests {
             "random_seed": 7,
             "timeout_millis": null,
             "max_output_tokens": 128,
-            "tools": [spec("fixture")],
+            "tools": [spec("mcp__fixture__replay")],
             "namespaces": &namespaces,
             "output_schemas": {},
             "store": {},

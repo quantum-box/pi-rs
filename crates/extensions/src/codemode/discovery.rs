@@ -2,7 +2,7 @@
 //! one invocation. Never consult a newer registration with the same name.
 use super::{
     BTreeMap, BTreeSet, McpToolPath, SearchDocument, Value, api_name, describe_tool,
-    has_mcp_server_prefix, json, mcp_api_owner, mcp_tool_path, rank_with_original_names,
+    has_mcp_server_prefix, json, mcp_api_owner, mcp_tool_path, rank_with_name_normalization,
     render_api, script_tool_by_name,
 };
 use futures_util::future::join_all;
@@ -36,6 +36,7 @@ pub(super) struct Catalog {
     pub(super) schemas: Arc<Schemas>,
     pub(super) original_names: Arc<BTreeMap<String, String>>,
     pub(super) search_names: Arc<BTreeMap<String, String>>,
+    pub(super) mcp_names: Arc<BTreeSet<String>>,
 }
 
 impl Catalog {
@@ -46,6 +47,9 @@ impl Catalog {
         original_name: Option<&String>,
         search_name: Option<&String>,
     ) {
+        if document.namespace.starts_with("mcp__") {
+            Arc::make_mut(&mut self.mcp_names).insert(document.tool.name.clone());
+        }
         if let Some(name) = search_name {
             Arc::make_mut(&mut self.search_names).insert(document.tool.name.clone(), name.clone());
         }
@@ -453,6 +457,7 @@ impl Discovery {
             schemas,
             original_names,
             search_names,
+            ..
         } = &catalog;
         let arrived = &documents[visible.documents.len()..];
 
@@ -603,7 +608,9 @@ impl Discovery {
             let schemas = Arc::make_mut(&mut visible.schemas);
             let original_names = Arc::make_mut(&mut visible.original_names);
             let search_names = Arc::make_mut(&mut visible.search_names);
+            let mcp_names = Arc::make_mut(&mut visible.mcp_names);
             for name in stale {
+                mcp_names.remove(&name);
                 schemas.remove(&name);
                 original_names.remove(&name);
                 search_names.remove(&name);
@@ -651,9 +658,13 @@ fn search(
         .filter(|d| namespace.is_none_or(|name| d.namespace == name))
         .cloned()
         .collect();
-    rank_with_original_names(query, &candidates, limit, |name| {
-        catalog.search_names.get(name).map(String::as_str)
-    })
+    rank_with_name_normalization(
+        query,
+        &candidates,
+        limit,
+        |name| catalog.search_names.get(name).map(String::as_str),
+        |name| catalog.mcp_names.contains(name),
+    )
     .into_iter()
     .map(|(index, _)| candidates[index].clone())
     .collect()
