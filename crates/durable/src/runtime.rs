@@ -7,6 +7,7 @@ pub use crate::state::{AdmissionError, AdmissionOptions, InputMode, OnAbort};
 /// They must change whenever dispatch or request-ID settlement semantics change.
 pub use crate::summary_store::ProviderIdentity as SummaryProviderIdentity;
 use crate::{
+    extension::LeadingToolOutput,
     model::{
         CompletedGeneration, GenerationProgress, collect_generation_with_metadata, model_request,
     },
@@ -27838,7 +27839,7 @@ impl Harness {
                     let mut explicit_diagnostics = Vec::new();
                     let mut gate_diagnostics = Vec::new();
                     let mut host_notice = None;
-                    let mut replaced_with_structured_metadata = false;
+                    let mut leading_output = LeadingToolOutput::Retained;
                     if let Some(mut metadata) = metadata {
                         (derived, explicit_diagnostics) =
                             diagnostic_origins(&c, operation_id, &metadata.diagnostics);
@@ -27897,7 +27898,7 @@ impl Harness {
                             value,
                             result_changed,
                             explicitly_replaced,
-                            replaced_with_metadata,
+                            rich_leading_output,
                             reports,
                         ) = fenced_poll(
                             selected.after_tool_result_with_derived(
@@ -27920,7 +27921,7 @@ impl Harness {
                             reports,
                         )?;
                         if result_changed {
-                            replaced_with_structured_metadata = replaced_with_metadata;
+                            leading_output = rich_leading_output;
                             retained_output_unchanged &= !explicitly_replaced;
                             if explicitly_replaced {
                                 derived.clear();
@@ -28051,8 +28052,9 @@ impl Harness {
                         }
                         metadata.diagnostics = block_result.diagnostics;
                     }
-                    let retained_leading_block =
-                        retained_output_unchanged && !leading_block_replaced;
+                    let retained_leading_block = !output_replaced
+                        && leading_output == LeadingToolOutput::Retained
+                        && !leading_block_replaced;
                     retained_output_unchanged &= !blocks_replaced;
                     if blocks_replaced {
                         derived.clear();
@@ -28068,12 +28070,11 @@ impl Harness {
                             },
                         )
                     });
-                    let is_structured = if retained_leading_block && bounded.is_none() {
+                    let mut is_structured = if retained_leading_block && bounded.is_none() {
                         is_structured
                     } else {
                         Some(false)
                     };
-                    let mut block_is_structured = is_structured;
                     if let Some(metadata) = c
                         .tool_results
                         .iter_mut()
@@ -28081,7 +28082,7 @@ impl Harness {
                     {
                         // A hook may supply a new structured projection. Require
                         // matching metadata before interpreting replacement text.
-                        if replaced_with_structured_metadata
+                        if leading_output == LeadingToolOutput::ReplacedWithMetadata
                             && !leading_block_replaced
                             && bounded.is_none()
                             && !metadata.redacted
@@ -28096,7 +28097,7 @@ impl Harness {
                                 "attachments": metadata.attachments,
                             })
                             .to_string();
-                            block_is_structured =
+                            is_structured =
                                 Some(text.strip_prefix(envelope.as_str()).is_some_and(|suffix| {
                                     suffix.is_empty() || suffix.starts_with('\n')
                                 }));
@@ -28155,7 +28156,7 @@ impl Harness {
                         append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new(), block_is_structured)?;
+                        append_tool(&mut c, &calls, index, String::new(), is_structured)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results
