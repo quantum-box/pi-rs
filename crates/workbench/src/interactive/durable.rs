@@ -438,6 +438,7 @@ struct Conversation {
     history_tool_invocations: HashSet<Uuid>,
     foreground_children: Vec<Uuid>,
     foreground_choices: Option<Vec<Uuid>>,
+    foreground_list_request: Option<Uuid>,
     foreground_viewer: Option<ForegroundViewer>,
     copy_request: Option<CopyRequest>,
     navigation_pending: bool,
@@ -658,6 +659,10 @@ impl Conversation {
                 }
                 let id = entry_id(&event["id"]);
                 let command = event["command"].as_str();
+                if command == Some("list_foreground_subagents") {
+                    self.receive_foreground_list(view, id, &event);
+                    return;
+                }
                 if command == Some("get_foreground_subagent") {
                     self.receive_foreground_view(view, id, &event);
                     return;
@@ -1985,6 +1990,7 @@ impl Conversation {
 
     fn clear_foreground_context(&mut self, view: &mut View) {
         self.foreground_children.clear();
+        self.foreground_list_request = None;
         if self.foreground_choices.take().is_some() {
             view.picker = None;
         }
@@ -1993,7 +1999,7 @@ impl Conversation {
         }
     }
 
-    fn choose_foreground(&mut self, view: &mut View) {
+    fn choose_foreground(&mut self, view: &mut View) -> Value {
         self.tree = None;
         self.tree_request = None;
         let children = self.foreground_children.clone();
@@ -2001,12 +2007,57 @@ impl Conversation {
             label: "main".into(),
             selection: Selection::Checkout(0),
         }];
-        items.extend(children.iter().enumerate().map(|(index, child)| Item {
-            label: format!("Subagent {child}"),
-            selection: Selection::Checkout(index as u64 + 1),
-        }));
+        items.extend(
+            children
+                .iter()
+                .enumerate()
+                .map(|(index, &child)| foreground_choice_item(index, child)),
+        );
         view.picker = Some(Picker::new("Conversations", items));
         self.foreground_choices = Some(children);
+        let id = Uuid::new_v4();
+        self.foreground_list_request = Some(id);
+        json!({"type":"list_foreground_subagents","id":id})
+    }
+
+    fn receive_foreground_list(&mut self, view: &mut View, id: Option<Uuid>, event: &Value) {
+        if id.is_none() || id != self.foreground_list_request {
+            return;
+        }
+        let (Some(choices), Some(picker)) = (&mut self.foreground_choices, &mut view.picker) else {
+            return;
+        };
+        if event["success"] != true {
+            self.foreground_list_request = None;
+            picker.show_feedback(Err(event["error"]
+                .as_str()
+                .unwrap_or("Saved subagent conversations unavailable")
+                .into()));
+            return;
+        }
+        if self.session_id.is_none()
+            || event["data"]["sessionId"].as_str() != self.session_id.as_deref()
+        {
+            return;
+        }
+        self.foreground_list_request = None;
+        let start = choices.len();
+        let mut seen: HashSet<_> = choices.iter().copied().collect();
+        choices.extend(
+            event["data"]["conversationIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(entry_id)
+                .filter(|child| seen.insert(*child)),
+        );
+        picker.append_items(
+            choices[start..]
+                .iter()
+                .enumerate()
+                .map(|(index, &child)| foreground_choice_item(start + index, child))
+                .collect(),
+        );
     }
 
     fn pick_foreground(&mut self, view: &mut View, key: Option<KeyEvent>, keys: &Keys) -> bool {
@@ -2024,16 +2075,14 @@ impl Conversation {
             Input::Cancel | Input::Select(Selection::Checkout(0)) => {
                 view.picker = None;
                 self.foreground_choices = None;
+                self.foreground_list_request = None;
             }
             Input::Select(Selection::Checkout(row)) => {
-                let child = choices.get((row - 1) as usize).copied();
-                if let Some(child) = child.filter(|child| self.foreground_children.contains(child))
-                {
+                if let Some(&child) = choices.get((row - 1) as usize) {
                     view.picker = None;
                     self.foreground_choices = None;
+                    self.foreground_list_request = None;
                     self.open_foreground_view(view, child);
-                } else {
-                    picker.show_feedback(Err("Subagent is no longer running".into()));
                 }
             }
             _ => {}
@@ -2086,10 +2135,9 @@ impl Conversation {
         let final_refresh = !self.foreground_children.contains(&viewer.child);
         if viewer.stopped
             || viewer.request.is_some()
-            || (!final_refresh
-                && viewer
-                    .last_refresh
-                    .is_some_and(|at| at.elapsed() < FOREGROUND_REFRESH))
+            || viewer
+                .last_refresh
+                .is_some_and(|at| at.elapsed() < FOREGROUND_REFRESH)
         {
             return Ok(());
         }
@@ -2111,7 +2159,7 @@ impl Conversation {
             return;
         }
         viewer.request = None;
-        viewer.stopped = final_refresh;
+        viewer.stopped = final_refresh && event["data"]["isRunning"] != true;
         let Some(dialog) = view
             .dialog_mut()
             .filter(|dialog| dialog.id == viewer.dialog)
@@ -2515,6 +2563,13 @@ impl Conversation {
     }
 }
 
+fn foreground_choice_item(index: usize, child: Uuid) -> Item {
+    Item {
+        label: format!("Subagent {child}"),
+        selection: Selection::Checkout(index as u64 + 1),
+    }
+}
+
 fn foreground_line(text: &str, color: &'static str) -> TranscriptLine {
     TranscriptLine::Text {
         text: text.into(),
@@ -2639,14 +2694,21 @@ fn foreground_transcript(data: &Value, images: &mut Vec<ForegroundImage>) -> Vec
         .filter(|text| !text.is_empty())
         .map_or_else(|| message_text(tool_partial), str::to_owned);
     let tool_output = crate::ui::render::strip_shell_ansi(&tool_output);
-    if !tool_output.is_empty() {
+    if let Some(name) = data["activeTool"].as_str().filter(|name| !name.is_empty()) {
+        lines.push(foreground_line(
+            &format!("Tool · {name} (running)"),
+            "toolTitle",
+        ));
+    } else if data["toolProgress"]["state"] == "running" {
+        lines.push(foreground_line("Tool running", "muted"));
+    } else if !tool_output.is_empty() {
         lines.push(foreground_line("Tool", "muted"));
-        lines.extend(
-            tool_output
-                .lines()
-                .map(|line| foreground_line(line, "toolOutput")),
-        );
     }
+    lines.extend(
+        tool_output
+            .lines()
+            .map(|line| foreground_line(line, "toolOutput")),
+    );
     if lines.is_empty() {
         lines.push(foreground_line("Waiting for output", "muted"));
     }
@@ -3394,7 +3456,9 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         "app.session.fork" => {
                             conversation.request_tree(&mut worker, TreeAction::Fork)?
                         }
-                        "app.session.agents" => conversation.choose_foreground(&mut view),
+                        "app.session.agents" => {
+                            worker.send(conversation.choose_foreground(&mut view))?
+                        }
                         "app.clipboard.pasteImage" => view.paste_clipboard(&args),
                         "app.message.dequeue" => {
                             conversation.dequeue(&mut view, |request| worker.send(request))?;
@@ -3426,7 +3490,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                                 && view.draft_images.is_empty() =>
                         {
                             view.editor.take();
-                            conversation.choose_foreground(&mut view);
+                            worker.send(conversation.choose_foreground(&mut view))?;
                         }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
@@ -6518,6 +6582,23 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn foreground_transcript_names_running_tool_before_first_output() {
+        let lines = foreground_transcript(
+            &json!({
+                "messages": [{"role":"user","content":"child prompt"}],
+                "activeTool": "bash",
+                "toolProgress": {"state":"running","partial":{"content":[]}}
+            }),
+            &mut Vec::new(),
+        );
+        assert!(matches!(
+            lines.last(),
+            Some(TranscriptLine::Text { text, color: "toolTitle" })
+                if text == "Tool · bash (running)"
+        ));
+    }
+
+    #[test]
     fn foreground_transcript_keeps_checkpointable_tool_progress() {
         let lines = foreground_transcript(
             &json!({"toolProgress": {"partial": {"text": "checkpoint saved"}}}),
@@ -6682,7 +6763,7 @@ for line in sys.stdin:
             }),
         );
         let choose = |conversation: &mut Conversation, view: &mut View, index| {
-            conversation.choose_foreground(view);
+            let _ = conversation.choose_foreground(view);
             for _ in 0..index {
                 assert!(conversation.pick_foreground(view, Some(key(KeyCode::Down)), &keys));
             }
@@ -6756,6 +6837,98 @@ for line in sys.stdin:
         assert!(view.dialog().is_none());
         assert_eq!(view.editor.text, "keep this draft");
         assert_eq!(view.draft_images[0].data, png);
+    }
+
+    #[test]
+    fn foreground_picker_opens_saved_child_and_ignores_lists_from_other_sessions() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        let mut conversation = Conversation::default();
+        let keys = Keys::default();
+        let source = Uuid::new_v4();
+        let destination = Uuid::new_v4();
+        let old_child = Uuid::new_v4();
+        let saved_child = Uuid::new_v4();
+        let state = |session| {
+            json!({
+                "type":"response","command":"get_state","success":true,
+                "data":{"sessionId":session}
+            })
+        };
+        let listing = |id: &Value, session, child| {
+            json!({
+                "type":"response","command":"list_foreground_subagents","success":true,"id":id,
+                "data":{"sessionId":session,"conversationIds":[child]}
+            })
+        };
+
+        view.editor.replace("parent draft".into());
+        conversation.event(&mut view, &mut args, state(source));
+        let old = conversation.choose_foreground(&mut view);
+        conversation.event(&mut view, &mut args, state(destination));
+        let current = conversation.choose_foreground(&mut view);
+        for response in [
+            listing(&old["id"], destination, old_child),
+            listing(&current["id"], source, old_child),
+        ] {
+            conversation.event(&mut view, &mut args, response);
+            assert_eq!(conversation.foreground_choices.as_deref(), Some(&[][..]));
+        }
+        conversation.event(
+            &mut view,
+            &mut args,
+            listing(&current["id"], destination, saved_child),
+        );
+        assert_eq!(
+            conversation.foreground_choices.as_deref(),
+            Some(&[saved_child][..])
+        );
+        assert!(conversation.foreground_children.is_empty());
+
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Down)), &keys));
+        assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Enter)), &keys));
+        let mut request = Value::Null;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(request["conversationId"], json!(saved_child));
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_foreground_subagent","success":true,"id":request["id"],
+            "data":{"conversationId":saved_child,"isRunning":true,"activeTool":"bash"}
+        }));
+        let viewer = conversation.foreground_viewer.as_mut().unwrap();
+        assert!(!viewer.stopped, "the child is still running");
+        viewer.last_refresh = None;
+        conversation
+            .refresh_foreground_view(|frame| {
+                request = frame;
+                Ok(())
+            })
+            .unwrap();
+
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response","command":"get_foreground_subagent","success":true,"id":request["id"],
+            "data":{"conversationId":saved_child,"isRunning":false,
+                "messages":[{"role":"assistant","content":"saved answer"}]}
+        }));
+        assert!(conversation.foreground_viewer.as_ref().unwrap().stopped);
+        let lines = view
+            .dialog()
+            .unwrap()
+            .render(&Theme::system(), 80, 16, &keys);
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .any(|span| span.text == "saved answer")
+        );
+
+        assert!(conversation.foreground_input(&mut view, key(KeyCode::Esc), &keys));
+        assert_eq!(view.editor.text, "parent draft");
     }
 
     #[test]
@@ -6869,7 +7042,7 @@ for line in sys.stdin:
             &mut args,
             json!({"type":"durable_foreground_subagents", "conversationIds":[child]}),
         );
-        conversation.choose_foreground(&mut view);
+        let _ = conversation.choose_foreground(&mut view);
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Down)), &keys));
         assert!(conversation.pick_foreground(&mut view, Some(key(KeyCode::Enter)), &keys));
@@ -6925,6 +7098,11 @@ for line in sys.stdin:
             "type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"parent answer"}]}
         }));
         conversation.event(&mut view, &mut args, json!({"type":"agent_end"}));
+        conversation
+            .foreground_viewer
+            .as_mut()
+            .unwrap()
+            .last_refresh = None;
         let mut last = None;
         conversation
             .refresh_foreground_view(|frame| {

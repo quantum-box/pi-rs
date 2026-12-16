@@ -291,6 +291,13 @@ impl Picker {
             model_presentation: None,
         }
     }
+    pub(crate) fn append_items(&mut self, items: Vec<Item>) {
+        if !items.is_empty() {
+            self.clear_mouse_press();
+            self.items.extend(items);
+        }
+    }
+
     #[cfg(test)]
     pub fn completion(
         candidates: Vec<(String, Option<String>)>,

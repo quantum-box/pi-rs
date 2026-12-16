@@ -548,7 +548,10 @@ pub(super) async fn run(
                 }
                 match received {
                     Some(Ok(request)) if summary.is_some()
-                        && !matches!(request["type"].as_str(), Some("get_state" | "get_messages" | "get_entries" | "get_tree")) => {
+                        && !matches!(request["type"].as_str(), Some(
+                            "get_state" | "get_messages" | "get_entries" | "get_tree"
+                            | "list_foreground_subagents" | "get_foreground_subagent"
+                        )) => {
                         if request["type"] == "abort" {
                             let pending = summary.take().unwrap();
                             reply(&pending.request, Err("Branch summary cancelled".into()))?;
@@ -1096,6 +1099,9 @@ async fn respond(
         "durable_get_pending_inputs" => pending_inputs::snapshot(scheduler, id, inputs)
             .map(Some)
             .map_err(|error| error.to_string()),
+        "list_foreground_subagents" => scheduler.foreground_subagent_ids(id)
+            .map(|children| Some(json!({"sessionId": id, "conversationIds": children})))
+            .map_err(|error| error.to_string()),
         "get_foreground_subagent" => foreground_subagent_view(scheduler, id, &request).map(Some),
         "get_last_assistant_text" => scheduler.conversation(id).map(|state| {
             // The last partial was already emitted on this RPC stream. Check that
@@ -1551,6 +1557,8 @@ fn foreground_subagent_view(
         "conversationId": child,
         "messages": child_view.entries.into_iter().rev().collect::<Vec<_>>(),
         "live": child_view.live,
+        "isRunning": child_view.state.has_runnable_input(),
+        "activeTool": child_view.state.running_tool_call().map(|call| call.name.as_str()),
         "toolProgress": child_view.tool_progress,
     }))
 }
