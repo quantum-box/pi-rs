@@ -3477,6 +3477,13 @@ fn cycle_model(
                 })));
             }
             // The matching catalog can become available while preparing the destination.
+            Ok(selected) if args.has_model_scope() => {
+                super::openrouter_catalog::filter_cycle_candidates_for_catalog(
+                    args,
+                    selected,
+                    &mut choices,
+                );
+            }
             Ok(_) => {}
             Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
                 route_error.get_or_insert(error);
@@ -3509,10 +3516,7 @@ fn scoped_cycle_choice_available(
     }
 
     // A provider-wide listing cannot exclude a model routed with its own endpoint or headers.
-    let endpoint = args.endpoint_for(provider);
-    args.model_endpoint_for(provider, Some(model)) != endpoint
-        || args.model_request_authorization(&args.model_profiles, provider, endpoint, Some(model))
-            != args.model_request_authorization(&args.model_profiles, provider, endpoint, None)
+    !args.models_share_catalog_route(provider, Some(model), None)
 }
 
 fn available_models_at(
@@ -7670,6 +7674,109 @@ mod tests {
                 .0,
             ALLOWED
         );
+    }
+
+    #[test]
+    fn rpc_cycle_model_resolves_partial_openrouter_scope_for_the_destination_account() {
+        use crate::model_selection::{cached_catalogs, next_model};
+        use crate::openrouter_catalog::{SessionCatalog, account, filter_cycle_candidates};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "openai/gpt-6.2-sol-pro";
+        const ALTERNATE: &str = "fixture/alternate";
+        const LOCAL: &str = "fixture-local";
+        const ALTERNATE_SCOPE: &str = "openrouter/fixture/alternate";
+        const LOCAL_SCOPE: &str = "openai/fixture-local";
+        const PARTIAL_SCOPE: &str = "openrouter/openai/gpt-6.2-so:medium";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut settled = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        settled.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey": "fixture-a",
+                    "models": [
+                        {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                         "headers": {"Authorization": "Bearer fixture-b"}}
+                    ],
+                    "modelOverrides": {(MASKED): {"rank": -1}}
+                },
+                "openai": {"apiKey": "fixture-c", "models": [{"id": LOCAL}]}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+        .unwrap();
+        settled.provider = settled.model_profiles.provider("openrouter").unwrap();
+        settled.endpoint = settled.model_profiles.endpoint(&settled.provider).into();
+        settled.initial_connection = Some((settled.provider.clone(), settled.endpoint.clone()));
+        settled.model = ALLOWED.into();
+        settled.model_is_literal = true;
+        settled.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&settled, &settled.model_profiles).unwrap(),
+            &settled.model_profiles,
+            settled.model_keys.openrouter_revision(),
+        );
+
+        let cases = [
+            (vec![ALTERNATE_SCOPE, PARTIAL_SCOPE], ALLOWED, ALLOWED),
+            (
+                vec![
+                    LOCAL_SCOPE,
+                    ALTERNATE_SCOPE,
+                    PARTIAL_SCOPE,
+                    "openrouter/openai/gpt-6.2-sol:high",
+                ],
+                ALLOWED,
+                LOCAL,
+            ),
+            (
+                vec![
+                    ALTERNATE_SCOPE,
+                    "openrouter/openai/gpt-6.2-sol-pro",
+                    LOCAL_SCOPE,
+                    PARTIAL_SCOPE,
+                ],
+                LOCAL,
+                ALLOWED,
+            ),
+        ];
+        let catalogs = cached_catalogs(&settled);
+        for (index, (patterns, forward, reverse)) in cases.into_iter().enumerate() {
+            let mut args = settled.clone();
+            args.session = directory.path().join(format!("session-{index}.jsonl"));
+            args.resolve_model_scope(patterns.into_iter().map(str::to_owned).collect(), &catalogs);
+            command(
+                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap();
+            assert!(!args.model_profiles.has_openrouter_catalog());
+            assert!(args.model_scope.iter().any(|choice| choice.model == MASKED));
+
+            let mut choices = args.model_scope.clone();
+            filter_cycle_candidates(&args, &mut choices);
+            assert_eq!(next_model(&args, &choices, true).unwrap().model, reverse);
+            assert!(!args.model_profiles.has_openrouter_catalog());
+
+            let request = json!({"type":"cycle_model"});
+            let mut cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["id"], forward);
+            if forward == LOCAL {
+                assert_eq!(args.model_token().as_deref(), Some("fixture-c"));
+                cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            }
+            assert_eq!(cycled["model"]["id"], ALLOWED);
+            assert_eq!(cycled["model"]["maxTokens"], 23456);
+            assert_eq!(cycled["thinkingLevel"], "medium");
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(args.model_token().as_deref(), Some("fixture-a"));
+            assert_eq!(
+                args.model_profiles.openrouter_snapshot(),
+                settled.model_profiles.openrouter_snapshot()
+            );
+        }
     }
 
     #[test]

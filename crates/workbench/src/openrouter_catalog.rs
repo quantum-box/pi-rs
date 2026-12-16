@@ -256,11 +256,12 @@ fn cached_at(args: &Cli, profiles: Profiles, path: &Path) -> Profiles {
 
 pub(super) fn overridden(args: &Cli, profiles: &Profiles) -> bool {
     profiles.provider("openrouter").is_some_and(|provider| {
-        args.explicit_endpoint_for(&provider).is_some_and(|endpoint| {
-            let configured = profiles.endpoint(&provider);
-            endpoint != configured
-                && models_url(endpoint).is_none_or(|url| Some(url) != models_url(configured))
-        })
+        args.explicit_endpoint_for(&provider)
+            .is_some_and(|endpoint| {
+                let configured = profiles.endpoint(&provider);
+                endpoint != configured
+                    && models_url(endpoint).is_none_or(|url| Some(url) != models_url(configured))
+            })
     })
 }
 
@@ -357,7 +358,10 @@ fn authorization(
             .filter(|(initial, _)| initial == provider)
             .map(|(_, endpoint)| args.initial_model_endpoint.as_deref().unwrap_or(endpoint));
         let bound = bound.map(|endpoint| {
-            (endpoint, session_credential(args, profiles, provider, endpoint))
+            (
+                endpoint,
+                session_credential(args, profiles, provider, endpoint),
+            )
         });
         // The startup route binds CLI overrides. Configured credentials follow
         // the current provider route when models.json is reloaded.
@@ -476,22 +480,115 @@ pub(super) fn filter_cycle_candidates(args: &Cli, choices: &mut Vec<ScopedChoice
         return;
     }
     target.model_profiles = reuse(&target, target.model_profiles.clone());
+    filter_cycle_candidates_for_catalog(args, target, choices);
+}
+
+pub(super) fn filter_cycle_candidates_for_catalog(
+    args: &Cli,
+    mut target: Cli,
+    choices: &mut Vec<ScopedChoice>,
+) {
+    use super::model_selection::{Catalog, cached_catalogs, scoped_choices};
+
     if !target.model_profiles.has_openrouter_catalog() {
         return;
     }
+    target.model.clear();
+    let Some(catalog_account) = account(&target, &target.model_profiles) else {
+        return;
+    };
+    let Some(provider) = target.model_profiles.provider("openrouter") else {
+        return;
+    };
+    target.provider.clone_from(&provider);
     target.model_is_literal = true;
-    choices.retain(|choice| {
-        if choice.provider.id() != "openrouter"
-            || target
-                .model_profiles
-                .has_model_definition(&choice.provider, &choice.model)
-        {
-            return true;
+    let uses_catalog = |target: &mut Cli, model: &str| {
+        target.model.clear();
+        target.model.push_str(model);
+        account(target, &target.model_profiles).as_ref() == Some(&catalog_account)
+    };
+    let excluded: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            choice.provider == provider
+                && !target
+                    .model_profiles
+                    .has_model_definition(&provider, &choice.model)
+                && uses_catalog(&mut target, &choice.model)
+        })
+        .collect();
+    if !excluded.iter().any(|&excluded| excluded) {
+        return;
+    }
+
+    let original = std::mem::take(choices).into_iter();
+    if args.model_scope_patterns.is_empty() {
+        choices.extend(
+            original
+                .zip(excluded)
+                .filter_map(|(choice, excluded)| (!excluded).then_some(choice)),
+        );
+        return;
+    }
+
+    let mut catalogs = cached_catalogs(args);
+    let same_model = |left: &ScopedChoice, right: &ScopedChoice| {
+        left.provider == right.provider && left.model == right.model
+    };
+
+    // Locate each pattern in the existing cycle before replacing its masked
+    // matches. A later pattern may have matched the same ID before deduplication.
+    let mut patterns_at = vec![Vec::new(); original.len() + 1];
+    let mut cursor = 0;
+    for pattern in &args.model_scope_patterns {
+        let (resolved, _) = scoped_choices([pattern.as_str()], &catalogs);
+        let mut slot = None;
+        let mut end = cursor;
+        for (index, choice) in original.as_slice().iter().enumerate() {
+            if resolved.iter().any(|matched| same_model(choice, matched)) {
+                end = end.max(index + 1);
+                if excluded[index] {
+                    slot.get_or_insert(index.max(cursor));
+                }
+            }
         }
-        target.provider.clone_from(&choice.provider);
-        target.model.clone_from(&choice.model);
-        account(&target, &target.model_profiles).as_ref() != Some(&catalog_account)
-    });
+        if let Some(slot) = slot {
+            patterns_at[slot].push((pattern.as_str(), resolved));
+        }
+        cursor = end;
+    }
+
+    let mut models = target.model_profiles.model_ids(&provider);
+    models.retain(|model| uses_catalog(&mut target, model));
+    let catalog = Catalog::static_models(&target, provider.clone(), models);
+    if let Some(source) = catalogs
+        .iter_mut()
+        .find(|source| source.provider == provider)
+    {
+        *source = catalog;
+    } else {
+        catalogs.push(catalog);
+    }
+
+    let mut push_unique = |choice: ScopedChoice| {
+        if !choices.iter().any(|prior| same_model(prior, &choice)) {
+            choices.push(choice);
+        }
+    };
+    let mut retained = original.zip(excluded);
+    for patterns in patterns_at {
+        for (pattern, source) in patterns {
+            let (replacements, _) = scoped_choices([pattern], &catalogs);
+            for choice in replacements.into_iter().filter(|choice| {
+                choice.provider == provider && !source.iter().any(|prior| same_model(prior, choice))
+            }) {
+                push_unique(choice);
+            }
+        }
+        if let Some((choice, false)) = retained.next() {
+            push_unique(choice);
+        }
+    }
 }
 
 pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool {

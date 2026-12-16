@@ -1556,6 +1556,18 @@ impl Cli {
                 .is_some_and(|builtin| !builtin.is_default_endpoint(self.endpoint_for(provider)))
     }
 
+    fn models_share_catalog_route(
+        &self,
+        provider: &Provider,
+        left: Option<&str>,
+        right: Option<&str>,
+    ) -> bool {
+        let endpoint = self.model_endpoint_for(provider, left);
+        endpoint == self.model_endpoint_for(provider, right)
+            && self.model_request_authorization(&self.model_profiles, provider, endpoint, left)
+                == self.model_request_authorization(&self.model_profiles, provider, endpoint, right)
+    }
+
     fn is_retired_qwen_relay_model(&self, provider: &Provider, model: &str) -> bool {
         model_selection::is_qwen_token_plan(provider)
             && model_selection::is_unconfigured_retired_builtin_model(
@@ -1570,13 +1582,19 @@ impl Cli {
             )
     }
 
+    fn qwen_catalog_matches(&self, provider: &Provider, saved: &str, advertised: &str) -> bool {
+        advertised.eq_ignore_ascii_case(saved)
+            && self.models_share_catalog_route(provider, Some(saved), None)
+            && self.models_share_catalog_route(provider, Some(advertised), None)
+    }
+
     fn advertised_retired_qwen_model(&self, provider: &Provider, model: &str) -> Option<&str> {
         if !self.is_retired_qwen_relay_model(provider, model) {
             return None;
         }
         self.advertised_models(provider)?
             .iter()
-            .filter(|id| id.eq_ignore_ascii_case(model))
+            .filter(|id| self.qwen_catalog_matches(provider, model, id))
             .min_by_key(|id| id.as_str() != model)
             .map(String::as_str)
     }
@@ -1588,13 +1606,20 @@ impl Cli {
         advertised: &str,
     ) -> Option<model_profiles::RelayModelOverride> {
         let endpoint = self.model_endpoint_for(provider, Some(saved));
-        (saved != advertised && self.model_endpoint_for(provider, Some(advertised)) == endpoint)
-            .then(|| model_profiles::RelayModelOverride {
-                provider: provider.id().to_owned(),
-                endpoint: endpoint.to_owned(),
-                advertised: advertised.to_owned(),
-                saved: saved.to_owned(),
-            })
+        (saved != advertised
+            && self.models_share_catalog_route(provider, Some(saved), Some(advertised)))
+        .then(|| model_profiles::RelayModelOverride {
+            provider: provider.id().to_owned(),
+            endpoint: endpoint.to_owned(),
+            advertised: advertised.to_owned(),
+            saved: saved.to_owned(),
+        })
+    }
+
+    fn has_separate_qwen_relay_override(&self, provider: &Provider, model: &str) -> bool {
+        self.is_retired_qwen_relay_model(provider, model)
+            && self.model_profiles.has_model_override(provider, model)
+            && !self.models_share_catalog_route(provider, Some(model), None)
     }
 
     fn include_unconfirmed_qwen_default_in_scope(
@@ -1605,18 +1630,50 @@ impl Cli {
     ) {
         if model_selection::is_qwen_token_plan(provider)
             && self.retirement_requires_relay_catalog(provider)
-            && self.advertised_models(provider).is_none()
             && let Some(catalog) = catalogs
                 .iter_mut()
                 .find(|catalog| &catalog.provider == provider)
-            && !catalog
-                .models
-                .iter()
-                .any(|id| id.eq_ignore_ascii_case(model))
         {
-            // The bundled models can resolve a scope when relay discovery fails.
-            // Include the saved ID in that resolution without treating it as discovered.
-            catalog.models.push(model.to_owned());
+            if self.has_separate_qwen_relay_override(provider, model) {
+                Self::include_exact_qwen_scope_model(catalog, model);
+            } else if self.models_share_catalog_route(provider, Some(model), None)
+                && self.advertised_models(provider).is_none()
+                && !catalog
+                    .models
+                    .iter()
+                    .any(|id| id.eq_ignore_ascii_case(model))
+            {
+                // Include the saved ID without treating it as discovered.
+                catalog.models.push(model.to_owned());
+            }
+        }
+    }
+
+    fn include_exact_qwen_scope_model(catalog: &mut model_selection::Catalog, model: &str) {
+        if !catalog.models.iter().any(|id| id == model) && !catalog.is_scope_only_model(model) {
+            catalog.scope_exact_relay_models.push(model.to_owned());
+        }
+    }
+
+    fn include_qwen_model_overrides_in_scope(
+        &self,
+        patterns: &[String],
+        catalogs: &mut [model_selection::Catalog],
+    ) {
+        for catalog in catalogs {
+            if !model_selection::is_qwen_token_plan(&catalog.provider)
+                || !self.retirement_requires_relay_catalog(&catalog.provider)
+            {
+                continue;
+            }
+            for pattern in patterns {
+                let reference = model_selection::unqualified(pattern, catalog.provider.id());
+                let model = model_selection::thinking_suffix(reference)
+                    .map_or(reference, |(model, _)| model);
+                if self.has_separate_qwen_relay_override(&catalog.provider, model) {
+                    Self::include_exact_qwen_scope_model(catalog, model);
+                }
+            }
         }
     }
 
@@ -1745,6 +1802,14 @@ impl Cli {
             return false;
         }
         if self.retirement_requires_relay_catalog(provider) {
+            if model_selection::is_qwen_token_plan(provider) {
+                return self.models_share_catalog_route(provider, Some(model), None)
+                    && self.advertised_models(provider).is_some_and(|models| {
+                        !models
+                            .iter()
+                            .any(|id| self.qwen_catalog_matches(provider, model, id))
+                    });
+            }
             return self
                 .advertised_models(provider)
                 .is_some_and(|models| !models.iter().any(|id| id.eq_ignore_ascii_case(model)));
@@ -1765,6 +1830,13 @@ impl Cli {
         }
         let advertised = self.advertised_models(provider)?;
         let endpoint = self.endpoint_for(provider);
+        let on_catalog_route = |id| {
+            if model_selection::is_qwen_token_plan(provider) {
+                self.models_share_catalog_route(provider, Some(id), None)
+            } else {
+                self.model_endpoint_for(provider, Some(id)) == endpoint
+            }
+        };
         let mut models: Vec<String> = Vec::new();
         let bundled = if include_bundled {
             self.model_profiles.model_ids(provider)
@@ -1793,15 +1865,13 @@ impl Cli {
                 .configured_model_ids(provider)
                 .filter(|configured| same_id(configured, id));
             let owner = owners.next();
-            if owner.is_some_and(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
-                || owners.any(|owner| self.model_endpoint_for(provider, Some(owner)) != endpoint)
+            if owner.is_some_and(|owner| !on_catalog_route(owner))
+                || owners.any(|owner| !on_catalog_route(owner))
             {
                 continue;
             }
             let id = owner.unwrap_or(id);
-            if self.model_endpoint_for(provider, Some(id)) == endpoint
-                && !models.iter().any(|model| same_id(model, id))
-            {
+            if on_catalog_route(id) && !models.iter().any(|model| same_id(model, id)) {
                 models.push(id.to_owned());
             }
         }
@@ -1820,14 +1890,28 @@ impl Cli {
         {
             let mut confirmed =
                 model_selection::Catalog::static_models(self, provider.clone(), models.clone());
-            let endpoint = self.endpoint_for(provider);
-            // A provider-wide model list cannot confirm a separate route.
-            confirmed.scope_literal_models.extend(
-                self.model_profiles
-                    .configured_model_ids(provider)
-                    .filter(|id| self.model_endpoint_for(provider, Some(id)) != endpoint)
-                    .map(str::to_owned),
-            );
+            let existing = catalogs
+                .iter()
+                .find(|catalog| &catalog.provider == provider);
+            // Accept separately routed choices by literal ID without adding them to fallback.
+            for id in self.model_profiles.configured_model_ids(provider).chain(
+                existing.into_iter().flat_map(|catalog| {
+                    catalog
+                        .models
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|id| self.model_profiles.has_model_override(provider, id))
+                }),
+            ) {
+                if !self.models_share_catalog_route(provider, Some(id), None)
+                    && !confirmed
+                        .scope_literal_models
+                        .iter()
+                        .any(|model| model == id)
+                {
+                    confirmed.scope_literal_models.push(id.to_owned());
+                }
+            }
             if let Some(advertised) = self.advertised_models(provider) {
                 // A differently cased alternate route can own the folded ID
                 // for automatic fallback. Keep the exact relay spelling in scope.
@@ -1835,7 +1919,7 @@ impl Cli {
                     .iter()
                     .filter(|id| {
                         !models.contains(id)
-                            && self.model_endpoint_for(provider, Some(id)) == endpoint
+                            && self.models_share_catalog_route(provider, Some(id), None)
                             && confirmed
                                 .scope_literal_models
                                 .iter()
@@ -1882,28 +1966,11 @@ impl Cli {
             .model_profiles
             .provider(provider.unwrap_or("ollama"))
             .is_none_or(|provider| {
-                let configured = model_selection::configured_retired_model_id(
-                    &self.model_profiles,
-                    &provider,
-                    &model,
-                );
-                let distinct_relay_id = !self.model_explicit
-                    && configured.is_some_and(|id| id != model.as_str())
-                    && model_selection::is_qwen_token_plan(&provider)
-                    && provider.adapter() == providers::Adapter::ChatCompletions
-                    && self.retirement_requires_relay_catalog(&provider)
-                    && self.advertised_models(&provider).is_some_and(|models| {
-                        model_selection::has_distinct_model_spelling(models, &model)
-                    });
-                if let Some(id) = configured.filter(|_| !distinct_relay_id) {
-                    model = id.to_owned();
+                if !self.model_explicit || !model_selection::is_qwen_token_plan(&provider) {
+                    model = self.saved_model_id(&provider, &model);
                 }
                 if !self.model_explicit && !self.saved_model_route_available(&provider, &model) {
                     return true;
-                }
-                if distinct_relay_id {
-                    restored_qwen_relay = true;
-                    return false;
                 }
                 let retired = model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
@@ -1918,7 +1985,6 @@ impl Cli {
                         restored_qwen_relay = true;
                         if let Some(id) = self.advertised_retired_qwen_model(&provider, &model)
                             && let Some(alias) = self.relay_model_override(&provider, &model, id)
-                            && alias.endpoint == self.endpoint_for(&provider)
                         {
                             model.clone_from(&alias.advertised);
                             relay_model_override = Some(alias);
@@ -1983,7 +2049,7 @@ impl Cli {
             && self
                 .model_profiles
                 .has_model_definition_for_endpoint(&provider, model, endpoint)
-            && self.model_endpoint_for(&provider, Some(model)) == endpoint
+            && self.models_share_catalog_route(&provider, Some(model), None)
             && self.allow_endpoint_probes(endpoint)
             && self.advertised_models(&provider).is_none())
         .then_some(provider)
@@ -1997,18 +2063,19 @@ impl Cli {
                 .is_some()
     }
 
-    fn saved_default_model_id(&self, provider: &Provider, saved: &str) -> String {
+    fn saved_model_id(&self, provider: &Provider, saved: &str) -> String {
         let configured =
             model_selection::configured_retired_model_id(&self.model_profiles, provider, saved)
                 .unwrap_or(saved);
         if configured != saved
-            && model_selection::is_qwen_token_plan(provider)
-            && provider.adapter() == providers::Adapter::ChatCompletions
-            && self.model_endpoint_for(provider, Some(saved)) == self.endpoint_for(provider)
-            && self.retirement_requires_relay_catalog(provider)
-            && self
-                .advertised_models(provider)
-                .is_some_and(|models| model_selection::has_distinct_model_spelling(models, saved))
+            && self.is_retired_qwen_relay_model(provider, saved)
+            && (!self.models_share_catalog_route(provider, Some(saved), Some(configured))
+                || self.advertised_models(provider).is_some_and(|models| {
+                    models
+                        .iter()
+                        .any(|id| id == saved && self.qwen_catalog_matches(provider, saved, id))
+                        && model_selection::has_distinct_model_spelling(models, saved)
+                }))
         {
             return saved.to_owned();
         }
@@ -2295,11 +2362,13 @@ impl Cli {
         let retired_relay_default = self.cli_selection.is_none()
             && self.retirement_requires_relay_catalog(&provider)
             && configured_model.is_some_and(|model| {
+                let model = self.saved_model_id(&provider, model);
                 model_selection::is_unconfigured_retired_builtin_model(
                     &self.model_profiles,
                     &provider,
-                    &self.saved_default_model_id(&provider, model),
-                )
+                    &model,
+                ) && (!model_selection::is_qwen_token_plan(&provider)
+                    || self.models_share_catalog_route(&provider, Some(&model), None))
             });
         // History can require a relay catalog even when the current default and
         // scope resolve locally. Reuse a complete catalog for the same route.
@@ -2476,8 +2545,7 @@ impl Cli {
                 }
             }
         }
-        let configured_model =
-            configured_model.map(|id| self.saved_default_model_id(&provider, id));
+        let configured_model = configured_model.map(|id| self.saved_model_id(&provider, id));
         let configured_model = configured_model.as_deref();
         let saved_provider_matches = configured_provider
             .is_none_or(|name| self.model_profiles.provider(name).as_ref() == Some(&provider));
@@ -2641,6 +2709,7 @@ impl Cli {
             || (degraded
                 && verified_model.is_some()
                 && self.explicit_endpoint_for(&provider).is_some());
+        self.include_qwen_model_overrides_in_scope(&patterns, &mut catalogs);
         self.resolve_model_scope(patterns, &catalogs);
         let requested_catalog = catalogs
             .iter()
@@ -3373,7 +3442,7 @@ async fn run_cli(
                     {
                         saved_relay_default = Some(id.to_owned());
                     }
-                    args.model = configured.to_owned();
+                    args.model = args.saved_model_id(&args.provider, id);
                     args.model_is_literal = true;
                 }
             } else if args.provider != Provider::Ollama
@@ -3663,7 +3732,9 @@ async fn execute(
             model_selection::catalogs(&args, true).await?
         }
     } else if needs_default_model
-        || retired_default
+        || (retired_default
+            && (!args.is_retired_qwen_relay_model(&args.provider, &saved_model)
+                || args.models_share_catalog_route(&args.provider, Some(&saved_model), None)))
         || (starts_model_session && saved_relay_default.is_some())
     {
         args.verify_default_provider_route()?;
@@ -3711,7 +3782,7 @@ async fn execute(
         (None, None)
     };
     if let Some(saved) = saved_relay_default {
-        args.model = args.saved_default_model_id(&args.provider, &saved);
+        args.model = args.saved_model_id(&args.provider, &saved);
     }
     if missing_retired_default {
         args.model.clear();
@@ -3722,14 +3793,19 @@ async fn execute(
                 args.relay_model_override(&args.provider, &saved_model, &id);
             args.model = id;
             args.model_is_literal = true;
-        } else if has_patterns {
-            args.include_unconfirmed_qwen_default_in_scope(
-                &args.provider,
-                &saved_model,
-                &mut catalogs,
-            );
+        } else if args.is_retired_qwen_relay_model(&args.provider, &saved_model) {
+            args.model.clone_from(&saved_model);
+            args.model_is_literal = true;
+            if has_patterns {
+                args.include_unconfirmed_qwen_default_in_scope(
+                    &args.provider,
+                    &saved_model,
+                    &mut catalogs,
+                );
+            }
         }
     }
+    args.include_qwen_model_overrides_in_scope(&patterns, &mut catalogs);
     let catalog = catalogs
         .iter()
         .find(|catalog| catalog.provider == args.provider);
@@ -3743,17 +3819,23 @@ async fn execute(
         let exact_spelling = |spelling: &str| {
             configured_ids()
                 .find(|id| *id == spelling)
+                .map(str::to_owned)
                 .or_else(|| {
-                    available.iter().map(String::as_str).find(|id| {
-                        *id == spelling
-                            && args.model_profiles.has_model_override(&args.provider, id)
-                    })
+                    (args.has_separate_qwen_relay_override(&args.provider, spelling)
+                        || (args
+                            .model_profiles
+                            .has_model_override(&args.provider, spelling)
+                            && available.iter().any(|id| id == spelling)))
+                    .then(|| spelling.to_owned())
                 })
                 .or_else(|| {
                     advertised
                         .iter()
-                        .map(String::as_str)
-                        .find(|id| *id == spelling)
+                        .find(|id| {
+                            *id == spelling
+                                && args.qwen_catalog_matches(&args.provider, spelling, id)
+                        })
+                        .cloned()
                 })
         };
         let resolve = |value: &str| {
@@ -3765,13 +3847,13 @@ async fn execute(
             }
 
             let Some(id) = model_selection::exact(value, advertised, provider) else {
-                return model_selection::exact(value, available, provider).map(String::as_str);
+                return model_selection::exact(value, available, provider).cloned();
             };
             let configured =
                 model_selection::exact(value, configured_ids(), provider).filter(|configured| {
                     configured.eq_ignore_ascii_case(named) || configured.eq_ignore_ascii_case(id)
                 });
-            Some(configured.unwrap_or(id))
+            Some(configured.unwrap_or(id).to_owned())
         };
         let reference = reference.trim();
         let matched = resolve(reference).map(|id| (id, None)).or_else(|| {
@@ -3779,7 +3861,7 @@ async fn execute(
             resolve(base).map(|id| (id, Some(thinking)))
         });
         let level = if let Some((id, thinking)) = matched {
-            args.model = id.to_owned();
+            args.model = id;
             args.model_is_literal = true;
             thinking.map(str::to_owned)
         } else {

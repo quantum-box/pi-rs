@@ -119,7 +119,9 @@ pub(super) fn is_unconfigured_retired_builtin_model(
     retired_builtin_model_id(provider, id).is_some_and(|canonical| {
         if is_qwen_token_plan(provider) {
             // Metadata overrides do not declare a model in the Qwen catalog.
-            configured_retired_model_id(profiles, provider, id).is_none()
+            !profiles
+                .configured_model_ids(provider)
+                .any(|configured| configured == id)
         } else {
             profiles.model(provider, id).is_none()
                 && (canonical == id || profiles.model(provider, canonical).is_none())
@@ -446,7 +448,7 @@ pub struct Catalog {
     pub models: Vec<String>,
     // Alternate routes selectable by literal ID during scope resolution.
     pub(super) scope_literal_models: Vec<String>,
-    // Relay spellings shadowed by alternate routes in automatic fallback.
+    // Exact scope IDs omitted from automatic relay fallback.
     pub(super) scope_exact_relay_models: Vec<String>,
     aliases: Vec<(String, String)>,
     ranks: BTreeMap<String, f64>,

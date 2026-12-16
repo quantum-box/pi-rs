@@ -564,7 +564,10 @@ Startup and RPC `new_session` prefer the saved model when it matches the scope
 and use the relay's spelling for a case-insensitive catalog match. When the
 relay advertises the saved ID among distinct case variants, startup and
 RPC `new_session` prefer that exact ID to a differently cased configured ID.
-A single advertised spelling keeps the existing configured alias behavior.
+A single advertised spelling keeps the existing configured alias behavior
+when both IDs use the same URL and request authorization. A saved ID keeps
+its own route when a differently cased definition uses a separate URL or
+model-specific authorization.
 If the advertised ID has no corresponding setting, that match carries over the
 saved ID's model override and per-model thinking level on the same route.
 Saving that selection as the default stores the original ID. On the next
@@ -576,10 +579,13 @@ the route has no complete catalog and endpoint probes are allowed. If the
 saved ID still matches, restoration sends the relay's advertised spelling
 and keeps the saved ID in the session selection. When the relay lists the
 saved spelling and a differently cased configured ID, restoration uses the
-exact saved ID and its settings. A single advertised spelling still allows
-the configured case-insensitive match. For an imported Pi branch,
-pi-rs records the saved ID and thinking level before requesting a reply
-through the relay alias. Later resumes can resolve the current relay spelling
+exact saved ID and its settings. The same route check applies at startup,
+in a new session, and when resuming. A provider-wide list can confirm
+retirement only for models that share its URL and authorization. In
+particular, a saved model can still use an Authorization header from
+`modelOverrides` when the provider's key does not list that model. For an
+imported Pi branch, pi-rs records the saved ID and thinking level before
+requesting a reply through the relay alias. Later resumes can resolve the current relay spelling
 and reuse the saved ID's overrides. A thinking level change during a request
 in interactive or RPC mode preserves the saved ID even if the request fails
 before recording an assistant reply. Image resizing and tool execution keep
@@ -600,7 +606,8 @@ it needs that relay, and earlier lookups cannot publish against the changed
 configuration. Scoped RPC `cycle_model` also skips models absent from the
 latest applicable Qwen relay or Ollama listing, including bundled models.
 A model definition in `models.json` or a model-specific endpoint or
-authorization keeps the scoped choice available.
+authorization keeps the scoped choice available. A literal scoped ID can
+select a retired model whose authorization comes from `modelOverrides`.
 If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. A literal ID in `--models` or
 `enabledModels` can select its configured model-specific URL and settings.
@@ -608,7 +615,8 @@ Literal matching prefers the exact spelling and accepts a case-insensitive
 match when no exact spelling exists. At startup and in RPC `new_session`,
 an exact ID advertised by the relay uses its own URL and settings, even if a
 differently cased configured model has a separate URL and the relay advertises
-only one spelling. The automatic relay fallback stays on the provider URL.
+only one spelling. The automatic relay fallback uses the provider URL and
+authorization.
 When discovery remains unavailable, RPC `set_model` can return to a retired
 relay model retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
@@ -9090,6 +9098,10 @@ authorization. A model-specific route or authorization can suspend the account
 filter. The resulting scope update refreshes OpenRouter choices and preserves
 the existing choices and thinking levels for other providers. Returning to
 the original account can restore its matching snapshot from memory or disk.
+When that snapshot excludes a scoped cycle candidate, the workbench resolves
+its original scope pattern against the destination account before advancing.
+The replacement follows the configured cycle order and the pattern's thinking
+level.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from

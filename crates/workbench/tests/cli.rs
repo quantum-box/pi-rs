@@ -15130,8 +15130,155 @@ fn qwen_relay_scope_prefers_a_single_exact_advertised_id_over_an_alternate_route
     }
 }
 
+#[test]
+fn qwen_relay_selection_and_restoration_keep_model_routes_separate() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const ALIAS: &str = "QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    for (alternate_path, alias_auth, saved_auth, advertised) in [
+        (true, None, None, [SAVED, CURRENT]),
+        (false, Some("Bearer fixture-alias"), None, [SAVED, CURRENT]),
+        (false, None, Some("Bearer fixture-saved"), [ALIAS, CURRENT]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut provider = json!({
+            "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
+            "modelOverrides":{(SAVED):{"maxTokens":8192}},
+        });
+        if alternate_path {
+            provider["models"] = json!([{
+                "id":ALIAS, "baseUrl":format!("{origin}/alternate/v1"), "maxTokens":4096,
+            }]);
+        }
+        if let Some(auth) = alias_auth {
+            provider["models"] = json!([{
+                "id":ALIAS, "headers":{"Authorization":auth}, "maxTokens":4096,
+            }]);
+        }
+        if let Some(auth) = saved_auth {
+            provider["modelOverrides"][SAVED]["headers"] = json!({"Authorization":auth});
+        }
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers":{(PROVIDER):provider}}).to_string(),
+        )
+        .unwrap();
+        let settings = |default| {
+            json!({
+                "defaultProvider":PROVIDER, "defaultModel":default, "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+            })
+            .to_string()
+        };
+        let settings_path = workspace.join("settings.json");
+        std::fs::write(&settings_path, settings(CURRENT)).unwrap();
+
+        let history = workspace.join("history.jsonl");
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let scope = format!("{PROVIDER}/{CURRENT},{PROVIDER}/{SAVED}");
+        let explicit = format!("{PROVIDER}/{SAVED}");
+        let resume = format!("--resume={}", history.display());
+        let check_request = |flags: &[&str]| {
+            let mut command = isolated_cli_command(&workspace);
+            command.args(["--offline", "--no-trust", "--no-mcp"]);
+            let (path, authorization, body) = qwen_relay_print_request_with_command(
+                command,
+                flags,
+                listener.try_clone().unwrap(),
+                &advertised,
+            );
+            assert!(
+                path.starts_with("POST /v1/chat/completions "),
+                "{flags:?}: {path}"
+            );
+            assert_eq!(
+                authorization.as_deref(),
+                Some(saved_auth.unwrap_or("Bearer fixture-relay")),
+                "{flags:?}",
+            );
+            assert_eq!(body["model"], SAVED, "{flags:?}: {body}");
+            assert_eq!(body["max_tokens"], 8192, "{flags:?}: {body}");
+            assert_eq!(body["reasoning_effort"], "xhigh", "{flags:?}: {body}");
+        };
+        check_request(&["--models", &scope, "--model", &explicit, "--no-session"]);
+        check_request(&["--models", &scope, &resume]);
+
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(advertised.to_vec())],
+        );
+        let output = relay_fixture_rpc(
+            &workspace,
+            &["--models", &scope],
+            &[],
+            br#"{"id":"cycle","type":"cycle_model"}
+"#,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cycled = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "cycle")
+            .unwrap();
+        assert_eq!(cycled["data"]["model"]["id"], SAVED, "{cycled}");
+        assert_eq!(cycled["data"]["model"]["maxTokens"], 8192, "{cycled}");
+        assert_eq!(cycled["data"]["thinkingLevel"], "xhigh", "{cycled}");
+        catalog.join().unwrap();
+
+        let saved_settings = if saved_auth.is_some() {
+            json!({
+                "defaultModel":explicit, "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+            })
+            .to_string()
+        } else {
+            settings(SAVED)
+        };
+        std::fs::write(&settings_path, saved_settings).unwrap();
+        let catalog = qwen_relay_catalog_fixture(listener, vec![Some(advertised.to_vec())]);
+        for state in saved_session_states(saved_model_rpc(&workspace, &["--models", &scope], &[])) {
+            assert_eq!(state["model"]["id"], SAVED, "{state}");
+            assert_eq!(state["model"]["maxTokens"], 8192, "{state}");
+            assert_eq!(state["thinkingLevel"], "xhigh", "{state}");
+        }
+        catalog.join().unwrap();
+    }
+}
+
 fn qwen_relay_print_request(
     root: &std::path::Path,
+    flags: &[&str],
+    listener: TcpListener,
+    advertised: &[&str],
+) -> (String, Option<String>, Value) {
+    qwen_relay_print_request_with_command(
+        relay_fixture_cli(root, false),
+        flags,
+        listener,
+        advertised,
+    )
+}
+
+fn qwen_relay_print_request_with_command(
+    mut command: Command,
     flags: &[&str],
     listener: TcpListener,
     advertised: &[&str],
@@ -15176,7 +15323,7 @@ fn qwen_relay_print_request(
             Some((first, authorization, serde_json::from_slice(&body).unwrap()))
         })
     });
-    let output = relay_fixture_cli(root, false)
+    let output = command
         .args(flags)
         .args(["--no-extensions", "--no-tools", "--print", "hello"])
         .output()
