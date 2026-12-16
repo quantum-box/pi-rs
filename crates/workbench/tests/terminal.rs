@@ -2707,6 +2707,7 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::write(&companion, r#"#!/usr/bin/env python3
 import json, sys
 session = '00000000-0000-0000-0000-000000000001'
+child = '00000000-0000-0000-0000-000000000002'
 pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
            {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
 for line in sys.stdin:
@@ -2718,6 +2719,16 @@ for line in sys.stdin:
         data = dict(messages=[])
     elif command == 'durable_get_pending_inputs':
         data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'list_foreground_subagents':
+        data = dict(sessionId=session, conversationIds=[child])
+    elif command == 'get_foreground_subagent':
+        assert request['conversationId'] == child
+        data = dict(conversationId=child, isRunning=False,
+                    messages=[dict(role='user', content='CHILD-TRANSCRIPT')])
+    elif command == 'prompt':
+        assert request['message'] == '/mcp-other', request
+        assert pending
+        data = {}
     elif command == 'clear_queue':
         assert request['includeContent'] and pending
         data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
@@ -2725,6 +2736,9 @@ for line in sys.stdin:
     else:
         raise AssertionError(command)
     print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+    if command == 'prompt':
+        message = dict(role='assistant', content=[dict(type='text', text='EDITED-PROMPT-RECEIVED')])
+        print(json.dumps(dict(type='message_end', message=message)), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(binary);
@@ -2744,6 +2758,26 @@ for line in sys.stdin:
                     && frame.contains("Ctrl+Q to edit all queued messages")
             })
         });
+        master.write_all(b"/agents\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Subagent 00000000"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("CHILD-TRANSCRIPT"))
+        });
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Steering: FIRST-QUEUED"))
+        });
+
+        master.write_all(b"/mcp\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("MCP management is unavailable in Durable mode.")
+        });
+        master.write_all(b"-other\r").unwrap();
+        output_until(&mut master, |text| text.contains("EDITED-PROMPT-RECEIVED"));
+
         master.write_all(b"LATER-DRAFT").unwrap();
         output_until(&mut master, |text| {
             completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
