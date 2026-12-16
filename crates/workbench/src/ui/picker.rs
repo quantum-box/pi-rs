@@ -387,13 +387,23 @@ impl Picker {
     }
 
     pub fn focus_completion(&mut self, prefix: &str) {
-        if let Some(index) = self.items.iter().position(|item| {
-            matches!(&item.selection, Selection::Completion { text, .. } if text == prefix)
-        }).or_else(|| self.items.iter().position(|item| {
-            matches!(&item.selection, Selection::Completion { text, .. } if text.starts_with(prefix))
-        })) {
+        if !self.focus_completion_value(prefix)
+            && let Some(index) = self.items.iter().position(|item| {
+                matches!(&item.selection, Selection::Completion { text, .. } if text.starts_with(prefix))
+            })
+        {
             self.selected = index;
         }
+    }
+
+    pub(crate) fn focus_completion_value(&mut self, value: &str) -> bool {
+        let Some(index) = self.items.iter().position(
+            |item| matches!(&item.selection, Selection::Completion { text, .. } if text == value),
+        ) else {
+            return false;
+        };
+        self.selected = index;
+        true
     }
 
     pub fn is_extension_completion(&self) -> bool {

@@ -1751,6 +1751,8 @@ struct View {
     autocomplete_providers: Vec<(String, pi_rs::UiAutocompleteProvider)>,
     dynamic_autocomplete: autocomplete::DynamicAutocomplete,
     model_argument_catalog: RefCell<Option<autocomplete::ModelArgumentCatalog>>,
+    model_argument_catalog_changed: bool,
+    model_argument_confirmation: Option<autocomplete::ModelArgumentConfirmation>,
     extension_chrome: ExtensionChrome,
     footer_data: footer::FooterData,
     lines: Vec<Entry>,
@@ -2067,13 +2069,7 @@ impl View {
             discovery.rebase_openrouter = true;
         }
         self.refresh_catalog_picker(args, Some("openrouter"));
-        self.close_model_argument_completion();
-    }
-
-    fn close_model_argument_completion(&mut self) {
-        if autocomplete::model_argument_range(&self.editor, false).is_some() {
-            self.close_completion_menu();
-        }
+        self.model_argument_catalog_changed = true;
     }
 
     fn poll_model_discovery(
@@ -2180,7 +2176,7 @@ impl View {
     fn update_available_models(&mut self, args: &mut Cli, models: Vec<String>) {
         self.available_models = models;
         self.refresh_catalog_picker(args, None);
-        self.close_model_argument_completion();
+        self.model_argument_catalog_changed = true;
     }
 
     fn accept_discovered_picker_models(
@@ -2215,7 +2211,7 @@ impl View {
     fn invalidate_model_catalog(&mut self) {
         self.available_models.clear();
         *self.model_argument_catalog.get_mut() = None;
-        self.close_model_argument_completion();
+        self.model_argument_catalog_changed = true;
         self.footer_data.catalog_provider_count = None;
         self.cancel_model_discovery();
         self.openrouter_refresh = None;
@@ -2751,6 +2747,7 @@ impl View {
     }
 
     fn close_completion_menu(&mut self) {
+        self.model_argument_confirmation = None;
         if self.picker.as_ref().is_some_and(Picker::is_completion) {
             self.picker = None;
         }
@@ -3218,7 +3215,9 @@ impl View {
         }
     }
     fn prepare_editor_paste(&mut self) {
-        if self.picker.as_ref().is_some_and(Picker::is_completion) {
+        if self.model_argument_confirmation.is_some() {
+            self.close_completion_menu();
+        } else if self.picker.as_ref().is_some_and(Picker::is_completion) {
             self.picker = None;
         }
         self.history_index = None;
@@ -8432,14 +8431,16 @@ async fn run_terminal(
             dirty |= view.poll_openrouter_refresh(&mut args);
         }
         let catalog_picker_open = view.picker.as_ref().is_some_and(is_catalog_picker);
-        if (view.picker.is_none()
-            || catalog_picker_open
-            || view
-                .picker
-                .as_ref()
-                .is_some_and(|picker| picker.title == "Loading thinking models"))
-            && view.dialog().is_none()
-            && let Some(discovery) = &view.model_list
+        // An in-place refresh can publish while the editor or another picker owns input.
+        if let Some(discovery) = &view.model_list
+            && (matches!(discovery.intent, ModelListIntent::Refresh)
+                || view.dialog().is_none()
+                    && (view.picker.is_none()
+                        || catalog_picker_open
+                        || view
+                            .picker
+                            .as_ref()
+                            .is_some_and(|picker| picker.title == "Loading thinking models")))
         {
             let intent = discovery.intent.clone();
             match view.poll_model_discovery(&args, discovery) {
@@ -8455,7 +8456,7 @@ async fn run_terminal(
                     if provider_count.is_some() {
                         view.footer_data.catalog_provider_count = provider_count;
                     }
-                    if catalog_picker_open {
+                    if catalog_picker_open && !matches!(intent, ModelListIntent::Refresh) {
                         if let Err(error) =
                             view.accept_discovered_picker_models(&mut args, worker.as_mut(), models)
                             && let Some(picker) = &mut view.picker
@@ -8525,6 +8526,11 @@ async fn run_terminal(
                     }
                     dirty = true;
                 }
+                Ok(Err(error)) if matches!(intent, ModelListIntent::Refresh) => {
+                    view.model_list = None;
+                    view.append(&error.to_string());
+                    dirty = true;
+                }
                 Ok(Err(error)) => {
                     if catalog_picker_open {
                         view.model_list = None;
@@ -8542,6 +8548,11 @@ async fn run_terminal(
                         );
                     }
                     dirty = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected)
+                    if matches!(intent, ModelListIntent::Refresh) =>
+                {
+                    view.model_list = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if catalog_picker_open {
@@ -8595,6 +8606,7 @@ async fn run_terminal(
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
+        dirty |= view.refresh_model_argument_completion(&args, worker.as_mut());
         if let Some(active) = &mut worker {
             for section in ChromeSection::ALL {
                 let index = section.index();
@@ -9707,12 +9719,17 @@ async fn run_terminal(
                     continue;
                 }
                 // A completion menu owns list navigation and selection only.
+                let picker_navigation = [
+                    "tui.select.up",
+                    "tui.select.down",
+                    "tui.select.pageUp",
+                    "tui.select.pageDown",
+                ]
+                .iter()
+                .any(|action| keys.matches(action, key));
                 let picker_key = mouse_activate
+                    || picker_navigation
                     || [
-                        "tui.select.up",
-                        "tui.select.down",
-                        "tui.select.pageUp",
-                        "tui.select.pageDown",
                         "tui.select.confirm",
                         "tui.select.cancel",
                         "tui.input.tab",
@@ -9721,14 +9738,21 @@ async fn run_terminal(
                     .iter()
                     .any(|action| keys.matches(action, key));
                 if view.picker.is_none()
-                    && view.dynamic_autocomplete.file_confirmation_pending()
+                    && picker_navigation
+                    && view.model_argument_refresh_waiting()
+                {
+                    // Keep menu navigation out of the draft while the wrapper replies.
+                    continue;
+                }
+                if view.picker.is_none()
                     && !keys.matches("tui.input.tab", key)
                     && (keys.matches("tui.select.confirm", key)
                         || keys.matches("tui.input.submit", key)
                         || keys.matches("app.message.followUp", key))
+                    && (view.confirm_stale_model_argument()
+                        || view.dynamic_autocomplete.file_confirmation_pending())
                 {
-                    // Never send the draft when the confirmation belongs to a
-                    // file menu whose asynchronous replacement is pending.
+                    // A confirmation aimed at a replaced menu is not a submission.
                     continue;
                 }
                 let refreshing_file_menu = view.dynamic_autocomplete.has_file_selection();
@@ -9753,6 +9777,7 @@ async fn run_terminal(
                             ))
                 };
                 if keys.matches("tui.select.cancel", key) {
+                    view.model_argument_confirmation = None;
                     view.dynamic_autocomplete.invalidate();
                     if view.picker.is_none()
                         && view

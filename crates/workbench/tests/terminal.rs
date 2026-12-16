@@ -7819,6 +7819,252 @@ fn model_argument_completion_inserts_before_submitting_in_both_modes() {
     }
 }
 
+fn model_argument_enter_after_credential_reload_keeps_the_draft() {
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let auth = home.path().join("auth.json");
+    let lock = home.path().join("auth.json.lock");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"initial"}, {"id":"other"}]
+        },
+        "gated":{
+            "api":"openai-responses", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"refresh98-locked"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    std::fs::write(
+        &auth,
+        br#"{"gated":{"type":"api_key","key":"fixture-key","endpoint":"http://127.0.0.1:0/v1/responses"}}"#,
+    )
+    .unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "fullscreen",
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Enter to send");
+
+    std::fs::create_dir(&lock).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Reloaded settings");
+    master.write_all(b"/model gated/refresh98-locked").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model gated/refresh98-locked") && text.contains("› gated/refresh98-locked")
+    });
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    std::fs::write(&auth, "{}").unwrap();
+    std::fs::remove_dir(lock).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("Provider credentials reloaded")
+            && text.contains("/model gated/refresh98-locked")
+            && !text.contains("Autocomplete")
+    });
+
+    // The following edit distinguishes a consumed confirmation from a cleared draft.
+    master.write_all(b"\rx").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "fullscreen",
+        "/model gated/refresh98-lockedx",
+    );
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+
+    master.write_all(b"\x15").unwrap();
+    submit_model_query(&mut master, "fixture/other");
+    wait_for_fixture_frame(&mut master, home.path(), "fullscreen", "Model: other");
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal)
+            .unwrap()
+            .model_selection()
+            .unwrap()
+            .0,
+        "other",
+    );
+}
+
+fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let profiles = json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "openrouter":{"baseUrl":endpoint, "apiKey":"fixture-key"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[
+                {"id":"initial"},
+                {"id":"vendor/decoy", "name":"refresh9 decoy"},
+                {"id":"vendor/first", "name":"refresh98 display", "label":"Shared label", "rank":10},
+                {"id":"vendor/pinned:high", "name":"refresh98 display", "label":"Shared label", "rank":12}
+            ]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+
+    let accept_get = |route: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => panic!("expected GET {route}: {result:?}"),
+            }
+        };
+        prepare_gate(&socket);
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let reply = |mut socket: std::net::TcpStream, status: &str, body: &str| {
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    };
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            // Account refresh needs online mode. Route every non-fixture request
+            // to a closed loopback port, including credential metadata traffic.
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+
+    reply(
+        accept_get("/v1/models/user"),
+        "200 OK",
+        r#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !home.path().join("openrouter-models.json").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "account catalog was not published"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    submit_model_query(&mut master, "fixture/initial");
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Model: initial");
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    reply(accept_get("/v1/models/user"), "404 Not Found", "{}");
+    let relay = accept_get("/v1/models");
+
+    master.write_all(b"/model refresh9").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh9") && text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"8").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/first")
+            && text.contains("Shared label")
+            && !text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "› fixture/vendor/pinned:high",
+    );
+
+    reply(relay, "200 OK", r#"{"data":[{"id":"~vendor/refresh98"}]}"#);
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/pinned:high")
+            && text.contains("openrouter/~vendor/refresh98")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model fixture/vendor/pinned:high") && !text.contains("Autocomplete")
+    });
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+    master.write_all(b"\r").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "Model: vendor/pinned:high",
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert_eq!(session.model_provider(), Some("fixture"));
+    assert_eq!(session.model_selection().unwrap().0, "vendor/pinned:high");
+}
+
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
     start_ui_extension(root, args, handler, "")
 }
@@ -16908,6 +17154,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
         model_command_preserves_qualified_literal_and_unlisted_routes,
         model_argument_completion_inserts_before_submitting_in_both_modes,
+        model_argument_enter_after_credential_reload_keeps_the_draft,
+        model_argument_completion_refreshes_while_relay_discovery_finishes,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
