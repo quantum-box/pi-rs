@@ -158,10 +158,23 @@ pub(super) fn project_tool_results<'a>(
                 is_structured,
                 ..
             } if *is_structured != Some(false) => {
-                let Some(call) = calls.remove(call_id.as_str()) else {
+                let call = calls.remove(call_id.as_str());
+                if call.is_none() && !content.contains(r#""piRsResourceReader":false"#) {
+                    continue;
+                }
+                let Ok(mut value) = serde_json::from_str::<Value>(content) else {
                     continue;
                 };
-                let Ok(value) = serde_json::from_str::<Value>(content) else {
+                if *is_structured == Some(true)
+                    && let Some(fields) = value.as_object_mut()
+                    && fields.get("piRsResourceReader") == Some(&Value::Bool(false))
+                {
+                    // The journal identified an application result. Keep its original data.
+                    fields.shift_remove("piRsResourceReader");
+                    *content = value.to_string();
+                    continue;
+                }
+                let Some(call) = call else {
                     continue;
                 };
                 let Some(response) = value.get("data") else {
@@ -1076,16 +1089,18 @@ mod tests {
         use pi_rs::{Event, Invocation, Record, Session};
 
         let short = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
-        for (name, embedded, reused, legacy) in [
-            ("mcp__docs__read_resource", false, false, false),
-            ("mcp__docs__read_resource", false, true, false),
-            ("mcp__docs__read_resource", false, true, true),
-            ("mcp__docs__read_resource_05b6ccda", false, false, false),
-            ("mcp__docs__read_resource_05b6ccda", false, true, false),
-            (short, false, false, false),
-            (short, false, true, false),
-            (short, true, false, false),
-            (short, true, true, false),
+        for (name, embedded, reused, legacy, application_field) in [
+            ("mcp__docs__read_resource", false, false, false, false),
+            ("mcp__docs__read_resource", false, true, false, false),
+            ("mcp__docs__read_resource", false, true, true, false),
+            ("mcp__docs__read_resource_05b6ccda", false, false, false, false),
+            ("mcp__docs__read_resource_05b6ccda", false, true, false, false),
+            (short, false, false, false, false),
+            (short, false, true, false, false),
+            (short, true, false, false, false),
+            (short, true, true, false, false),
+            (short, false, false, false, true),
+            (short, false, true, false, true),
         ] {
             let image = json!({"uri":"mock://image","mimeType":"image/png","blob":"YQ=="});
             let data = if embedded {
@@ -1095,14 +1110,28 @@ mod tests {
             } else {
                 json!({"contents":[image]})
             };
-            let outcome = if name == short && !embedded {
+            let outcome = if application_field {
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!({"piRsMcpProjection":"piRsResourceReader","note":"application"}),
+                }
+            } else if name == short && !embedded {
                 patch_mcp_details(data, "piRsResourceReader")
+            } else if name == "mcp__docs__read_resource_05b6ccda" && reused {
+                // Older hooks could replace details before the wrapper was introduced.
+                Outcome::StructuredWithDetails {
+                    data,
+                    attachments: vec![],
+                    details: json!(["legacy hook"]),
+                }
             } else {
                 Outcome::Structured {
                     data,
                     attachments: vec![],
                 }
             };
+            let raw = outcome.tool_content();
             let operation_id = uuid::Uuid::new_v4();
             let events = [
                 Event::Created {
@@ -1135,7 +1164,7 @@ mod tests {
                     states: Default::default(),
                 },
             ];
-            let records = (0_u64..)
+            let mut records: Vec<_> = (0_u64..)
                 .zip(events)
                 .map(|(index, event)| Record {
                     timestamp: None,
@@ -1146,23 +1175,37 @@ mod tests {
                     event,
                 })
                 .collect();
-            // At the exact size boundary the adapter's origin is saved in
-            // record metadata, leaving only the resource and hook data here.
-            let session = if name == short && reused && !embedded {
-                let mut entries: Vec<Record> = records;
+            let result_id = records.last().unwrap().id;
+            let metadata = if application_field {
+                [(result_id, json!({"piRsResourceReader":false}))].into()
+            } else if name == short && reused && !embedded {
+                // The result fit after moving the adapter's alias to record metadata.
                 let Event::ToolFinished {
-                    outcome: Outcome::StructuredWithDetails { data, .. }, ..
-                } = &mut entries.last_mut().unwrap().event else { unreachable!() };
-                data.as_object_mut().unwrap().remove("piRsResourceReader").unwrap();
-                Session::from_records_with_metadata(entries, [(4, json!({"piRsResourceReader":name}))].into()).unwrap()
+                    outcome: Outcome::StructuredWithDetails { data, .. },
+                    ..
+                } = &mut records.last_mut().unwrap().event
+                else {
+                    unreachable!();
+                };
+                data.as_object_mut()
+                    .unwrap()
+                    .shift_remove("piRsResourceReader")
+                    .unwrap();
+                [(result_id, json!({"piRsResourceReader":name}))].into()
             } else {
-                Session::from_records(records).unwrap()
+                Default::default()
             };
+            let session = Session::from_records_with_metadata(records, metadata).unwrap();
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("mcp-reader.jsonl");
+            session.export_jsonl(&file).unwrap();
+            let reopened = Session::open_existing(&file).unwrap();
+            assert_eq!(reopened.current_messages(), session.current_messages());
             let mut request = ModelRequest {
                 model: "fixture".into(),
                 max_output_tokens: 1,
                 tools: vec![],
-                messages: session.current_messages(),
+                messages: reopened.current_messages(),
             };
             let Some(Message::Tool { is_structured, .. }) = request.messages.last_mut() else {
                 panic!("expected a replayed tool result for {name}");
@@ -1172,8 +1215,7 @@ mod tests {
                 *is_structured = None;
             }
 
-            // A newly registered tool may own an old public name. Its kind
-            // does not describe the result already saved in the journal.
+            // A newly registered tool may own an old public name.
             let current = reused.then_some((name, "docs", "read_resource", embedded));
             project_tool_results(&mut request, current, &McpToolNames::default());
             let Some(Message::Tool {
@@ -1182,16 +1224,20 @@ mod tests {
                 ..
             }) = request.messages.last()
             else {
-                panic!("expected a structured image result for {name}");
+                panic!("expected a structured result for {name}");
             };
-            assert_eq!(
-                pi_rs::extract_tool_images(content.clone()).1,
-                [ImageContent {
-                    data: "YQ==".into(),
-                    mime_type: "image/png".into(),
-                }],
-                "{name}"
-            );
+            if application_field {
+                assert_eq!(content, &raw);
+            } else {
+                assert_eq!(
+                    pi_rs::extract_tool_images(content.clone()).1,
+                    [ImageContent {
+                        data: "YQ==".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                    "{name}"
+                );
+            }
         }
     }
 
