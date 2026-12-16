@@ -262,9 +262,16 @@ def new_tool_results(request, offset, count):
     return [message["content"] for message in results[offset:]]
 
 
-def assert_script_results(request, offset, expected):
-    for content, value in zip(new_tool_results(request, offset, len(expected)), expected):
-        result = json.loads(content)["data"]
+def assert_script_results(request, offset, expected, *, stderr=""):
+    contents = new_tool_results(request, offset, len(expected))
+    for call_index, (content, value) in enumerate(zip(contents, expected), offset):
+        try:
+            result = json.loads(content)["data"]
+        except json.JSONDecodeError as error:
+            message = f"Codemode call-{call_index} expected {value!r}, received:\n{content}"
+            if stderr:
+                message += f"\nCLI stderr:\n{stderr}"
+            raise AssertionError(message) from error
         assert result["isError"] is False, result
         output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
         assert value in output, output
@@ -503,10 +510,12 @@ def check_codemode_late_name_collision(cli):
 const firstKey = {json.dumps(first_key)};
 const lateKey = {json.dumps(late_key)};
 const caseKey = {json.dumps(case_key)};
+if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__"))) throw Error("an MCP tool arrived before release");
 await tools.write({{path: "release", content: "release docs"}});
 const docs = await describeNamespace("mcp__docs");
 const names = docs?.tools.map(tool => tool.name).sort();
-if (JSON.stringify(names) !== JSON.stringify([firstKey, caseKey].sort())) throw Error(JSON.stringify(docs));
+if (JSON.stringify(names) !== JSON.stringify([firstKey, caseKey].sort()))
+    throw Error("unexpected docs catalog after release: " + JSON.stringify(docs ?? null));
 if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing docs declaration");
 const callFirst = tools[firstKey];
 const boundFirst = callFirst.bind(undefined, {{}});
@@ -519,35 +528,43 @@ for (const call of firstCalls) {{
     if ((await call()).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
 }}
 
+const mcp = tools.mcp;
 await tools.write({{path: "docs__v2/release", content: "release docs__v2"}});
 const late = await describeNamespace("mcp__docs__v2");
-const first = await describeTool(firstKey);
-const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
-if (late !== undefined || first !== undefined || hits.length !== 1 || hits[0].name !== caseKey)
-    throw Error(JSON.stringify({{late, first, hits}}));
+if (late !== undefined) throw Error("unexpected docs__v2 catalog after release: " + JSON.stringify(late));
+// Check calls and alias lookup before another discovery can refresh the visible names.
 const rejection = async call => {{
     try {{ await call(); }} catch (error) {{ return error.message; }}
     return "";
 }};
 const lateError = await rejection(() => tools[lateKey]({{}}));
-if (!lateError.includes("no callable tool named " + lateKey)) throw Error(lateError);
+if (!lateError.includes("no callable tool named " + lateKey))
+    throw Error("unexpected rejection for " + lateKey + ": " + JSON.stringify(lateError));
 for (const call of [() => callFirst({{}}), ...firstCalls]) {{
     const error = await rejection(call);
-    if (!error.includes("no callable tool named " + firstKey)) throw Error(error);
+    if (!error.includes("no callable tool named " + firstKey))
+        throw Error("unexpected rejection for cached " + firstKey + ": " + JSON.stringify(error));
 }}
-const mcp = tools.mcp;
 const alias = caseKey.slice("mcp__".length).replace(/_/g, "");
 for (const call of [tools[caseKey], tools["Mcp" + alias], mcp[alias]]) {{
     if ((await call({{}})).content[0].text !== "late MCP greeting")
         throw Error("wrong case variant result");
 }}
+const first = await describeTool(firstKey);
+const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
+if (first !== undefined || hits.length !== 1 || hits[0].name !== caseKey)
+    throw Error("unexpected discovery after collision: " + JSON.stringify({{first: first ?? null, hits}}));
 if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
 return "withdrawn calls rejected and case variant callable";
 """}),
             ("codemode", {"code": f"""
+const caseKey = {json.dumps(case_key)};
 const mcp = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__"));
-if (mcp.length !== 1 || mcp[0].name !== {json.dumps(case_key)})
-    throw Error(JSON.stringify(mcp));
+if (mcp.length !== 1 || mcp[0].name !== caseKey)
+    throw Error("unexpected startup catalog after collision: " + JSON.stringify(mcp));
+const keys = Object.keys(tools).filter(key => key.startsWith("mcp__"));
+if (keys.length !== 1 || keys[0] !== caseKey)
+    throw Error("unexpected startup tool exports after collision: " + JSON.stringify(keys));
 return "only the case variant in the startup catalog";
 """}),
         ]
@@ -572,7 +589,7 @@ return "only the case variant in the startup catalog";
                 assert_script_results(second, 0, [
                     "withdrawn calls rejected and case variant callable",
                     "only the case variant in the startup catalog",
-                ])
+                ], stderr=process.stderr)
                 assert (root / "called").read_text().splitlines() == [
                     *([DOCS_LONG_MEMBER] * 3), *([DOCS_CASE_VARIANT] * 3),
                 ]
