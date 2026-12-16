@@ -62,6 +62,7 @@ enum RetryAttempt {
     Initial,
     Waiting,
     Resumed,
+    EndedBeforeResend,
 }
 
 #[derive(Default)]
@@ -358,11 +359,19 @@ impl Stream {
         if event["type"] == "auto_retry_start" && std::mem::take(&mut self.retryable_failure) {
             events.push(self.agent_end(false, true));
             self.retry_attempt = RetryAttempt::Waiting;
-        } else if event["type"] == "auto_retry_end" && self.retry_attempt == RetryAttempt::Resumed {
-            // A resumed attempt reports recovery after message_end and reports
-            // exhaustion after its terminal agent_end.
-            self.retry_end = Some(event);
-            return;
+        } else if event["type"] == "auto_retry_end" {
+            match self.retry_attempt {
+                RetryAttempt::Resumed => {
+                    // A resumed attempt reports recovery after message_end and
+                    // exhaustion after its terminal agent_end.
+                    self.retry_end = Some(event);
+                    return;
+                }
+                RetryAttempt::Waiting if event["success"] == false => {
+                    self.retry_attempt = RetryAttempt::EndedBeforeResend;
+                }
+                _ => {}
+            }
         }
         events.push(event);
     }
@@ -386,7 +395,10 @@ impl Stream {
         }
         self.finish_turn(&mut events);
         // A retry cancelled during the wait has already ended its last attempt.
-        if self.retry_attempt != RetryAttempt::Waiting {
+        if !matches!(
+            self.retry_attempt,
+            RetryAttempt::Waiting | RetryAttempt::EndedBeforeResend
+        ) {
             events.push(self.agent_end(success, false));
         }
         events.extend(self.retry_end.take());
@@ -406,7 +418,14 @@ impl Stream {
             Event::CustomMessageDelivered { message, .. }
                 if self.rpc_agent != RpcAgentState::Idle =>
             {
-                self.input_message(custom_message_value(&message, timestamp()), events);
+                let message = custom_message_value(&message, timestamp());
+                if self.retry_attempt == RetryAttempt::EndedBeforeResend {
+                    // The final drain may append context after retry cancellation.
+                    // It belongs in history, outside any model attempt.
+                    Self::emit_message(&message, events);
+                } else {
+                    self.input_message(message, events);
+                }
             }
             Event::ModelRequested { .. } if self.summary => {}
             Event::ModelRequested {
@@ -693,9 +712,13 @@ impl Stream {
     }
 
     fn message(&mut self, message: Value, events: &mut Vec<Value>) {
+        Self::emit_message(&message, events);
+        self.messages.push(message);
+    }
+
+    fn emit_message(message: &Value, events: &mut Vec<Value>) {
         events.push(json!({"type":"message_start","message":message}));
         events.push(json!({"type":"message_end","message":message}));
-        self.messages.push(message);
     }
 
     fn start_message(&mut self, events: &mut Vec<Value>) {
@@ -1330,6 +1353,62 @@ mod streaming_tool_tests {
                 assert_eq!(message["message"]["content"], expected);
             }
             assert_eq!(stream.messages[0]["content"], expected);
+        }
+    }
+
+    #[test]
+    fn rpc_custom_message_after_cancelled_backoff_does_not_start_a_turn() {
+        let args = Cli::parse_from(["pi"]);
+        let custom = Event::CustomMessageDelivered {
+            id: Uuid::new_v4(),
+            message: pi_rs::CustomMessage {
+                custom_type: "fixture".into(),
+                content: pi_rs::ContextContent::Text("extension context".into()),
+                display: true,
+                details: None,
+            },
+        };
+        for cancelled in [true, false] {
+            let mut stream = Stream {
+                rpc_agent: RpcAgentState::Active,
+                retryable_failure: true,
+                ..Default::default()
+            };
+            let mut events = stream.observe(&json!({"type":"auto_retry_start","attempt":1}), &args);
+            assert_eq!(events[0]["type"], "agent_end");
+            assert_eq!(events[0]["willRetry"], true);
+            assert_eq!(events[1]["type"], "auto_retry_start");
+
+            if cancelled {
+                events.extend(stream.observe(
+                    &json!({"type":"auto_retry_end","success":false,"finalError":"Retry cancelled"}),
+                    &args,
+                ));
+                assert_eq!(events[2]["type"], "auto_retry_end");
+            }
+            events.clear();
+            stream.record(custom.clone(), &args, &mut events);
+            let kinds: Vec<_> = events
+                .iter()
+                .map(|event| event["type"].as_str().unwrap())
+                .collect();
+            if cancelled {
+                assert_eq!(kinds, ["message_start", "message_end"]);
+                assert!(stream.messages.is_empty());
+                assert!(stream.settle(true, false).is_empty());
+                assert!(stream.aborted());
+            } else {
+                assert_eq!(
+                    kinds,
+                    ["agent_start", "turn_start", "message_start", "message_end"]
+                );
+                assert_eq!(stream.messages.len(), 1);
+            }
+            let start = &events[events.len() - 2]["message"];
+            let end = &events[events.len() - 1]["message"];
+            assert_eq!(start, end);
+            assert_eq!(end["role"], "custom");
+            assert_eq!(end["content"], "extension context");
         }
     }
 

@@ -1919,12 +1919,13 @@ impl<'agent> Agent<'agent> {
     async fn deliver_retry_inputs(
         &self,
         session: &mut Session,
-        recovered_batch: Option<HashSet<u64>>,
+        recovered_batch: Option<RetryInputBatch>,
+        retry_attempt: u32,
         cancel: &CancellationToken,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
-        let batch: Vec<_> =
-            pending_input_events(session, false, recovered_batch.as_ref()).collect();
+        let entries = recovered_batch.as_ref().map(|batch| &batch.entries);
+        let batch: Vec<_> = pending_input_events(session, false, entries).collect();
         if recovered_batch.is_none() {
             // Checkpoint the selected queue entries before any delivery hook.
             // Recovery looks up only these entries in the remaining queue.
@@ -1933,7 +1934,10 @@ impl<'agent> Agent<'agent> {
                 session,
                 Event::SourceEntry {
                     format: RETRY_INPUT_BATCH_FORMAT.into(),
-                    entry: serde_json::json!({ "queueEntries": queue_entries }),
+                    entry: serde_json::json!({
+                        "queueEntries": queue_entries,
+                        "attempt": retry_attempt,
+                    }),
                 },
                 observer,
             )?;
@@ -3877,26 +3881,29 @@ impl<'agent> Agent<'agent> {
             .into_iter()
             .map(|(id, _)| id)
             .collect();
-        // A host or an interrupted preparation may already have delivered this batch.
-        // A scheduled retry and an aborted threshold summary can open a new request
-        // boundary while keeping earlier inputs in the conversation.
-        let queue_boundary = scheduled_retry.as_ref().map_or(0, |retry| {
-            threshold_abort_checkpoint(&session.branch(), run_id)
-                .filter(|abort| {
-                    matches!(&abort.event, Event::SourceEntry { entry, .. }
-                        if entry["rebuildTurn"] != false)
-                })
-                .map_or(retry.marker_id, |abort| retry.marker_id.max(abort.id))
-        });
-        let mut recovered_batch = if scheduled_retry.is_some() {
-            recorded_retry_input_batch(session, run_id, queue_boundary)?
+        // A retry may have selected its inputs before the first provider dispatch.
+        let retry_marker = scheduled_retry.as_ref().map_or(0, |retry| retry.marker_id);
+        let queue_boundary = retry_marker.max(retry_batch_reset(&session.branch(), run_id));
+        let mut recovered_batch = if resuming {
+            pending_retry_input_batch(session, run_id, queue_boundary)
+                .map(RetryInputBatch::from_checkpoint)
+                .transpose()?
         } else {
             None
         };
         let mut inputs_delivered = resuming
             && recovered_batch.is_none()
-            && has_unanswered_queue_delivery(session, &current_entries, queue_boundary);
+            && has_unanswered_queue_delivery(
+                session,
+                &current_entries,
+                if scheduled_retry.is_some() {
+                    queue_boundary
+                } else {
+                    0
+                },
+            );
         let mut allow_followups = scheduled_retry.is_none()
+            && recovered_batch.is_none()
             && (force_request
                 || (!recovering_compaction
                     && !session.branch().iter().any(|record| {
@@ -4032,8 +4039,13 @@ impl<'agent> Agent<'agent> {
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
-        let mut retry_attempt = scheduled_retry.as_ref().map_or(0, |retry| retry.attempt);
+        let mut retry_attempt = recovered_batch
+            .as_ref()
+            .and_then(|batch| batch.attempt)
+            .or_else(|| scheduled_retry.as_ref().map(|retry| retry.attempt))
+            .unwrap_or(0);
         let mut failed_route = scheduled_retry
+            .as_ref()
             .and_then(|retry| virtual_model::retry_target(session, retry.request_id));
         if retry_attempt > 0 {
             reported_attempt.set(retry_attempt);
@@ -4041,7 +4053,12 @@ impl<'agent> Agent<'agent> {
                 attempt: retry_attempt,
                 max_attempts: retry_control.settings().max_retries.max(retry_attempt),
                 delay_ms: 0,
-                error_message: "Retrying a recorded provider failure".into(),
+                error_message: if scheduled_retry.is_some() {
+                    "Retrying a recorded provider failure"
+                } else {
+                    "Resuming a recorded model preparation retry"
+                }
+                .into(),
             }));
         }
         let mut route_after_compaction = None;
@@ -4338,9 +4355,15 @@ impl<'agent> Agent<'agent> {
                 let max_output_tokens =
                     self.limits
                         .request_allowance(&active.limits, request_index, budget)?;
-                if !inputs_delivered && retry_attempt > 0 {
+                if !inputs_delivered && (retry_attempt > 0 || recovered_batch.is_some()) {
                     active
-                        .deliver_retry_inputs(session, recovered_batch.take(), cancel, observer)
+                        .deliver_retry_inputs(
+                            session,
+                            recovered_batch.take(),
+                            retry_attempt,
+                            cancel,
+                            observer,
+                        )
                         .await?;
                     inputs_delivered = true;
                 } else if !inputs_delivered {
@@ -12050,7 +12073,14 @@ struct ScheduledRetry {
 }
 
 pub(crate) fn resumable_retry_run(session: &Session) -> Option<Uuid> {
-    pending_scheduled_retry(session).map(|retry| retry.run_id)
+    pending_scheduled_retry(session)
+        .map(|retry| retry.run_id)
+        .or_else(|| {
+            let branch = session.branch();
+            let run_id = latest_running_run(&branch)?;
+            pending_retry_input_batch(session, run_id, retry_batch_reset(&branch, run_id))?;
+            Some(run_id)
+        })
 }
 
 fn aborted_threshold_summary_records(branch: &[&Record], run_id: Uuid) -> HashSet<u64> {
@@ -12189,20 +12219,45 @@ fn is_delivered_retry_steering(branch: &[&Record], index: usize, run_id: Uuid) -
         })
 }
 
-fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
-    let branch = session.branch();
-    let latest_run = branch
+fn latest_running_run(branch: &[&Record]) -> Option<Uuid> {
+    let latest = branch
         .iter()
         .rev()
         .find(|record| matches!(record.event, Event::Run { .. }))?;
-    let Event::Run {
-        state: RunState::Running,
-        ..
-    } = latest_run.event
-    else {
-        return None;
-    };
-    let run_id = latest_run.run_id?;
+    match latest.event {
+        Event::Run {
+            state: RunState::Running,
+            ..
+        } => latest.run_id,
+        _ => None,
+    }
+}
+
+fn retry_checkpoint_is_open(
+    session: &Session,
+    run_id: Uuid,
+    checkpoint: u64,
+    summary_records: &HashSet<u64>,
+) -> bool {
+    // Check the whole journal because a checkout can hide dispatch or settlement.
+    !session.records()[checkpoint as usize..]
+        .iter()
+        .any(|record| {
+            record.run_id == Some(run_id)
+                && !summary_records.contains(&record.id)
+                && matches!(
+                    record.event,
+                    Event::Run {
+                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
+                        ..
+                    } | Event::ModelRequested { .. }
+                )
+        })
+}
+
+fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
+    let branch = session.branch();
+    let run_id = latest_running_run(&branch)?;
     let summary_records = aborted_threshold_summary_records(&branch, run_id);
     let (index, marker) = branch
         .iter()
@@ -12228,22 +12283,7 @@ fn pending_scheduled_retry(session: &Session) -> Option<ScheduledRetry> {
             _ => false,
         })?;
     let request_id = scheduled_retry_request(&branch, index, run_id)?;
-    // A checkout can expose a retry that was dispatched or whose run ended
-    // on another branch of this journal.
-    if session.records()[marker.id as usize..]
-        .iter()
-        .any(|record| {
-            record.run_id == Some(run_id)
-                && !summary_records.contains(&record.id)
-                && matches!(
-                    record.event,
-                    Event::Run {
-                        state: RunState::Cancelled | RunState::Completed | RunState::Failed,
-                        ..
-                    } | Event::ModelRequested { .. }
-                )
-        })
-    {
+    if !retry_checkpoint_is_open(session, run_id, marker.id, &summary_records) {
         return None;
     }
     let Event::SourceEntry { entry, .. } = &marker.event else {
@@ -13337,25 +13377,53 @@ fn has_unanswered_queue_delivery(
 
 const RETRY_INPUT_BATCH_FORMAT: &str = "pi-rs:retry-input-batch-v1";
 
-fn recorded_retry_input_batch(
+struct RetryInputBatch {
+    entries: HashSet<u64>,
+    attempt: Option<u32>,
+}
+
+impl RetryInputBatch {
+    fn from_checkpoint(entry: &serde_json::Value) -> Result<Self> {
+        Ok(Self {
+            entries: serde_json::from_value(entry["queueEntries"].clone())?,
+            // Older checkpoints have no retry count but still define the batch.
+            attempt: entry["attempt"]
+                .as_u64()
+                .and_then(|number| u32::try_from(number).ok())
+                .filter(|number| *number > 0),
+        })
+    }
+}
+
+fn retry_batch_reset(branch: &[&Record], run_id: Uuid) -> u64 {
+    threshold_abort_checkpoint(branch, run_id)
+        .filter(|abort| {
+            matches!(&abort.event, Event::SourceEntry { entry, .. }
+                if entry["rebuildTurn"] != false)
+        })
+        .map_or(0, |abort| abort.id)
+}
+
+fn pending_retry_input_batch(
     session: &Session,
     run_id: Uuid,
     boundary: u64,
-) -> Result<Option<HashSet<u64>>> {
-    session
-        .branch()
-        .into_iter()
+) -> Option<&serde_json::Value> {
+    let branch = session.branch();
+    let (checkpoint, batch) = branch
+        .iter()
         .rev()
         .take_while(|record| record.id > boundary)
-        .find_map(|record| match &record.event {
+        .find_map(|&record| match &record.event {
             Event::SourceEntry { format, entry }
                 if record.run_id == Some(run_id) && format == RETRY_INPUT_BATCH_FORMAT =>
             {
-                Some(serde_json::from_value(entry["queueEntries"].clone()).map_err(Error::from))
+                Some((record.id, entry))
             }
             _ => None,
-        })
-        .transpose()
+        })?;
+    let summaries = aborted_threshold_summary_records(&branch, run_id);
+    retry_checkpoint_is_open(session, run_id, checkpoint, &summaries).then_some(batch)
 }
 
 fn pending_input_events(

@@ -2689,13 +2689,17 @@ SDK resume preserves the pending response retry number for both physical and
 virtual models, including when steering queued during backoff was delivered
 in the same run before the resend. Each automatic retry of model preparation
 or a provider response can accept one steering batch and leaves follow-ups
-queued. Before delivery, the journal records the queue entries selected for
-the retry. A resumed retry completes that batch from the entries still queued.
-Inputs accepted after the selection remain queued until the next request
-boundary. Journals written without a batch checkpoint retain their legacy
-replay behavior. Summary requests still count toward the run's request and
-output limits. Cancelling a response retry during backoff with `abort_retry`
-reports an aborted settlement to RPC, the SDK, and extension lifecycle hooks.
+queued. Before delivery, the journal records the selected queue entries and
+retry attempt. SDK resume completes the saved batch from the entries still
+queued, including when model preparation failed before any provider request
+was recorded. Older checkpoints without an attempt number still preserve
+which queue entries belong to the batch. Inputs accepted after selection
+remain queued until the next request boundary. Journals written without a
+batch checkpoint retain their legacy replay behavior. Summary requests still
+count toward the run's request and output limits. Cancelling a response retry
+during backoff with `abort_retry` reports an aborted settlement to RPC, the SDK,
+and extension lifecycle hooks. RPC sends message notifications for context-only
+extension messages committed during that settlement without starting another turn.
 
 An older physical-model skip
 without request IDs or a callback can recover a single tool-free summary

@@ -15,6 +15,7 @@ struct Fixture {
     summary_failure: Option<&'static str>,
     retryable_overflow: Option<std::ops::Range<usize>>,
     transient_failure_at: Option<usize>,
+    fail_first_preparation: AtomicBool,
     length_limited_turn: Option<usize>,
     stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
@@ -36,6 +37,16 @@ struct SummarySettlement {
 
 #[async_trait::async_trait]
 impl Model for Fixture {
+    async fn prepare_context<'a>(
+        &'a self,
+        _: &ModelRequest,
+    ) -> pi_rs_core::Result<Option<Arc<dyn Model + 'a>>> {
+        if self.fail_first_preparation.swap(false, Ordering::SeqCst) {
+            return Err(Error::RetryableModel("temporary preparation outage".into()));
+        }
+        Ok(None)
+    }
+
     async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
         let summary = request.messages.iter().any(|message| {
             matches!(message, pi_rs_core::Message::User { content }
@@ -1217,6 +1228,175 @@ async fn resume_after_summary_abort_finishes_only_the_saved_steering_batch() {
             .collect();
         assert_eq!(deliveries, [batch_ids[0], batch_ids[1], late_id]);
         assert!(journal.queued_inputs().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn resume_model_preparation_retry_preserves_its_selected_steering_batch() {
+    use pi_rs_core::{
+        AgentInput, InputKind, Message, Notification, QueueMode, QueuedInput, RetryEvent,
+    };
+
+    let model = Arc::new(Fixture {
+        fail_first_preparation: AtomicBool::new(true),
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .in_memory()
+        .unwrap();
+    session
+        .set_queue_mode(InputKind::Steer, QueueMode::All)
+        .unwrap();
+    let control = session.controls();
+    control.set_auto_compaction_enabled(false).unwrap();
+    let settings = RetrySettings {
+        base_delay_ms: 100,
+        max_agent_delay_ms: 100,
+        ..RESPONSE_RETRY
+    };
+    control.set_retry_settings(settings).unwrap();
+    let backoff = tokio::sync::Notify::new();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(
+            event,
+            Notification::Retry(RetryEvent::Start { attempt: 1, .. })
+        ) {
+            backoff.notify_one();
+        }
+    };
+    let (answer, (first, second)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                session.prompt_with_observer("question", &mut observe),
+                async {
+                    backoff.notified().await;
+                    let first = control.steer("first steer").await.unwrap();
+                    let second = control.steer("second steer").await.unwrap();
+                    (first, second)
+                }
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.unwrap(), "response");
+    assert_eq!(model.turn_attempts.load(Ordering::SeqCst), 1);
+
+    let records = session.journal().unwrap().records().to_vec();
+    let selected = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { format, .. }
+            if format == "pi-rs:retry-input-batch-v1")
+        })
+        .unwrap();
+    let delivery = |input_id| {
+        records
+            .iter()
+            .position(|record| {
+                matches!(record.event, Event::User { input_id: Some(id), .. }
+                if id == input_id)
+            })
+            .unwrap()
+    };
+    let partial = delivery(first);
+    let complete = delivery(second);
+    assert!(selected < partial && partial < complete);
+    assert!(
+        !records[..=complete]
+            .iter()
+            .any(|record| { matches!(record.event, Event::ModelRequested { .. }) })
+    );
+    let run_id = records[selected].run_id.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, cutoff, legacy) in [
+        ("selected", selected, false),
+        ("partial", partial, false),
+        ("complete", complete, false),
+        ("legacy-partial", partial, true),
+    ] {
+        let mut prefix = records[..=cutoff].to_vec();
+        if legacy {
+            let Event::SourceEntry { entry, .. } = &mut prefix[selected].event else {
+                unreachable!("retry batch checkpoint");
+            };
+            entry.as_object_mut().unwrap().remove("attempt").unwrap();
+        }
+        let mut snapshot = Session::from_records(prefix).unwrap();
+        let late = uuid::Uuid::new_v4();
+        AgentInput::Message(
+            QueuedInput {
+                id: late,
+                kind: InputKind::Steer,
+                content: "late steer".into(),
+            }
+            .into(),
+        )
+        .apply(&mut snapshot, &mut |_| {})
+        .unwrap();
+        let path = dir.path().join(format!("{name}.jsonl"));
+        snapshot.export_jsonl(&path).unwrap();
+
+        let model = Arc::new(Fixture::default());
+        let mut resumed = SessionBuilder::new(model.clone(), "fixture")
+            .open(&path)
+            .unwrap();
+        resumed
+            .controls()
+            .set_auto_compaction_enabled(false)
+            .unwrap();
+        resumed.controls().set_retry_settings(settings).unwrap();
+        let mut events = resumed.subscribe();
+        assert_eq!(resumed.resume().await.unwrap(), "response");
+
+        let requests = model.turn_messages.lock().unwrap();
+        let texts: Vec<Vec<&str>> = requests
+            .iter()
+            .map(|messages| {
+                messages
+                    .iter()
+                    .filter_map(|message| match message {
+                        Message::User { content } => Some(content.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                vec!["question", "first steer", "second steer"],
+                vec!["question", "first steer", "second steer", "late steer"],
+            ],
+            "{name}",
+        );
+        drop(requests);
+        let retry_starts = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|event| {
+                matches!(
+                    event,
+                    SessionEvent::Retry(RetryEvent::Start { attempt: 1, .. })
+                )
+            })
+            .count();
+        assert_eq!(retry_starts, usize::from(!legacy), "{name}");
+
+        let journal = resumed.journal().unwrap();
+        let delivered: Vec<_> = journal
+            .records()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::User {
+                    input_id: Some(id), ..
+                } if [first, second, late].contains(&id) => {
+                    assert_eq!(record.run_id, Some(run_id), "{name}");
+                    Some(id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(delivered, [first, second, late], "{name}");
+        assert!(journal.queued_inputs().is_empty(), "{name}");
     }
 }
 
