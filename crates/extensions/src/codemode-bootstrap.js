@@ -173,8 +173,6 @@
         // An exact tool at that path keeps its normal function properties.
         const selectedOwner = flat ? undefined : owner;
         if (boundOwner !== undefined || publishedOwner(name, flat, selectedOwner) !== undefined) return false;
-        // Unresolved server prefixes can expose names inherited from Object.prototype.
-        if (flat && pending.has(name) && embeddedNamespaces.has(name) && key in Object.prototype) return true;
         const child = name + "__" + key;
         if (flat || !embeddedNamespaces.has(owner)) return hasPublishedChild(child, selectedOwner);
         const parent = embeddedMember(owner, name);

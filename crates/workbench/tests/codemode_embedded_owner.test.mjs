@@ -239,7 +239,7 @@ for (const terminal of ["constructor", "toString"]) {
     });
 }
 
-test("an unresolved embedded prefix exposes inherited tool names without calling probes", async () => {
+test("a callable pending prefix keeps inherited methods until a child is published", async () => {
     const namespace = parent + "__v2";
     const inherited = ["valueOf", "toString", "hasOwnProperty", "constructor"];
     const shorter = declaration(parent, "v2");
@@ -256,25 +256,74 @@ test("an unresolved embedded prefix exposes inherited tool names without calling
         return (await scope) === scope && scope.then === undefined && scope.toJSON === undefined &&
             JSON.stringify({scope}) === "{}" && String(scope).startsWith("function ");
     })()`), true);
-    for (const method of methods) {
+    for (const method of [...methods, ...inherited]) {
         assert.equal(run(`scope.${method} === Function.prototype.${method}`), true);
     }
     assert.equal(run("scope.lookup.valueOf === Object.prototype.valueOf"), true);
-    assert.equal(run("scope.valueOf === Object.prototype.valueOf"), false);
+    assert.equal(run("scope.valueOf() === scope"), true);
     assert.deepEqual(calls, []);
     assert.deepEqual(discoveries, []);
 
     release();
-    for (const member of inherited) {
-        result(await run(`scope["${member}"]({})`), namespace, namespace + "__" + member);
-    }
-    for (const member of ["then", "toJSON"]) {
-        result(await run(`tools["${namespace}__${member}"]({})`), namespace, namespace + "__" + member);
+    for (const member of [...inherited, "then", "toJSON"]) {
+        const name = namespace + "__" + member;
+        result(await run(`tools["${name}"]({})`), namespace, name);
     }
     for (const call of ["scope.call(undefined, {})", "scope.bind(undefined, {})()", "scope.apply(undefined, [{}])"]) {
         result(await run(call), parent, shorter.name);
     }
     assert.deepEqual(calls.map(({ flat, exact }) => [flat, exact]), Array(9).fill([true, false]));
+    assert.deepEqual(discoveries, []);
+
+    await run(`describeNamespace("${namespace}")`);
+    for (const member of inherited) {
+        const name = namespace + "__" + member;
+        result(await run(`scope["${member}"]({})`), namespace, name);
+        assert.deepEqual(calls.at(-1), { name, args: {}, selected: namespace, flat: false, exact: true });
+    }
+});
+
+test("a callable pending prefix with no valueOf tool keeps its native method", async () => {
+    const namespace = parent + "__v2";
+    const { run, calls, discoveries, release } = fixture("connecting", {
+        ancestorConnecting: true,
+        namespace,
+        local: [declaration(namespace, "lookup")],
+        other: [],
+        pendingAncestor: [declaration(parent, "v2")],
+    });
+    run(`const scope = tools["${namespace}"];`);
+    assert.equal(run("scope.valueOf === Object.prototype.valueOf"), true);
+    assert.equal(run("scope.valueOf() === scope"), true);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(discoveries, []);
+
+    release();
+    await run(`describeNamespace("${namespace}")`);
+    assert.equal(run("scope.valueOf() === scope"), true);
+    assert.deepEqual(calls, []);
+});
+
+test("a standalone pending namespace can call inherited names before publication", async () => {
+    const namespace = "mcp__archive__v2";
+    const local = ["valueOf", "toString"].map(member => declaration(namespace, member));
+    const { run, calls, discoveries, release } = fixture("connecting", {
+        namespace,
+        local,
+        other: [],
+    });
+    run(`const scope = tools["${namespace}"]; const valueOf = scope.valueOf;`);
+    assert.throws(() => run("scope({})"), /is a namespace/);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(discoveries, []);
+
+    release();
+    result(await run("valueOf({})"), namespace, local[0].name);
+    result(await run("scope.toString({})"), namespace, local[1].name);
+    assert.deepEqual(calls, local.map(({ name }) => ({
+        name, args: {}, selected: namespace, flat: false, exact: false,
+    })));
+    assert.deepEqual(discoveries, []);
 });
 
 test("a partial flat path cannot enter a registered embedded server", async () => {
