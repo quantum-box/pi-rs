@@ -768,7 +768,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
             startups.pending.insert("retrying".into(), first);
             startups.pending.insert(
                 "initial".into(),
-                BackgroundDiscovery::spawn(config.clone(), false, |_| async move {
+                BackgroundDiscovery::spawn(config.clone(), false, move |_| async move {
                     initial_gate.await.unwrap();
                     Err(sign_in_required())
                 }),
@@ -783,7 +783,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
         }
 
         catalog.stop_startup("retrying");
-        let retry = BackgroundDiscovery::spawn(config.clone(), true, |_| async move {
+        let retry = BackgroundDiscovery::spawn(config.clone(), true, move |_| async move {
             Err(sign_in_required())
         });
         let retry_ready = retry.readiness();
@@ -913,6 +913,7 @@ async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
         false,
         None,
         true,
+        |name| catalog.wait_for_close(name),
     )
     .await
     .unwrap();
@@ -1494,7 +1495,7 @@ async fn tool_search_loads_the_published_name_when_only_the_original_name_matche
     registry.register(server.clone()).unwrap();
     let args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
     let servers = [server.clone()];
-    let (_, documents, _) = tool_discovery(&args, &registry, &servers).unwrap();
+    let (_, documents, _) = tool_discovery(&args, &registry, &servers, &[]).unwrap();
     let search = mcp_tool_search(documents, &registry, &servers);
     let result = search.tools()[0]
         .invoke(
@@ -1567,7 +1568,7 @@ async fn shared_unshortened_mcp_names_filter_every_colliding_member() {
             Cli::try_parse_from(["pi", "--offline", "--no-trust", flag, pattern]).unwrap();
         args.workspace = workspace.path().into();
         let mut registry = registry.clone();
-        let (selection, documents, hidden) = tool_discovery(&args, &registry, &servers).unwrap();
+        let (selection, documents, hidden) = tool_discovery(&args, &registry, &servers, &[]).unwrap();
         select_tools(
             &mut registry,
             &selection,
@@ -1632,7 +1633,6 @@ async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
         installed_ids: [configured[0].id().to_owned()].into(),
         declarations: Default::default(),
         servers: configured.to_vec(),
-        names,
     };
     let catalog = LiveMcpCatalog {
         args,
@@ -1640,11 +1640,14 @@ async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
         resources: Default::default(),
         configured_namespaces: Default::default(),
         state: std::sync::Mutex::new(previous),
+        startups: Default::default(),
+        allow_background: true,
         refresh: tokio::sync::Mutex::new(()),
         closing: Default::default(),
     };
+    catalog.set_tool_name_owners(names);
     let check = |registry: &Registry, servers: &[Arc<McpExtension>]| {
-        let (_, documents, _) = tool_discovery(&catalog.args, registry, servers).unwrap();
+        let (_, documents, _) = tool_discovery(&catalog.args, registry, servers, &[]).unwrap();
         for (published, member, _) in servers[0].model_content_tools() {
             let included = !matches!(member, "A😀B" | "read_resource");
             assert_eq!(registry.has_tool(published), included, "{published}");
@@ -1655,14 +1658,13 @@ async fn legacy_mcp_exclusions_survive_startup_and_late_registration() {
             );
         }
     };
-    catalog.select_mcp_tools(&mut registry, &configured).unwrap();
+    catalog.select_mcp_tools(&mut registry, &configured, None).unwrap();
     check(&registry, &configured);
 
     let empty = McpCatalogState {
         installed_ids: Default::default(),
         declarations: Default::default(),
         servers: vec![],
-        names: Default::default(),
     };
     let late = catalog
         .prepare_refresh(&Registry::default(), &empty, vec![], &mut [server.clone()])

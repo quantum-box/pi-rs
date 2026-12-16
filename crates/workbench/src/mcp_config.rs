@@ -600,7 +600,7 @@ impl BackgroundDiscovery {
         wait_for_close: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, false, |startup| async move {
+        Self::spawn(config, false, move |startup| async move {
             let result = async {
                 wait_for_close.await?;
                 connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
@@ -1309,7 +1309,7 @@ async fn list_json(args: &Cli) -> Result<()> {
             if !enabled {
                 return (report, false);
             }
-            match connect(&args, &name, &config).await {
+            match connect(&args, &name, &config, &CancellationToken::new()).await {
                 Ok(connection) => {
                     let tools = connection.remote_tool_names();
                     report["state"] = json!("connected");
