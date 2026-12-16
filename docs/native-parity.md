@@ -921,9 +921,12 @@ while abort and extension UI responses remain available. When an unapplied
 mode follows unacknowledged input in worker dispatch order, RPC starts the
 five-second input grace on shutdown or stdin EOF. If shutdown was queued
 during startup, the grace starts once both the input and the mode have been
-sent to the worker. Stdin EOF also starts grace for a pending clear. Pi's JSONL
-reader dispatches lines without waiting for earlier command handlers and does
-not promise FIFO ordering for all RPC responses.
+sent to the worker. While shutdown remains deferred, a break in the input wait
+ends that grace period. For example, if the mode has applied and only its
+settings write is pending, a later input that blocks another mode gets a fresh
+five seconds. Stdin EOF also starts grace for a pending clear. Pi's JSONL reader
+dispatches lines without waiting for earlier command handlers and does not
+promise FIFO ordering for all RPC responses.
 Queued input is acknowledged after it is saved. The `get_entries` and
 `get_tree` responses use Pi entry types, string IDs, parent links, and a leaf
 ID. Session records used internally for run recovery are omitted from this

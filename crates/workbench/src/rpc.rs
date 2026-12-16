@@ -110,6 +110,7 @@ pub(super) fn run(
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
+    let mut deferred_wait_mode_order = None;
     let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
@@ -145,6 +146,7 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     shutdown_deadline = None;
+                    deferred_wait_mode_order = None;
                     if request["type"] == "shutdown" {
                         shutdown_waiting = true;
                         pending_shutdown = Some(request);
@@ -439,10 +441,14 @@ pub(super) fn run(
         let mode_application_pending = last_unapplied_mode.is_some();
         // Both lists retain dispatch order as replies remove entries. A clear
         // sent after the last unapplied mode cannot be holding that mode up.
-        let input_pending_before_mode = pending_inputs
-            .first()
-            .zip(last_unapplied_mode)
-            .is_some_and(|(input, mode)| input.dispatch_order < mode.dispatch_order);
+        let blocked_mode_order = last_unapplied_mode
+            .filter(|mode| {
+                pending_inputs
+                    .first()
+                    .is_some_and(|input| input.dispatch_order < mode.dispatch_order)
+            })
+            .map(|mode| mode.dispatch_order);
+        let input_pending_before_mode = blocked_mode_order.is_some();
         let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
@@ -452,9 +458,22 @@ pub(super) fn run(
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
             && received == accepted.load(Ordering::Acquire);
+        let shutting_down = pending_shutdown.is_some();
+        if shutdown_waiting && !shutting_down && !eof_waiting_for_clear {
+            if let Some(order) = blocked_mode_order {
+                deferred_wait_mode_order = deferred_wait_mode_order.max(Some(order));
+            } else if deferred_wait_mode_order.is_some_and(|order| {
+                pending_inputs
+                    .first()
+                    .is_none_or(|input| input.dispatch_order >= order)
+            }) {
+                // Persistence can outlast the input wait while shutdown is deferred.
+                shutdown_deadline = None;
+                deferred_wait_mode_order = None;
+            }
+        }
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
-                let shutting_down = pending_shutdown.is_some();
                 // Shutdown may have been queued during startup, before the input
                 // and mode were dispatched. Arm grace once the input holds the
                 // mode, even if shutdown itself is still behind that mode.
@@ -671,8 +690,9 @@ pub(super) fn run(
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
                 shutdown_waiting = true;
-                if input_pending_before_mode {
+                if blocked_mode_order.is_some() {
                     // An input hook can hold the mode and the deferred shutdown.
+                    deferred_wait_mode_order = blocked_mode_order;
                     shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
                 }
                 if let Some(active) = &mut worker {
@@ -691,6 +711,7 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             shutdown_deadline = None;
+            deferred_wait_mode_order = None;
             if request["type"] == "shutdown" {
                 shutdown_waiting = true;
                 pending_shutdown = Some(request);

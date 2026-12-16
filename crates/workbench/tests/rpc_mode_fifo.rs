@@ -634,6 +634,73 @@ fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
 }
 
 #[cfg(unix)]
+#[test]
+fn deferred_shutdown_restarts_input_grace_after_mode_settings_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("settings.lock"))
+        .unwrap();
+    settings_lock.lock().unwrap();
+
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_state","id":"startup-state"}));
+    rpc.send(json!({"type":"steer","id":"first-input","message":"first"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"first-mode","mode":"all"}));
+    rpc.send(json!({"type":"get_state","id":"applied"}));
+    rpc.send(json!({"type":"set_auto_retry","id":"settings","enabled":false}));
+    rpc.send(json!({"type":"steer","id":"second-input","message":"second"}));
+    rpc.send(json!({"type":"set_follow_up_mode","id":"second-mode","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"startup-barrier"}));
+    assert_eq!(rpc.response("startup-barrier")["success"], true);
+
+    std::fs::write(root.join("start-release"), "").unwrap();
+    assert_eq!(rpc.response("startup-state")["success"], true);
+    wait_for_callback_file(
+        root,
+        "first input hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
+    // The first mode has been dispatched behind the held input before abort
+    // can be read. Keep the input pending until grace has been armed.
+    rpc.send(json!({"type":"abort","id":"first-barrier"}));
+    assert_eq!(rpc.response("first-barrier")["success"], true);
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("first-input")["success"], true);
+    assert_eq!(rpc.response("applied")["data"]["steeringMode"], "all");
+
+    // The mode is applied, but the settings command keeps the second pair
+    // deferred until the first mode's write finishes.
+    std::fs::remove_file(root.join("hook-entered")).unwrap();
+    std::fs::remove_file(root.join("hook-release")).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    settings_lock.unlock().unwrap();
+    assert_eq!(rpc.response("first-mode")["success"], true);
+    assert_eq!(rpc.response("settings")["success"], true);
+
+    wait_for_callback_file(
+        root,
+        "second input hook",
+        "hook-entered",
+        Duration::from_secs(20),
+    );
+    rpc.send(json!({"type":"abort","id":"second-barrier"}));
+    assert_eq!(rpc.response("second-barrier")["success"], true);
+    std::fs::write(root.join("hook-release"), "").unwrap();
+    assert_eq!(rpc.response("second-input")["success"], true);
+    assert_eq!(rpc.response("second-mode")["success"], true);
+    assert_eq!(rpc.response("stop")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
 fn shutdown_queued_at_startup_with_input_blocking_mode(release_hook: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
