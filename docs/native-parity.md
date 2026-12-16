@@ -399,8 +399,10 @@ handling is unchanged.
 Native extensions can opt into a pre-summary compaction hook for manual,
 threshold, and supported overflow compaction. A supplied summary bypasses the summary model, carries
 optional details and usage into the journal, and emits the normal lifecycle
-notification; cancellation leaves the branch unchanged. Executable extensions
-negotiate this hook before receiving the new request. Existing post-summary
+notification; cancellation leaves the branch unchanged. The Durable Rust host
+exposes input kind and data on the selected user occurrences in
+`before_compact`. The default summary request uses the model-visible content.
+Executable extensions negotiate this hook before receiving the new request. Existing post-summary
 compaction hooks continue to run. The detailed compaction lifecycle callback and
 negotiated executable protocol carry the `overflow` trigger; legacy lifecycle
 callbacks receive `threshold` so their closed Rust enum remains source compatible.
@@ -920,6 +922,12 @@ Set `includeNative: true` for the native entries or tree and the native
 leaf ID. Newly committed entries are emitted as `entry_appended` with those
 same IDs. Full malformed-JSON preview fidelity and additional session events
 remain in progress.
+
+The experimental Durable companion RPC accepts optional `durableInputEntry`
+metadata on `prompt`, `steer` and `follow_up`. Its `kind` is a nonempty
+string and may start with `pi.`, following Pi Durable's input admission rules.
+History returns the metadata on the user message entry. The model receives
+the user content.
 
 `get_commands` identifies discovered skills and prompt templates with their
 extension source, temporary scope, resolved file path, and executable base
@@ -1882,6 +1890,20 @@ The MCP context includes a one-line server summary. A nonblank configured
 description takes precedence over initialization instructions. Like Pi, the
 summary skips blank lines and headings ending in a colon when a descriptive
 line follows, and keeps the first heading if there is no descriptive line.
+
+MCP tool names that exceed 64 characters after sanitization use Pi's
+eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
+the allowed ASCII characters with one underscore. For short names that
+normalize to the same spelling, pi-rs retains its original tool-only hash to
+keep existing scripts working. Across servers discovered during startup, literal
+short names take priority over generated aliases. If two servers produce the
+same literal name, the first in startup registration order keeps it. After
+startup, previously assigned owners keep their names across refreshes and
+reconnects, including when a newly connected server offers a conflicting short
+name. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary.
+The registered script namespace keeps the full normalized server name.
+[Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
 (default 300 seconds). Before publishing credentials, login locks the
@@ -2870,8 +2892,28 @@ The CLI, TUI and RPC use the native default read/shell/edit/write selection.
 `--tools`, `--exclude-tools`, `--no-tools`, `--no-builtin-tools`, and
 `defaultTools` control advertised and executable tools. Allowlist patterns,
 exact `+name`/`-name` changes, MCP namespace selection and exclusions are
-supported. Existing legacy `read_text`/`count_lines` integrations remain
-available, and `count_lines` retains its explicit command-policy flag.
+supported. `--tools` and `--exclude-tools` match both the published MCP name and the
+unshortened name for tools over 64 characters, including server-wide patterns
+such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
+specified. For shorter names that collide across servers or extensions, only
+the published spelling selects the tool. If two overlength names coincide,
+select by published name. Exact and wildcard exclusions also match the shared
+unshortened name when tools on one server collide after normalization and need
+shortening. Published names and each owner's individual and shared exclusion
+keys survive catalog changes during the session. This includes names published
+before UTF-16 normalization and their earlier collision suffixes.
+`tool_search` ranks shortened names using their normalized unshortened names as
+additional search terms, including the shared spelling of colliding tools. Exact
+MCP name queries use Pi's UTF-16 normalization and return the registered name
+for the next model call. Codemode uses the same normalization for registered
+MCP tools in new runs. Durable Codemode saves the registered namespaces and
+search names at admission and reuses them on replay. Checkpointable
+registrations forward the original name supplied by the underlying tool.
+When a tool or external host provides only the published name, Codemode
+searches by that name and the other catalog text. Startup snapshots from
+earlier versions retain their original search behavior.
+Existing legacy `read_text`/`count_lines` integrations remain available, and
+`count_lines` retains its explicit command-policy flag.
 
 MCP resource discovery now includes parameterized URI templates. Servers can
 also expose prompt discovery and prompt expansion through namespaced tools.
@@ -3085,8 +3127,54 @@ declarations. Titled roots and titles with invalid identifier characters render
 inline. Request-time help and discovery signatures use the exact callable
 key, with bracket notation for names that cannot be written as a dot property.
 Signatures show the call syntax with TypeScript types for arguments and results.
+
+Codemode scripts can use the unique case- and punctuation-insensitive
+spelling of a tool or model helper. For example, `tools.WebSearch` calls
+`web-search` and `models.Classify` refers to `models.classify`. The host
+still receives the registered tool name. The same lookup works in nested
+namespaces such as `tools.MCP.Docs.ListUsers` for `mcp__docs__list_users`.
+Each namespace segment prefers the exact spelling even when a script mixes
+`.` and `__` in one access. If both `docs_v2` and
+`docsv2` exist, `tools.mcp.DocsV2` reports the ambiguity before any tool runs.
+For example, `tools.mcp.docs_v2__Lookup()` uses the same server as
+`tools.mcp.docs_v2.Lookup()`. An exact flat key from `ALL_TOOLS` calls
+the tool registered under that key. Server selection includes registered
+servers whose tools all have shortened names. If the selected server has no
+published member at that path, use the exact key shown by its namespace
+declarations.
+Namespaces are frozen views and do not add entries to `ALL_TOOLS` or to
+membership checks. A missing or ambiguous member reports suggestions before
+dispatch. pi-rs retains exact registered keys and rejects an ambiguous
+underscore alias even when Pi would use the first registration. Three or
+more adjacent underscores can hide the boundary between server and tool.
+Use the exact flat key from `ALL_TOOLS` for such names. For example,
+`tools.mcp__wiki___search` remains callable, but `tools.mcp.wiki.search`
+does not guess whether `wiki_` or `wiki` owns it. Native MCP registrations
+also carry the server name, so a server named `docs__v2` is never exposed
+as a child of `docs`. Use the exact flat key for names that cross such a
+server boundary, including matches that differ in case or punctuation.
+The exact flat key is also required for a server with a leading or trailing
+underscore. A unique flat alias such as `Web__Search` still resolves to
+`web-search` alongside `web__status`, but
+requires an exact name if `web__search` also exists. An exact namespace also
+takes precedence over a loosely matching tool here. For example,
+`tools.mcp.changes.update.preview()` stays under `update` even when
+`up_date` is callable in the same group.
+[Pi member and namespace tests](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/codemode/test/sandbox.test.ts#L421-L507)
+
+Durable Code Mode retains the VM fingerprint for existing scripts. Startup
+records the discovery behavior for new runs. These runs use their saved
+namespace declarations on resume, including server names that contain `__`.
+Older snapshots without that setting retain their original namespace
+normalization and discovery answers even when the VM fingerprint is identical.
+Discovery on resume uses the saved tool catalog.
+
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP.
+with an explicit `mcp__` prefix stay within MCP. A selector such as
+`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
+`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
+MCP tools by their registered server namespace, including when the server name
+contains `__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds
@@ -3200,8 +3288,51 @@ The client's tool result omits the server's top-level `_meta`. Direct calls
 send text, embedded text resources, and resource links in the model-facing view.
 When a result contains multiple resources, text resources keep their URIs.
 Embedded images use the provider's existing image path and respect the active
-image policy. The model still receives distinct structured content alongside
-text blocks. When a local shell tool is available, embedded non-image binary
+image policy. Saved resource reads and tools with embedded image resources
+retain their images after a server is removed or a public name changes owner.
+The runtime records the published reader name in journal metadata for a
+structured result from the registered MCP resource reader, including short
+names and collision aliases. The result and hook details retain their ordinary
+byte limit. The MCP adapter discards server-supplied values in the reserved
+reader field. Extension results keep their application fields, including
+objects that resemble older reader origins. Public SDK messages and model
+requests keep the existing message format.
+
+Workbench uses recorded reader provenance in live requests, resumed sessions,
+and cache warming replays. Context hooks can reserialize equivalent arguments,
+including reordering JSON object keys, without losing the origin of an unchanged
+result. Call IDs, tool names, arguments, and results identify the matching
+occurrence. Identical pairs with conflicting origins retain their original
+payload. When the runtime reuses measured context usage, it projects trailing
+tool results in conversation order before estimating their tokens. Prepared tool
+dispatch matches the original conversation by position and counts the projected
+messages in the reservation request when preparation preserves their order.
+Context edits that invalidate measured usage trigger a fresh estimate of the
+effective request.
+
+Earlier journals with reader metadata still project their saved reads. A result
+that predates the structured flag can use its legacy reader name and matching
+response shape to restore its contents. For native structured results with no
+recorded reader provenance, Workbench retains the original resource payload,
+including any nested origin wrapper or bare reader field. For stores without
+record metadata, the origin is available until the session is reopened. A
+current tool's name may have belonged to an extension when the historical result
+was produced.
+
+For results containing resource links the native client reserves
+`piRsLinkSource` on the result envelope for the original server and member.
+It replaces any value supplied by the server and leaves `content` and
+`structuredContent` unchanged. The journal retains the link source for model
+projection. Codemode omits a link source identified by the adapter's recorded
+`piRsMcpProjection` marker or by the origin wrapper on the field itself.
+Omitting a link origin can remove a suggested reader. Codemode keeps fields
+without a valid marker, including application fields in namespaces beginning with
+`mcp__`. The model sees a read command only when the recorded pair matches
+the assignment of the public tool name and its reader is visible.
+Assignments survive removal during the current session. Older journals
+and reused names keep the link without suggesting a different reader.
+The model still receives distinct structured content
+alongside text blocks. When a local shell tool is available, embedded non-image binary
 resources can be saved to private temporary files. Text beyond 20 KiB shows
 its beginning and end with a link to the full text when an available local
 tool can read it. Output remains inline when a file cannot be used. Repeated
@@ -4099,6 +4230,144 @@ derives from jsdiff 8.0.4; its BSD license is in
 
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
+
+The local built-in `edit` also shows a pre-execution preview in the interactive
+terminal using Pi's numbered diff and tool panel theme roles. Upstream computes
+its preview asynchronously when call arguments are complete. pi-rs computes the
+preview for a standalone edit after argument normalization and authorization,
+after preceding sequential tools have run. The live heading uses the authorized
+path, including any extension rewrite, and keeps it when the tool finishes.
+Custom call and result renderers receive the same normalized, authorized
+arguments used for execution. The result renderer receives the committed
+result, including any result hook changes. When the authorized preview arrives,
+the frontend drops earlier call rendering and uses the standard heading with
+the authorized path while waiting for the custom renderer. A worker with an
+edit renderer retains at most 64 recent calls and 8 MiB of encoded authorized
+arguments. If the arguments exceed the budget or leave the cache, the standard
+heading and result use the authorized path and committed output. A shell
+override applies independently of the argument cache. A declaration with
+`shell: "self"` alone uses the standard rows without panel background or
+padding during the authorized preview, after completion, and on redraw.
+Reopened history uses the recorded invocation.
+The preview reads the authorized target without write access and uses the same
+replacement and numbered diff logic as execution.
+[Pi edit renderer](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/core/tools/renderers/edit.ts#L173-L233)
+Arrays, single objects,
+JSON-encoded edits and legacy oldText/newText arguments use the same normalization
+as execution. A readable, read-only file can therefore show a diff before execution
+reports the permissions error. Fully formed calls with match errors show the
+diagnostic in the call panel.
+
+The bounded diff appears with either `expandTools` setting in regular and
+fullscreen terminal modes, including new edits in an OSC 7577-restored session.
+A standalone edit waits for the frontend to flush preview rows to the visible
+transcript or to regular terminal scrollback. Regular mode flushes a fresh
+preview even if its rows match rows already in scrollback. During normal
+fullscreen transcript display, the frame shifts to an awaiting preview if
+later planned calls would otherwise push it out of view. The frame reserves
+transcript rows for the authorized heading together with the diff, diagnostic,
+or omission notice. When a custom call renderer supplies the heading, the
+live frame skips leading spacers if needed to show the heading and makes
+room for both change markers
+when three or more rows fit. A live fullscreen frame uses the standard heading
+when the custom call renders only blank rows. Settled calls use the full custom
+rendering. In a short frame the standard heading can show just the end of the
+authorized path, and the diagnostic or notice can be clipped to the rows below
+it. The frontend acknowledges the frame when at least one nonblank heading or
+preview row remains visible. If the terminal dimensions change between layout
+and the post-flush check, the frontend schedules another frame and defers
+acknowledgement. With the transcript in focus, a one- or two-row fullscreen
+frame reserves its rows for input and leaves the edit waiting for a larger
+frame, timeout, or cancellation.
+If the diff exceeds the space beneath its heading, the live frame shows a
+numbered excerpt including both additions and deletions when present. If
+the wrapped rows would hide the first changed text of a replacement, the excerpt
+preserves the line numbers and shows the change within the available columns.
+This applies when a long word moves to a continuation row, including on the
+first removed and added rows of a multiline replacement. When a diff contains
+only additions or only deletions, the excerpt shows the start of the changed
+text beside its line number.
+The preview and execution result share the 50 KiB numbered diff limit and retain
+both kinds of changes when present. When one side uses less of the byte budget,
+the other side can use the remainder. If two clipped change rows share a long
+prefix that would hide their first difference, the excerpt starts near that
+difference. The user's scroll position is preserved. A picker,
+dialog, or active fullscreen transcript search lets a covered edit proceed
+after the frontend draws the current view. Fresh scrollback rows can still show
+the preview in regular mode. If the frontend does not respond within two seconds,
+the worker reports the preview as omitted and proceeds. Cancellation during the
+wait prevents dispatch.
+Nested edits use their execution result for the diff, so preview computation and
+drawing do not consume the parent script's deadline. Upstream Pi shows nested
+calls in their parent's row. The standard rows use a numbered diff supplied by a
+successful result. If a hook removes the diff, the rows retain a preview only
+when its full numbered diff matches execution before hooks for the same
+operation. A verified numbered diff can stand in for the unchanged built-in
+patch when the patch has no end-of-file newline markers. This also applies to
+a byte-limited patch when the numbered excerpt includes all the changed rows
+that survived in the patch. When reopening history, the standard renderer
+uses the completed edit's standard status to identify its executed path when
+available. It checks the first line of the result text or the first text block
+in a structured result, and falls back to the recorded path. It compares the
+patch headers, line positions, and row text with the saved numbered diff. It
+shows matching rows once, including when the patch ends at the output limit.
+It retains patches with extra or changed rows, different file headers, or end-of-file
+newline markers. During live execution it also retains any patch rewritten by a
+result hook. Result text stays visible alongside the numbered diff, including
+structured result content and text added by result hooks. The numbered panel
+replaces a standalone standard completion status when its heading already
+names the executed path. Use Ctrl+O to expand result text and retained patch
+lines hidden by the ordinary tool output limit.
+[Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
+An identical preview and execution error appears once with either a call-only
+or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
+the comparison joins all text blocks with newlines. The standard rows show
+an exact match once, keep the full result when it adds detail and preserve
+the image attachments. Directory
+edits and invalid UTF-8 use the same diagnostic before and after dispatch,
+so the standard rows show it once.
+A rendered final result replaces the preview diagnostic. The standard rows keep the diagnostic
+with a shell-only override. Inactive or replaced tools, tools excluded from the current turn
+(including read-only plan mode), RPC, JSON and print modes, and resumed history
+do not compute live previews. Preview computation runs in a separate child process with a five-second
+deadline, independent of the pre-tool hook timeout. On timeout the worker can
+report the omission while the preview supervisor terminates and reaps the child.
+One preview process runs at a time per terminal worker. The child watches its
+input pipe so it exits when the worker dies. The slot is held until the child
+is reaped after timeout, cancellation, or a dropped request.
+Linux limits the child's address space to 2 GiB. Windows uses a job with a
+256 MiB process commit limit. On macOS the child samples peak resident memory
+every 10 ms and exits above 256 MiB. That sampled threshold can be exceeded
+between checks, and separate workers can still run previews concurrently.
+The terminal reports when a preview is omitted because the process is busy,
+exceeds the deadline, or cannot start or complete, including after completion
+and when a custom tool renderer is active. Unlike upstream, a slow
+preview may therefore be omitted. There is no additional file-size limit.
+Validation errors rejected before authorization appear as execution diagnostics.
+
+PTY checks cover all eight previews of a batch in short regular and fullscreen
+terminals, a preview reaching scrollback under the settings picker, and a single
+diagnostic for a directory edit in regular mode. They also cover fast
+sequential edits in regular and restored fullscreen sessions and edits
+redirected by an authorization hook with both standard and custom headings.
+These fixtures suppress the final diff to exercise the preview. A shell-only
+override fixture also checks that the matching diff remains visible on
+success in both terminal modes. The result-only renderer fixture observes the
+live error before releasing the result hook, then checks for a single settled
+diagnostic in both modes. Seven-row fullscreen fixtures keep a two-line draft and the
+filename visible during a failed match or a diagnostic that wraps at 28
+columns. They verify that the edit proceeds after the diagnostic frame.
+Another seven-row fixture checks that the redirected path and both sides of
+a replacement appear alongside the two-line draft.
+The fullscreen picker test serves a local model list
+while the fixture holds the tool calls, then verifies that both a standalone
+edit and a short-deadline Codemode edit finish with the picker open.
+A worker protocol check holds the frame acknowledgement to verify that the
+file has not changed and that cancellation prevents mutation. A PTY fixture
+holds the same acknowledgement to check long additions and long deletions
+before mutation, after execution, and after expanding output in both terminal
+modes. A short fullscreen fixture checks that both changed endings of a line
+with a long shared prefix appear before mutation.
 
 ### Terminal input and redraw checkpoint
 
@@ -7978,7 +8247,10 @@ Generated router models use discovered image support when no model profile
 supplies a capability.
 Chat uses the discovered context and output limits as defaults, with explicit
 context and output settings taking precedence. The output allowance fits the
-space remaining after the prompt. When a worker switches models, it loads limits
+space remaining after the prompt. For prepared tool requests, this uses the
+effective reservation and matching measured usage when available. If the
+allowance shrinks, the runtime prepares the dispatch once more with that limit.
+When a worker switches models, it loads limits
 for the selected router and model if they are missing from its catalog. Live
 selection keeps the worker's controls responsive while it waits for discovery.
 Live refreshes and asynchronous model lists keep new metadata in memory.
@@ -9079,6 +9351,14 @@ New RPC and TUI prompt images are prepared before the worker accepts
 them, using the active model. Loopback checks covered a raw RPC prompt,
 a follow-up queued during streaming, the journaled resized bytes, and
 rejection of invalid image data before any model request.
+
+A checkpointable tool can commit fitted image input and a new child in the
+same task step by awaiting `submit_fitted_user_blocks` before `start_child`.
+Staging a new child first yields `ReadAfterWrite` before image processing. If
+the tool propagates the error, the step discards the staged child. A tool can
+reattach to an existing keyed child after waking from a park, read its result,
+and then stage fitted input. The child's read checks still apply at commit.
+This ordering follows [Pi's admission-before-table-write rule](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/durable/src/harness/submissions.ts#L76-L87).
 
 ### Chat Completions prompt cache keys
 

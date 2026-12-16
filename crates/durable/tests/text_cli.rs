@@ -727,12 +727,27 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
         drop(stdin);
         frames(process.wait_with_output().unwrap())
     };
+    let metadata_validation = rpc_batch(&[
+        json!({"type":"steer", "message":"invalid", "durableInputEntry":{"kind":""}, "id":"invalid-entry"}),
+        json!({"type":"get_state", "id":"after-invalid-entry"}),
+    ]);
+    assert_eq!(metadata_validation[0]["success"], false);
+    assert_eq!(metadata_validation[1]["data"]["pendingMessageCount"], 0);
+    let cleared_metadata = rpc_batch(&[
+        json!({"type":"steer", "message":"remove metadata", "durableInputEntry":{"kind":"app.remove", "data":null}}),
+        json!({"type":"clear_queue", "includeContent":true}),
+    ]);
+    assert_eq!(
+        cleared_metadata[1]["data"]["inputs"][0]["durableInputEntry"],
+        json!({"kind":"app.remove", "data":null})
+    );
+
     let staged = rpc_batch(&[
         json!({"type":"steer", "message":"idle steer", "id":"steer"}),
         json!({"type":"follow_up", "message":"withdraw idle", "id":"withdraw"}),
         json!({"type":"clear_queue", "id":"clear"}),
-        json!({"type":"steer", "message":"steer before first model", "id":"kept-steer"}),
-        json!({"type":"follow_up", "message":"idle image", "images":[image], "id":"image"}),
+        json!({"type":"steer", "message":"steer before first model", "durableInputEntry":{"kind":"pi.compaction", "data":null}, "id":"kept-steer"}),
+        json!({"type":"follow_up", "message":"idle image", "images":[image], "durableInputEntry":{"kind":"pi.harness.input", "data":{"author":"ann"}}, "id":"image"}),
         json!({"type":"get_state", "id":"state"}),
     ]);
     assert_eq!(staged.len(), 6, "staging must not emit model events");
@@ -785,6 +800,28 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     assert_eq!(users[1][0]["text"], "steer before first model");
     assert_eq!(users[2][0]["text"], "idle image");
     assert_eq!(users[2][1], image);
+    for expected in [
+        json!({"kind":"pi.compaction", "data":null}),
+        json!({"kind":"pi.harness.input", "data":{"author":"ann"}}),
+    ] {
+        assert!(released.iter().any(|frame| frame["type"] == "message_end"
+            && frame["message"]["durableInputEntry"] == expected));
+    }
+    let history = rpc_batch(&[json!({"type":"get_entries"}), json!({"type":"get_tree"})]);
+    let entries = history[0]["data"]["entries"].as_array().unwrap();
+    for expected in [
+        json!({"kind":"pi.compaction", "data":null}),
+        json!({"kind":"pi.harness.input", "data":{"author":"ann"}}),
+    ] {
+        assert!(entries.iter().any(|entry| entry["type"] == "message"
+            && entry["message"]["role"] == "user"
+            && entry["durableInputEntry"] == expected));
+        assert!(
+            history[1]["data"]["tree"]
+                .to_string()
+                .contains(expected["kind"].as_str().unwrap())
+        );
+    }
 
     let mut many = vec![json!({"type":"follow_up","message":"saved follow-up"})];
     for i in 0..9 {
@@ -930,6 +967,11 @@ fn persists_text_conversation_and_rejects_a_changed_provider_route() {
     let follow_up = bodies[15]["input"].to_string();
     assert!(follow_up.contains("idle image"));
     assert!(!follow_up.contains("withdraw idle"));
+    for input in [&started, &follow_up] {
+        assert!(!input.contains("pi.compaction"));
+        assert!(!input.contains("pi.harness.input"));
+        assert!(!input.contains(r#""author":"ann""#));
+    }
 }
 
 #[test]
@@ -1020,7 +1062,19 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
                 assert!(request["tools"].as_array().is_none_or(Vec::is_empty));
                 vec![
                     json!({"type":"response.output_text.delta","output_index":0,"delta":"The fixture was read."}),
-                    json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],"usage":{"input_tokens":1,"output_tokens":1}}}),
+                    json!({
+                        "type":"response.completed",
+                        "response":{
+                            "status":"completed",
+                            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The fixture was read."}]}],
+                            "usage":{
+                                "input_tokens":17,
+                                "input_tokens_details":{"cached_tokens":5,"cache_write_tokens":2},
+                                "output_tokens":3,
+                                "output_tokens_details":{"reasoning_tokens":1}
+                            }
+                        }
+                    }),
                 ]
             };
             let response = events
@@ -1059,7 +1113,7 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     };
     let events = frames(rpc(
         dir.path(),
-        &["--model", "fixture"],
+        &["--model", "gpt-5"],
         &[
             json!({"type":"get_state"}),
             json!({"type":"prompt", "message":"Read the fixture"}),
@@ -1246,12 +1300,52 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
         &[
             json!({"type":"get_messages"}),
             json!({"type":"get_entries"}),
+            json!({"type":"get_tree"}),
         ],
     ));
     let summary = &saved[0]["data"]["messages"][0];
     assert_eq!(summary["role"], "branchSummary");
-    assert_eq!(summary["content"][0]["text"], "The fixture was read.");
+    assert_eq!(summary["fromId"], *original_leaf);
+    assert_eq!(
+        summary["content"][0]["text"],
+        "The fixture was read.\n\n<read-files>\nfixture.txt\nmissing.txt\n</read-files>"
+    );
     let nodes = saved[1]["data"]["entries"].as_array().unwrap();
+    let saved_summary = nodes.last().unwrap();
+    assert_eq!(saved_summary["usage"]["input"], 10);
+    assert_eq!(saved_summary["usage"]["output"], 3);
+    assert_eq!(saved_summary["usage"]["cacheRead"], 5);
+    assert_eq!(saved_summary["usage"]["cacheWrite"], 2);
+    assert_eq!(saved_summary["usage"]["reasoning"], 1);
+    assert_eq!(saved_summary["usage"]["totalTokens"], 20);
+    let cost = &saved_summary["usage"]["cost"];
+    // The bundled gpt-5 rates per million tokens are 1.25 / 10 / 0.125 / 0.
+    // Cache writes and reads are already in the 17 input tokens, and the
+    // reasoning token is already in the 3 output tokens.
+    for (component, expected) in [
+        ("input", 12.5e-6),
+        ("output", 30e-6),
+        ("cacheRead", 0.625e-6),
+        ("cacheWrite", 0.0),
+        ("total", 43.125e-6),
+    ] {
+        assert!((cost[component].as_f64().unwrap() - expected).abs() < 1e-12);
+    }
+    assert_eq!(cost["totalFromProvider"], false);
+    let tree_summary = saved[2]["data"]["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| &node["entry"])
+        .find(|entry| entry["id"] == saved_summary["id"])
+        .unwrap();
+    assert_eq!(tree_summary["usage"], saved_summary["usage"]);
+    assert_eq!(
+        saved_summary["details"],
+        json!({"readFiles":["fixture.txt","missing.txt"],"modifiedFiles":[]})
+    );
+    assert!(saved_summary.get("fromHook").is_none());
+    assert_eq!(saved_summary["summary"], summary["content"][0]["text"]);
     assert_eq!(nodes.last().unwrap()["type"], "branch_summary");
     assert_eq!(nodes.last().unwrap()["fromId"], *original_leaf);
     assert_eq!(nodes.last().unwrap()["parentId"], Value::Null);
@@ -1264,6 +1358,23 @@ fn coding_tool_calls_are_committed_and_reopened_through_rpc() {
     assert_eq!(fork[0]["success"], true, "{fork:#?}");
     assert_ne!(fork[0]["data"]["sessionId"], id);
     assert_eq!(fork[0]["data"]["messages"][0], *summary);
+    let child = frames(rpc(
+        dir.path(),
+        &[
+            "--conversation",
+            fork[0]["data"]["sessionId"].as_str().unwrap(),
+        ],
+        &[json!({"type":"get_entries"})],
+    ));
+    let inherited = child[0]["data"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == saved_summary["id"])
+        .unwrap();
+    assert_eq!(inherited["details"], saved_summary["details"]);
+    assert_eq!(inherited["usage"], saved_summary["usage"]);
+    assert!(inherited.get("fromHook").is_none());
 
     let mut cancelled = spawn_rpc(dir.path(), &["--conversation", id]);
     let mut stdin = cancelled.stdin.take().unwrap();

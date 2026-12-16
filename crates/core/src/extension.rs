@@ -102,6 +102,10 @@ impl ToolResultPatchV2 {
                 Outcome::StructuredWithDetails { details, .. } => Some(details.clone()),
                 _ => None,
             };
+            let replaces_details = self
+                .details
+                .as_ref()
+                .is_some_and(|details| Some(details) != existing_details.as_ref());
             let details = self.details.or(existing_details);
             let is_error = self.is_error.unwrap_or_else(|| outcome.is_error());
             if let Some(output) = self.output {
@@ -112,6 +116,9 @@ impl ToolResultPatchV2 {
                 });
             }
             let mut data = data.clone();
+            if replaces_details {
+                outcome.retain_mcp_projection_on_details_change(&mut data);
+            }
             if is_error != outcome.is_error() {
                 let object = data
                     .as_object_mut()
@@ -536,6 +543,12 @@ impl ToolHost for SessionEntryHost {
     fn tools(&self) -> Vec<ToolSpec> {
         self.messages.tools()
     }
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_namespaces()
+    }
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.messages.script_tool_original_names()
+    }
     fn has_ui(&self) -> bool {
         self.messages.has_ui()
     }
@@ -696,6 +709,17 @@ pub const CODE_MODE_INFERENCE_LIMIT: usize = 4;
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CodeModeStart {
     pub fingerprint: String,
+    /// Discovery behavior selected at admission, independently of the VM fingerprint.
+    #[serde(default)]
+    pub registered_discovery: bool,
+    /// Registered MCP names mapped to their search names. Older snapshots
+    /// without this field keep their original search behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_search_names: Option<BTreeMap<String, String>>,
+    /// Namespaces of the actual callable tools, including direct children.
+    /// Older snapshots only recorded the namespace catalogs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_tool_namespaces: Option<BTreeMap<String, String>>,
     pub started_at_millis: i64,
     pub random_seed: u32,
     pub timeout_millis: Option<u64>,
@@ -851,6 +875,14 @@ pub trait ToolHost: Send + Sync {
 
     /// Result schemas for callable tools that declare their programmatic output.
     fn script_output_schemas(&self) -> BTreeMap<String, Arc<Value>> {
+        BTreeMap::new()
+    }
+    /// Registered script tool names mapped to their namespaces (e.g. `mcp__docs`).
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+    /// Original tool names for search, keyed by the published names exposed to scripts.
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
     fn supports_progress(&self) -> bool {
@@ -1068,6 +1100,14 @@ pub trait Tool: Send + Sync {
     fn script_output_schema(&self) -> Option<Arc<Value>> {
         None
     }
+    /// The namespace assigned to this tool at registration, if any.
+    fn script_tool_namespace(&self) -> Option<String> {
+        None
+    }
+    /// Original name to index when the public tool name had to be shortened.
+    fn script_tool_original_name(&self) -> Option<String> {
+        None
+    }
     /// Optional owner-supplied presentation for this tool.
     fn tool_renderers(&self) -> Option<crate::ToolRenderers> {
         None
@@ -1079,6 +1119,11 @@ pub trait Tool: Send + Sync {
     }
     /// Whether this tool's input schema comes from an MCP tool declaration.
     fn is_mcp_tool(&self) -> bool {
+        false
+    }
+    /// Whether this registered implementation is the MCP resource-read adapter.
+    #[doc(hidden)]
+    fn is_mcp_resource_reader(&self) -> bool {
         false
     }
     /// Whether this tool can reach other registered tools.
@@ -1732,13 +1777,21 @@ fn same_tool_result_content(original: &Outcome, updated: &Outcome) -> bool {
         if aa != ba {
             return false;
         }
+        let projection = original
+            .mcp_projection_field()
+            .filter(|&field| updated.mcp_projection_field() == Some(field));
         return match (a.as_object(), b.as_object()) {
             (Some(a), Some(b)) => {
                 let left = a.iter().filter(|(key, _)| *key != "isError");
                 left.clone().count() == b.iter().filter(|(key, _)| *key != "isError").count()
-                    && left
-                        .into_iter()
-                        .all(|(key, value)| b.get(key) == Some(value))
+                    && left.into_iter().all(|(key, value)| {
+                        b.get(key).is_some_and(|after| {
+                            value == after
+                                || (projection == Some(key.as_str())
+                                    && Outcome::mcp_projection_origin(value)
+                                        == Outcome::mcp_projection_origin(after))
+                        })
+                    })
             }
             _ => a == b,
         };
@@ -1762,16 +1815,18 @@ pub async fn track_tool_result_presence(
     let has_host = host.is_some();
     STRUCTURED_PATCH_PRESERVATION
         .scope(std::cell::Cell::new((None, false)), async {
-            let (result, explicit) = extension
+            let (mut result, explicit) = extension
                 .tool_result_update_with_presence(call, outcome, context, state, host)
                 .await?;
             let tracking = STRUCTURED_PATCH_PRESERVATION.with(std::cell::Cell::get);
-            let preserves =
-                explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
-            let preserves = preserves
-                && result
-                    .as_ref()
-                    .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            if let Some(updated) = &mut result {
+                outcome.reconcile_mcp_projection_after_hook(updated);
+            }
+            let same_content = result
+                .as_ref()
+                .is_none_or(|updated| same_tool_result_content(outcome, updated));
+            let preserves = same_content
+                && explicit.unwrap_or(tracking.0 == Some(true) && (!has_host || tracking.1));
             Ok((result, Some(preserves)))
         })
         .await
@@ -2794,6 +2849,17 @@ pub trait RegistryRefresher: Send + Sync {
     }
 }
 
+/// Host presentation invoked only after a tool has passed authorization.
+#[async_trait::async_trait]
+pub trait AuthorizedToolPreview: Send + Sync {
+    async fn preview(&self, owner: &str, name: &str, args: &Value, context: &ToolContext);
+
+    /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
+    async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
+        self.preview(owner, name, args, context).await;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
@@ -2810,6 +2876,7 @@ pub struct Registry {
     pub(crate) mcp_servers: Arc<crate::mcp_registration::McpRuntime>,
     omit_mcp_declarations: bool,
     pub(crate) publish_tool_attempts: bool,
+    pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
     pub(crate) virtual_models: crate::virtual_model::VirtualModels,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
@@ -2818,6 +2885,11 @@ pub struct Registry {
 }
 
 impl Registry {
+    /// Install optional host presentation after tool authorization.
+    pub fn set_authorized_tool_preview(&mut self, preview: Arc<dyn AuthorizedToolPreview>) {
+        self.authorized_tool_preview = Some(preview);
+    }
+
     /// Install the host-authorized classifier service for SDK calls and native extensions.
     pub fn set_classifier(&mut self, classifier: Arc<dyn crate::Classifier>) {
         self.classifier = Some(classifier);
@@ -2841,6 +2913,7 @@ impl Registry {
         self.ui = current.ui.clone();
         self.omit_default_tool_timeout = current.omit_default_tool_timeout;
         self.publish_tool_attempts = current.publish_tool_attempts;
+        self.authorized_tool_preview = current.authorized_tool_preview.clone();
         self.omit_mcp_declarations |= current.omit_mcp_declarations;
         if self.omit_mcp_declarations {
             self.mcp_servers = Default::default();
@@ -4334,6 +4407,29 @@ impl Registry {
             .collect()
     }
 
+    pub(crate) fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_namespace()
+                    .map(|namespace| (name.clone(), namespace))
+            })
+            .collect()
+    }
+    pub(crate) fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_tool_original_name()
+                    .map(|original| (name.clone(), original))
+            })
+            .collect()
+    }
+
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
@@ -4437,6 +4533,7 @@ impl Registry {
             mcp_servers: Arc::new(self.mcp_servers.copy_registrations()),
             omit_mcp_declarations: self.omit_mcp_declarations,
             publish_tool_attempts: self.publish_tool_attempts,
+            authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
             virtual_models: self.virtual_models.clone(),
             branch_reservations: self.branch_reservations.clone(),
@@ -5757,6 +5854,44 @@ mod replacement_tests {
         async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
             Outcome::Succeeded(String::new())
         }
+    }
+
+    #[test]
+    fn script_namespaces_follow_runtime_registration_and_reset() {
+        struct Namespaced;
+        #[async_trait::async_trait]
+        impl Tool for Namespaced {
+            fn spec(&self) -> ToolSpec {
+                TestTool("bridge__read").spec()
+            }
+
+            fn script_tool_namespace(&self) -> Option<String> {
+                Some("bridge".into())
+            }
+
+            async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+                Outcome::Succeeded(String::new())
+            }
+        }
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(TestExtension("bridge", "plain")))
+            .unwrap();
+        let scope = super::RegistrationScope::new(&registry, "bridge").unwrap();
+        let before = registry.script_tool_namespaces();
+        scope
+            .host(None)
+            .register_tool(Arc::new(Namespaced))
+            .unwrap();
+        drop(scope);
+        assert!(before.is_empty());
+        assert_eq!(
+            registry.script_tool_namespaces(),
+            std::collections::BTreeMap::from([("bridge__read".into(), "bridge".into())])
+        );
+        registry.clear_dynamic_tools();
+        assert!(registry.script_tool_namespaces().is_empty());
     }
 
     #[test]

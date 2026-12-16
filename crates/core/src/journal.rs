@@ -890,6 +890,7 @@ pub struct Session {
     store: Box<dyn SessionStore>,
     records: Vec<Record>,
     record_metadata: BTreeMap<u64, serde_json::Value>,
+    live_reader_origins: BTreeMap<u64, serde_json::Value>,
     head: u64,
     run_id: Option<Uuid>,
     poisoned: bool,
@@ -920,6 +921,7 @@ impl Session {
             }),
             records: self.records.clone(),
             record_metadata: self.record_metadata.clone(),
+            live_reader_origins: self.live_reader_origins.clone(),
             head: self.head,
             run_id: self.run_id,
             poisoned: self.poisoned,
@@ -1114,6 +1116,7 @@ impl Session {
             store: Box::new(store),
             records,
             record_metadata,
+            live_reader_origins: BTreeMap::new(),
             head,
             run_id: None,
             poisoned: false,
@@ -1129,6 +1132,12 @@ impl Session {
     /// Return auxiliary metadata attached atomically to a journal record.
     pub fn record_metadata(&self, id: u64) -> Option<&serde_json::Value> {
         self.record_metadata.get(&id)
+    }
+
+    pub(crate) fn resource_reader_origin(&self, id: u64) -> Option<&serde_json::Value> {
+        self.record_metadata(id)
+            .and_then(|fields| fields.get(crate::types::MCP_RESOURCE_READER))
+            .or_else(|| self.live_reader_origins.get(&id))
     }
 
     /// Commit a marked request and its snapshot together. This does not dispatch
@@ -1815,7 +1824,11 @@ impl Session {
         let branch = self.path(record_id);
         let ops = operations(&branch);
         ensure_settled(ops.clone())?;
-        Ok(project_messages(&branch, ops))
+        Ok(self
+            .project_message_entries(&branch, ops)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect())
     }
 
     /// Snapshot a settled branch for use as model input. Failed or cancelled
@@ -1837,7 +1850,8 @@ impl Session {
         let ops = operations(&branch);
         ensure_settled(ops.clone())?;
         let excluded = failed_assistant_records(&branch);
-        Ok(project_message_entries(&branch, ops)
+        Ok(self
+            .project_message_entries(&branch, ops)
             .into_iter()
             .filter_map(|(source, message)| (!excluded.contains(&source)).then_some(message))
             .collect())
@@ -1912,12 +1926,12 @@ impl Session {
     /// Current projected messages and the journal record that supplied each one.
     pub fn current_message_entries(&self) -> Vec<(u64, Message)> {
         let branch = self.branch();
-        project_message_entries(&branch, operations(&branch))
+        self.project_message_entries(&branch, operations(&branch))
     }
 
     pub(crate) fn current_message_entries_at(&self, target: u64) -> Vec<(u64, Message)> {
         let path = self.path(target);
-        project_message_entries(&path, operations(&path))
+        self.project_message_entries(&path, operations(&path))
     }
 
     /// Measured context when usable, otherwise a visible-content estimate.
@@ -4543,6 +4557,16 @@ impl Session {
         mut metadata: Option<serde_json::Value>,
         advisory: bool,
     ) -> Result<&Record> {
+        // A store can discard advisory metadata and still accept the result.
+        // Keep just the origin for model requests in the currently open session.
+        let live_reader_origin = if advisory && matches!(&event, Event::ToolFinished { .. }) {
+            metadata
+                .as_ref()
+                .and_then(|fields| fields.get(crate::types::MCP_RESOURCE_READER))
+                .cloned()
+        } else {
+            None
+        };
         if advisory && !self.store.supports_record_metadata() {
             metadata = None;
         }
@@ -4723,6 +4747,8 @@ impl Session {
         self.head = next_head;
         if let Some(metadata) = metadata {
             self.record_metadata.insert(id, metadata);
+        } else if let Some(origin) = live_reader_origin {
+            self.live_reader_origins.insert(id, origin);
         }
         self.records.push(record);
         if queue_changed && let Some(queue) = &self.published_queue {
@@ -5887,34 +5913,27 @@ pub(crate) fn system_transcript(
     Some(SystemTranscript { leading, updates })
 }
 
-fn project_messages(
-    branch: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<Message> {
-    project_message_entries(branch, operations)
-        .into_iter()
-        .map(|(_, message)| message)
-        .collect()
-}
-
-fn project_message_entries(
-    branch: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<(u64, Message)> {
-    let mut messages = Vec::new();
-    if let Some((id, summary)) = branch.iter().rev().find_map(|record| match &record.event {
-        Event::Compacted { summary, .. } => Some((record.id, summary)),
-        _ => None,
-    }) {
-        messages.push((
-            id,
-            Message::User {
-                content: format!("Prior conversation summary:\n{summary}"),
-            },
-        ));
+impl Session {
+    fn project_message_entries(
+        &self,
+        branch: &[&Record],
+        operations: Vec<(Invocation, OperationState)>,
+    ) -> Vec<(u64, Message)> {
+        let mut messages = Vec::new();
+        if let Some((id, summary)) = branch.iter().rev().find_map(|record| match &record.event {
+            Event::Compacted { summary, .. } => Some((record.id, summary)),
+            _ => None,
+        }) {
+            messages.push((
+                id,
+                Message::User {
+                    content: format!("Prior conversation summary:\n{summary}"),
+                },
+            ));
+        }
+        messages.extend(conversation_entries(branch, operations));
+        messages
     }
-    messages.extend(conversation_entries(branch, operations));
-    messages
 }
 
 /// Failed assistant records remain visible in history, but are never model input.
@@ -9385,6 +9404,63 @@ mod durable_tool_decision_tests {
                 .recorded_tool_execution(id, "owner", &spec, "backend-v1")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_store_without_metadata_keeps_reader_origin_for_the_open_session() {
+        let mut session = Session::with_store(BoundaryPreviewStore {
+            metadata: false,
+            record_limit: None,
+        })
+        .unwrap();
+        let reader = "mcp__fixture__read_resource";
+        let operation_id = Uuid::new_v4();
+        session
+            .append(Event::Assistant {
+                content: String::new(),
+                invocations: vec![Invocation {
+                    operation_id,
+                    call: crate::ToolCall {
+                        id: "read".into(),
+                        name: reader.into(),
+                        arguments: r#"{"uri":"mock://notes"}"#.into(),
+                    },
+                }],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::ToolStarted {
+                operation_id,
+                tool_execution: None,
+            })
+            .unwrap();
+        let result = session
+            .append_with_advisory_metadata(
+                Event::ToolFinished {
+                    operation_id,
+                    outcome: Outcome::Structured {
+                        data: serde_json::json!({"contents":[{"uri":"mock://notes","text":"Notes"}]}),
+                        attachments: vec![],
+                    },
+                    states: Default::default(),
+                },
+                Some(serde_json::json!({"piRsResourceReader":reader})),
+            )
+            .unwrap()
+            .id;
+
+        assert_eq!(session.record_metadata(result), None);
+        assert_eq!(
+            session.resource_reader_origin(result),
+            Some(&serde_json::json!(reader))
+        );
+        let reopened =
+            Session::from_records_with_metadata(session.records().to_vec(), BTreeMap::new())
+                .unwrap();
+        assert_eq!(reopened.resource_reader_origin(result), None);
+        assert_eq!(reopened.current_messages(), session.current_messages());
     }
 
     #[test]

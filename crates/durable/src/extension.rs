@@ -380,11 +380,13 @@ pub struct HookTask {
     pub input: Value,
 }
 
-/// The selected message range; entry identifiers are not available in this host.
+/// The selected message range for the Durable compaction hook.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompactionInput {
     pub reason: CompactionReason,
     pub messages: Vec<pi_rs_core::Message>,
+    /// Application kind and data indexed by the selected user occurrence in `messages`.
+    pub input_entries: std::collections::BTreeMap<usize, crate::input_entry::InputEntry>,
     /// Ordered user and tool blocks indexed into `messages`, preserving occurrence IDs.
     /// A bound message is an empty placeholder; its blocks are the content.
     pub content_blocks: std::collections::BTreeMap<usize, crate::transcript::MessageContentBlocks>,
@@ -404,8 +406,117 @@ pub enum BeforeCompact {
     Summary(String),
 }
 
+// Leave room for storage and flat history envelopes within serde_json's reader limit.
+const BRANCH_SUMMARY_DETAILS_MAX_DEPTH: usize = 80;
+
+fn branch_summary_details_fit(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    let mut pending = vec![(value, 0)];
+    while let Some((value, depth)) = pending.pop() {
+        if depth == BRANCH_SUMMARY_DETAILS_MAX_DEPTH && (value.is_array() || value.is_object()) {
+            return false;
+        }
+        match value {
+            Value::Array(items) => pending.extend(items.iter().map(|item| (item, depth + 1))),
+            Value::Object(fields) => pending.extend(fields.values().map(|item| (item, depth + 1))),
+            _ => (),
+        }
+    }
+    true
+}
+
+/// Check depth before recursive serialization, cloning, or destruction of a summary.
+pub(crate) fn check_branch_summary_details_depth(
+    summary: &mut pi_rs_core::TreeSummary,
+) -> Result<(), &'static str> {
+    use serde_json::Value;
+
+    if summary
+        .details
+        .as_ref()
+        .is_none_or(branch_summary_details_fit)
+    {
+        return Ok(());
+    }
+
+    // Value's normal destructor recurses. Take apart rejected containers iteratively.
+    let mut pending: Vec<_> = summary.details.take().into_iter().collect();
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => pending.extend(fields.into_iter().map(|(_, item)| item)),
+            _ => (),
+        }
+    }
+    Err("Branch summary details are too deeply nested")
+}
+
+/// Immutable history captured before selecting a branch summary.
+pub struct BranchSummaryRequest<'a> {
+    pub conversation: uuid::Uuid,
+    pub target: uuid::Uuid,
+    pub old_leaf: Option<uuid::Uuid>,
+    pub common_ancestor: Option<uuid::Uuid>,
+    pub messages: &'a [crate::runtime::SessionMessageEntry],
+    pub instructions: Option<&'a str>,
+    pub replace_instructions: bool,
+}
+
+/// A tree decision with optional accounting for its extension-supplied summary.
+#[derive(Default)]
+pub struct BranchSummaryDecision {
+    pub decision: pi_rs_core::TreeDecision,
+    /// Cache counts are included in the summary's input token total and
+    /// reasoning is included in its output token total. Set `cost_usd` and
+    /// `cost_from_provider` for a provider-reported total. If only
+    /// `cost_breakdown` is present, RPC derives the total from its components.
+    pub usage_metadata: Option<pi_rs_core::ModelMetadata>,
+}
+
+impl From<pi_rs_core::TreeDecision> for BranchSummaryDecision {
+    fn from(decision: pi_rs_core::TreeDecision) -> Self {
+        Self {
+            decision,
+            usage_metadata: None,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Hook: Send + Sync {
+    /// Supply a summary or adjust its instructions and bookmark before navigation.
+    async fn before_branch_summary(
+        &self,
+        _request: &BranchSummaryRequest<'_>,
+        _cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<Option<pi_rs_core::TreeDecision>, String> {
+        Ok(None)
+    }
+
+    /// Supply a branch summary with cache counts and cost information.
+    async fn before_branch_summary_with_accounting(
+        &self,
+        request: &BranchSummaryRequest<'_>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<Option<BranchSummaryDecision>, String> {
+        self.before_branch_summary(request, cancel)
+            .await
+            .map(|decision| decision.map(BranchSummaryDecision::from))
+    }
+
+    /// Evaluate tree navigation whether or not the user requested a summary.
+    /// The default delegates to the existing branch summary hook.
+    async fn before_session_navigation(
+        &self,
+        request: &BranchSummaryRequest<'_>,
+        _user_wants_summary: bool,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<Option<BranchSummaryDecision>, String> {
+        self.before_branch_summary_with_accounting(request, cancel)
+            .await
+    }
+
     /// Opt in only when `before_compact` handles ordered block bindings and
     /// never treats the associated empty message placeholder as its content.
     fn supports_compaction_blocks(&self) -> bool {
@@ -1472,6 +1583,11 @@ impl Resolved {
                 .unwrap_or(false)
             })
     }
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|extension| !extension.hooks.is_empty())
+    }
     pub(crate) fn supports_compaction_blocks(&self) -> bool {
         self.extensions
             .iter()
@@ -1483,6 +1599,62 @@ impl Resolved {
                 .unwrap_or(false)
             })
     }
+
+    pub(crate) async fn before_branch_summary(
+        &self,
+        request: &BranchSummaryRequest<'_>,
+        user_wants_summary: bool,
+        cancel: &pi_rs_core::CancellationToken,
+        mut report: impl FnMut(Report) -> Result<(), String> + Send,
+    ) -> Result<BranchSummaryDecision, String> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut decision = Ok(BranchSummaryDecision::default());
+        for extension in &self.extensions {
+            for hook in &extension.hooks {
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("Branch summary cancelled".into()),
+                    result = tokio::time::timeout_at(
+                        deadline, protect(async {
+                            hook.before_session_navigation(request, user_wants_summary, cancel).await
+                        })
+                    ) => result,
+                };
+                match result {
+                    Ok(Ok(Some(mut next))) => {
+                        let depth = next
+                            .decision
+                            .summary
+                            .as_mut()
+                            .map(check_branch_summary_details_depth)
+                            .transpose();
+                        if next.decision.cancel {
+                            return Err("Branch summary cancelled".into());
+                        }
+                        decision = if user_wants_summary {
+                            depth.map(|_| next).map_err(str::to_owned)
+                        } else {
+                            next.decision.summary = None;
+                            next.usage_metadata = None;
+                            Ok(next)
+                        };
+                    }
+                    Ok(Ok(None)) => (),
+                    Ok(Err(error)) => {
+                        report(failure(&extension.name, "before_branch_summary", error))?;
+                    }
+                    Err(_) => {
+                        return Err(format!("{} branch summary hook timed out", extension.name));
+                    }
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err("Branch summary cancelled".into());
+        }
+        decision
+    }
+
     /// First decision wins; ordinary hook errors are collected and skipped.
     pub async fn before_compact(
         &self,

@@ -426,6 +426,9 @@ mod tests {
             let saved = host.code_mode_journal().await?;
             let initial = pi_rs_core::CodeModeStart {
                 fingerprint: "first-script".into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: 450,
                 random_seed: 7,
                 timeout_millis: Some(150),
@@ -649,6 +652,9 @@ mod tests {
             }
             host.code_mode_start(pi_rs_core::CodeModeStart {
                 fingerprint: self.name.into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: Some(self.timeout_millis),
@@ -852,6 +858,9 @@ mod tests {
             assert!(host.supports_code_mode_rounds());
             host.code_mode_start(pi_rs_core::CodeModeStart {
                 fingerprint: "round-bridge".into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: None,
@@ -1055,6 +1064,9 @@ mod tests {
 
             host.code_mode_start(CodeModeStart {
                 fingerprint: "model-capacity".into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: 0,
                 random_seed: 1,
                 timeout_millis: None,
@@ -1263,6 +1275,151 @@ mod tests {
         }
     }
 
+    struct CatalogLeaf {
+        name: &'static str,
+        namespace: Option<&'static str>,
+        original: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CatalogLeaf {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: String::new(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn script_tool_namespace(&self) -> Option<String> {
+            self.namespace.map(str::to_owned)
+        }
+
+        fn script_tool_original_name(&self) -> Option<String> {
+            self.original.map(str::to_owned)
+        }
+
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("called catalog leaf".into())
+        }
+    }
+
+    #[test]
+    fn code_mode_replays_search_names_from_the_registered_catalog() {
+        use crate::async_task_tool::checkpointable_tool;
+        use pi_rs_core::Extension as _;
+
+        const FLAT: &str = "mcp__long__server__very_long_path_to_the_current_active_42ab19cd";
+        const FLAT_ORIGINAL: &str =
+            "mcp__long__server__very_long_path_to_the_current_active_project__get__widget";
+        const SCOPED: &str = "mcp__files__trimmed_8bd1f501";
+        const SCOPED_ORIGINAL: &str = "mcp__files__search__notes";
+        const NO_ALIAS: &str = "mcp__files__find__item";
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks.sqlite");
+        let mut host = StandaloneNoHooksHost::open(
+            &path,
+            Registry::default(),
+            UnhookedAuthorization::standalone_only(),
+        )
+        .unwrap();
+        let mut leaf = |name, namespace, original| {
+            host.register_replay_safe_durable_tool(
+                checkpointable_leaf(Arc::new(CatalogLeaf {
+                    name,
+                    namespace,
+                    original,
+                })),
+                "codemode-catalog-leaf",
+                1,
+                vec![],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap()
+        };
+        let flat = leaf(FLAT, Some("mcp__long__server"), Some(FLAT_ORIGINAL));
+        let scoped = leaf(SCOPED, None, Some(SCOPED_ORIGINAL));
+        let no_alias = leaf(NO_ALIAS, None, None);
+        let script = pi_rs_extensions::codemode::Codemode::default()
+            .tools()
+            .pop()
+            .unwrap();
+        let parent = host
+            .register_replay_safe_durable_tool(
+                checkpointable_tool(script, std::time::Duration::from_secs(30)),
+                "codemode-catalog-parent",
+                1,
+                vec![flat],
+                ReplaySafeAuthorization::host_attests_replay_safe(),
+            )
+            .unwrap();
+        let mut registry = host.registry_snapshot();
+        registry
+            .set_child_namespace(&parent, "mcp__files", false, vec![scoped, no_alias])
+            .unwrap();
+        host.replace_registry(registry.clone()).unwrap();
+        let root = host
+            .start_replay_safe_root(
+                &parent,
+                json!({"code":r#"
+                    const [flat] = await searchTools("get😀widget", {namespace:"mcp__long__server"});
+                    const [scoped] = await searchTools("search😀notes", {namespace:"mcp__files"});
+                    const [noAlias] = await searchTools("find😀item", {namespace:"mcp__files"});
+                    const result = await tools[flat.name]({});
+                    return [flat.name, scoped.name, noAlias.name, result].join(" ");
+                "#}),
+                4,
+            )
+            .unwrap();
+        let mut scheduler = host.into_scheduler_for_test();
+        assert!(scheduler.tick(0).unwrap());
+        assert!(matches!(
+            scheduler.get(root).unwrap().unwrap().state(),
+            TaskState::Waiting(_)
+        ));
+        {
+            let owner = scheduler.owner();
+            let saved = Documents::new(owner.store())
+                .get(&start_definition().address(root, START_KEY))
+                .unwrap()
+                .unwrap();
+            let start = StartDocument::deserialize(Value::Object(saved.value))
+                .unwrap()
+                .start
+                .unwrap();
+            assert_eq!(
+                start.mcp_search_names.unwrap(),
+                BTreeMap::from([
+                    (FLAT.into(), FLAT_ORIGINAL.into()),
+                    (SCOPED.into(), SCOPED_ORIGINAL.into()),
+                    (NO_ALIAS.into(), NO_ALIAS.into()),
+                ])
+            );
+        }
+        drop(scheduler);
+        registry
+            .set_child_namespace(&parent, "mcp__files", false, vec![])
+            .unwrap();
+        let mut scheduler = Scheduler::open(&path, registry).unwrap();
+        for _ in 0..8 {
+            if !scheduler.tick(0).unwrap() {
+                break;
+            }
+        }
+        let task = scheduler.get(root).unwrap().unwrap();
+        let TaskState::Succeeded(value) = task.state() else {
+            panic!("script did not settle: {:?}", task.state());
+        };
+        let outcome: Outcome = serde_json::from_value(value.clone()).unwrap();
+        assert!(
+            outcome
+                .tool_content()
+                .contains(&format!("{FLAT} {SCOPED} {NO_ALIAS} called catalog leaf")),
+            "{outcome:?}"
+        );
+    }
+
     struct NamespaceRoundTool;
 
     #[async_trait::async_trait]
@@ -1290,6 +1447,9 @@ mod tests {
             let start = host
                 .code_mode_start(pi_rs_core::CodeModeStart {
                     fingerprint: "namespace-round".into(),
+                    registered_discovery: false,
+                    mcp_search_names: None,
+                    script_tool_namespaces: None,
                     started_at_millis: input["started"].as_i64().unwrap(),
                     random_seed: 1,
                     timeout_millis: input["timeout"].as_u64(),
@@ -1638,6 +1798,9 @@ mod tests {
             use pi_rs_core::{CodeModeCall, CodeModeNext, CodeModeRound, CodeModeStart};
             host.code_mode_start(CodeModeStart {
                 fingerprint: "child-failure-round".into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: crate::runtime::wall_time_millis(),
                 random_seed: 1,
                 timeout_millis: None,
@@ -1897,6 +2060,9 @@ mod tests {
             assert!(host.supports_code_mode_start());
             let start = pi_rs_core::CodeModeStart {
                 fingerprint: "bridge-script".into(),
+                registered_discovery: false,
+                mcp_search_names: None,
+                script_tool_namespaces: None,
                 started_at_millis: 100,
                 random_seed: 5,
                 timeout_millis: Some(25),

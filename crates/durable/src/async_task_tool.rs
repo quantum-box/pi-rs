@@ -5,7 +5,7 @@
 
 use crate::task::Task;
 use pi_rs_core::{Outcome, Tool, ToolSpec};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod replay_safe;
 pub(crate) use replay_safe::after_checkpoint_evidence;
@@ -995,6 +995,19 @@ pub struct ForegroundSubagentRequest {
     pub allowed_tools: Vec<String>,
 }
 
+/// Image-aware input staged with the currently executing task step.
+pub struct FittedTaskInput {
+    /// `None` targets the owning conversation; another target requires the
+    /// host to have enrolled both conversations in the same session.
+    pub target: Option<uuid::Uuid>,
+    pub request_id: Option<String>,
+    pub blocks: Vec<serde_json::Value>,
+    pub admission: Arc<crate::images::UserImageAdmission>,
+    pub options: crate::state::AdmissionOptions,
+    pub notify: Option<crate::runtime::SubmissionNotify>,
+    pub entry: Option<crate::input_entry::InputEntry>,
+}
+
 /// One call to a tool under a namespace authorized for this Durable parent.
 pub struct NamespacedChildRequest {
     pub namespace: String,
@@ -1025,6 +1038,18 @@ pub enum NamespacedChild {
 /// every operation against the current parent reservation and abort state.
 #[async_trait::async_trait]
 pub trait DurableTaskHost: Send + Sync {
+    /// Stage a fitted input atomically with the task transition. The caller's
+    /// cancellation token is supplied by the host and cannot be overridden.
+    ///
+    /// Await this admission before staging a new child with [`Self::start_child`]
+    /// in the same step. Staging a new child first returns
+    /// [`ReadAfterWrite`](crate::document::Error::ReadAfterWrite) as a string
+    /// before fitting the input. With admission first, the input and child
+    /// creation can commit together with the task transition. Reattaching to
+    /// an existing keyed child can precede admission in the same step.
+    async fn submit_fitted_user_blocks(&self, _input: FittedTaskInput) -> Result<(), String> {
+        Err("task image admission is unavailable".into())
+    }
     /// Atomically admit and wake a task-owned foreground conversation. A
     /// replay-safe conversation tool can reattach using the same request key.
     async fn start_foreground_subagent(
@@ -1146,6 +1171,14 @@ pub trait DurableTaskHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    #[doc(hidden)]
+    fn code_mode_tool_discovery(&self) -> Result<CodeModeToolDiscovery, String> {
+        Ok(CodeModeToolDiscovery {
+            namespaces: self.code_mode_namespaces()?,
+            ..Default::default()
+        })
+    }
+
     fn supports_code_mode_start(&self) -> bool {
         false
     }
@@ -1194,7 +1227,7 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
+    async fn cancel_code_mode_children_on_completion(&self) -> Result<(), String> {
         Err("durable Code Mode child settlement is unavailable".into())
     }
 
@@ -1204,7 +1237,7 @@ pub trait DurableTaskHost: Send + Sync {
     }
 
     #[doc(hidden)]
-    fn admitted_code_mode_child(
+    async fn admitted_code_mode_child(
         &self,
         _key: &str,
         _namespace: Option<&str>,
@@ -1283,6 +1316,10 @@ pub trait DurableAsyncTool: Tool {
         }
     }
 
+    /// Run one durable attempt. Returning a completed `Outcome::Failed` result
+    /// marks the tool result as an error and uses the normal task commit for
+    /// effects staged in this step. Returning `Err` fails the task and
+    /// discards effects staged in this step.
     async fn execute_durable(
         &self,
         arguments: serde_json::Value,
@@ -1430,13 +1467,21 @@ enum ToolHostRequest {
     },
 }
 
+#[doc(hidden)]
+#[derive(Default)]
+pub struct CodeModeToolDiscovery {
+    pub namespaces: Vec<pi_rs_core::CodeModeNamespace>,
+    pub tool_namespaces: BTreeMap<String, String>,
+    pub original_names: BTreeMap<String, String>,
+}
+
 struct CheckpointableToolHost {
     requests: tokio::sync::mpsc::Sender<ToolHostRequest>,
     tools: Vec<ToolSpec>,
     has_foreground_subagent: bool,
     code_mode_start: bool,
     code_mode_rounds: bool,
-    code_mode_namespaces: Vec<pi_rs_core::CodeModeNamespace>,
+    code_mode_discovery: CodeModeToolDiscovery,
     next_call: std::sync::atomic::AtomicUsize,
 }
 
@@ -1517,7 +1562,15 @@ impl pi_rs_core::ToolHost for CheckpointableToolHost {
     }
 
     fn code_mode_namespaces(&self) -> &[pi_rs_core::CodeModeNamespace] {
-        &self.code_mode_namespaces
+        &self.code_mode_discovery.namespaces
+    }
+
+    fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        self.code_mode_discovery.tool_namespaces.clone()
+    }
+
+    fn script_tool_original_names(&self) -> BTreeMap<String, String> {
+        self.code_mode_discovery.original_names.clone()
     }
 
     async fn advance_code_mode(
@@ -1645,6 +1698,14 @@ impl CheckpointableToolHost {
 
 #[async_trait::async_trait]
 impl Tool for CheckpointableTool {
+    fn script_tool_namespace(&self) -> Option<String> {
+        self.tool.script_tool_namespace()
+    }
+
+    fn script_tool_original_name(&self) -> Option<String> {
+        self.tool.script_tool_original_name()
+    }
+
     fn spec(&self) -> ToolSpec {
         self.tool.spec()
     }
@@ -1733,10 +1794,10 @@ impl CheckpointableTool {
         }
         let code_mode_start = host.supports_code_mode_start();
         let code_mode_rounds = code_mode_start && self.child_timeout.is_some();
-        let code_mode_namespaces = if code_mode_rounds {
-            host.code_mode_namespaces()?
+        let code_mode_discovery = if code_mode_rounds {
+            host.code_mode_tool_discovery()?
         } else {
-            Vec::new()
+            CodeModeToolDiscovery::default()
         };
         let mut script_start = None;
         let mut dispatch = None;
@@ -1749,7 +1810,7 @@ impl CheckpointableTool {
             has_foreground_subagent,
             code_mode_start,
             code_mode_rounds,
-            code_mode_namespaces,
+            code_mode_discovery,
             next_call: std::sync::atomic::AtomicUsize::new(0),
         });
         let invocation = async {
@@ -1796,7 +1857,7 @@ impl CheckpointableTool {
                             }
                             if dispatch.is_none() {
                                 let start = script_start.as_ref().ok_or("missing Code Mode startup")?;
-                                host.cancel_code_mode_children_on_completion()?;
+                                host.cancel_code_mode_children_on_completion().await?;
                                 let child_timeout = self.child_timeout.ok_or("missing Code Mode child timeout")?;
                                 dispatch = Some(CodeModeDispatch::load(host, start, child_timeout).await?);
                             }
@@ -3418,7 +3479,7 @@ mod tests {
             has_foreground_subagent: false,
             code_mode_start: false,
             code_mode_rounds: false,
-            code_mode_namespaces: Vec::new(),
+            code_mode_discovery: CodeModeToolDiscovery::default(),
             next_call: AtomicUsize::new(0),
         };
         let (progress_reply, _ack) = tokio::sync::oneshot::channel();

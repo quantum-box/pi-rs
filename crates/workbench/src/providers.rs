@@ -2594,6 +2594,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let workbench = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                         profiles: args.model_profiles.clone(),
@@ -2738,6 +2739,7 @@ mod contention_tests {
         assert!(legacy.context_identity().is_some());
         assert_eq!(current.context_identity(), legacy.context_identity());
         let wrap = |client| super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -2885,6 +2887,7 @@ mod contention_tests {
                 .with_model_options(&args, false)
                 .unwrap();
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -3087,6 +3090,7 @@ mod contention_tests {
                 client
             };
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client: client.clone(),
@@ -3252,6 +3256,7 @@ mod contention_tests {
                     .unwrap()
                     .with_context_probes(false);
                     let model = super::super::image_policy::WorkbenchModel {
+                        mcp_catalog: None,
                         prompt_models: None,
                         strict_policy: None,
                         client,
@@ -3401,6 +3406,7 @@ mod contention_tests {
                 .unwrap()
                 .with_context_probes(false);
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -3647,6 +3653,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -3824,6 +3831,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4013,6 +4021,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4238,6 +4247,7 @@ mod contention_tests {
             .unwrap();
             let direct_client = client.clone();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -4482,6 +4492,7 @@ mod contention_tests {
                 .is_none()
         );
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -5403,6 +5414,7 @@ mod estimation_tests {
                 .with_model_options(&args, false)
                 .unwrap();
             let routed = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -5576,6 +5588,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: None,
                 client,
@@ -5730,6 +5743,7 @@ mod estimation_tests {
             .with_model_options(&args, false)
             .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6197,6 +6211,7 @@ mod estimation_tests {
             };
             let model = MeasuredFixture {
                 wrapped: super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client,
@@ -6339,6 +6354,7 @@ mod estimation_tests {
                 .with_headers(headers),
         );
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6482,6 +6498,7 @@ mod estimation_tests {
         )
         .with_context_probes(false);
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: None,
             client,
@@ -6749,6 +6766,7 @@ mod bedrock_tests {
                     pi_rs::Registry::default()
                 };
                 let model = super::super::image_policy::WorkbenchModel {
+                    mcp_catalog: None,
                     prompt_models: None,
                     strict_policy: None,
                     client: client.clone(),
@@ -7305,6 +7323,7 @@ mod final_model_strict_tests {
                                 .with_model_options(&args, false)
                                 .unwrap();
                                 let model = super::super::image_policy::WorkbenchModel {
+                                    mcp_catalog: None,
                                     prompt_models: None,
                                     strict_policy: Some(Arc::new(
                                         super::super::image_policy::FinalStrictPolicy {
@@ -7598,6 +7617,7 @@ mod final_model_hook_tests {
         .with_model_options(&args, false)
         .unwrap();
         let model = super::super::image_policy::WorkbenchModel {
+            mcp_catalog: None,
             prompt_models: None,
             strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                 profiles: args.model_profiles.clone(),
@@ -7778,6 +7798,7 @@ mod final_model_hook_tests {
             .with_model_options(&args, false)
             .unwrap();
             let model = super::super::image_policy::WorkbenchModel {
+                mcp_catalog: None,
                 prompt_models: None,
                 strict_policy: Some(Arc::new(super::super::image_policy::FinalStrictPolicy {
                     profiles: args.model_profiles.clone(),

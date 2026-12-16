@@ -10,7 +10,10 @@ use pi_rs_durable::{
     runtime::{Config, Harness, Options, RegisteredTool},
 };
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 struct ModelFixture;
 #[async_trait]
 impl Model for ModelFixture {
@@ -179,14 +182,41 @@ async fn tool_block_survives_process_kill_and_fails_closed() {
 }
 
 #[derive(Default)]
-struct Adapter(std::sync::Mutex<Vec<Value>>);
+struct ImageAdmissionProbe {
+    validations: AtomicUsize,
+    tool_blocks_disabled: AtomicBool,
+}
+
+#[derive(Default)]
+struct Adapter {
+    requests: std::sync::Mutex<Vec<Value>>,
+    image_admission: Option<ImageAdmissionProbe>,
+}
 #[async_trait]
 impl pi_rs_durable::model::ProviderAdapter for Adapter {
     fn id(&self) -> &str {
         "tool-block-fixture/v1"
     }
+    fn supports_durable_blocks(&self) -> bool {
+        self.image_admission.is_some()
+    }
     fn supports_durable_tool_blocks(&self) -> bool {
-        true
+        self.image_admission
+            .as_ref()
+            .is_none_or(|probe| !probe.tool_blocks_disabled.load(Ordering::SeqCst))
+    }
+    fn validate_image_admission(
+        &self,
+        request: &pi_rs_durable::model::ProviderResultRequest,
+    ) -> Result<(), Error> {
+        if let Some(probe) = &self.image_admission {
+            request.request.validate_bindings()?;
+            // A single input is validated once in the handler and once at settlement.
+            if probe.validations.fetch_add(1, Ordering::SeqCst) == 1 {
+                probe.tool_blocks_disabled.store(true, Ordering::SeqCst);
+            }
+        }
+        Ok(())
     }
     fn image_profile(&self, model: &str) -> Option<pi_rs_durable::images::ModelImageProfile> {
         (model == "nonvision").then_some(pi_rs_durable::images::ModelImageProfile {
@@ -240,7 +270,7 @@ impl pi_rs_durable::model::ProviderAdapter for Adapter {
         body: Value,
     ) -> Result<ModelStream, Error> {
         let is_result = !body["tool_blocks"].as_object().unwrap().is_empty();
-        self.0.lock().unwrap().push(body);
+        self.requests.lock().unwrap().push(body);
         if is_result && let Ok(path) = std::env::var("PI_TEST_TOOL_BLOCK_PAUSE") {
             std::fs::write(path, b"ready").unwrap();
             std::future::pending::<()>().await;
@@ -285,6 +315,146 @@ impl pi_rs_durable::images::ImageProcessor for Fit {
     }
 }
 
+#[test]
+fn task_image_settlement_rechecks_tool_block_support_only_for_retained_results() {
+    use pi_rs_durable::{
+        document::TaskDocuments,
+        images::UserImageAdmission,
+        task::{
+            Checkpoint, Task, TaskOwner, TaskState,
+            scheduler::{Handler, Registry, Step},
+        },
+    };
+
+    struct SubmitImage(UserImageAdmission);
+
+    impl Handler for SubmitImage {
+        fn run(&self, _: &Task) -> Result<Step, String> {
+            unreachable!()
+        }
+
+        fn run_with_documents(
+            &self,
+            _: &Task,
+            docs: &mut TaskDocuments<'_>,
+        ) -> Result<Step, String> {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(docs.submit_fitted_user_blocks(
+                    Some("task-image".into()),
+                    vec![json!({"type":"image","data":"aGk=","mimeType":"image/png"})],
+                    &self.0,
+                    Default::default(),
+                    None,
+                    None,
+                    &CancellationToken::new(),
+                ))
+                .map_err(|error| error.to_string())?;
+            Ok(Step::Succeed(Value::Null))
+        }
+    }
+
+    for with_tool_history in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = setup(&dir.path().join("db"));
+        let adapter = Arc::new(Adapter {
+            image_admission: Some(ImageAdmissionProbe::default()),
+            ..Default::default()
+        });
+        let probe = adapter.image_admission.as_ref().unwrap();
+        h.install_provider_adapter(adapter.clone()).unwrap();
+        let id = h
+            .create_conversation(Config {
+                model: "fake".into(),
+                system_prompt: String::new(),
+                max_output_tokens: 100,
+            })
+            .unwrap();
+        h.select_provider_adapter(id, true).unwrap();
+        if with_tool_history {
+            h.select_extensions(id, vec!["blocks".into()]).unwrap();
+            h.set_tool_output_schema(
+                id,
+                "image".into(),
+                Some(json!({
+                    "type": "object",
+                    "required": ["blocks"],
+                    "properties": {"blocks": {"type": "array"}}
+                })),
+            )
+            .unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(h.submit_and_run(id, None, "go".into(), &CancellationToken::new()))
+                .unwrap();
+        }
+        let before = h.conversation(id).unwrap();
+        assert_eq!(
+            before
+                .content_blocks
+                .keys()
+                .any(|&index| { matches!(before.messages.get(index), Some(Message::Tool { .. })) }),
+            with_tool_history,
+        );
+
+        let mut registry = Registry::default();
+        registry.register(
+            "task-image",
+            true,
+            SubmitImage(UserImageAdmission::new(Arc::new(Fit))),
+        );
+        let mut tasks = h.attach_tasks(registry).unwrap();
+        let task = Task::new(
+            uuid::Uuid::new_v4(),
+            TaskOwner::Conversation(id),
+            Checkpoint {
+                phase: "start".into(),
+                data: Value::Null,
+            },
+            3,
+        )
+        .unwrap()
+        .registered("task-image".into(), true);
+        tasks.submit(&task).unwrap();
+        assert!(tasks.tick(0).unwrap());
+        assert_eq!(probe.validations.load(Ordering::SeqCst), 2);
+        assert!(probe.tool_blocks_disabled.load(Ordering::SeqCst));
+
+        if with_tool_history {
+            assert!(matches!(
+                tasks.get(task.id()).unwrap().unwrap().state(),
+                TaskState::Ready
+            ));
+            let after = h.conversation(id).unwrap();
+            assert_eq!(after.submissions.len(), before.submissions.len());
+            assert_eq!(after.messages, before.messages);
+            assert_eq!(after.content_blocks, before.content_blocks);
+
+            probe.tool_blocks_disabled.store(false, Ordering::SeqCst);
+            assert!(tasks.tick(0).unwrap());
+            assert_eq!(probe.validations.load(Ordering::SeqCst), 4);
+        }
+        assert!(matches!(
+            tasks.get(task.id()).unwrap().unwrap().state(),
+            TaskState::Succeeded(Value::Null)
+        ));
+        let after = h.conversation(id).unwrap();
+        assert_eq!(after.submissions.len(), before.submissions.len() + 1);
+        let input = after.submissions.last().unwrap();
+        assert_eq!(input.request_id.as_deref(), Some("task-image"));
+        let binding = input.input_blocks.as_ref().unwrap();
+        assert_eq!(
+            after.content_blocks.get(&before.messages.len()),
+            Some(binding)
+        );
+        assert_eq!(binding.blocks[0]["data"], "bmV3");
+    }
+}
+
 #[tokio::test]
 async fn tool_blocks_reach_opt_in_adapter_and_survive_fork() {
     let dir = tempfile::tempdir().unwrap();
@@ -319,7 +489,7 @@ async fn tool_blocks_reach_opt_in_adapter_and_survive_fork() {
         .unwrap();
     assert_eq!(binding.blocks[1]["data"], "bmV3");
     assert_eq!(
-        adapter.0.lock().unwrap()[1]["tool_blocks"][(index + 1).to_string()]["blocks"],
+        adapter.requests.lock().unwrap()[1]["tool_blocks"][(index + 1).to_string()]["blocks"],
         json!(binding.blocks)
     );
     assert!(
@@ -408,7 +578,7 @@ async fn before_request_cannot_discard_tool_blocks() {
             .await
             .is_err()
     );
-    assert_eq!(adapter.0.lock().unwrap().len(), 1);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
     drop(h);
     let h = setup(&path);
     let c = h.conversation(id).unwrap();
@@ -481,9 +651,9 @@ async fn killed_provider_attempt_replays_persisted_tool_blocks() {
         .unwrap();
     let after = h.conversation(id).unwrap();
     assert_eq!(after.content_blocks, before);
-    assert_eq!(adapter.0.lock().unwrap().len(), 1);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
     assert!(
-        !adapter.0.lock().unwrap()[0]["tool_blocks"]
+        !adapter.requests.lock().unwrap()[0]["tool_blocks"]
             .as_object()
             .unwrap()
             .is_empty()
@@ -517,7 +687,7 @@ async fn invalid_structured_output_is_not_exposed_to_block_hook() {
             .await
             .is_err()
     );
-    assert_eq!(adapter.0.lock().unwrap().len(), 1);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
     drop(h);
     let h = setup(&path);
     assert!(h.conversation(id).unwrap().content_blocks.is_empty());
@@ -1315,7 +1485,7 @@ async fn builtin_fitter_uses_conversation_model_limits_for_tool_output() {
     drop(h);
     let h = Harness::open_paused(&path, options()).unwrap();
     assert_eq!(h.conversation(id).unwrap().content_blocks, c.content_blocks);
-    assert_eq!(adapter.0.lock().unwrap().len(), 2);
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
 }
 
 struct ProfileFit(std::sync::Mutex<Vec<pi_rs_durable::images::ImageLimits>>);
@@ -1374,7 +1544,8 @@ async fn adapter_profile_fits_and_projects_without_losing_stored_tool_images() {
         .find(|(i, _)| matches!(c.messages.get(**i), Some(Message::Tool { .. })))
         .unwrap();
     assert_eq!(binding.blocks[1]["data"], "bmV3");
-    let delivered = &adapter.0.lock().unwrap()[1]["tool_blocks"][(index + 1).to_string()]["blocks"];
+    let delivered =
+        &adapter.requests.lock().unwrap()[1]["tool_blocks"][(index + 1).to_string()]["blocks"];
     assert_eq!(
         delivered[1]["text"],
         "(tool image omitted: model does not support images)"
