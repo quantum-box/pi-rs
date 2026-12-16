@@ -3138,7 +3138,18 @@ impl Store {
     /// All checks are evaluated against the pre-commit state; mutations apply
     /// in order. A failed check rolls back the complete batch.
     pub fn commit(&self, checks: &[Check], mutations: &[Mutation]) -> Result<(), Error> {
-        self.commit_inner(checks, mutations, &[], None, None, None)
+        self.commit_with_cancel_check(checks, mutations, None)
+    }
+
+    /// The cancellation check must be nonblocking and must not call into the store.
+    /// It runs under the connection lock after BEGIN IMMEDIATE and before COMMIT.
+    pub fn commit_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        is_cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Result<(), Error> {
+        self.commit_inner(checks, mutations, &[], None, None, is_cancelled)
     }
 
     /// Replace an eligible inline running model partial with its expiration
@@ -4142,15 +4153,12 @@ mod document_history_tests {
         let is_cancelled = || WRITER.with(|writer| writer.borrow().is_none());
         assert!(!is_cancelled());
         assert!(matches!(
-            store.commit_task_documents_with_cancel_check(
+            store.commit_with_cancel_check(
                 &[],
                 &[Mutation::Put {
                     key: b"cancelled".to_vec(),
                     value: b"value".to_vec(),
                 }],
-                &[],
-                &[b"cancelled"],
-                before,
                 Some(&is_cancelled),
             ),
             Err(Error::CommitCancelled)

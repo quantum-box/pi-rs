@@ -2306,6 +2306,39 @@ pub(crate) struct TaskInputIntent {
     pub admissions: Vec<TaskAdmission>,
 }
 
+impl TaskInputIntent {
+    pub(crate) fn image_cancellation(&self) -> TaskImageCancellation {
+        TaskImageCancellation(
+            self.admissions
+                .iter()
+                .filter_map(|item| match &item.draft {
+                    TaskSubmissionDraft::PreparedInput { cancel, .. } => Some(cancel.clone()),
+                    _ => None,
+                })
+                .collect(),
+        )
+    }
+}
+
+pub(crate) const IMAGE_ADMISSION_INTERRUPTED: &str = "image admission interrupted";
+
+#[derive(Clone, Default)]
+pub(crate) struct TaskImageCancellation(Vec<pi_rs_core::CancellationToken>);
+
+impl TaskImageCancellation {
+    pub(crate) fn new(cancel: &pi_rs_core::CancellationToken) -> Self {
+        Self(vec![cancel.clone()])
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.iter().any(|cancel| cancel.is_cancelled())
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TaskAdmission {
     pub request_id: Option<String>,
@@ -2341,10 +2374,20 @@ impl TaskSubmissionDraft {
     fn check_cancellation(&self) -> Result<(), Error> {
         if matches!(self, Self::PreparedInput { cancel, .. } if cancel.is_cancelled()) {
             return Err(Error::InvalidSessionAdmission(
-                "image admission interrupted".into(),
+                IMAGE_ADMISSION_INTERRUPTED.into(),
             ));
         }
         Ok(())
+    }
+
+    fn prefer_cancellation(&self, error: Error) -> Error {
+        match error {
+            Error::Store(durable_store::Error::Conflict { .. })
+            | Error::Signal(crate::task_store::Error::Store(durable_store::Error::Conflict {
+                ..
+            })) => self.check_cancellation().err().unwrap_or(error),
+            other => other,
+        }
     }
 }
 
@@ -2372,6 +2415,7 @@ pub struct TaskDocuments<'a> {
     runtime_config: Option<crate::runtime::Config>,
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
+    image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
@@ -2405,6 +2449,7 @@ pub struct DetachedTaskDocuments {
     runtime_config: Option<crate::runtime::Config>,
     task_input: Option<TaskInputIntent>,
     pub(crate) task_input_conflict: Option<Vec<u8>>,
+    image_conflict_cancellation: TaskImageCancellation,
     pub(crate) task_input_storage: Option<std::sync::Arc<durable_store::Error>>,
     signals: StagedSignals,
     child_reads: HashMap<uuid::Uuid, Option<crate::task_store::StoredTask>>,
@@ -2444,6 +2489,17 @@ pub struct StagedApplicationEntries<'a> {
 }
 
 impl DetachedTaskDocuments {
+    pub(crate) fn image_cancellation(&self) -> TaskImageCancellation {
+        let mut cancellation = self.task_input.as_ref().map_or_else(
+            TaskImageCancellation::default,
+            TaskInputIntent::image_cancellation,
+        );
+        cancellation
+            .0
+            .extend(self.image_conflict_cancellation.0.iter().cloned());
+        cancellation
+    }
+
     pub(crate) fn task_input_conversation(&self) -> Option<uuid::Uuid> {
         self.task_input.as_ref().map(|intent| intent.conversation)
     }
@@ -2560,6 +2616,7 @@ impl DetachedTaskDocuments {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             signals,
             child_reads,
@@ -2584,6 +2641,7 @@ impl DetachedTaskDocuments {
             runtime_config,
             task_input: None,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             signals,
             child_reads,
@@ -2945,6 +3003,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config: None,
             task_input: None,
             task_input_conflict: None,
+            image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
@@ -2987,6 +3046,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             signals,
             child_reads,
@@ -3010,6 +3070,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config,
             task_input,
             task_input_conflict,
+            image_conflict_cancellation,
             task_input_storage,
             signals,
             child_reads,
@@ -3037,6 +3098,7 @@ impl<'a> TaskDocuments<'a> {
             runtime_config: None,
             task_input: None,
             task_input_conflict: None,
+            image_conflict_cancellation: TaskImageCancellation::default(),
             task_input_storage: None,
             signals: StagedSignals::new(),
             child_reads: HashMap::new(),
@@ -3472,7 +3534,8 @@ impl<'a> TaskDocuments<'a> {
                     None,
                 )
             } else {
-                let captured = self.task_submission_snapshot(target, || {})?;
+                let captured = self.task_submission_snapshot(target, || {});
+                let captured = self.track_fitted_input_conflict(captured, cancel)?;
                 (
                     captured.0,
                     captured.1.value.clone(),
@@ -3499,9 +3562,37 @@ impl<'a> TaskDocuments<'a> {
                 cancel,
             )
             .await;
-        let draft = result.map_err(|error| self.remember_task_input_error(error))?;
+        if cancel.is_cancelled()
+            && matches!(
+                result,
+                Err(Error::Store(durable_store::Error::Conflict { .. }))
+            )
+        {
+            return Err(Error::InvalidSessionAdmission(
+                IMAGE_ADMISSION_INTERRUPTED.into(),
+            ));
+        }
+        let draft = self
+            .track_fitted_input_conflict(result, cancel)
+            .map_err(|error| self.remember_task_input_error(error))?;
         draft.check_cancellation()?;
-        self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {})
+        let result =
+            self.stage_submission_with_snapshot(target, request_id, draft, notify, captured, || {});
+        self.track_fitted_input_conflict(result, cancel)
+    }
+
+    fn track_fitted_input_conflict<T>(
+        &mut self,
+        result: Result<T, Error>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<T, Error> {
+        if matches!(
+            result,
+            Err(Error::Store(durable_store::Error::Conflict { .. }))
+        ) {
+            self.image_conflict_cancellation.0.push(cancel.clone());
+        }
+        result
     }
 
     fn stage_submission(
@@ -3562,7 +3653,7 @@ impl<'a> TaskDocuments<'a> {
                     }
                     error => error,
                 };
-                return Err(self.remember_task_input_error(error));
+                return Err(self.remember_task_input_error(draft.prefer_cancellation(error)));
             }
             admissions.push(TaskAdmission {
                 request_id,
@@ -3594,6 +3685,7 @@ impl<'a> TaskDocuments<'a> {
                     Err(other) => error = other,
                     Ok(()) => {}
                 }
+                let error = admissions.last().unwrap().draft.prefer_cancellation(error);
                 return Err(self.remember_task_input_error(error));
             }
             if admissions.iter().any(|item| {
@@ -3613,7 +3705,10 @@ impl<'a> TaskDocuments<'a> {
                         )
                     })?
                     .validate_task_input_context(conversation, &snapshot);
-                validation.map_err(|error| self.remember_task_input_error(error))?;
+                validation.map_err(|error| {
+                    let error = admissions.last().unwrap().draft.prefer_cancellation(error);
+                    self.remember_task_input_error(error)
+                })?;
             }
             admissions.last().unwrap().draft.check_cancellation()?;
             self.task_input.as_mut().unwrap().admissions = admissions;
@@ -3623,13 +3718,13 @@ impl<'a> TaskDocuments<'a> {
             Some(captured) => captured,
             None => self.task_submission_snapshot(target, after_snapshot)?,
         };
+        let mut admissions = vec![TaskAdmission {
+            request_id,
+            draft,
+            notify,
+            notification_binding: None,
+        }];
         let validation = (|| {
-            let mut admissions = vec![TaskAdmission {
-                request_id,
-                draft,
-                notify,
-                notification_binding: None,
-            }];
             crate::runtime::validate_task_submissions(
                 self.store,
                 &record.value,
@@ -3655,9 +3750,11 @@ impl<'a> TaskDocuments<'a> {
                     "task submission requires an attached harness".into(),
                 ));
             }
-            Ok(admissions)
+            Ok(())
         })();
-        let admissions = validation.map_err(|error| self.remember_task_input_error(error))?;
+        validation.map_err(|error| {
+            self.remember_task_input_error(admissions[0].draft.prefer_cancellation(error))
+        })?;
         admissions[0].draft.check_cancellation()?;
         self.task_input = Some(TaskInputIntent {
             conversation,
@@ -6090,6 +6187,7 @@ mod detached_task_documents_tests {
             runtime_config: docs.runtime_config.clone(),
             task_input: docs.task_input.clone(),
             task_input_conflict: docs.task_input_conflict.clone(),
+            image_conflict_cancellation: docs.image_conflict_cancellation.clone(),
             task_input_storage: docs.task_input_storage.clone(),
             signals: StagedSignals {
                 batch: OwnedBatch {

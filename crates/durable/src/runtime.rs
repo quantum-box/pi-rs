@@ -5103,23 +5103,24 @@ pub(crate) struct TaskImageAdmissionGuard {
     adapter: Arc<dyn crate::model::ProviderAdapter>,
     model: String,
     profile: Option<crate::images::ModelImageProfile>,
-    cancels: Vec<pi_rs_core::CancellationToken>,
+    pub(crate) cancellation: crate::document::TaskImageCancellation,
     conversation_key: Vec<u8>,
     profile_changed: bool,
 }
 
 impl TaskImageAdmissionGuard {
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancels.iter().any(|cancel| cancel.is_cancelled())
+        self.cancellation.is_cancelled()
     }
 
     pub(crate) fn revalidate(&mut self) -> Result<(), TaskInputPreparationError> {
+        if self.is_cancelled() {
+            return Err(TaskInputPreparationError::Cancelled);
+        }
         // Keep a stale candidate invalid even if yielding it for replay hits a busy writer.
         self.profile_changed |= self.adapter.image_profile(&self.model) != self.profile;
         if self.is_cancelled() {
-            return Err(TaskInputPreparationError::Rejected(
-                "image admission interrupted".into(),
-            ));
+            return Err(TaskInputPreparationError::Cancelled);
         }
         if self.profile_changed {
             return Err(durable_store::Error::Conflict {
@@ -5133,6 +5134,7 @@ impl TaskImageAdmissionGuard {
 
 #[derive(Debug)]
 pub(crate) enum TaskInputPreparationError {
+    Cancelled,
     Document(crate::document::Error),
     Rejected(String),
 }
@@ -6506,6 +6508,29 @@ fn task_input_admission_error(error: Error) -> crate::document::Error {
 }
 
 impl Harness {
+    fn validate_task_fitted_candidate(
+        &self,
+        state: &Conversation,
+        guard: &mut TaskImageAdmissionGuard,
+    ) -> Result<(), TaskInputPreparationError> {
+        if guard.is_cancelled() {
+            return Err(TaskInputPreparationError::Cancelled);
+        }
+        let validation = self.validate_fitted_provider_input(
+            state,
+            guard.adapter.as_ref(),
+            guard.profile,
+            Self::queued_provider_inputs(state),
+        );
+        // A changed profile or cancellation takes precedence over rejection
+        // of the candidate built against the old profile.
+        guard.revalidate()?;
+        validation.map_err(|error| match error {
+            error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
+            other => task_input_admission_error(other).into(),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_task_fitted_draft(
         &self,
@@ -6593,18 +6618,28 @@ impl Harness {
             DError::InvalidSessionAdmission("prepared image profile is missing".into())
         })?;
         let (state, _, _, _, _) = tx.into_parts()?;
-        let adapter = self.provider_adapter.as_deref().ok_or_else(|| {
+        let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
             DError::InvalidSessionAdmission("prepared image adapter is missing".into())
         })?;
-        // The candidate already contains the new blocks, either in the history
-        // or in the queue, together with any preceding admissions in this step.
-        self.validate_fitted_provider_input(
-            &state,
-            adapter,
+        // The candidate already contains the new blocks and preceding admissions.
+        let mut guard = TaskImageAdmissionGuard {
+            adapter: adapter.clone(),
+            model: state.config.model.clone(),
             profile,
-            Self::queued_provider_inputs(&state),
-        )
-        .map_err(task_input_admission_error)?;
+            cancellation: crate::document::TaskImageCancellation::new(cancel),
+            conversation_key: Self::key(conversation),
+            profile_changed: false,
+        };
+        self.validate_task_fitted_candidate(&state, &mut guard)
+            .map_err(|error| match error {
+                TaskInputPreparationError::Cancelled => DError::InvalidSessionAdmission(
+                    crate::document::IMAGE_ADMISSION_INTERRUPTED.into(),
+                ),
+                TaskInputPreparationError::Rejected(reason) => {
+                    DError::InvalidSessionAdmission(reason)
+                }
+                TaskInputPreparationError::Document(error) => error,
+            })?;
         Ok(TaskSubmissionDraft::PreparedInput {
             blocks: output,
             notes: result.notes,
@@ -6749,37 +6784,15 @@ impl Harness {
             let adapter = self.provider_adapter.as_ref().ok_or_else(|| {
                 DError::InvalidSessionAdmission("prepared image adapter is missing".into())
             })?;
-            let validation = self.validate_fitted_provider_input(
-                &state,
-                adapter.as_ref(),
-                profile,
-                Self::queued_provider_inputs(&state),
-            );
-
-            // The adapter may change the profile or cancel an admission while
-            // validating the final candidate. Duplicate inputs have no token.
             let mut guard = TaskImageAdmissionGuard {
                 adapter: adapter.clone(),
                 model: state.config.model.clone(),
                 profile,
-                cancels: intent
-                    .admissions
-                    .iter()
-                    .filter_map(|item| match &item.draft {
-                        crate::document::TaskSubmissionDraft::PreparedInput { cancel, .. } => {
-                            Some(cancel.clone())
-                        }
-                        _ => None,
-                    })
-                    .collect(),
+                cancellation: intent.image_cancellation(),
                 conversation_key: key.clone(),
                 profile_changed: false,
             };
-            guard.revalidate()?;
-            validation.map_err(|error| match error {
-                error @ Error::Model(_) => TaskInputPreparationError::Rejected(error.to_string()),
-                other => task_input_admission_error(other).into(),
-            })?;
+            self.validate_task_fitted_candidate(&state, &mut guard)?;
             Some(guard)
         } else {
             None
