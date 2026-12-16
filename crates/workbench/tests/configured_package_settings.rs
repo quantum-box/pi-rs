@@ -712,29 +712,44 @@ async fn explicit_home_filters_receipt_candidates_per_approved_source_spelling()
 
 #[cfg(unix)]
 #[tokio::test]
-async fn native_file_url_keeps_its_manifest_position_with_an_explicit_home() {
+async fn native_file_url_orders_selected_extensions_as_literal_paths() {
     use command_fixture::executable;
     use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
     use pi_rs_workbench::package_resources::{
         ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
-        prepare_configured_packages_with_home,
+        PreparedConfiguredPackages, prepare_configured_packages_with_home,
     };
 
     let fixture = tempfile::tempdir().unwrap();
     let home = fixture.path().canonicalize().unwrap();
     let root = home.join("package");
     let cache = home.join("cache");
-    fs::create_dir_all(root.join("extensions")).unwrap();
     fs::create_dir(&cache).unwrap();
-    let a = root.join("extensions/a");
+    let literal = root.join("extensions/a[1]");
+    let similar = root.join("extensions/a1");
     let z = root.join("extensions/z");
-    executable(&a, "first");
-    executable(&z, "second");
-    let url = reqwest::Url::from_file_path(&a).unwrap();
+    let nested = root.join("nested/child");
+    let sibling = root.join("nested-backup/child");
+    for path in [&literal, &similar, &z, &nested, &sibling] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        executable(path, "fixture");
+    }
+    let extensions_url = reqwest::Url::from_directory_path(root.join("extensions")).unwrap();
+    let file_url = extensions_url.join("a%5B1%5D").unwrap();
+    let directory_url = reqwest::Url::from_directory_path(root.join("nested")).unwrap();
     fs::write(
         root.join("pi-package.json"),
-        serde_json::json!({"pi":{"extensions":[url.as_str(), "extensions/z", "extensions/*"]}})
-            .to_string(),
+        serde_json::json!({
+            "pi": {"extensions": [
+                file_url.as_str(),
+                "extensions/z",
+                directory_url.as_str(),
+                "nested-backup/child",
+                "nested/child",
+                "extensions/*",
+            ]}
+        })
+        .to_string(),
     )
     .unwrap();
     let plan = ConfiguredPackagePlan {
@@ -747,7 +762,7 @@ async fn native_file_url_keeps_its_manifest_position_with_an_explicit_home() {
         }],
         excluded: Vec::new(),
     };
-    let prepared = prepare_configured_packages_with_home(
+    let mut prepared = prepare_configured_packages_with_home(
         &plan,
         &cache,
         &PackageInstallPermissions::default(),
@@ -756,15 +771,30 @@ async fn native_file_url_keeps_its_manifest_position_with_an_explicit_home() {
     )
     .await
     .unwrap();
-    let (snapshot, _) = ResourceFactory::default()
-        .load_with_prepared_package_settings(
-            &ResourceReadGrants::default(),
-            &[],
-            &prepared,
-            Some(&home),
-        )
-        .unwrap();
-    assert_eq!(snapshot.extension_candidates, [a, z]);
+    let load = |prepared: &PreparedConfiguredPackages| {
+        ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                prepared,
+                Some(&home),
+            )
+            .unwrap()
+            .0
+            .extension_candidates
+    };
+    assert_eq!(
+        load(&prepared),
+        [
+            literal,
+            z.clone(),
+            nested.clone(),
+            sibling.clone(),
+            similar.clone(),
+        ]
+    );
+    prepared.slots[0].grant.filters.extensions = Some(vec![format!("-{file_url}")]);
+    assert_eq!(load(&prepared), [z, nested, sibling, similar]);
 }
 
 #[cfg(unix)]

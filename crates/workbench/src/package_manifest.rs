@@ -348,25 +348,36 @@ pub(crate) fn order_manifest_extensions_with_filter_root<T>(
     let sources: Vec<_> = patterns
         .iter()
         .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
-        // Plain sources are resolved from the package, even under a literal
-        // "~" directory. Home expansion applies to the overrides below.
-        .filter_map(|pattern| resolve_filter_pattern(pattern, false, || None).ok())
+        .filter_map(|source| {
+            // A positive file URL names a literal path, including any decoded
+            // glob punctuation. It can order candidates below a named directory.
+            if source.starts_with("file://") {
+                let path = pi_rs_file_url::to_file_path(source).ok()?;
+                return Some((Some(normalize_filter_path(&path)), None));
+            }
+            // Plain sources are package-relative under a literal "~" directory.
+            // Home expansion applies to the overrides below.
+            let (pattern, absolute) = resolve_filter_pattern(source, false, || None).ok()?;
+            let is_extglob = has_extglob(&pattern);
+            let literal = (!has_path_glob(&pattern) && !is_extglob)
+                .then(|| normalize_filter_path(&root.join(&pattern)));
+            Some((literal, Some((pattern, absolute || is_extglob))))
+        })
         .collect();
     if sources.is_empty() {
         return;
     }
     let matchers: Vec<_> = sources
         .iter()
-        .map(|(pattern, absolute)| {
-            let is_extglob = has_extglob(pattern);
-            let literal = (!has_path_glob(pattern) && !is_extglob)
-                .then(|| normalize_filter_path(&root.join(pattern)));
-            (
-                pattern,
-                literal,
-                *absolute || is_extglob,
-                ResourceMatcher::new(pattern, false, true),
-            )
+        .map(|(literal, pattern)| {
+            let matcher = pattern.as_ref().map(|(pattern, full_match)| {
+                (
+                    pattern,
+                    *full_match,
+                    ResourceMatcher::new(pattern, false, true),
+                )
+            });
+            (literal.as_deref(), matcher)
         })
         .collect();
 
@@ -424,18 +435,20 @@ pub(crate) fn order_manifest_extensions_with_filter_root<T>(
         // fallbacks, so a root file does not claim an explicitly listed namesake.
         let position = matchers
             .iter()
-            .position(|(_, literal, full_match, matcher)| match literal {
-                Some(literal) => lexical.starts_with(literal),
-                None if !visible => false,
-                None if *full_match => matcher.matches(path, root),
-                None => lexical
+            .position(|(literal, matcher)| match (literal, matcher) {
+                (Some(literal), _) => lexical.starts_with(literal),
+                (None, Some((_, true, matcher))) if visible => matcher.matches(path, root),
+                (None, Some((_, false, matcher))) if visible => lexical
                     .ancestors()
                     .take_while(|ancestor| *ancestor != root)
                     .any(|ancestor| matcher.matches_relative_glob(ancestor, root)),
+                _ => false,
             })
             .or_else(|| {
-                matchers.iter().position(|(pattern, _, _, matcher)| {
-                    matcher.matches(path, root) || extension_stem_matches(path, pattern)
+                matchers.iter().position(|(_, matcher)| {
+                    matcher.as_ref().is_some_and(|(pattern, _, matcher)| {
+                        matcher.matches(path, root) || extension_stem_matches(path, pattern)
+                    })
                 })
             });
         // Use the approved source spelling for absolute overrides on files

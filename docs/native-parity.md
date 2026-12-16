@@ -11075,6 +11075,9 @@ manifest overrides. Without a supplied home, tilde overrides use their
 package-relative spelling. Home expansion can recover a literal source
 excluded under that spelling. Discovery applies
 settings filters to the prepared executable list, including an empty list.
+For native executables, a positive manifest file URL orders already selected
+candidates by its literal path. A directory URL gives descendants that same
+position. URL ordering never adds an executable to the approved list.
 [Pinned Pi manifest sources](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L2578-L2631), [pinned Pi override matching](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L764-L891)
 `ResourceFactory::load_with_prepared_package_resource_provenance` combines
 the same prepared package resources with direct and approved extension grants
