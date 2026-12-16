@@ -3500,6 +3500,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             "assets/[ab].json",
             "assets/a.json",
             "assets/brand[.json",
+            "assets/brand].json",
+            "assets/{one,two}/.draft.json",
             "assets/brand{.json",
             "assets/brand}.json",
             "assets/{one,two}/named.json",
@@ -3549,6 +3551,8 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             ("themes", &["themes/@(one)*.json"], &["themes/one.json"]),
             ("themes", &["assets/[ab].json"], &["assets/[ab].json"]),
             ("themes", &["assets/brand[.json"], &["assets/brand[.json"]),
+            ("themes", &["assets/brand].json"], &["assets/brand].json"]),
+            ("themes", &["assets/{one,two}/.draft.json"], &["assets/{one,two}/.draft.json"]),
             ("themes", &["assets/brand{.json"], &["assets/brand{.json"]),
             ("themes", &["assets/brand}.json"], &["assets/brand}.json"]),
             (
@@ -3654,6 +3658,40 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         std::fs::write(sibling.join("other.json"), "{}").unwrap();
 
         let pi = json!({ "themes": ["themes/@(ONE)"] });
+        std::fs::write(
+            root.join("pi-package.json"),
+            json!({ "pi": pi }).to_string(),
+        )
+        .unwrap();
+        let native = collect_package_resources(root, &pi, Vec::new()).unwrap();
+        let sdk = pi_rs_workbench::package_resources::PackageResourcePaths::discover(&[
+            root.to_path_buf()
+        ])
+        .unwrap();
+        let expected = [source.join("named.json")];
+        assert_eq!(native.themes, expected);
+        assert_eq!(sdk.themes, expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn literal_closing_bracket_directory_uses_windows_lookup_spelling() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let disk_directory = root.join("themes/Brand]");
+        let source = root.join("themes/brand]");
+        std::fs::create_dir_all(&disk_directory).unwrap();
+        if !source.is_dir() {
+            // NTFS can enable case-sensitive lookup per directory.
+            return;
+        }
+        std::fs::write(disk_directory.join("named.json"), "{}").unwrap();
+        std::fs::write(disk_directory.join(".draft.json"), "{}").unwrap();
+        let sibling = root.join("themes/ONE");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("other.json"), "{}").unwrap();
+
+        let pi = json!({ "themes": ["themes/brand]"] });
         std::fs::write(
             root.join("pi-package.json"),
             json!({ "pi": pi }).to_string(),

@@ -308,7 +308,7 @@ pub fn has_extglob(pattern: &str) -> bool {
 pub fn is_literal_theme_source(pattern: &str) -> bool {
     !pattern.starts_with(['!', '+', '-'])
         && !pattern.contains(['*', '?'])
-        && (has_path_glob(pattern) || has_extglob(pattern) || pattern.contains('}'))
+        && (pattern.contains(['[', ']', '{', '}']) || has_extglob(pattern))
 }
 
 // Minimatch requires a leading dot in the pattern segment that matches a

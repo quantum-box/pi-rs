@@ -2675,8 +2675,11 @@ otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
 Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.
-Explicit file and directory entries can still select such paths, subject to
-manifest exclusions and exact overrides. In native and SDK theme manifests,
+An explicit file entry can name a hidden file or a file under a hidden path,
+subject to manifest exclusions and exact overrides. For a directory with
+literal bracket, brace or extglob punctuation, both discovery paths scan
+visible descendants only. Name a hidden child directly to include it.
+In native and SDK theme manifests,
 source entries without an asterisk or question mark treat extglob, bracket and
 brace punctuation as part of the literal path, as in Pi. Literal delimiters may
 be unpaired. Manifest exclusions and settings filters still use glob matching.
