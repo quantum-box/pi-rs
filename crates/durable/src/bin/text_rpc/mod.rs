@@ -1044,7 +1044,7 @@ async fn respond(
                     if request["restoreQueue"] == true {
                         // RPC inputs survive abort. Once the scheduler is stopped,
                         // the same RPC handler can withdraw them before another admission.
-                        let withdrawn = scheduler.clear_input_queue(id)?;
+                        let withdrawn = scheduler.clear_ordinary_input_queue(id)?;
                         Ok(Some(queue_response(withdrawn, seen, true)))
                     } else {
                         Ok(None)
@@ -1069,6 +1069,7 @@ async fn respond(
                 "durableCompaction": {"version": 1, "operationId": state.retryable_manual_compaction(), "cancelWaiting": true},
                 "steeringMode": state.queue_modes.steering_mode,
                 "durableAbortRestore": 1,
+                "durableAbortRestorePreservesActivated": 1,
                 "durableClearQueuePreservesActivated": 1,
                 "followUpMode": state.queue_modes.follow_up_mode,
                 "durablePendingInputs": 1,
@@ -1224,9 +1225,10 @@ fn clear_queue(
                 },
             )
             .map_err(|error| error.to_string())?;
+        let saved_draft = withdrawal.filter(|_| !ordinary.is_empty() || !deferred.is_empty());
         let mut response = queue_response(ordinary, seen, include_content);
         let mut scope = json!({"operationId":operation, "submissionIds":deferred});
-        if let Some(withdrawal) = withdrawal.filter(|_| !deferred.is_empty()) {
+        if let Some(withdrawal) = saved_draft {
             scope["withdrawalId"] = json!(withdrawal);
         }
         response["deferredCompaction"] = scope;
@@ -3013,23 +3015,37 @@ mod compaction_publication_tests {
     #[cfg(feature = "experimental-compaction-deferred")]
     #[tokio::test]
     async fn clear_queue_withdraws_only_selected_pending_receipts_from_the_foreground_grant() {
+        assert_activated_queue_is_preserved(false).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    #[tokio::test]
+    async fn abort_restores_ordinary_inputs_and_preserves_activated_follow_ups() {
+        assert_activated_queue_is_preserved(true).await;
+    }
+
+    #[cfg(feature = "experimental-compaction-deferred")]
+    async fn assert_activated_queue_is_preserved(abort: bool) {
         let dir = tempfile::tempdir().unwrap();
         let model = Arc::new(ModelStub {
             pause_deferred: true,
             ..Default::default()
         });
-        let mut scheduler = Scheduler::open_paused_with_provider_adapter(
-            dir.path().join("db"),
-            Options {
-                model: model.clone(),
-                tools: vec![],
-                restart_limit: 3,
-                max_turns: 5,
-                uncertain_policy: UncertainPolicy::RequireReconciliation,
-            },
-            model.clone(),
-        )
-        .unwrap();
+        let open = || {
+            Scheduler::open_paused_with_provider_adapter(
+                dir.path().join("db"),
+                Options {
+                    model: model.clone(),
+                    tools: vec![],
+                    restart_limit: 3,
+                    max_turns: 5,
+                    uncertain_policy: UncertainPolicy::RequireReconciliation,
+                },
+                model.clone(),
+            )
+            .unwrap()
+        };
+        let mut scheduler = open();
         let id = scheduler
             .create_conversation(Config {
                 model: "fixture".into(),
@@ -3167,18 +3183,84 @@ mod compaction_publication_tests {
             Err(Error::Invalid(_))
         ));
 
+        let queued = scheduler
+            .stage_input(id, "ordinary queued input".into(), InputMode::Steer)
+            .unwrap();
         tokio::time::timeout(Duration::from_secs(10), model.deferred_started.notified())
             .await
             .unwrap();
-        // A late dequeue must leave the running input and the now-activated
-        // follow-up in the selected run, even if their IDs were requested.
+        let mut active = None;
+        let mut tools = None;
+        let mut compaction = None;
+        if abort {
+            let mut reply = Value::Null;
+            respond(
+                &mut scheduler,
+                id,
+                "fixture",
+                &inputs,
+                &mut active,
+                &mut seen,
+                &mut tools,
+                &mut compaction,
+                Ok(json!({"type":"abort","id":"interrupt","restoreQueue":true})),
+                |frame| {
+                    if frame["id"] == "interrupt" {
+                        reply = frame.clone();
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["success"], true, "{reply}");
+            assert_eq!(reply["data"]["steering"], json!(["ordinary queued input"]));
+            assert_eq!(reply["data"]["followUp"], json!([]));
+            assert!(seen.contains(&queued));
+            let state = scheduler.conversation(id).unwrap();
+            assert!(state.running_submission().is_none());
+            for id in [later, kept] {
+                assert!(
+                    state
+                        .submissions
+                        .iter()
+                        .any(|input| { input.id == id && input.status == Status::Queued })
+                );
+            }
+            scheduler.shutdown().await.unwrap();
+            return;
+        }
+
+        // The summary settled before the scoped request was handled. Lose the
+        // reply after commit and recover just the ordinary input on reopening.
+        let withdrawal = Uuid::new_v4();
         let late = json!({
-            "type":"clear_queue", "includeContent":true,
-            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, later, kept]}
+            "type":"clear_queue", "id":withdrawal, "includeContent":true,
+            "deferredCompaction":{"operationId":operation, "submissionIds":[earlier, later, kept],
+                "retainForRecovery":1}
         });
-        let reply = clear_queue(&mut scheduler, id, &inputs, &mut seen, &late).unwrap();
-        assert_eq!(reply["inputs"], json!([]));
-        assert_eq!(reply["deferredCompaction"]["submissionIds"], json!([]));
+        let result = respond(
+            &mut scheduler,
+            id,
+            "fixture",
+            &inputs,
+            &mut active,
+            &mut seen,
+            &mut tools,
+            &mut compaction,
+            Ok(late),
+            |frame| {
+                assert_eq!(frame["success"], true, "{frame}");
+                assert_eq!(frame["data"]["steering"], json!(["ordinary queued input"]));
+                assert_eq!(
+                    frame["data"]["deferredCompaction"],
+                    json!({"operationId":operation,"submissionIds":[],"withdrawalId":withdrawal})
+                );
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
         let state = scheduler.conversation(id).unwrap();
         assert_eq!(state.running_submission().unwrap().id, earlier);
         let preview = pending_inputs::snapshot(&scheduler, id, &inputs).unwrap();
@@ -3240,6 +3322,31 @@ mod compaction_publication_tests {
                 .iter()
                 .any(|input| { input.id == kept && matches!(input.status, Status::Done { .. }) })
         );
+        scheduler.shutdown().await.unwrap();
+
+        let reopened = open();
+        let grant = reopened
+            .deferred_compaction_authority(id, |_| Ok(()))
+            .unwrap();
+        let saved = reopened.deferred_withdrawal_draft(&grant).unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            json!({
+                "conversationId":id, "operationId":operation, "withdrawalId":withdrawal,
+                "inputs":[{"submissionId":queued, "followUp":false,
+                    "content":[{"type":"text","text":"ordinary queued input"}]}]
+            })
+        );
+        reopened
+            .acknowledge_deferred_withdrawal_draft(&grant, operation, withdrawal)
+            .unwrap();
+        assert!(
+            reopened
+                .deferred_withdrawal_draft(&grant)
+                .unwrap()
+                .is_none()
+        );
+        reopened.shutdown().await.unwrap();
     }
 
     #[cfg(feature = "experimental-compaction-deferred")]

@@ -19822,18 +19822,22 @@ impl Harness {
         {
             return Err(Error::Invalid("foreground authority has expired".into()));
         }
-        if submissions.is_empty() || !state.accepts_deferred_compaction_inputs(operation) {
-            prepare_draft(None)?;
-            return Ok((Vec::new(), None));
-        }
         self.owner.store().with_read_snapshot(|snapshot| {
             let index_key = deferred_index_key(state.id, operation);
-            let Some(entry) = snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)? else {
-                prepare_draft(None)?;
-                return Ok((Vec::new(), None));
-            };
-            let mut index: DeferredCompactionIndex = serde_json::from_slice(&entry.value)?;
-            if !index.matches_foreground(state, authority, operation) {
+            let entry =
+                if !submissions.is_empty() && state.accepts_deferred_compaction_inputs(operation) {
+                    snapshot.get_bounded(&index_key, MAX_DEFERRED_INDEX_BYTES)?
+                } else {
+                    None
+                };
+            let index = entry
+                .as_ref()
+                .map(|entry| serde_json::from_slice::<DeferredCompactionIndex>(&entry.value))
+                .transpose()?;
+            if index
+                .as_ref()
+                .is_some_and(|index| !index.matches_foreground(state, authority, operation))
+            {
                 return Err(Error::Invalid(
                     "invalid foreground compaction inventory".into(),
                 ));
@@ -19842,7 +19846,10 @@ impl Harness {
             let mut withdrawn = Vec::new();
             let mut checks = Vec::new();
             let mut mutations = Vec::new();
-            let mut fitted_bytes = index.fitted_bytes.unwrap_or(0);
+            let mut fitted_bytes = index
+                .as_ref()
+                .and_then(|index| index.fitted_bytes)
+                .unwrap_or(0);
             let mut draft = withdrawal_id.map(|withdrawal_id| DeferredWithdrawalDraft {
                 conversation_id: state.id,
                 operation_id: operation,
@@ -19851,10 +19858,14 @@ impl Harness {
                 ordinary_submission_ids: Vec::new(),
             });
             let mut draft_bytes = 0;
-            for &id in index.ids.iter().filter(|id| submissions.contains(*id)) {
-                if index.withdrawal_grants.get(&id) != Some(&authority.grant_id) {
-                    continue;
-                }
+            let selected = index.iter().flat_map(|index| {
+                index.ids.iter().copied().filter_map(move |id| {
+                    (submissions.contains(&id)
+                        && index.withdrawal_grants.get(&id) == Some(&authority.grant_id))
+                    .then_some((index, id))
+                })
+            });
+            for (index, id) in selected {
                 let key = deferred_compaction_key(id);
                 let receipt = snapshot
                     .get_bounded(&key, MAX_DEFERRED_FITTED_BYTES)?
@@ -19910,16 +19921,22 @@ impl Harness {
                     value: WITHDRAWN_DEFERRED_RECEIPT.to_vec(),
                 });
             }
-            if withdrawn.is_empty() {
-                prepare_draft(None)?;
-                return Ok((withdrawn, None));
-            }
+            // The compaction may have settled since the client requested withdrawal.
+            // Save any ordinary inputs withdrawn by this commit even if none of
+            // the requested deferred receipts can still be withdrawn.
             prepare_draft(draft.as_mut())?;
-            if let Some(draft) = draft {
+            if let Some(draft) = draft.filter(|draft| {
+                !draft.inputs.is_empty() || !draft.ordinary_submission_ids.is_empty()
+            }) {
+                if !state.manual_compactions.iter().any(|record| {
+                    record.id == operation && record.status.has_deferred_fence()
+                }) {
+                    return Err(Error::Invalid("unknown deferred compaction operation".into()));
+                }
                 let key = deferred_withdrawal_draft_key(state.id);
                 if snapshot.key_version(&key)?.is_some() {
                     return Err(Error::Invalid(
-                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more deferred inputs.".into(),
+                        "A withdrawn draft awaits recovery. Use /recover-withdrawn before withdrawing more inputs.".into(),
                     ));
                 }
                 let value = serde_json::to_vec(&draft)?;
@@ -19932,27 +19949,32 @@ impl Harness {
                 });
                 mutations.push(Mutation::Put { key, value });
             }
-            index.ids.retain(|id| !withdrawn.contains(id));
-            for id in &withdrawn {
-                index.withdrawal_grants.remove(id);
-            }
-            checks.push(Check {
-                key: index_key.clone(),
-                expected: Expected::Version(entry.version),
-            });
-            mutations.push(if index.ids.is_empty() {
-                Mutation::Delete { key: index_key }
-            } else {
-                index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
-                Mutation::Put {
-                    key: index_key,
-                    value: serde_json::to_vec(&index)?,
+            if let (Some(entry), Some(mut index)) = (entry, index)
+                && !withdrawn.is_empty()
+            {
+                index.ids.retain(|id| !withdrawn.contains(id));
+                for id in &withdrawn {
+                    index.withdrawal_grants.remove(id);
                 }
+                checks.push(Check {
+                    key: index_key.clone(),
+                    expected: Expected::Version(entry.version),
+                });
+                mutations.push(if index.ids.is_empty() {
+                    Mutation::Delete { key: index_key }
+                } else {
+                    index.fitted_bytes = (fitted_bytes != 0).then_some(fitted_bytes);
+                    Mutation::Put {
+                        key: index_key,
+                        value: serde_json::to_vec(&index)?,
+                    }
+                });
+            }
+            let batch = (!mutations.is_empty()).then_some(crate::task_store::OwnedBatch {
+                checks,
+                mutations,
             });
-            Ok((
-                withdrawn,
-                Some(crate::task_store::OwnedBatch { checks, mutations }),
-            ))
+            Ok((withdrawn, batch))
         })
     }
 

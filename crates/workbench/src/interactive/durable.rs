@@ -401,6 +401,7 @@ struct Conversation {
     session_id: Option<String>,
     active: bool,
     abort_restores_queue: bool,
+    abort_preserves_activated: bool,
     compaction_capability: Option<bool>,
     compaction_cancel_waiting: bool,
     deferred_compaction_capability: bool,
@@ -765,6 +766,8 @@ impl Conversation {
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
                         self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
+                        self.abort_preserves_activated = self.abort_restores_queue
+                            && event["data"]["durableAbortRestorePreservesActivated"] == 1;
                         view.durable_queue.dequeue_blocked = self.deferred_compaction_opt_in
                             && event["data"]["durableClearQueuePreservesActivated"] != 1;
                         self.compaction_capability =
@@ -1138,6 +1141,9 @@ impl Conversation {
             }
             return send(json!({"type":"durable_cancel_compaction", "operationId":operation}));
         }
+        if self.deferred_compaction_opt_in && !self.abort_preserves_activated {
+            return send(json!({"type":"abort"}));
+        }
         if !self.abort_restores_queue {
             send(json!({"type":"clear_queue","includeContent":true}))?;
             return send(json!({"type":"abort"}));
@@ -1162,8 +1168,8 @@ impl Conversation {
             request["id"] = json!(id);
             request["deferredCompaction"] =
                 json!({"operationId":operation,"submissionIds":submissions});
-            let retain_for_recovery = self.withdrawal_recovery_capability && !submissions.is_empty();
-            if !submissions.is_empty() {
+            let retain_for_recovery = self.withdrawal_recovery_capability;
+            if retain_for_recovery || !submissions.is_empty() {
                 let (bytes, has_text, has_images) =
                     self.withdrawal_request_size(view, drafts.map(|draft| &draft.message))?;
                 if bytes > MAX_RPC_REQUEST_BYTES {
@@ -1240,9 +1246,12 @@ impl Conversation {
                 draft.operation == request.operation && ids.contains(&draft.submission)
             })
             .collect();
+        let has_ordinary = data["inputs"]
+            .as_array()
+            .is_some_and(|inputs| !inputs.is_empty());
         let acknowledgement = id
             .filter(|id| request.retain_for_recovery && scope["withdrawalId"] == json!(id))
-            .filter(|_| !drafts.is_empty() && drafts.len() == ids.len())
+            .filter(|_| drafts.len() == ids.len() && (has_ordinary || !drafts.is_empty()))
             .map(|withdrawal| WithdrawalDraftId {
                 operation: request.operation,
                 withdrawal,
@@ -5316,7 +5325,10 @@ for line in sys.stdin:
             });
             assert!(result.is_err());
             assert_eq!(view.editor.text, "original draft");
-            assert_eq!(view.draft_images, [original.clone()]);
+            assert_eq!(
+                view.draft_images.as_slice(),
+                std::slice::from_ref(&original)
+            );
             assert!(view.editor.action("tui.editor.undo"));
             assert_eq!(view.editor.text, "original");
             view.editor.paste(" draft");
@@ -6028,6 +6040,93 @@ for line in sys.stdin:
         c.acknowledge_withdrawal_draft(|_| panic!("nothing was withdrawn"))
             .unwrap();
         assert!(matches!(view.lines.last(), Some(Entry::Notice(text)) if text.contains("4 MiB")));
+    }
+
+    #[test]
+    fn dequeue_acknowledges_a_saved_ordinary_only_withdrawal() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        view.editor.replace("new draft".into());
+        let operation = Uuid::new_v4();
+        let mut conversation = Conversation {
+            compaction_operation: Some(operation),
+            deferred_compaction_operation: Some(operation),
+            withdrawal_recovery_capability: true,
+            ..Default::default()
+        };
+        let mut request = Value::Null;
+        conversation
+            .dequeue(&mut view, |sent| {
+                request = sent;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(request["deferredCompaction"]["submissionIds"], json!([]));
+        assert_eq!(request["deferredCompaction"]["retainForRecovery"], 1);
+        let withdrawal = &request["id"];
+        conversation.event(&mut view, &mut args, json!({
+            "type":"response", "command":"clear_queue", "id":withdrawal, "success":true,
+            "data":{
+                "inputs":[{"inputMode":"steer","content":[{"type":"text","text":"ordinary input"}]}],
+                "deferredCompaction":{
+                    "operationId":operation,"submissionIds":[],"withdrawalId":withdrawal
+                }
+            }
+        }));
+        assert_eq!(view.editor.text, "ordinary input\n\nnew draft");
+        let mut ack = None;
+        conversation
+            .acknowledge_withdrawal_draft(|request| {
+                ack = Some(request);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            ack,
+            Some(json!({
+                "type":"durable_ack_withdrawn_compaction_draft",
+                "operationId":operation,"withdrawalId":withdrawal
+            }))
+        );
+    }
+
+    #[test]
+    fn opted_in_interrupt_requires_activated_input_protection_for_queue_restore() {
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        let mut view = View::default();
+        view.editor.replace("unsent draft".into());
+        let mut conversation = Conversation {
+            deferred_compaction_opt_in: true,
+            ..Default::default()
+        };
+        for (data, expected) in [
+            (json!({"isStreaming":true}), json!({"type":"abort"})),
+            (
+                json!({"isStreaming":true,"durableAbortRestore":1,"durableClearQueuePreservesActivated":1}),
+                json!({"type":"abort"}),
+            ),
+            (
+                json!({"isStreaming":true,"durableAbortRestore":1,"durableAbortRestorePreservesActivated":1}),
+                json!({"type":"abort","restoreQueue":true}),
+            ),
+        ] {
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response","command":"get_state","success":true,"data":data
+                }),
+            );
+            let mut sent = Vec::new();
+            conversation
+                .interrupt(&mut view, |request| {
+                    sent.push(request);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(sent, [expected]);
+            assert_eq!(view.editor.text, "unsent draft");
+        }
     }
 
     #[test]
@@ -7776,7 +7875,7 @@ for line in sys.stdin:
             .send(Ok(crate::clipboard::Content::Image(image.clone())))
             .unwrap();
         assert!(view.poll_clipboard());
-        assert_eq!(view.draft_images, [image.clone()]);
+        assert_eq!(view.draft_images.as_slice(), std::slice::from_ref(&image));
         assert!(
             c.pick_tree(&mut view, &args, Some(enter), &keys, |request| {
                 assert_eq!(request["type"], "fork_at_entry");
