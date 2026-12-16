@@ -1500,6 +1500,83 @@ async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_serve
 }
 
 #[tokio::test]
+async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates() {
+    use mcp_config::BackgroundDiscovery;
+    use pi_rs::RegistryRefresher as _;
+
+    let mut startups = McpStartups::default();
+    for (name, tool_exposure) in [
+        ("docs", json!({})),
+        ("mixed_code", json!({"lookup": "codemode"})),
+        ("mixed_deferred", json!({"lookup": "deferred"})),
+    ] {
+        let config = serde_json::from_value(json!({
+            "command": "fixture-not-spawned",
+            "exposure": "direct",
+            "toolExposure": tool_exposure,
+        }))
+        .unwrap();
+        let failed = BackgroundDiscovery::spawn(name.into(), config, false, |_| async {
+            Err(pi_rs::Error::Config("fixture connection failure".into()))
+        });
+        failed.readiness().await;
+        assert!(matches!(failed.result(), Some(Err(_))));
+        startups.pending.insert(name.into(), failed);
+    }
+    let connecting = serde_json::from_value(json!({
+        "command": "fixture-not-spawned",
+        "exposure": "codemode",
+    }))
+    .unwrap();
+    startups.pending.insert(
+        "docs__v2".into(),
+        BackgroundDiscovery::spawn("docs__v2".into(), connecting, false, |_| {
+            std::future::pending()
+        }),
+    );
+    let catalog = LiveMcpCatalog {
+        args: Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap(),
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: std::sync::Mutex::new(startups),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+
+    // Check completed failures both before and after the catalog records them.
+    for recorded in [false, true] {
+        if recorded {
+            let mut startups = catalog.startups.lock().unwrap();
+            assert!(startups.take_ready(None, |_, _, result| result).is_empty());
+            assert_eq!(startups.status("docs"), Some("failed"));
+        }
+        let mut namespaces: Vec<_> = catalog
+            .pending_tool_namespaces(&registry, "codemode")
+            .into_iter()
+            .map(|namespace| namespace.name)
+            .collect();
+        namespaces.sort();
+        assert_eq!(
+            namespaces,
+            ["mcp__docs__v2", "mcp__mixed_code", "mcp__mixed_deferred"],
+            "recorded failures: {recorded}",
+        );
+    }
+    catalog.close().await;
+}
+
+#[tokio::test]
 async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
     use pi_rs::{
         Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,

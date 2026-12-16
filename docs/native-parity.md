@@ -1964,8 +1964,10 @@ pending server captured by the script, discovery and dotted calls match an
 exact member name from before registration renaming ahead of a loose match to
 a published name.
 Exact namespace names take precedence over aliases, including when the selected
-server's connection has already failed. Native accepts a case-insensitive
-namespace only when it identifies one server. Calls use normal
+server's connection has already failed. Failed attempts participate in namespace
+lookup only when the server or one of its tools is configured for Code Mode or
+deferred exposure. Native accepts a case-insensitive namespace only when it
+identifies one server. Calls use normal
 nested tool authorization and dispatch. Missing members and failed connections
 reject the call. Each wait is bound to the connection attempt
 captured at script startup. Cancellation stops a wait. Reconnect, reload, and

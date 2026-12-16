@@ -2220,19 +2220,18 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         let catalog = self.snapshot();
         let pending = startups.pending.iter().filter_map(|(name, attempt)| {
             let exposure = mcp_config::StartupExposure::from_config(&attempt.config);
-            // Direct-only servers do not get a connecting namespace, but a
-            // finished attempt may have arrived since the model request.
+            // A successful direct startup can supply tools before the next model request.
             ((exposure.codemode
                 || exposure.deferred
-                || (exposure.direct && attempt.result().is_some()))
+                || (exposure.direct && matches!(attempt.result(), Some(Ok(_)))))
                 && catalog.declarations.get(name) == declarations.get(name))
             .then(|| attempt.namespace.clone())
         });
-        // A failed attempt still owns its name for script lookups. Its
-        // readiness check returns the failure without waiting for a connection.
+        // A failed Code Mode or deferred attempt still owns its namespace.
+        // Its readiness check returns the connection failure immediately.
         let failed = startups.failed.iter().filter_map(|(name, failure)| {
             let exposure = failure.exposure;
-            if (exposure.codemode || exposure.deferred || exposure.direct)
+            if (exposure.codemode || exposure.deferred)
                 && catalog.declarations.get(name) == declarations.get(name)
             {
                 failure.namespace.clone()
