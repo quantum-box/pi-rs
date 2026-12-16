@@ -5910,56 +5910,7 @@ impl Session {
                 },
             ));
         }
-        messages.extend(self.conversation_entries(branch, operations));
-        messages
-    }
-
-    pub(crate) fn conversation_entries(
-        &self,
-        branch: &[&Record],
-        operations: Vec<(Invocation, OperationState)>,
-    ) -> Vec<(u64, Message)> {
-        let mut messages = conversation_entries(branch, operations);
-        // Only a saved adapter assignment can identify a shortened resource read.
-        // A current catalog could have reassigned the very same public name.
-        for (source, message) in &mut messages {
-            let Message::Tool {
-                content,
-                is_structured: Some(true),
-                ..
-            } = message
-            else {
-                continue;
-            };
-            let Some(reader) = self
-                .record_metadata(*source)
-                .and_then(|metadata| metadata.get("piRsResourceReader"))
-            else {
-                continue;
-            };
-            let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(content) else {
-                continue;
-            };
-            if reader.as_bool() == Some(false) && envelope.is_object() {
-                // Carry provenance next to the data until MCP model projection.
-                envelope["piRsResourceReader"] = reader.clone();
-            } else if reader.is_string()
-                && let Some(data) = envelope.get_mut("data")
-                && data.is_object()
-                && data.get("piRsResourceReader").is_none()
-            {
-                data["piRsResourceReader"] = reader.clone();
-                if !matches!(
-                    Outcome::mcp_projection_origin_in(data),
-                    Some(("piRsResourceReader", _))
-                ) {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-            *content = envelope.to_string();
-        }
+        messages.extend(conversation_entries(branch, operations));
         messages
     }
 }
@@ -6435,7 +6386,7 @@ fn conversation_entries_since_inner<'a>(
                             *result_sources.get(&inv.operation_id).unwrap_or(&record.id),
                             Message::Tool {
                                 call_id: inv.call.id.clone(),
-                                content: outcome.tool_content(),
+                                content: outcome.conversation_tool_content(),
                                 is_error: outcome.is_error(),
                                 is_structured: Some(outcome.is_structured()),
                             },
@@ -6447,7 +6398,7 @@ fn conversation_entries_since_inner<'a>(
                 if result_sources.get(operation_id) == Some(&record.id)
                     && let (Some(call_id), Some(outcome)) = (invocations.get(operation_id), results.get(operation_id)) {
                     messages.push((record.id, Message::Tool {
-                        call_id: (*call_id).clone(), content: outcome.tool_content(),
+                        call_id: (*call_id).clone(), content: outcome.conversation_tool_content(),
                         is_error: outcome.is_error(), is_structured: Some(outcome.is_structured()),
                     }));
                 }
