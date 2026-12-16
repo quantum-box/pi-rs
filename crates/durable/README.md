@@ -544,7 +544,10 @@ watch to a listed ID. The Durable RPC stream sends
 `get_foreground_subagent` request takes a tool-owned foreground `conversationId` of the parent, including
 a settled child, and returns
 up to 32 recent native messages with the child's live model and tool output.
-The response includes `isRunning` and names the running tool in `activeTool`.
+Saved assistant messages include their tool calls even when their text is empty.
+Messages backed by ordered content blocks include those blocks in `contentBlocks`.
+The response includes `isRunning`, the running tool name in `activeTool`, and
+its call ID in `activeToolCallId`.
 `list_foreground_subagents` lists the current parent session's saved direct
 tool-owned foreground children, including settled children, as `conversationIds`
 with the parent's `sessionId`. Both requests use the RPC session's current parent.

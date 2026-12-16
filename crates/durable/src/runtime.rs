@@ -3239,6 +3239,8 @@ pub struct ConversationView {
     /// Up to 16 recently admitted foreground conversations of the active tool.
     pub foreground_subagents: Vec<Uuid>,
     pub entries: Vec<Message>,
+    /// Original ordered blocks keyed by the index in `entries`.
+    pub entry_blocks: HashMap<usize, crate::transcript::MessageContentBlocks>,
     pub older: Option<ViewCursor>,
 }
 
@@ -3529,6 +3531,8 @@ pub struct ViewPage {
 /// This identifies a transcript position only; it does not establish a safe fork.
 pub struct PositionedMessage {
     pub message: Message,
+    /// The ordered blocks stored separately from the native message body.
+    pub content_blocks: Option<crate::transcript::MessageContentBlocks>,
     pub position: ViewCursor,
     /// Identity and atomic commit association, absent for legacy batches.
     pub history: Option<MessageHistory>,
@@ -13979,7 +13983,7 @@ impl Harness {
                 "legacy conversation has no immutable transcript; save it before viewing".into(),
             )
         })?;
-        let page = self.view_page(
+        let page = self.view_positioned_page(
             id,
             ViewCursor {
                 cursor,
@@ -13987,12 +13991,21 @@ impl Harness {
             },
             limit,
         )?;
+        let mut entries = Vec::with_capacity(page.entries.len());
+        let mut entry_blocks = HashMap::new();
+        for entry in page.entries {
+            if let Some(blocks) = entry.content_blocks {
+                entry_blocks.insert(entries.len(), blocks);
+            }
+            entries.push(entry.message);
+        }
         Ok(ConversationView {
             state,
             live,
             tool_progress,
             foreground_subagents,
-            entries: page.entries,
+            entries,
+            entry_blocks,
             older: page.older,
         })
     }
@@ -14152,7 +14165,7 @@ impl Harness {
         position: ViewCursor,
         limit: std::num::NonZeroUsize,
     ) -> Result<ViewPage, Error> {
-        let page = self.view_positioned_page(id, position, limit)?;
+        let page = self.read_positioned_page(id, position, limit, false)?;
         Ok(ViewPage {
             entries: page
                 .entries
@@ -15697,15 +15710,30 @@ impl Harness {
     pub fn view_positioned_page(
         &self,
         id: Uuid,
+        position: ViewCursor,
+        limit: std::num::NonZeroUsize,
+    ) -> Result<PositionedViewPage, Error> {
+        self.read_positioned_page(id, position, limit, true)
+    }
+
+    fn read_positioned_page(
+        &self,
+        id: Uuid,
         mut position: ViewCursor,
         limit: std::num::NonZeroUsize,
+        with_blocks: bool,
     ) -> Result<PositionedViewPage, Error> {
         self.subagent_store()?;
         let transcript = crate::transcript::Transcript::new(self.owner.store(), id);
         let mut entries = Vec::new();
         let mut older = None;
         for _ in 0..limit.get() {
-            let mut page = transcript.read(&position.cursor, std::num::NonZeroUsize::MIN)?;
+            let batch_limit = std::num::NonZeroUsize::MIN;
+            let mut page = if with_blocks {
+                transcript.read_with_blocks(&position.cursor, batch_limit)?
+            } else {
+                transcript.read(&position.cursor, batch_limit)?
+            };
             let Some(record) = page.records.pop() else {
                 older = None;
                 break;
@@ -15718,6 +15746,12 @@ impl Harness {
                 .compacted_histories()?
                 .map(|histories| histories.to_vec());
             let (messages, base, metadata) = change.parts()?;
+            let mut blocks_by_id: HashMap<_, _> = record
+                .content_blocks
+                .into_iter()
+                .flatten()
+                .map(|binding| (binding.message_id, binding))
+                .collect();
             let batch_len = messages.len();
             let end = position.remaining.unwrap_or(messages.len());
             if end > messages.len() {
@@ -15731,13 +15765,8 @@ impl Harness {
                     .enumerate()
                     .skip(start)
                     .rev()
-                    .map(|(index, message)| PositionedMessage {
-                        message,
-                        position: ViewCursor {
-                            cursor: position.cursor.clone(),
-                            remaining: Some(index + 1),
-                        },
-                        history: histories
+                    .map(|(index, message)| {
+                        let history = histories
                             .as_ref()
                             .and_then(|entries| entries[index].clone())
                             .or_else(|| {
@@ -15749,7 +15778,18 @@ impl Harness {
                                         origin: *origin,
                                         commit_boundary: index + 1 == batch_len,
                                     })
-                            }),
+                            });
+                        PositionedMessage {
+                            message,
+                            content_blocks: history
+                                .as_ref()
+                                .and_then(|entry| blocks_by_id.remove(&entry.id)),
+                            position: ViewCursor {
+                                cursor: position.cursor.clone(),
+                                remaining: Some(index + 1),
+                            },
+                            history,
+                        }
                     }),
             );
             if start > 0 {
