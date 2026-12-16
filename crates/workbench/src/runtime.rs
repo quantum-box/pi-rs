@@ -1986,13 +1986,9 @@ impl LiveMcpCatalog {
             .clone()
             .find(|server| server.startup_namespace() == Some(namespace))
         {
-            let mut selection = super::tool_selection::Selection::new(&self.args)
+            let selection = self
+                .script_tool_selection(servers.map(Arc::as_ref))
                 .map_err(|error| error.to_string())?;
-            // A logical name can have owners outside the turn's registry.
-            for connection in servers {
-                selection.register_mcp_aliases(connection.tool_selection_aliases());
-                selection.register_mcp_exclusion_aliases(connection.tool_exclusion_aliases());
-            }
             let mut registry = current.clone();
             // Late tools are added to this child registry for programmatic use.
             registry
@@ -2035,6 +2031,19 @@ impl LiveMcpCatalog {
             return Err(format!("{} {status}", namespace.name));
         }
         Ok(None)
+    }
+
+    fn script_tool_selection<'a>(
+        &self,
+        servers: impl Iterator<Item = &'a McpExtension>,
+    ) -> Result<super::tool_selection::Selection> {
+        let mut selection = super::tool_selection::Selection::new(&self.args)?;
+        // A logical name can have owners outside the turn's registry.
+        for server in servers {
+            selection.register_mcp_aliases(server.tool_selection_aliases());
+            selection.register_mcp_exclusion_aliases(server.tool_exclusion_aliases());
+        }
+        Ok(selection)
     }
 
     fn tool_name_owners(&self) -> McpToolNameOwners {
@@ -2243,6 +2252,29 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
         // A previous script in this reply may have published tools after the
         // dispatch registry was captured. Keep the exact attempt callable.
         pending.chain(failed).chain(published).collect()
+    }
+
+    fn withdrawn_script_mcp_tools(&self, current: &Registry) -> std::collections::BTreeSet<String> {
+        let servers = self.current_servers(current);
+        // The arguments were validated when the registry was configured.
+        let Ok(selection) = self.script_tool_selection(servers.iter().map(Arc::as_ref)) else {
+            return Default::default();
+        };
+        servers
+            .iter()
+            .flat_map(|server| {
+                server
+                    .tool_selection_aliases()
+                    .map(move |(name, _)| (server.id(), name))
+            })
+            .filter(|(owner, name)| {
+                !selection.callable(name)
+                    && current
+                        .registered_tool(name)
+                        .is_none_or(|tool| tool.extension_id == *owner)
+            })
+            .map(|(_, name)| name.to_owned())
+            .collect()
     }
 
     fn ready_tool_namespace(

@@ -1030,6 +1030,10 @@ pub trait ToolHost: Send + Sync {
     fn pending_tool_namespaces(&self) -> Vec<PendingToolNamespace> {
         Vec::new()
     }
+    /// Published MCP names withdrawn from live scripts by the current selection.
+    fn withdrawn_script_mcp_tools(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
     /// Read an attempt's published tools without waiting. An empty catalog is
     /// a settled namespace with no callable tools.
     fn ready_tool_namespace(
@@ -3073,6 +3077,10 @@ pub trait RegistryRefresher: Send + Sync {
         _caller: &str,
     ) -> Vec<PendingToolNamespace> {
         Vec::new()
+    }
+
+    fn withdrawn_script_mcp_tools(&self, _current: &Registry) -> BTreeSet<String> {
+        BTreeSet::new()
     }
 
     fn ready_tool_namespace(

@@ -55,6 +55,7 @@
     // Keep exact bindings for names the script has seen, even if withdrawn.
     const publishedOwners = new Map();
     let livePublishedOwners = new Map();
+    let withdrawnRegistered = new Set();
     // Only namespace names reach JavaScript. The Rust host retains the
     // original connection attempt across awaits, replacement and cancellation.
     const pendingNames = typeof __pending_namespaces === "undefined" ? [] : __pending_namespaces;
@@ -235,7 +236,9 @@
                 if (prefix === "") checkMemberPath(prefix, key, label + "." + key);
                 if (prefix !== undefined && namespaces.has(prefix + key)) return namespace(prefix + key);
                 const wanted = comparable(key);
-                const matches = candidates.filter(item => item.key === wanted);
+                const liveCandidates = candidates.filter(({ name }) =>
+                    !withdrawnRegistered.has(aliases.get(prefix + name)));
+                const matches = liveCandidates.filter(item => item.key === wanted);
                 const published = [];
                 if (prefix !== undefined) {
                     for (const [name, owner] of livePublishedOwners) {
@@ -324,7 +327,7 @@
                 }
                 if (connectingNamespace) return pendingTool(prefix + key, namespaceOwner);
                 if (key in object) return Reflect.get(object, key, receiver);
-                const suggestions = matches.length ? matches : candidates.filter(item =>
+                const suggestions = matches.length ? matches : liveCandidates.filter(item =>
                     wanted && (item.key.includes(wanted) || wanted.includes(item.key)));
                 let message = label + "." + key + " does not exist.";
                 if (suggestions.length) {
@@ -406,7 +409,8 @@
         for (const name of new Set([...aliases.keys(), ...livePublishedOwners.keys()])) {
             const owner = livePublishedOwners.get(name);
             const livePath = owner !== undefined && indexToolPath(name, owner);
-            const registeredPath = aliases.has(name) && indexToolPath(name, registeredOwner(name));
+            const registeredPath = aliases.has(name) && !withdrawnRegistered.has(aliases.get(name)) &&
+                indexToolPath(name, registeredOwner(name));
             if (livePath) aliasablePublished.add(name);
             if (!startup || !(livePath || registeredPath)) continue;
             if (aliases.has(name)) identifiers.push(name);
@@ -535,6 +539,7 @@
         if (!reply.ok) throw new Error(reply.error);
         // Rust reports the names still visible after this discovery.
         livePublishedOwners = new Map(Object.entries(reply.publishedOwners));
+        withdrawnRegistered = new Set(reply.withdrawnRegistered);
         for (const [name, owner] of livePublishedOwners) publishedOwners.set(name, owner);
         rebuildAliasRules();
         return reply.value;

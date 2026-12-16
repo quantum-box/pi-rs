@@ -7,7 +7,7 @@ use crate::virtual_model::{self, RoutePlan};
 #[path = "turn_scheduler.rs"]
 mod turn_scheduler;
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc, Mutex, RwLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10792,12 +10792,20 @@ impl PendingToolScope {
         let namespaces = registry
             .refresher()?
             .pending_tool_namespaces(&registry, caller);
-        (!namespaces.is_empty()).then(|| {
-            Arc::new(Self {
-                registry,
-                namespaces,
-            })
-        })
+        if namespaces.is_empty() && !registry.tool_resolves_pending_namespaces(caller) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            registry,
+            namespaces,
+        }))
+    }
+
+    fn withdrawn_mcp_tools(&self) -> BTreeSet<String> {
+        self.registry
+            .refresher()
+            .expect("pending namespace refresher")
+            .withdrawn_script_mcp_tools(&self.registry)
     }
 
     fn tools(&self, resolved: &ResolvedToolNamespace) -> Vec<Arc<RegisteredTool>> {
@@ -11088,6 +11096,17 @@ impl NestedHost {
             let resolved = scope
                 .wait(namespace, &self.cancellation, &cancellation)
                 .await?;
+            let requested = if exact {
+                std::borrow::Cow::Borrowed(member)
+            } else {
+                std::borrow::Cow::Owned(format!("{}__{member}", namespace.name))
+            };
+            if scope.withdrawn_mcp_tools().contains(requested.as_ref()) {
+                return Err(format!(
+                    "{} has no callable tool named {requested}",
+                    namespace.name
+                ));
+            }
             let tools = scope.tools(&resolved);
             let tool = if exact {
                 tools.iter().find(|tool| tool.spec.name == member)
@@ -11219,6 +11238,11 @@ impl ToolHost for NestedHost {
         self.pending_tools
             .as_ref()
             .map_or_else(Vec::new, |pending| pending.namespaces.clone())
+    }
+    fn withdrawn_script_mcp_tools(&self) -> BTreeSet<String> {
+        self.pending_tools
+            .as_deref()
+            .map_or_else(BTreeSet::new, PendingToolScope::withdrawn_mcp_tools)
     }
     fn ready_tool_namespace(
         &self,

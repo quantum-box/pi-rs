@@ -1627,19 +1627,9 @@ fn install_globals(
         "__pending_namespaces",
         ctx.json_parse(serde_json::to_string(&pending_names).unwrap())?,
     )?;
-    let mut catalogue: Vec<_> = documents
-        .iter()
-        .map(|document| {
-            json!({
-                "name": document.tool.name,
-                "description": document.tool.description,
-                "namespace": namespaces.get(&document.tool.name),
-            })
-        })
-        .collect();
     let search_names = Arc::new(original_names);
     let mut discovery = discovery::Discovery {
-        registered_count: catalogue.len(),
+        registered_names: documents.iter().map(|doc| doc.tool.name.clone()).collect(),
         visible: Mutex::new(discovery::Catalog {
             documents: documents.clone(),
             schemas: output_schemas.clone(),
@@ -1658,15 +1648,31 @@ fn install_globals(
         cancellation: cancellation.clone(),
     };
     // The turn registry can predate a publication by an earlier script.
-    let startup = discovery.snapshot_startup();
-    catalogue.extend(startup.iter().skip(catalogue.len()).map(|document| {
-        json!({
-            "name": document.tool.name,
-            "description": document.tool.description,
-            "namespace": document.namespace,
-            "arrived": true,
+    let startup = if live {
+        discovery.snapshot_startup()
+    } else {
+        documents.clone()
+    };
+    let catalogue: Vec<_> = startup
+        .iter()
+        .map(|document| {
+            let name = &document.tool.name;
+            if discovery.registered_names.contains(name) {
+                json!({
+                    "name": name,
+                    "description": document.tool.description,
+                    "namespace": namespaces.get(name),
+                })
+            } else {
+                json!({
+                    "name": name,
+                    "description": document.tool.description,
+                    "namespace": document.namespace,
+                    "arrived": true,
+                })
+            }
         })
-    }));
+        .collect();
     globals.set(
         "__catalog",
         ctx.json_parse(serde_json::to_string(&catalogue).unwrap())?,
@@ -1820,6 +1826,15 @@ fn install_globals(
                                         .await,
                                     None,
                                 ),
+                                None if live
+                                    && name.starts_with("mcp__")
+                                    && host.withdrawn_script_mcp_tools().contains(&name) =>
+                                {
+                                    (
+                                        Outcome::Skipped(format!("no callable tool named {name}")),
+                                        None,
+                                    )
+                                }
                                 None => {
                                     let reply = host
                                         .call_with_subject(&name, parsed, cancellation.clone())
@@ -1858,9 +1873,12 @@ fn install_globals(
                 async move {
                     let reply = match serde_json::from_str::<Vec<Value>>(&arguments) {
                         Ok(args) => match discovery.lookup(&op, &args).await {
-                            Ok((value, published_owners)) => {
-                                json!({"ok":true,"value":value,"publishedOwners":published_owners})
-                            }
+                            Ok(lookup) => json!({
+                                "ok": true,
+                                "value": lookup.answer,
+                                "publishedOwners": lookup.published_owners,
+                                "withdrawnRegistered": lookup.withdrawn_registered,
+                            }),
                             Err(error) => json!({"ok":false,"error":error}),
                         },
                         Err(error) => json!({"ok":false,"error":error.to_string()}),

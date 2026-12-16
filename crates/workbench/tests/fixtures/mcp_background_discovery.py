@@ -551,16 +551,24 @@ const hits = await pending;
                 (root / "release").touch()
 
 
-def check_codemode_late_name_collision(cli):
+def check_codemode_late_name_collision(cli, first_server, prepublished):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         later = root / "docs__v2"
         logical = f"mcp__docs__{DOCS_LONG_MEMBER}"
-        first_key = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
-        late_key = shortened_mcp_name("docs__v2", LONG_MCP_MEMBER)
+        docs_key = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+        v2_key = shortened_mcp_name("docs__v2", LONG_MCP_MEMBER)
         case_key = f"mcp__docs__{DOCS_CASE_VARIANT}"
-        assert len({first_key, late_key, case_key}) == 3
-        assert first_key.lower() == case_key.lower()
+        assert len({docs_key, v2_key, case_key}) == 3
+        assert docs_key.lower() == case_key.lower()
+        docs_first = first_server == "docs"
+        late_server = "docs__v2" if docs_first else "docs"
+        first_key, late_key = (docs_key, v2_key) if docs_first else (v2_key, docs_key)
+        first_gate, late_gate = (
+            ("release", "docs__v2/release") if docs_first else ("docs__v2/release", "release")
+        )
+        first_names = [first_key, case_key] if docs_first else [first_key]
+        late_names = [] if docs_first else [case_key]
         configure(
             root,
             mode="long-name-first",
@@ -568,21 +576,35 @@ def check_codemode_late_name_collision(cli):
             extra_servers=[("docs__v2", "long-name-second")],
         )
 
-        # Both attempts are absent from the turn's dispatch registry. Publish
-        # docs first, then reuse its cached callable after docs__v2 publishes.
+        if prepublished:
+            # Direct servers settle before the first model request. Hold the
+            # other server until the script has saved and called the ready tool.
+            config_path = root / "mcp.json"
+            config = json.loads(config_path.read_text())
+            config["mcpServers"][first_server]["exposure"] = "direct"
+            config_path.write_text(json.dumps(config))
+            (root / first_gate).touch()
+
+        # Exercise both owner orders, with both servers pending or the first
+        # server already in the turn registry.
         calls = [
             ("codemode", {"code": f"""
 const firstKey = {json.dumps(first_key)};
 const lateKey = {json.dumps(late_key)};
 const caseKey = {json.dumps(case_key)};
-if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__"))) throw Error("an MCP tool arrived before release");
-await tools.write({{path: "release", content: "release docs"}});
-const docs = await describeNamespace("mcp__docs");
-const names = docs?.tools.map(tool => tool.name).sort();
-if (JSON.stringify(names) !== JSON.stringify([firstKey, caseKey].sort()))
-    throw Error("unexpected docs catalog after release: " + JSON.stringify(docs ?? null));
-if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing docs declaration");
-const callFirst = tools[firstKey];
+const startup = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__")).map(tool => tool.name).sort();
+const expectedStartup = {json.dumps(first_names if prepublished else [])}.sort();
+if (JSON.stringify(startup) !== JSON.stringify(expectedStartup)) throw Error("wrong startup catalog: " + startup);
+const startupCall = {json.dumps(prepublished)} ? tools[firstKey] : undefined;
+if (!{json.dumps(prepublished)}) {{
+    await tools.write({{path: {json.dumps(first_gate)}, content: "release first server"}});
+}}
+const firstCatalog = await describeNamespace({json.dumps(f"mcp__{first_server}")});
+const names = firstCatalog?.tools.map(tool => tool.name).sort();
+if (JSON.stringify(names) !== JSON.stringify({json.dumps(first_names)}.sort()))
+    throw Error("unexpected first catalog after release: " + JSON.stringify(firstCatalog ?? null));
+if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing first declaration");
+const callFirst = startupCall ?? tools[firstKey];
 const boundFirst = callFirst.bind(undefined, {{}});
 const firstCalls = [
     () => callFirst.apply(undefined, [{{}}]),
@@ -590,13 +612,16 @@ const firstCalls = [
     boundFirst,
 ];
 for (const call of firstCalls) {{
-    if ((await call()).content[0].text !== "late MCP greeting") throw Error("wrong docs result");
+    if ((await call()).content[0].text !== "late MCP greeting") throw Error("wrong first tool result");
 }}
 
 const mcp = tools.mcp;
-await tools.write({{path: "docs__v2/release", content: "release docs__v2"}});
-const late = await describeNamespace("mcp__docs__v2");
-if (late !== undefined) throw Error("unexpected docs__v2 catalog after release: " + JSON.stringify(late));
+await tools.write({{path: {json.dumps(late_gate)}, content: "release second server"}});
+const late = await describeNamespace({json.dumps(f"mcp__{late_server}")});
+const lateNames = {json.dumps(late_names)};
+if (lateNames.length === 0 ? late !== undefined :
+    JSON.stringify(late?.tools.map(tool => tool.name)) !== JSON.stringify(lateNames))
+    throw Error("unexpected second catalog after release: " + JSON.stringify(late));
 // Check calls and alias lookup before another discovery can refresh the visible names.
 const rejection = async call => {{
     try {{ await call(); }} catch (error) {{ return error.message; }}
@@ -605,7 +630,7 @@ const rejection = async call => {{
 const lateError = await rejection(() => tools[lateKey]({{}}));
 if (!lateError.includes("no callable tool named " + lateKey))
     throw Error("unexpected rejection for " + lateKey + ": " + JSON.stringify(lateError));
-for (const call of [() => callFirst({{}}), ...firstCalls]) {{
+for (const call of [() => callFirst({{}}), ...firstCalls, () => tools[firstKey]({{}})]) {{
     const error = await rejection(call);
     if (!error.includes("no callable tool named " + firstKey))
         throw Error("unexpected rejection for cached " + firstKey + ": " + JSON.stringify(error));
@@ -617,9 +642,11 @@ for (const call of [tools[caseKey], tools["Mcp" + alias], mcp[alias]]) {{
 }}
 const first = await describeTool(firstKey);
 const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
-if (first !== undefined || hits.length !== 1 || hits[0].name !== caseKey)
+if (first !== undefined || (await describeTool(lateKey)) !== undefined ||
+    hits.length !== 1 || hits[0].name !== caseKey)
     throw Error("unexpected discovery after collision: " + JSON.stringify({{first: first ?? null, hits}}));
 if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
+await tools.write({{path: "after-collision", content: "still writable"}});
 return "withdrawn calls rejected and case variant callable";
 """}),
             ("codemode", {"code": f"""
@@ -649,17 +676,24 @@ return "only the case variant in the startup catalog";
                 )
                 assert len(requests) == 2, requests
                 (first_released, first), (second_released, second) = requests
-                assert not first_released and second_released, requests
-                assert "codemode" in offered(first), first
+                assert first_released == (prepublished and docs_first) and second_released, requests
+                first_offered = offered(first)
+                assert "codemode" in first_offered, first
+                assert (first_key in first_offered) == prepublished, first
+                assert late_key not in first_offered, first
                 assert_script_results(second, 0, [
                     "withdrawn calls rejected and case variant callable",
                     "only the case variant in the startup catalog",
                 ], stderr=process.stderr)
-                assert (root / "called").read_text().splitlines() == [
-                    *([DOCS_LONG_MEMBER] * 3), *([DOCS_CASE_VARIANT] * 3),
-                ]
+                assert (root / "after-collision").read_text() == "still writable"
+                assert (root / "called").read_text().splitlines() == (
+                    [DOCS_LONG_MEMBER] * (3 if docs_first else 0) + [DOCS_CASE_VARIANT] * 3
+                )
                 assert (later / "listed").exists()
-                assert not (later / "called").exists()
+                if docs_first:
+                    assert not (later / "called").exists()
+                else:
+                    assert (later / "called").read_text().splitlines() == [LONG_MCP_MEMBER] * 3
             finally:
                 (root / "release").touch()
                 (later / "release").touch()
@@ -2485,8 +2519,12 @@ if __name__ == "__main__":
             check_foreground_deadline(cli)
         elif scenario in ("codemode-short-name-selected", "codemode-short-name-excluded"):
             check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
-        elif scenario == "codemode-late-name-collision":
-            check_codemode_late_name_collision(cli)
+        elif scenario.startswith("codemode-late-name-collision"):
+            check_codemode_late_name_collision(
+                cli,
+                "docs__v2" if scenario.endswith("-v2-first") else "docs",
+                "-registered" in scenario,
+            )
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):

@@ -1953,12 +1953,14 @@ withdrawn, including when the server is retired. A retired attempt that the
 script has seen settle no longer appears as connecting. A callable bound to a
 published name still requires that exact name in its captured owner's callable
 catalog.
-When two late-arriving servers publish the same unshortened tool name, that
-name stops selecting either owner. The discovery reply that observes the
-collision drops tools selected through the shared name from loose alias
-matching. Saved exact callables for withdrawn tools reject, and the next
-script starts with the updated selection. A tool selected by its own
-published name remains callable.
+When a server publishes an unshortened tool name shared by another server,
+that name stops selecting either owner. This also applies when the other
+server's tools were registered before the script started. Calls to withdrawn
+tools reject through saved functions and through fresh lookups of the exact
+published name. Discovery and loose alias matching omit withdrawn tools,
+while the current script's startup exports remain a snapshot. The next script
+starts with the updated selection. Tools selected by their own published names
+remain callable.
 The exact name takes precedence over generated and loose aliases in flat
 lookups and within the selected owner in dotted lookups. For example, a
 published `toString` tool is callable as `tools.mcp.docs.toString()` even

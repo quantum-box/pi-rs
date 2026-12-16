@@ -67,8 +67,14 @@ impl Catalog {
     }
 }
 
+pub(super) struct Lookup {
+    pub(super) answer: Value,
+    pub(super) published_owners: BTreeMap<String, String>,
+    pub(super) withdrawn_registered: BTreeSet<String>,
+}
+
 pub(super) struct Discovery {
-    pub(super) registered_count: usize,
+    pub(super) registered_names: BTreeSet<String>,
     // The startup catalog plus declarations actually returned to this script.
     pub(super) visible: Mutex<Catalog>,
     pub(super) pending: Vec<PendingToolNamespace>,
@@ -193,8 +199,13 @@ impl Discovery {
                 registered_owner = Some(owner);
             }
         }
-        registered_owner
-            .ok_or_else(|| format!("ambiguous namespace for {name}: use an exact flat tool name"))
+        registered_owner.ok_or_else(|| {
+            if matching_owners == 0 {
+                format!("no callable tool named {name}")
+            } else {
+                format!("ambiguous namespace for {name}: use an exact flat tool name")
+            }
+        })
     }
 
     pub(super) async fn call_pending(
@@ -423,11 +434,7 @@ impl Discovery {
         named
     }
 
-    pub(super) async fn lookup(
-        &self,
-        op: &str,
-        args: &[Value],
-    ) -> ExtensionResult<(Value, BTreeMap<String, String>)> {
+    pub(super) async fn lookup(&self, op: &str, args: &[Value]) -> ExtensionResult<Lookup> {
         let before_wait = self
             .visible
             .lock()
@@ -472,7 +479,7 @@ impl Discovery {
                 settled.insert(self.pending[index].name.clone());
             }
         }
-        let (catalog, connecting) = self.with_arrivals(&mut visible);
+        let (catalog, connecting, withdrawn_registered) = self.with_arrivals(&mut visible);
         let Catalog {
             documents,
             schemas,
@@ -480,7 +487,15 @@ impl Discovery {
             search_names,
             ..
         } = &catalog;
-        let arrived = &documents[visible.documents.len()..];
+        let known: BTreeSet<_> = visible
+            .documents
+            .iter()
+            .map(|doc| doc.tool.name.as_str())
+            .collect();
+        let arrived: Vec<_> = documents
+            .iter()
+            .filter(|doc| !known.contains(doc.tool.name.as_str()))
+            .collect();
 
         // Only names in the answer become visible to this script.
         let mut shown = BTreeSet::new();
@@ -544,11 +559,20 @@ impl Discovery {
         }
         // Include the full visible set so JavaScript can drop withdrawn
         // names from alias matching without changing its startup exports.
-        let published_owners = visible.documents[self.registered_count..]
+        let published_owners = visible
+            .documents
             .iter()
+            .filter(|doc| !self.registered_names.contains(&doc.tool.name))
             .map(|doc| (doc.tool.name.clone(), doc.namespace.clone()))
             .collect();
-        Ok((answer, published_owners))
+        Ok(Lookup {
+            answer,
+            published_owners,
+            withdrawn_registered: withdrawn_registered
+                .intersection(&self.registered_names)
+                .cloned()
+                .collect(),
+        })
     }
 
     pub(super) fn snapshot_startup(&mut self) -> Arc<Vec<SearchDocument>> {
@@ -557,17 +581,14 @@ impl Discovery {
             .get_mut()
             .expect("visible script tools")
             .clone();
-        let (startup, _) = self.with_arrivals(&mut initial);
+        let (startup, _, _) = self.with_arrivals(&mut initial);
         let documents = startup.documents.clone();
         *self.visible.get_mut().expect("visible script tools") = startup;
         documents
     }
 
-    fn with_arrivals(&self, visible: &mut Catalog) -> (Catalog, Vec<&str>) {
+    fn with_arrivals(&self, visible: &mut Catalog) -> (Catalog, Vec<&str>, BTreeSet<String>) {
         let mut connecting = Vec::new();
-        if self.pending.is_empty() {
-            return (visible.clone(), connecting);
-        }
         let settled = Arc::make_mut(&mut visible.settled_namespaces);
         let mut catalogs = Vec::new();
         for ns in &self.pending {
@@ -610,12 +631,18 @@ impl Discovery {
                 )
             })
             .collect();
-        let stale: BTreeSet<_> = visible.documents[self.registered_count..]
+        // The host applies the same live selection to MCP declarations that
+        // were already registered when the script started.
+        let withdrawn = self.host.withdrawn_script_mcp_tools();
+        let stale: BTreeSet<_> = visible
+            .documents
             .iter()
             .filter(|doc| {
-                available
-                    .get(doc.namespace.as_str())
-                    .is_none_or(|names| !names.contains(doc.tool.name.as_str()))
+                !self.registered_names.contains(&doc.tool.name)
+                    && (withdrawn.contains(&doc.tool.name)
+                        || available
+                            .get(doc.namespace.as_str())
+                            .is_none_or(|names| !names.contains(doc.tool.name.as_str())))
             })
             .map(|doc| doc.tool.name.clone())
             .collect();
@@ -634,6 +661,11 @@ impl Discovery {
         }
 
         let mut visible = visible.clone();
+        // Filter the answer without losing startup declarations that can
+        // become callable again if the competing server is removed.
+        if !withdrawn.is_empty() {
+            Arc::make_mut(&mut visible.documents).retain(|doc| !withdrawn.contains(&doc.tool.name));
+        }
         let mut known: BTreeSet<_> = visible
             .documents
             .iter()
@@ -641,7 +673,7 @@ impl Discovery {
             .collect();
         for (ns, catalog) in catalogs {
             for tool in catalog.tools {
-                if !known.insert(tool.name.clone()) {
+                if withdrawn.contains(&tool.name) || !known.insert(tool.name.clone()) {
                     continue;
                 }
                 let schema = catalog.output_schemas.get(&tool.name);
@@ -658,7 +690,7 @@ impl Discovery {
                 );
             }
         }
-        (visible, connecting)
+        (visible, connecting, withdrawn)
     }
 }
 
@@ -2750,7 +2782,7 @@ mod tests {
         let mut host = Late::with_servers(&["ready", "ready__v2"]);
         Arc::get_mut(&mut host).unwrap().gate = Some((key, tokio::sync::Semaphore::new(0)));
         let discovery = Discovery {
-            registered_count: 0,
+            registered_names: BTreeSet::new(),
             visible: Mutex::default(),
             pending: host.servers.clone(),
             host: host.clone(),
@@ -2763,7 +2795,11 @@ mod tests {
         assert!(futures_util::poll!(lookup.as_mut()).is_pending());
         assert_eq!(*host.waits.lock().unwrap(), [key]);
 
-        let (hits, owners) = discovery
+        let Lookup {
+            answer: hits,
+            published_owners: owners,
+            ..
+        } = discovery
             .lookup("search", &[json!("manual"), json!(8), json!("ready")])
             .await
             .unwrap();
@@ -2771,7 +2807,11 @@ mod tests {
         assert_eq!(owners.get(key).map(String::as_str), Some("mcp__ready"));
 
         host.gate.as_ref().unwrap().1.add_permits(1);
-        let (answer, owners) = lookup.await.unwrap();
+        let Lookup {
+            answer,
+            published_owners: owners,
+            ..
+        } = lookup.await.unwrap();
         let answer = answer.as_str().unwrap();
         assert!(answer.contains("tools.mcp__ready__v2__lookup("), "{answer}");
         assert!(!answer.contains("tools.mcp__ready__v2("), "{answer}");
@@ -2781,8 +2821,8 @@ mod tests {
         );
 
         // A fresh selection sees the exact tool published by the search.
-        let (answer, _) = discovery.lookup("api", &selectors).await.unwrap();
-        let answer = answer.as_str().unwrap();
+        let lookup = discovery.lookup("api", &selectors).await.unwrap();
+        let answer = lookup.answer.as_str().unwrap();
         assert!(answer.contains("tools.mcp__ready__v2("), "{answer}");
         assert!(
             !answer.contains("tools.mcp__ready__v2__lookup("),
@@ -2796,7 +2836,7 @@ mod tests {
         let host = Late::with_servers(&["stalled"]);
         let cancellation = CancellationToken::new();
         let discovery = Discovery {
-            registered_count: 0,
+            registered_names: BTreeSet::new(),
             visible: Mutex::default(),
             pending: host.servers.clone(),
             host: host.clone(),

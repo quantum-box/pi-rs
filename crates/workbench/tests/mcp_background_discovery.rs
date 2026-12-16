@@ -67,6 +67,13 @@ fn codemode_late_discovery_excludes_shortened_tools_by_logical_namespace() {
 #[test]
 fn codemode_late_discovery_rejects_ambiguous_logical_names_across_servers() {
     run_fixture("codemode-late-name-collision");
+    run_fixture("codemode-late-name-collision-v2-first");
+}
+
+#[test]
+fn codemode_late_discovery_withdraws_already_registered_mcp_tools() {
+    run_fixture("codemode-late-name-collision-registered");
+    run_fixture("codemode-late-name-collision-registered-v2-first");
 }
 
 #[test]
