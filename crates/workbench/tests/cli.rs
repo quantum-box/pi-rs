@@ -14284,16 +14284,67 @@ fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
 
 #[test]
 fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model() {
+    assert_qwen_token_plan_print_relay_resume(
+        &[
+            "QWEN4-MAX-PREVIEW",
+            "QWEN4-MAX-PREVIEW",
+            "Qwen4-Max-Preview",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn qwen_token_plan_print_keeps_imported_model_overrides_after_the_relay_reply() {
+    assert_qwen_token_plan_print_relay_resume(&["QWEN4-MAX-PREVIEW"; 2], Some("low"));
+}
+
+fn assert_qwen_token_plan_print_relay_resume(
+    advertised: &'static [&'static str],
+    imported_thinking: Option<&str>,
+) {
     let provider = "qwen-token-plan-individual";
     let saved = "qwen4-max-preview";
-    let advertised = [
-        "QWEN4-MAX-PREVIEW",
-        "QWEN4-MAX-PREVIEW",
-        "Qwen4-Max-Preview",
-    ];
     let current = "qwen4-max";
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().canonicalize().unwrap();
+    let history = workspace.join("history.jsonl");
+    if let Some(level) = imported_thinking {
+        let source = workspace.join("pi.jsonl");
+        let entries = [
+            json!({"type":"session","version":3,"cwd":workspace}),
+            json!({"type":"message","id":"user","parentId":null,"message":{"role":"user","content":"saved conversation"}}),
+            json!({"type":"model_change","id":"model","parentId":"user","provider":provider,"modelId":saved}),
+            json!({"type":"thinking_level_change","id":"thinking","parentId":"model","thinkingLevel":level}),
+        ];
+        let mut file = std::fs::File::create(&source).unwrap();
+        for entry in entries {
+            writeln!(file, "{entry}").unwrap();
+        }
+        drop(file);
+        let output = isolated_cli_command(&workspace)
+            .args(["--offline", "--no-trust", "--no-mcp", "--session"])
+            .arg(&history)
+            .arg("import")
+            .arg(&source)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider), saved, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
     std::fs::write(
         workspace.join("settings.json"),
         json!({
@@ -14309,16 +14360,6 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
             .to_string(),
     )
     .unwrap();
-    let mut session = Session::open(workspace.join("history.jsonl")).unwrap();
-    session.set_working_directory(&workspace).unwrap();
-    session
-        .select_provider_model(Some(provider), saved, None)
-        .unwrap();
-    session
-        .append_user_with_images("saved conversation".into(), vec![], None)
-        .unwrap();
-    drop(session);
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!(
         "http://{}/v1/chat/completions",
@@ -14402,12 +14443,16 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
     }
 
     let (listings, requests) = server.join().unwrap();
-    assert_eq!(listings, advertised);
-    for (body, model) in requests.iter().zip(advertised) {
+    assert_eq!(listings.as_slice(), advertised);
+    for (body, &model) in requests.iter().zip(advertised) {
         assert_eq!(body["model"], model, "{body}");
         assert_eq!(body["max_tokens"], 8192, "{body}");
         assert_eq!(body["enable_thinking"], true, "{body}");
-        assert_eq!(body["reasoning_effort"], "xhigh", "{body}");
+        assert_eq!(
+            body["reasoning_effort"],
+            imported_thinking.unwrap_or("xhigh"),
+            "{body}"
+        );
     }
     let fresh = requests.last().unwrap();
     assert_eq!(fresh["model"], current, "{fresh}");
@@ -14758,6 +14803,61 @@ fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
             assert_eq!(state["model"]["id"], current, "{events:?}");
             assert_eq!(state["model"]["maxTokens"], 262_144, "{events:?}");
         }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_relay_startup_scope_prefers_exact_model_spelling() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
+    for (pattern, expected, max_tokens, thinking) in [
+        (preview.to_owned(), preview, 8192, "xhigh"),
+        (format!("{provider}/{preview}"), preview, 8192, "xhigh"),
+        (uppercase.to_owned(), uppercase, 393_216, "low"),
+        ("Qwen4-Max-Preview".into(), uppercase, 393_216, "low"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"low",
+                "enabledModels":[pattern],
+                "modelThinkingLevels":{(format!("{provider}/{preview}")):"xhigh"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{(preview):{"maxTokens":8192}}}}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![uppercase, preview])]);
+        let events = qwen_relay_rpc_events(
+            root.path(),
+            &endpoint,
+            [json!({"id":"startup", "type":"get_state"})],
+        );
+        let response = events
+            .iter()
+            .find(|event| event["id"] == "startup")
+            .unwrap();
+        let state = &response["data"];
+        assert_eq!(state["model"]["id"], expected, "{pattern}: {response}");
+        assert_eq!(
+            state["model"]["maxTokens"], max_tokens,
+            "{pattern}: {response}"
+        );
+        assert_eq!(state["thinkingLevel"], thinking, "{pattern}: {response}");
         server.join().unwrap();
     }
 }

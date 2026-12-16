@@ -2412,12 +2412,33 @@ impl Session {
         model: &str,
         thinking: Option<&str>,
     ) -> Result<()> {
+        self.select_provider_model_inner(provider, model, thinking, false)
+    }
+
+    /// Retain a selection from Pi history when a relay requires a different model ID.
+    /// A matching imported model change needs a native selection to survive the reply.
+    pub fn select_provider_model_for_relay(
+        &mut self,
+        provider: &str,
+        model: &str,
+        thinking: Option<&str>,
+    ) -> Result<()> {
+        self.select_provider_model_inner(Some(provider), model, thinking, true)
+    }
+
+    fn select_provider_model_inner(
+        &mut self,
+        provider: Option<&str>,
+        model: &str,
+        thinking: Option<&str>,
+        retain_imported_selection: bool,
+    ) -> Result<()> {
         if model.trim().is_empty() {
             return Err(Error::Config("model name is empty".into()));
         }
         if self.model_selection() != Some((model.into(), thinking.map(str::to_owned)))
             || self.model_provider() != provider
-            || self.has_imported_response_since_selection()
+            || self.imported_selection_needs_native_record(retain_imported_selection)
             || self.has_only_thinking_selection()
         {
             self.append(Event::ModelSelected {
@@ -2574,7 +2595,9 @@ impl Session {
     // A Pi assistant may have been routed to another model after the last
     // explicit selection. Without the host catalog we cannot resolve virtual
     // models here, so persist an explicit user selection instead of deduping it.
-    fn has_imported_response_since_selection(&self) -> bool {
+    // When resuming via a relay alias, pin an imported model change before
+    // the first native reply can supersede it.
+    fn imported_selection_needs_native_record(&self, retain_imported_selection: bool) -> bool {
         let branch = self.branch();
         for (index, record) in branch.iter().enumerate().rev() {
             match &record.event {
@@ -2585,7 +2608,7 @@ impl Session {
                 } => return false,
                 Event::SourceEntry { format, entry } if format == "pi" => {
                     if entry["type"] == "model_change" {
-                        return false;
+                        return retain_imported_selection;
                     }
                     if entry["type"] == "message"
                         && entry["message"]["role"] == "assistant"

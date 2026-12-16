@@ -175,10 +175,13 @@ Pi v1.6.0 held the first model response open while exercising the pickers,
 direct commands, and Save as Default. The queued follow-up used the newly
 selected model or thinking level, and only saving changed the global default.
 Model scopes (`--models` and `enabledModels`) add all available providers that
-share an exact unqualified model ID and warn about the ambiguity. A literal ID
-containing glob characters takes precedence over glob expansion across providers,
-with an optional thinking suffix applied to the selected models. Bare partial
-scope matches are ranked across the available catalogs. If the winning ID is
+match an unqualified model ID and warn about the ambiguity. Within a provider,
+pi-rs uses the first case-insensitive match in catalog order. For Qwen Token
+Plan, an exact spelling takes precedence so a relay can route two IDs that
+differ only by case. A literal ID containing glob characters takes precedence
+over glob expansion across providers, with an optional thinking suffix applied
+to the selected models. Bare partial scope matches are ranked across the
+available catalogs. If the winning ID is
 shared, all matching providers are included and a warning names them.
 The native exact display-name shortcut remains available for scopes.
 With no explicit provider or endpoint, a known `--model` ID can select the only
@@ -568,11 +571,13 @@ Restoring a session with conversation history in print, interactive, or RPC
 mode checks the relay catalog for a retired model saved in that history when
 the route has no complete catalog and endpoint probes are allowed. If the
 saved ID still matches, restoration sends the relay's advertised spelling
-and keeps the saved ID in the session selection. Later resumes can resolve
-the current relay spelling and reuse the saved ID's overrides. A thinking
-level change during a request in interactive or RPC mode preserves the saved ID
-even if the request fails before recording an assistant reply. Image resizing
-and tool execution keep using the advertised model's effective settings. When
+and keeps the saved ID in the session selection. For an imported Pi branch,
+pi-rs records the saved ID and thinking level before requesting a reply
+through the relay alias. Later resumes can resolve the current relay spelling
+and reuse the saved ID's overrides. A thinking level change during a request
+in interactive or RPC mode preserves the saved ID even if the request fails
+before recording an assistant reply. Image resizing and tool execution keep
+using the advertised model's effective settings. When
 the history has no recorded thinking level, restoration can use the saved
 model's configured level. Explicit RPC
 selection uses the advertised ID's
@@ -586,7 +591,9 @@ invalidates the old list and its advertised spelling. Changing `httpProxy`
 also invalidates the previous catalog, including when switching to a session
 in the same directory. The next session selection fetches a fresh list when
 it needs that relay, and earlier lookups cannot publish against the changed
-configuration.
+configuration. Scoped RPC `cycle_model` also skips models absent from the
+latest applicable Qwen relay or Ollama listing. An explicit model definition
+or a separate model route keeps the scoped choice available.
 If the relay confirms retirement, the first available scoped model takes
 precedence over the provider fallback. When discovery remains
 unavailable, RPC `set_model` can return to a retired relay model retained at
