@@ -669,7 +669,9 @@ mod tests {
             json!({"type":"text","text":"following block"}),
         ];
         let mut expanded = wrapped.clone();
-        expand_bound_tool_images(&mut expanded, Some(true));
+        expand_bound_tool_images(&mut expanded, Some(true), |mime| mime == "image/jpeg");
+        assert_eq!(expanded, wrapped);
+        expand_bound_tool_images(&mut expanded, Some(true), |mime| mime == "image/png");
         assert_eq!(expanded, native);
 
         let mut request = read_request("", Some(true));
@@ -707,7 +709,7 @@ mod tests {
         let mut request = read_request("", Some(true));
         let blocks = vec![json!({"type":"text","text":text})];
         let mut expanded = blocks.clone();
-        expand_bound_tool_images(&mut expanded, Some(true));
+        expand_bound_tool_images(&mut expanded, Some(true), |mime| mime == "image/png");
         assert_eq!(expanded, blocks);
         request.request.tool_blocks.insert(
             1,
@@ -807,7 +809,7 @@ mod tests {
         }
         .tool_content();
         let mut blocks = vec![json!({"type":"text","text":envelope})];
-        expand_bound_tool_images(&mut blocks, Some(true));
+        expand_bound_tool_images(&mut blocks, Some(true), |mime| mime == "image/png");
         let binding = MessageContentBlocks {
             message_id: uuid::Uuid::new_v4(),
             blocks,
