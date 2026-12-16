@@ -455,9 +455,49 @@ thread_local! {
     static BEFORE_INHERITED_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
+fn is_foreground_tool_child(
+    tasks: &task_store::TaskStore<'_>,
+    owner: &TaskOwner,
+    edge: &Edge,
+) -> Result<bool, Error> {
+    if edge.mode != Mode::Foreground || &edge.task_owner != owner {
+        return Ok(false);
+    }
+    let task = tasks
+        .load(edge.task)
+        .map_err(crate::task_scheduler::Error::from)?;
+    Ok(task.is_some_and(|stored| stored.task.is_task_tool() && stored.task.owner() == owner))
+}
+
 impl Harness {
-    /// Scan at most `scan_budget` (1..=256) ownership edges for one task.
-    /// Each page is a separate snapshot and must not authorize graph writes.
+    /// List saved foreground children readable through `foreground_subagent_view`.
+    /// Only direct tool-owned children of this conversation are included.
+    pub fn foreground_subagent_ids(&self, parent: Uuid) -> Result<Vec<Uuid>, Error> {
+        let store = self.subagent_store()?;
+        let owner = TaskOwner::Conversation(parent);
+        let prefix = ownership_edge::PREFIX;
+        let mut candidates = Vec::new();
+        store.visit_prefixes_bounded(&[(prefix, prefix.len() + 16, 4096)], |key, entry| {
+            let edge = ownership_edge::decode(&key, entry)
+                .map_err(|error| Error::Invalid(error.to_string()))?
+                .edge;
+            if edge.task_owner == owner && edge.mode == Mode::Foreground {
+                candidates.push(edge);
+            }
+            Ok::<_, Error>(())
+        })?;
+
+        // Read task records after releasing the ownership snapshot.
+        let tasks = task_store::TaskStore::new(store);
+        let mut children = Vec::new();
+        for edge in candidates {
+            if is_foreground_tool_child(&tasks, &owner, &edge)? {
+                children.push(edge.child);
+            }
+        }
+        Ok(children)
+    }
+
     /// Read a direct tool-owned foreground conversation, including after
     /// its tool has settled. Ownership is checked independently of the live view.
     pub fn foreground_subagent_view(
@@ -472,20 +512,15 @@ impl Harness {
             .map_err(|error| Error::Invalid(error.to_string()))?
             .ok_or(Error::NotFound)?
             .edge;
-        let expected_owner = TaskOwner::Conversation(parent);
-        if edge.mode != Mode::Foreground || edge.task_owner != expected_owner {
-            return Err(Error::NotFound);
-        }
-        let task = task_store::TaskStore::new(store)
-            .load(edge.task)
-            .map_err(crate::task_scheduler::Error::from)?
-            .ok_or(Error::NotFound)?;
-        if !task.task.is_task_tool() || task.task.owner() != &expected_owner {
+        let owner = TaskOwner::Conversation(parent);
+        if !is_foreground_tool_child(&task_store::TaskStore::new(store), &owner, &edge)? {
             return Err(Error::NotFound);
         }
         self.view(child, limit)
     }
 
+    /// Scan at most `scan_budget` (1..=256) ownership edges for one task.
+    /// Each page is a separate snapshot and must not authorize graph writes.
     pub fn scan_task_owned_subagents(
         &self,
         task: Uuid,
@@ -1572,6 +1607,93 @@ mod tests {
             .save(&[Save::Create(&task)])
             .unwrap();
         (task.id(), owner)
+    }
+
+    #[test]
+    fn foreground_child_history_requires_direct_foreground_tool_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut h = Harness::open_paused(&path, options()).unwrap();
+        let (generic_task, owner) = setup(&mut h);
+        let TaskOwner::Conversation(parent) = owner else {
+            unreachable!();
+        };
+        let other_parent = h.create_conversation(config()).unwrap();
+        let make_tool_task = |owner| {
+            let task = Task::new(
+                Uuid::new_v4(),
+                owner,
+                Checkpoint {
+                    phase: "start".into(),
+                    data: serde_json::Value::Null,
+                },
+                1,
+            )
+            .unwrap()
+            .into_task_tool();
+            TaskStore::new(h.subagent_store().unwrap())
+                .save(&[Save::Create(&task)])
+                .unwrap();
+            task.id()
+        };
+        let task = make_tool_task(TaskOwner::Conversation(parent));
+        let other_tool_task = make_tool_task(TaskOwner::Conversation(other_parent));
+        let own = h
+            .ensure_task_owned_subagent(
+                task,
+                TaskOwner::Conversation(parent),
+                "own",
+                config(),
+                Mode::Foreground,
+            )
+            .unwrap()
+            .child;
+        let background = h
+            .ensure_task_owned_subagent(
+                task,
+                TaskOwner::Conversation(parent),
+                "background",
+                config(),
+                Mode::Background,
+            )
+            .unwrap()
+            .child;
+        let generic = h
+            .ensure_task_owned_subagent(
+                generic_task,
+                TaskOwner::Conversation(parent),
+                "generic",
+                config(),
+                Mode::Foreground,
+            )
+            .unwrap()
+            .child;
+        let other = h
+            .ensure_task_owned_subagent(
+                other_tool_task,
+                TaskOwner::Conversation(other_parent),
+                "other",
+                config(),
+                Mode::Foreground,
+            )
+            .unwrap()
+            .child;
+
+        drop(h);
+        let h = Harness::open_paused(&path, options()).unwrap();
+        assert_eq!(h.foreground_subagent_ids(parent).unwrap(), [own]);
+        assert_eq!(h.foreground_subagent_ids(other_parent).unwrap(), [other]);
+        let limit = std::num::NonZeroUsize::MIN;
+        for child in [other, background, generic] {
+            assert!(matches!(
+                h.foreground_subagent_view(parent, child, limit),
+                Err(Error::NotFound)
+            ));
+        }
+        assert!(matches!(
+            h.foreground_subagent_view(other_parent, own, limit),
+            Err(Error::NotFound)
+        ));
     }
 
     #[test]

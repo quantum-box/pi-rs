@@ -3185,6 +3185,14 @@ impl Conversation {
             _ => None,
         }
     }
+    /// The current tool while its execution is in progress.
+    pub fn running_tool_call(&self) -> Option<&ToolCall> {
+        match self.phase {
+            Phase::ToolRunning { .. } | Phase::TaskPending { .. } => self.active_tool_call(),
+            _ => None,
+        }
+    }
+
     /// Identity of the answer settling a submission. Older persisted answers
     /// predate answer IDs and return None.
     pub fn answer_id(&self, submission: Uuid) -> Option<Uuid> {
@@ -30138,6 +30146,11 @@ impl Scheduler {
     ) -> Result<Option<crate::document::Document>, Error> {
         self.harness.document(address)
     }
+    /// List saved direct foreground children of the parent's durable tools.
+    pub fn foreground_subagent_ids(&self, parent: Uuid) -> Result<Vec<Uuid>, Error> {
+        self.harness.foreground_subagent_ids(parent)
+    }
+
     /// Read a direct foreground child of one of the parent's durable tools.
     pub fn foreground_subagent_view(
         &self,

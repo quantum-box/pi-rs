@@ -2155,6 +2155,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         include_bytes!("../../workbench/tests/fixtures/gemini-decision-images/sample.png"),
     )
     .unwrap();
+    let start_output = workspace.join("start-output");
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2185,7 +2186,14 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 2 => {
                     let input = request["input"].to_string();
                     assert!(input.contains("tool unavailable"), "{request}");
-                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash","arguments":"{\"command\":\"printf CHILD_RUNNING; n=0; while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; test -f release && printf CHILD_FINISHED\"}"})
+                    let command = concat!(
+                        "wait_for_file() { n=0; while [ ! -f \"$1\" ] && [ $n -lt 600 ]; ",
+                        "do n=$((n+1)); sleep 0.05; done; test -f \"$1\"; }; ",
+                        "wait_for_file start-output && printf CHILD_RUNNING && ",
+                        "wait_for_file release && printf CHILD_FINISHED"
+                    );
+                    json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash",
+                        "arguments":json!({"command":command}).to_string()})
                 }
                 3 => {
                     json!({"type":"function_call","id":"fc_plain","call_id":"call_plain","name":"read","arguments":"{\"path\":\"plain.json\"}"})
@@ -2282,6 +2290,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         }
     };
     let deadline = Instant::now() + Duration::from_secs(25);
+    let mut output_allowed = false;
     let mut count = 0;
     loop {
         assert!(
@@ -2303,12 +2312,19 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             }
         };
         assert_eq!(frame["success"], true, "{frame}");
-        if frame["data"]["toolProgress"]["state"] == "running"
-            && frame["data"]["toolProgress"]["partial"]["content"]
-                .to_string()
-                .contains("CHILD_RUNNING")
-        {
-            break;
+        if frame["data"]["toolProgress"]["state"] == "running" {
+            assert_eq!(frame["data"]["isRunning"], true, "{frame}");
+            assert_eq!(frame["data"]["activeTool"], "bash", "{frame}");
+            let partial = &frame["data"]["toolProgress"]["partial"]["content"];
+            if !output_allowed {
+                // Wait for bash's initial empty progress update before it can print.
+                if *partial == json!([]) {
+                    std::fs::write(&start_output, b"go").unwrap();
+                    output_allowed = true;
+                }
+            } else if partial.to_string().contains("CHILD_RUNNING") {
+                break;
+            }
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -2400,31 +2416,64 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         .unwrap();
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different provider route"));
-    let resumed = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-        .env("OPENAI_API_KEY", "fixture-key")
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "--endpoint",
-            &endpoint,
-            "--conversation",
-            &root,
-            "--rpc",
-            "--foreground-child-tool",
-            "bash",
-            "--foreground-child-tool",
-            "read",
-            "--coding-tools",
-        ])
-        .arg(&workspace)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert!(
-        resumed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&resumed.stderr)
-    );
+    let read_saved = |session_args: &[&str]| {
+        let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--rpc",
+                "--foreground-child-tool",
+                "bash",
+                "--foreground-child-tool",
+                "read",
+                "--coding-tools",
+            ])
+            .arg(&workspace)
+            .args(session_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = rpc.stdin.take().unwrap();
+            for request in [
+                json!({"type":"get_state","id":"session"}),
+                json!({"type":"list_foreground_subagents","id":"list","sessionId":root}),
+                json!({"type":"get_foreground_subagent","id":"read",
+                    "sessionId":root,"conversationId":child}),
+            ] {
+                writeln!(stdin, "{request}").unwrap();
+            }
+        }
+        let [state, list, result]: [Value; 3] =
+            frames(rpc.wait_with_output().unwrap()).try_into().unwrap();
+        assert_eq!(state["id"], "session");
+        assert_eq!(list["id"], "list");
+        assert_eq!(result["id"], "read");
+        (state, list, result)
+    };
+
+    let (_, saved, reopened) = read_saved(&["--conversation", &root]);
+    assert_eq!(saved["success"], true, "{saved}");
+    assert_eq!(saved["data"]["sessionId"], root);
+    assert_eq!(saved["data"]["conversationIds"], json!([child]));
+    assert_eq!(reopened["success"], true, "{reopened}");
+    assert_eq!(reopened["data"]["conversationId"], child);
+    assert_eq!(reopened["data"]["isRunning"], false);
+    assert_eq!(reopened["data"]["messages"], frame["data"]["messages"]);
+
+    let (other, listing, denied) = read_saved(&["--model", "fixture"]);
+    let other_id = other["data"]["sessionId"].as_str().unwrap();
+    assert_ne!(other_id, root);
+    assert_eq!(listing["success"], true, "{listing}");
+    assert_eq!(listing["data"]["sessionId"], other_id);
+    assert_eq!(listing["data"]["conversationIds"], json!([]));
+    assert_eq!(denied["success"], false, "{denied}");
+    assert!(denied.get("data").is_none());
 }
 
 #[test]
