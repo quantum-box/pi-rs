@@ -52,8 +52,7 @@ impl NativeExtensionLoader {
         let mut executable_flags = BTreeMap::new();
         for source in &self.sources {
             if let NativeExtensionSource::Executable { path, flags } = source {
-                if !path.is_absolute()
-                    || path.components().any(|part| part == Component::ParentDir)
+                if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir)
                 {
                     return Err(Error::Config(format!(
                         "extension executable grant must be absolute without parent components: {}",
