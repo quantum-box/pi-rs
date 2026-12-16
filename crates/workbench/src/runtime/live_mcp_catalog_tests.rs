@@ -1552,9 +1552,49 @@ async fn live_mcp_catalog_projects_images_after_background_discovery() {
 }
 
 async fn check_shortened_resource_projection(allow_background: bool) {
-    use pi_rs::{ImageContent, Message, ModelRequest, ToolCall, ToolContext};
+    use pi_rs::{ImageContent, Message, Model, ModelEvent, ModelRequest, ModelStream, ToolCall};
 
     const READ_TOOL: &str = "mcp__ssssssssssssssssssssssssssssssssssssssssssssssssss_5ef8d296";
+
+    struct ReadImageModel(Arc<LiveMcpCatalog>);
+
+    #[async_trait::async_trait]
+    impl Model for ReadImageModel {
+        async fn stream(&self, mut request: ModelRequest) -> Result<ModelStream> {
+            self.0.project_model_results(&mut request);
+            let result = request.messages.iter().find_map(|message| match message {
+                Message::Tool { content, .. } => Some(content),
+                _ => None,
+            });
+            let events = if let Some(content) = result {
+                assert_eq!(
+                    pi_rs::extract_tool_images(content.clone()).1,
+                    [ImageContent {
+                        data: "YQ==".into(),
+                        mime_type: "image/png".into(),
+                    }]
+                );
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            } else {
+                assert!(request.tools.iter().any(|tool| tool.name == READ_TOOL));
+                vec![Ok(ModelEvent::Complete {
+                    calls: vec![ToolCall {
+                        id: "read".into(),
+                        name: READ_TOOL.into(),
+                        arguments: json!({"uri":"mock://image"}).to_string(),
+                    }],
+                    usage: None,
+                })]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/image-resource", listener.local_addr().unwrap());
@@ -1615,68 +1655,42 @@ async fn check_shortened_resource_projection(allow_background: bool) {
             state.servers.push(server);
         }
         assert!(registry.has_tool(READ_TOOL));
-        let server = model_catalog.servers().into_iter().next().unwrap();
-        let read = server
-            .tools()
-            .into_iter()
-            .find(|tool| tool.spec().name == READ_TOOL)
+        let session_path = workspace.path().join("reader.jsonl");
+        let model = Arc::new(ReadImageModel(model_catalog));
+        let mut sdk = pi_rs::SessionBuilder::new(model.clone(), "fixture")
+            .registry(registry)
+            .open(&session_path)
             .unwrap();
+        assert_eq!(sdk.prompt("Read the image").await.unwrap(), "done");
+        {
+            let journal = sdk.journal().unwrap();
+            let result = journal
+                .records()
+                .iter()
+                .find(|record| matches!(&record.event, pi_rs::Event::ToolFinished { .. }))
+                .unwrap();
+            let pi_rs::Event::ToolFinished { outcome, .. } = &result.event else {
+                unreachable!();
+            };
+            let body: serde_json::Value = serde_json::from_str(&outcome.tool_content()).unwrap();
+            assert_eq!(body["data"]["contents"][0]["blob"], "YQ==");
+            assert!(body["data"].get("piRsResourceReader").is_none());
+            assert_eq!(
+                journal.record_metadata(result.id).unwrap()["piRsResourceReader"],
+                READ_TOOL
+            );
+        }
+        drop(sdk);
 
-        let arguments = json!({"uri":"mock://image"});
-        let outcome = read
-            .invoke(
-                arguments.clone(),
-                ToolContext {
-                    operation_id: uuid::Uuid::new_v4(),
-                    cancellation: CancellationToken::new(),
-                },
-            )
-            .await;
-        assert!(!outcome.is_error(), "{outcome:?}");
-        let raw = outcome.tool_content();
-        let response: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(response["data"]["contents"][0]["blob"], "YQ==");
-
-        let mut request = ModelRequest {
-            model: "fixture".into(),
-            max_output_tokens: 1,
-            tools: vec![read.spec()],
-            messages: vec![
-                Message::Assistant {
-                    content: String::new(),
-                    replay: None,
-                    calls: vec![ToolCall {
-                        id: "read".into(),
-                        name: READ_TOOL.into(),
-                        arguments: arguments.to_string(),
-                    }],
-                },
-                Message::Tool {
-                    call_id: "read".into(),
-                    content: raw,
-                    is_error: false,
-                    is_structured: Some(outcome.is_structured()),
-                },
-            ],
-        };
-        model_catalog.project_model_results(&mut request);
-        let Message::Tool {
-            content,
-            is_structured,
-            ..
-        } = &request.messages[1]
-        else {
-            panic!("expected resource read result");
-        };
-        assert_eq!(*is_structured, Some(true));
-        assert_eq!(
-            pi_rs::extract_tool_images(content.clone()).1,
-            [ImageContent {
-                data: "YQ==".into(),
-                mime_type: "image/png".into(),
-            }]
-        );
         catalog.close().await;
+        // Reopen without the server or its registry. The saved execution still identifies the read.
+        let mut reopened = pi_rs::SessionBuilder::new(model, "fixture")
+            .open(&session_path)
+            .unwrap();
+        assert_eq!(
+            reopened.prompt("Review the earlier image").await.unwrap(),
+            "done"
+        );
     };
     let result = tokio::time::timeout(Duration::from_secs(15), scenario).await;
     peer.abort();
