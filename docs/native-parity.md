@@ -633,8 +633,9 @@ For scoped discovery on a custom Qwen relay, `--model provider/id` looks for
 both the short `id` and the literal `provider/id`, with exact matches taking
 precedence over case-insensitive matches. A matching configured model or
 known ID with model overrides keeps its request settings.
-Metadata-only `modelOverrides` keys require a known or advertised ID to
-participate in selection. Overrides that supply model-specific authorization
+Metadata-only `modelOverrides` entries refine request settings for the exact
+selected ID. When selection finds a retired ID in the relay catalog, it uses
+the advertised spelling. Overrides that supply model-specific authorization
 can also identify a separate route.
 An exact advertised spelling uses its own settings even when a differently
 cased configured model uses the same URL. An exact bundled ID keeps its URL

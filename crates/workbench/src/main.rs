@@ -1714,13 +1714,7 @@ impl Cli {
                 .model_overrides(provider)
                 .filter_map(|(id, metadata)| {
                     let known = self.model_profiles.has_model_definition(provider, id);
-                    let confirmed_retired = model_selection::retired_builtin_model_id(provider, id)
-                        .is_some()
-                        && advertised_on_route
-                            .iter()
-                            .any(|listed| listed.eq_ignore_ascii_case(id));
                     (known
-                        || confirmed_retired
                         || (metadata.supplies_authorization_header()
                             && overrides_authorization(id)))
                     .then_some(id)
@@ -1773,11 +1767,7 @@ impl Cli {
                     .filter(matches)
                     .collect(),
             )?;
-            let catalog = known.iter().map(String::as_str).filter(matches).chain(
-                // A relay listing can confirm a retired ID for compatibility metadata.
-                model_selection::retired_builtin_model_id(provider, id)
-                    .filter(|_| listed.is_some()),
-            );
+            let catalog = known.iter().map(String::as_str).filter(matches);
             let preferred = match configured {
                 Some(model) => Some(model),
                 None => unique(catalog.clone().collect())?.or_else(|| listed.clone()),
