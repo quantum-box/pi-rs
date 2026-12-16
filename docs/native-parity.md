@@ -1875,9 +1875,10 @@ discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
 a prompt will run the model, after command dispatch and input hooks. Catalog
-rechecks before the first model request share that deadline. When it expires,
-model requests and tool dispatch use the last available catalog while
-unfinished rechecks continue in the background. A failed `tools/list`
+rechecks before the first model request and before dispatching its tool calls
+share that deadline, including for catalogs first published in that request.
+When it expires, model requests and tool dispatch use the last available
+catalog while unfinished rechecks continue in the background. A failed `tools/list`
 recheck keeps the last successful catalog for model requests and tool calls.
 A subsequent successful recheck updates the catalog. Signing out cancels the
 server's outstanding recheck and closes its connection before reporting success.

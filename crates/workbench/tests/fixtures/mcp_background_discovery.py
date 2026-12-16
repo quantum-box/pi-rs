@@ -1392,6 +1392,7 @@ def check_replace_after_discovery(cli, scenario):
 
 
 def check_stalled_catalog_recheck(cli, scenario):
+    printed = scenario == "stalled-recheck-print"
     reconnect = scenario == "stalled-recheck-reconnect"
     sign_out = scenario.startswith("stalled-recheck-sign-out")
     stateful = sign_out or reconnect
@@ -1406,6 +1407,10 @@ def check_stalled_catalog_recheck(cli, scenario):
     premature_initialize = threading.Event()
     refreshing = threading.Event()
     release_refresh = threading.Event()
+    initial_listing = threading.Event()
+    release_initial = threading.Event()
+    release_recheck = threading.Event()
+    rejected_listing = threading.Event()
     initialize_count = 0
     list_count = 0
     tool = "mcp__fixture__hello"
@@ -1498,7 +1503,14 @@ def check_stalled_catalog_recheck(cli, scenario):
                 }
             elif method == "tools/list":
                 list_count += 1
-                if list_count == 2:
+                listing = list_count
+                if listing == 1 and not stateful:
+                    initial_listing.set()
+                    assert release_initial.wait(8), "initial tools/list was not released"
+                if listing == 2 and not stateful and not printed:
+                    (root / "gated").touch()
+                    assert release_recheck.wait(12), "catalog recheck was not released"
+                elif listing == 2:
                     # Withhold the first recheck response until the client cancels the POST.
                     self.connection.settimeout(20)
                     (root / "gated").touch()
@@ -1510,9 +1522,18 @@ def check_stalled_catalog_recheck(cli, scenario):
                     except TimeoutError:
                         pass
                     return
-                result = {"tools": [{"name": "hello", "inputSchema": {"type": "object"}}]}
+                if listing > 2 and not stateful:
+                    rejected_listing.set()
+                    self.reply(200, {
+                        "jsonrpc": "2.0", "id": request["id"],
+                        "error": {"code": -32603, "message": "fixture catalog recheck failed"},
+                    })
+                    return
+                name = "updated" if listing == 2 and release_recheck.is_set() else "hello"
+                result = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
             elif method == "tools/call":
                 assert request["params"]["name"] == "hello", request
+                assert not closed.is_set(), "the recheck closed before tools/call"
                 called.set()
                 result = {"content": [{"type": "text", "text": greeting}]}
             else:
@@ -1568,23 +1589,39 @@ def check_stalled_catalog_recheck(cli, scenario):
         env = {key: value for key, value in os.environ.items()
                if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
         try:
-            with model_fixture(root, calls=calls, wait_for_stdio=True) as (endpoint, requests, _, _, _):
+            with model_fixture(root, calls=calls, wait_for_stdio=not printed) as (endpoint, requests, _, _, _):
                 args = command(cli, root, endpoint) + [
-                    "--terminal-managed-worker", "--model-timeout-secs", "2",
-                    "--tool-timeout-secs", "1", "--session", str(root / "session.jsonl"), "serve",
+                    "--model-timeout-secs", "2", "--tool-timeout-secs", "1",
                 ]
+                prompt = "Use the fixture model"
+                if printed:
+                    args += ["--no-session", "--mode", "json", "--print", prompt]
+                else:
+                    args += ["--terminal-managed-worker", "--session", str(root / "session.jsonl"), "serve"]
                 with subprocess.Popen(
-                    args, cwd=root, env=env, stdin=subprocess.PIPE,
+                    args, cwd=root, env=env, stdin=subprocess.DEVNULL if printed else subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                 ) as process:
                     worker = Worker(process)
                     try:
-                        worker.expect("backend_ready")
-                        worker.send(type="prompt", content="Use the fixture model")
+                        if printed:
+                            worker.expect("agent_start")
+                        else:
+                            worker.expect("backend_ready")
+                            worker.send(type="prompt", content=prompt)
+                        if not stateful:
+                            # The runtime is built. Publish discovery during the first prompt.
+                            assert initial_listing.wait(5), "initial tools/list did not start"
+                            if not printed:
+                                worker.expect("agent_started")
+                            assert not requests, requests
+                            release_initial.set()
                         wait_for(root / "gated", 5)
-                        assert worker.expect("agent_settled")["success"]
+                        settled = worker.expect("agent_settled")
+                        assert (not settled["aborted"] if printed else settled["success"]), settled
                         assert tool in offered(requests[0][1]), requests
-                        assert not closed.is_set(), "the fixture recheck ended before verification"
+                        if not printed:
+                            assert not closed.is_set(), "the fixture recheck ended before verification"
 
                         if sign_out:
                             worker.send(type="mcp_status", inspect=True)
@@ -1696,13 +1733,32 @@ def check_stalled_catalog_recheck(cli, scenario):
                             assert {tool, "mcp__ready__hello"} <= offered(requests[1][1]), requests
                         else:
                             assert called.is_set(), "the published tool was never sent to the server"
+                            assert list_count == 2, "started another recheck with one still pending"
                             assert len(requests) == 2, requests
                             assert any(
                                 message.get("role") == "tool" and greeting in json.dumps(message)
                                 for message in requests[1][1]["messages"]
                             ), requests
+                            if not printed:
+                                # A later request must pick up the result of the outstanding recheck.
+                                release_recheck.set()
+                                updated = "mcp__fixture__updated"
+                                deadline = time.monotonic() + 5
+                                while updated not in offered(requests[-1][1]):
+                                    assert time.monotonic() < deadline, requests
+                                    worker.send(type="prompt", content="Check for the updated tool")
+                                    assert worker.expect("agent_settled")["success"]
+                                assert tool not in offered(requests[-1][1]), requests
 
-                        process.stdin.close()
+                                rejected_listing.clear()
+                                worker.send(type="prompt", content="Use the last successful catalog")
+                                assert worker.expect("agent_settled")["success"]
+                                assert rejected_listing.is_set(), "the next tools/list was never attempted"
+                                assert updated in offered(requests[-1][1]), requests
+                                assert tool not in offered(requests[-1][1]), requests
+
+                        if not printed:
+                            process.stdin.close()
                         assert process.wait(timeout=5) == 0
                         if sign_out:
                             assert initialize_count == 1, "sign-out unexpectedly reconnected"
@@ -1712,6 +1768,8 @@ def check_stalled_catalog_recheck(cli, scenario):
                             process.wait()
                         worker.reader.join()
         finally:
+            release_initial.set()
+            release_recheck.set()
             release_delete.set()
             release_refresh.set()
             mcp.shutdown()
@@ -1744,6 +1802,7 @@ if __name__ == "__main__":
             check(cli, scenario, "deferred")
         elif scenario in (
             "stalled-recheck-call",
+            "stalled-recheck-print",
             "stalled-recheck-reconnect",
             "stalled-recheck-sign-out",
             "stalled-recheck-sign-out-failure",

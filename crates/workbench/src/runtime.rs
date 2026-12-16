@@ -1469,6 +1469,7 @@ struct McpStartups {
     failed: std::collections::BTreeMap<String, FailedMcpStartup>,
     first_model_deadline: Option<tokio::time::Instant>,
     first_model_refreshed: bool,
+    first_dispatch_deadline: Option<tokio::time::Instant>,
     deferred_polls: std::collections::BTreeMap<String, McpCatalogPoll>,
     published_tool_names: McpToolNameOwners,
     earlier_catalogs: Vec<std::sync::Weak<McpExtension>>,
@@ -2062,6 +2063,11 @@ impl pi_rs::RegistryRefresher for LiveMcpCatalog {
     async fn refresh(&self, current: &Registry) -> Result<Option<pi_rs::RegistryUpdate>> {
         let update = self.reconcile(current, false).await?;
         let mut startups = self.startups.lock().expect("MCP startups");
+        // A catalog can first become visible in this update. Its first dispatch
+        // recheck shares the prompt deadline even if no poll was started earlier.
+        startups.first_dispatch_deadline = startups
+            .first_model_deadline
+            .filter(|_| !startups.first_model_refreshed);
         if startups.first_model_deadline.is_some() {
             startups.first_model_refreshed = true;
         }
@@ -2177,6 +2183,12 @@ impl LiveMcpCatalog {
         let _refresh = self.refresh.lock().await;
         let previous = self.snapshot();
         self.retire_changed_servers(&previous, &self.declared_configs(current));
+        let first_deadline = self
+            .startups
+            .lock()
+            .expect("MCP startups")
+            .first_dispatch_deadline
+            .take();
         let request_catalogs: Vec<_> = self
             .startups
             .lock()
@@ -2199,7 +2211,7 @@ impl LiveMcpCatalog {
                         .iter()
                         .any(|saved| server.shares_connection(saved)))
             {
-                let refreshed_server = self.poll_server(server, None).await?;
+                let refreshed_server = self.poll_server(server, first_deadline).await?;
                 refreshed.push(refreshed_server.clone());
                 catalog.push(refreshed_server);
             } else {
