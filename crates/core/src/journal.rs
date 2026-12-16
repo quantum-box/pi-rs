@@ -5910,32 +5910,55 @@ impl Session {
                 },
             ));
         }
-        messages.extend(conversation_entries(branch, operations));
+        messages.extend(self.conversation_entries(branch, operations));
+        messages
+    }
+
+    pub(crate) fn conversation_entries(
+        &self,
+        branch: &[&Record],
+        operations: Vec<(Invocation, OperationState)>,
+    ) -> Vec<(u64, Message)> {
+        let mut messages = conversation_entries(branch, operations);
         // Only a saved adapter assignment can identify a shortened resource read.
         // A current catalog could have reassigned the very same public name.
         for (source, message) in &mut messages {
-            if let Message::Tool {
+            let Message::Tool {
                 content,
                 is_structured: Some(true),
                 ..
             } = message
-                && let Some(reader) = self
-                    .record_metadata(*source)
-                    .and_then(|metadata| metadata.get("piRsResourceReader"))
-                    .and_then(serde_json::Value::as_str)
-                && let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(content)
+            else {
+                continue;
+            };
+            let Some(reader) = self
+                .record_metadata(*source)
+                .and_then(|metadata| metadata.get("piRsResourceReader"))
+            else {
+                continue;
+            };
+            let Ok(mut envelope) = serde_json::from_str::<serde_json::Value>(content) else {
+                continue;
+            };
+            if reader.as_bool() == Some(false) && envelope.is_object() {
+                // Carry provenance next to the data until MCP model projection.
+                envelope["piRsResourceReader"] = reader.clone();
+            } else if reader.is_string()
                 && let Some(data) = envelope.get_mut("data")
                 && data.is_object()
                 && data.get("piRsResourceReader").is_none()
             {
-                data["piRsResourceReader"] = serde_json::json!(reader);
-                if matches!(
+                data["piRsResourceReader"] = reader.clone();
+                if !matches!(
                     Outcome::mcp_projection_origin_in(data),
                     Some(("piRsResourceReader", _))
                 ) {
-                    *content = envelope.to_string();
+                    continue;
                 }
+            } else {
+                continue;
             }
+            *content = envelope.to_string();
         }
         messages
     }

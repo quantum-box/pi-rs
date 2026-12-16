@@ -3432,6 +3432,76 @@ for line in sys.stdin:
 "#;
 
     #[tokio::test]
+    async fn notified_catalog_retries_failed_listing_and_allows_manual_refresh() {
+        let script = r#"
+import json, sys
+
+lists = iter(["old", None, "updated", "manual"])
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    reply = {"jsonrpc": "2.0", "id": request["id"]}
+    if request["method"] == "initialize":
+        reply["result"] = {
+            "protocolVersion": "2025-11-25",
+            "serverInfo": {"name": "fixture", "version": "1"},
+            "capabilities": {"tools": {"listChanged": True}},
+        }
+    elif request["method"] == "tools/list":
+        name = next(lists)
+        if name is None:
+            reply["error"] = {"code": -32603, "message": "listing failed"}
+        else:
+            reply["result"] = {"tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+    elif request["method"] == "tools/call":
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+        reply["result"] = {"content": []}
+    else:
+        reply["error"] = {"code": -32601, "message": "Method unavailable"}
+    print(json.dumps(reply), flush=True)
+"#;
+        let command = if cfg!(windows) { "python" } else { "python3" };
+        let workspace = tempfile::tempdir().unwrap();
+        let config = serde_json::from_value(json!({
+            "command": command, "args": ["-c", script], "timeout": 5,
+        }))
+        .unwrap();
+        let server = McpExtension::connect("fixture", &config, workspace.path())
+            .await
+            .unwrap();
+        assert_eq!(server.remote_tool_names(), ["old"]);
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+
+        server
+            .connection
+            .service
+            .lock()
+            .await
+            .call_tool_once(serde_json::from_value(json!({"name": "old"})).unwrap())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.catalog.signal.revision.load(Ordering::SeqCst) == server.catalog.revision {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("tool list change notification");
+
+        assert!(server.refresh_if_changed().await.unwrap().is_none());
+        assert_eq!(server.remote_tool_names(), ["old"]);
+        let updated = server.refresh_if_changed().await.unwrap().unwrap();
+        assert_eq!(updated.remote_tool_names(), ["updated"]);
+        assert!(updated.refresh_if_changed().await.unwrap().is_none());
+
+        let refreshed = updated.refresh().await.unwrap();
+        assert_eq!(refreshed.remote_tool_names(), ["manual"]);
+        assert!(refreshed.refresh_if_changed().await.unwrap().is_none());
+        refreshed.close().await;
+    }
+
+    #[tokio::test]
     async fn codemode_names_mcp_output_types() {
         use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
 

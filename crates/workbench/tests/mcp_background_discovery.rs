@@ -139,6 +139,7 @@ fn mcp_dispatch_deadline_preserves_other_advertised_tool_calls() {
 #[test]
 fn mcp_published_tool_call_completes_during_a_stalled_catalog_recheck() {
     run_fixture("stalled-recheck-call");
+    run_fixture("stalled-recheck-print");
 }
 
 #[test]
