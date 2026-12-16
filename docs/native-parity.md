@@ -634,6 +634,9 @@ spelling when no configured or discovered ID matches. For scoped discovery
 on a custom Qwen relay, `--model provider/id` checks the spelling of `id`
 first, then checks the spelling of the literal `provider/id`. A matching
 configured model or known ID with model overrides keeps its request settings.
+Metadata-only `modelOverrides` keys require a known or advertised ID to
+participate in selection. Overrides that supply model-specific authorization
+can also identify a separate route.
 An exact advertised spelling uses its own settings even when a differently
 cased configured model uses the same URL. An exact bundled ID keeps its URL
 and request settings when discovery fails or a differently cased definition
@@ -647,6 +650,9 @@ model scope names only other providers. The original ID is used when the
 list has that exact spelling or offers no unique match on the same route.
 A case-insensitive configured match has precedence over the advertised
 spelling when both use the same route.
+With an explicitly supplied retired ID and no matching configured or advertised
+model, the relay request uses the command-line spelling. Model overrides and
+per-model thinking settings apply to that exact spelling.
 For a reference without an exact match, conflicting endpoints or authorization,
 including authorization from `modelOverrides`, require an exact model ID.
 Multiple configured or advertised spellings also require an exact ID. The

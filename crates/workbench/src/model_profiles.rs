@@ -516,6 +516,10 @@ enum Modality {
 }
 
 impl ModelMetadata {
+    pub(super) fn supplies_authorization_header(&self) -> bool {
+        self.headers.contains_key(AUTHORIZATION.as_str()) || self.headers.contains_key("x-api-key")
+    }
+
     fn with_model_defaults(mut self) -> Self {
         self.context_window.get_or_insert(128_000);
         self.max_tokens.get_or_insert(16_384);
@@ -2520,11 +2524,19 @@ impl Profiles {
             .flat_map(|profile| profile.models.iter().map(|model| model.id.as_str()))
     }
 
-    pub(super) fn model_override_ids(&self, provider: &Provider) -> impl Iterator<Item = &str> {
+    pub(super) fn model_overrides(
+        &self,
+        provider: &Provider,
+    ) -> impl Iterator<Item = (&str, &ModelMetadata)> {
         self.entries
             .get(provider.id())
             .into_iter()
-            .flat_map(|profile| profile.overrides.keys().map(String::as_str))
+            .flat_map(|profile| {
+                profile
+                    .overrides
+                    .iter()
+                    .map(|(id, metadata)| (id.as_str(), metadata))
+            })
     }
 
     pub(super) fn has_model_override(&self, provider: &Provider, id: &str) -> bool {

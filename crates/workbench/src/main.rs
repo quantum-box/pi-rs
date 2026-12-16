@@ -1698,11 +1698,30 @@ impl Cli {
         use model_selection::{Choice, literal_choice, thinking_suffix, unqualified};
 
         let provider = &self.provider;
-        let configured = || {
+        let overrides_authorization = |model: &str| {
+            let endpoint = self.model_endpoint_for(provider, Some(model));
             self.model_profiles
-                .configured_model_ids(provider)
-                .chain(self.model_profiles.model_override_ids(provider))
+                .header_settings(provider, endpoint, Some(model))
+                .overrides_catalog_authorization()
         };
+        let overrides = self
+            .model_profiles
+            .model_overrides(provider)
+            .filter_map(|(id, metadata)| {
+                // Metadata can refine an existing ID. An explicit authorization
+                // override can also identify a model-specific route.
+                let endpoint = self.model_endpoint_for(provider, Some(id));
+                let known = self
+                    .model_profiles
+                    .has_model_definition_for_endpoint(provider, id, endpoint);
+                (known || (metadata.supplies_authorization_header() && overrides_authorization(id)))
+                    .then_some(id)
+            });
+        let configured: Vec<_> = self
+            .model_profiles
+            .configured_model_ids(provider)
+            .chain(overrides)
+            .collect();
         let known = self.model_profiles.model_ids(provider);
         let advertised_on_route: Vec<_> = advertised
             .iter()
@@ -1732,11 +1751,6 @@ impl Cli {
         };
         let conflicting_route = |left: &str, right: &str| {
             let endpoint = self.model_endpoint_for(provider, Some(left));
-            let overrides_authorization = |model| {
-                self.model_profiles
-                    .header_settings(provider, endpoint, Some(model))
-                    .overrides_catalog_authorization()
-            };
             self.model_endpoint_for(provider, Some(right)) != endpoint
                 || self.model_profiles.model_adapter(provider, left)
                     != self.model_profiles.model_adapter(provider, right)
@@ -1744,13 +1758,13 @@ impl Cli {
                     && !self.models_share_catalog_route(provider, Some(left), Some(right)))
         };
         let exact = |id: &str| {
-            configured().any(|candidate| candidate == id)
+            configured.contains(&id)
                 || searchable.iter().any(|candidate| candidate == id)
                 || model_selection::retired_builtin_model_id(provider, id) == Some(id)
         };
         let folded = |id: &str| -> Result<Option<String>> {
             let matches = |candidate: &&str| candidate.eq_ignore_ascii_case(id);
-            let configured = unique(configured().filter(matches).collect())?;
+            let configured = unique(configured.iter().copied().filter(matches).collect())?;
             let listed = unique(
                 advertised_on_route
                     .iter()
@@ -1758,11 +1772,16 @@ impl Cli {
                     .filter(matches)
                     .collect(),
             )?;
+            let retired = model_selection::retired_builtin_model_id(provider, id);
+            if retired.is_some()
+                && listed.is_none()
+                && !known.iter().any(|model| model.eq_ignore_ascii_case(id))
+            {
+                // An override alone cannot confirm a retired model's relay spelling.
+                return Ok(Some(id.to_owned()));
+            }
             let catalog = known.iter().map(String::as_str).filter(matches).chain(
-                // A catalog match can refine retired spelling. Without that
-                // evidence, an explicitly supplied retired ID stays literal.
-                model_selection::retired_builtin_model_id(provider, id)
-                    .filter(|_| listed.is_some() || configured.is_some()),
+                retired.filter(|_| listed.is_some() || configured.is_some()),
             );
             let preferred = match configured {
                 Some(model) => Some(model),

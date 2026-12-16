@@ -13541,11 +13541,13 @@ fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
     let provider = "qwen-token-plan-individual";
     let base = "qwen4-max-preview";
     let tag = "qwen4-max-preview:high";
+    let thinking_reference = "qwen4-max-preview:xhigh";
     for (configured, qualified, advertised) in [
         (true, false, None),
         (false, false, Some(tag)),
         (true, true, None),
         (false, true, Some(tag)),
+        (false, false, Some(base)),
         (false, true, Some(base)),
     ] {
         let root = tempfile::tempdir().unwrap();
@@ -13557,6 +13559,11 @@ fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
         let mut providers = json!({"ollama":{"baseUrl":"http://127.0.0.1:1/v1"}});
         if configured {
             providers[provider] = json!({"models":[{"id":tag,"reasoning":true}]});
+        }
+        if advertised == Some(base) {
+            providers[provider]["modelOverrides"] =
+                json!({(thinking_reference):{"reasoning":true}});
+            providers[provider]["headers"] = json!({"Authorization":"Bearer fixture"});
         }
         if qualified {
             providers[provider]["baseUrl"] = json!(endpoint);
@@ -13574,7 +13581,7 @@ fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
         let server =
             advertised.map(|id| qwen_relay_catalog_fixture(listener, vec![Some(vec![id])]));
         let (model, expected_id, expected_thinking) = if advertised == Some(base) {
-            ("qwen4-max-preview:xhigh", base, "xhigh")
+            (thinking_reference, base, "xhigh")
         } else {
             (tag, tag, "low")
         };
@@ -15960,6 +15967,76 @@ fn qwen_relay_print_request_with_command(
     );
     assert_eq!(output.stdout, b"ok\n");
     server.join().unwrap()
+}
+
+#[test]
+fn qwen_relay_explicit_retired_model_keeps_its_spelling_when_unlisted() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const EXPLICIT: &str = "QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let settings = json!({
+        "defaultProvider":PROVIDER, "defaultModel":SAVED, "defaultThinkingLevel":"low",
+        "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+    })
+    .to_string();
+    let settings_path = root.path().join("settings.json");
+    std::fs::write(&settings_path, &settings).unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{(PROVIDER):{
+            "baseUrl":endpoint,
+            "modelOverrides":{(SAVED):{"maxTokens":8192}},
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let qualified = format!("{PROVIDER}/{EXPLICIT}");
+    let scope = format!("{PROVIDER}/{CURRENT}");
+    for explicit in [
+        &[
+            "--endpoint",
+            endpoint.as_str(),
+            "--provider",
+            PROVIDER,
+            "--model",
+            EXPLICIT,
+        ][..],
+        &["--model", qualified.as_str()][..],
+    ] {
+        let mut flags = vec![
+            "--api-key",
+            "fixture",
+            "--models",
+            scope.as_str(),
+            "--max-output-tokens",
+            "20000",
+        ];
+        flags.extend_from_slice(explicit);
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &flags,
+            listener.try_clone().unwrap(),
+            &[CURRENT],
+        );
+        assert_eq!(
+            authorization.as_deref(),
+            Some("Bearer fixture"),
+            "{flags:?}"
+        );
+        assert_eq!(body["model"], EXPLICIT, "{flags:?}: {body}");
+        assert_eq!(body["max_tokens"], 20_000, "{flags:?}: {body}");
+        assert_eq!(body["reasoning_effort"], "low", "{flags:?}: {body}");
+    }
+    assert_eq!(std::fs::read_to_string(settings_path).unwrap(), settings);
 }
 
 #[test]
