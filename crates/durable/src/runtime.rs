@@ -36563,19 +36563,13 @@ mod scheduler_tests {
             envelope["data"]["content"][0]["data"] = json!("[image attached]");
             restored.push(json!({"type":"text","text":envelope.to_string()}));
         }
-        restored.extend([
-            image,
-            json!({"type":"text","text":note}),
-            appended,
-            warning,
-        ]);
+        restored.extend([image, json!({"type":"text","text":note}), appended, warning]);
         let limit = std::num::NonZeroUsize::MIN;
         for (case, id, restores) in cases {
             let display = h.view_messages(id, limit, true).unwrap();
             let expected = if restores { &restored } else { &saved };
             assert_eq!(
-                &display.entry_blocks[&0].blocks,
-                expected,
+                &display.entry_blocks[&0].blocks, expected,
                 "{case}, has_attachments={has_attachments}"
             );
             assert_eq!(h.view(id, limit).unwrap().entry_blocks[&0].blocks, saved);
