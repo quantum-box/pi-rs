@@ -2202,7 +2202,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         .unwrap();
     let image_data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
     let image_url = format!("data:image/png;base64,{image_data}");
-    let image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
+    let prompt_image = json!({"type":"image", "mimeType":"image/png", "data":image_data});
     let start_output = workspace.join("start-output");
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
@@ -2556,7 +2556,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     writeln!(
         direct_child.stdin.take().unwrap(),
         "{}",
-        json!({"type":"prompt","id":"reopened-prompt","message":"read block.txt","images":[image]})
+        json!({"type":"prompt","id":"reopened-prompt","message":"read block.txt","images":[prompt_image]})
     )
     .unwrap();
     let output = direct_child.wait_with_output().unwrap();
@@ -2599,7 +2599,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 })
             })
     }));
-    let expected_input_blocks = json!([{"type":"text","text":"read block.txt"}, image]);
+    let expected_input_blocks = json!([{"type":"text","text":"read block.txt"}, prompt_image]);
     assert!(
         messages.iter().any(|message| {
             message["role"] == "user" && message["contentBlocks"] == expected_input_blocks
