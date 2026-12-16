@@ -101,7 +101,10 @@ mod tests {
         assert_eq!(merge_headers(None, Some(&empty)), Some(empty));
         let suppressed = ProviderHeaders::from([("User-Agent".into(), None)]);
         let merged = merge_headers(None, Some(&suppressed)).unwrap();
-        assert_eq!(serde_json::to_string(&merged).unwrap(), r#"{"User-Agent":null}"#);
+        assert_eq!(
+            serde_json::to_string(&merged).unwrap(),
+            r#"{"User-Agent":null}"#
+        );
     }
 
     #[test]
