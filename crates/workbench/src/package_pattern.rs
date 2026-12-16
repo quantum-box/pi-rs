@@ -1,6 +1,6 @@
 //! Native package resource matching shared by the CLI and bounded SDK discovery.
 use std::borrow::Cow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::package_manifest::{resource_glob, skill_directory};
 
@@ -90,6 +90,22 @@ pub(crate) fn relative_path<'a>(
     })
 }
 
+// An external file has a relative spelling only if both paths share a
+// filesystem root. Stop at the drive or share boundary on Windows.
+fn external_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() || !root.is_absolute() {
+        return None;
+    }
+    root.ancestors()
+        .take_while(|ancestor| ancestor.is_absolute())
+        .enumerate()
+        .find_map(|(levels, ancestor)| {
+            let suffix = strip_resource_prefix(path, ancestor)?;
+            let parents: PathBuf = std::iter::repeat_n("..", levels).collect();
+            Some(parents.join(suffix))
+        })
+}
+
 /// A native resource pattern after the caller has resolved its path syntax.
 /// Matching is lexical and performs no filesystem or environment lookups.
 pub struct ResourceMatcher<'a> {
@@ -141,12 +157,36 @@ impl<'a> ResourceMatcher<'a> {
     }
 
     pub fn matches(&self, path: &Path, root: &Path) -> bool {
+        self.matches_path(path, root, false)
+    }
+
+    pub(crate) fn matches_package_theme(&self, path: &Path, root: &Path) -> bool {
+        self.matches_path(path, root, true)
+    }
+
+    fn matches_path(&self, path: &Path, root: &Path, allow_external_relative: bool) -> bool {
         let comparison = comparable_path(path);
         let comparison_root = comparable_path(root);
         let normalize = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let relative = relative_path(path, root, &comparison, &comparison_root)
+            .map(Cow::Borrowed)
+            .or_else(|| {
+                if !allow_external_relative {
+                    return None;
+                }
+                external_relative_path(&comparison, &comparison_root)
+                    .or_else(|| {
+                        if cfg!(windows) {
+                            external_relative_path(path, root)
+                        } else {
+                            None
+                        }
+                    })
+                    .map(Cow::Owned)
+            });
         let mut candidates = vec![
             comparison.as_ref(),
-            relative_path(path, root, &comparison, &comparison_root).unwrap_or(&comparison),
+            relative.as_deref().unwrap_or(&comparison),
         ];
         let skill_parent = skill_directory(&comparison);
         if let Some(parent) = skill_parent {

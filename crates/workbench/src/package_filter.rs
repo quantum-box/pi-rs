@@ -213,6 +213,20 @@ pub fn matches_resource(
     Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches(path, root))
 }
 
+/// Match a package theme, including package-relative spellings of external files.
+#[doc(hidden)]
+pub fn matches_package_theme(
+    path: &Path,
+    root: &Path,
+    pattern: &str,
+    exact: bool,
+    directory_roots: bool,
+    home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<bool> {
+    let (pattern, _) = resolve_filter_pattern(pattern, exact, home)?;
+    Ok(ResourceMatcher::new(&pattern, exact, directory_roots).matches_package_theme(path, root))
+}
+
 pub(crate) fn resolve_filter_pattern(
     pattern: &str,
     exact: bool,
@@ -266,6 +280,39 @@ pub(crate) fn resolve_filter_pattern(
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_theme_filters_keep_relative_paths_on_the_same_volume() {
+        for (root, same_volume, other_volume, absolute) in [
+            (
+                r"C:\package",
+                r"\\?\C:\shared\theme.json",
+                r"D:\shared\theme.json",
+                "D:/shared/theme.json",
+            ),
+            (
+                r"\\server\share\package",
+                r"\\server\share\shared\theme.json",
+                r"\\server\other\shared\theme.json",
+                "//server/other/shared/theme.json",
+            ),
+        ] {
+            let root = Path::new(root);
+            let same_volume = Path::new(same_volume);
+            let other_volume = Path::new(other_volume);
+            for directory_roots in [false, true] {
+                let matches = |path: &Path, pattern: &str, exact| {
+                    matches_package_theme(path, root, pattern, exact, directory_roots, || None)
+                        .unwrap()
+                };
+                assert!(matches(same_volume, "../shared/theme.json", true));
+                assert!(matches(same_volume, "../shared/*.json", false));
+                assert!(!matches(other_volume, "../shared/theme.json", true));
+                assert!(!matches(other_volume, "../shared/*.json", false));
+                assert!(matches(other_volume, absolute, true));
+            }
+        }
+    }
 
     #[test]
     fn exact_overrides_accept_plain_and_verbatim_unc_paths() {

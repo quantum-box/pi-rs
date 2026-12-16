@@ -709,11 +709,12 @@ fn collect_package_themes_with_home(
             }
         }
     }
+    let matches_theme = |path: &Path, pattern: &str, exact| {
+        package_filter::matches_package_theme(path, root, pattern, exact, true, &home)
+            .unwrap_or(false)
+    };
     let selects = |path: &Path, patterns: &[String], visible_to_globs: bool| {
-        let matches = |pattern: &str, exact| {
-            package_filter::matches_resource(path, root, pattern, exact, true, &home)
-                .unwrap_or(false)
-        };
+        let matches = |pattern: &str, exact| matches_theme(path, pattern, exact);
         select_resource_with_includes(
             patterns,
             |pattern| {
@@ -739,17 +740,7 @@ fn collect_package_themes_with_home(
             && select_resource_with_includes(
                 &patterns,
                 |entry| entry == pattern,
-                |filter, exact| {
-                    let matches = |candidate: &Path, base: &Path| {
-                        package_filter::matches_resource(candidate, base, filter, exact, true, &home)
-                            .unwrap_or(false)
-                    };
-                    matches(&path, root)
-                        || (exact
-                            && !path.starts_with(root)
-                            && external_theme_relative_path(&path, root)
-                                .is_some_and(|relative| matches(&relative, Path::new(""))))
-                },
+                |filter, exact| matches_theme(&path, filter, exact),
             )
         {
             themes.push(path);
@@ -791,20 +782,10 @@ fn collect_package_themes_with_home(
     Ok(themes)
 }
 
-// Exact overrides can also name external files relative to the package root.
-fn external_theme_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
-    root.ancestors()
-        .enumerate()
-        .find_map(|(levels, ancestor)| {
-            let suffix = path.strip_prefix(ancestor).ok()?;
-            let parents: PathBuf = std::iter::repeat_n("..", levels).collect();
-            Some(parents.join(suffix))
-        })
-}
-
 struct ResourceFilter {
     patterns: Option<Vec<String>>,
     autoload: bool,
+    is_theme: bool,
     cargo_directory: Option<PathBuf>,
 }
 impl ResourceFilter {
@@ -819,6 +800,7 @@ impl ResourceFilter {
         Ok(Self {
             patterns,
             autoload: value["autoload"] != false,
+            is_theme: resource == "themes",
             cargo_directory: None,
         })
     }
@@ -874,6 +856,16 @@ impl ResourceFilter {
         {
             return Ok(cargo_binary_name(path, directory)
                 .is_some_and(|file| file == std::ffi::OsStr::new(name)));
+        }
+        if self.is_theme {
+            return package_filter::matches_package_theme(
+                path,
+                root,
+                pattern,
+                exact,
+                false,
+                filter_home_dir,
+            );
         }
         package_filter::matches_setting(path, root, pattern, exact, filter_home_dir)
     }
@@ -3769,6 +3761,47 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
 
         let manifest = json!({"themes": [entry, "-../.theme@(dark).json"]});
         assert!(collect_package_themes(&root, &manifest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn external_theme_manifest_and_settings_match_relative_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("package");
+        let shared = directory.path().join("shared");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let theme = shared.join("theme.json");
+        std::fs::write(&theme, "{}").unwrap();
+
+        let entry = "../shared/theme.json";
+        let exact_exclude = "!../shared/theme.json";
+        let glob_exclude = "!../shared/*.json";
+        let force_include = "+../shared/theme.json";
+        let force_exclude = "-../shared/theme.json";
+
+        let paths = collect_package_themes(&root, &json!({"themes": [entry]})).unwrap();
+        assert_eq!(paths, [theme]);
+        let cases: &[(&[&str], bool)] = &[
+            (&[entry], true),
+            (&[entry, exact_exclude], false),
+            (&[entry, glob_exclude], false),
+            (&[entry, force_exclude], false),
+            (&[entry, glob_exclude, force_include], true),
+            (&[entry, glob_exclude, force_include, force_exclude], false),
+        ];
+        for &(patterns, enabled) in cases {
+            let declaration = json!({"themes": patterns});
+            let selected = collect_package_themes(&root, &declaration).unwrap();
+            let expected = if enabled { paths.as_slice() } else { &[] };
+            assert_eq!(selected.as_slice(), expected, "{patterns:?}");
+
+            let filter = ResourceFilter::new(&declaration, "themes").unwrap();
+            assert_eq!(
+                filter.states(&paths, &root).unwrap(),
+                [(0, enabled)],
+                "{patterns:?}"
+            );
+        }
     }
 
     #[cfg(unix)]
