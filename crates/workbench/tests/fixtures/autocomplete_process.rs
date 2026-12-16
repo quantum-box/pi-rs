@@ -22,6 +22,8 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
             "model_selection_hook":true, "autocomplete_hook":true,
         }),
+        // Streaming scenarios must pass the model request through both legacy hooks.
+        Some("context" | "before_request") => request["request"].clone(),
         Some("autocomplete") => match scenario {
             "joint" => joint_autocomplete_fixture_reply(&request),
             "range" => range_autocomplete_fixture_reply(&request),

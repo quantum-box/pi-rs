@@ -8714,7 +8714,8 @@ fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
             wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
 
             master.write_all(b"start a held response\r").unwrap();
-            let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&server);
+            let (mut catalog, mut stream) =
+                accept_openrouter_catalog_and_chat(&server, &mut master);
             stream.write_all(concat!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Held response started.\"},\"finish_reason\":null}]}\n\n",
@@ -12372,46 +12373,55 @@ fn check_setting_cycle(
 
 fn accept_openrouter_catalog_and_chat(
     listener: &std::net::TcpListener,
+    master: &mut File,
 ) -> (std::net::TcpStream, std::net::TcpStream) {
     let mut catalog = None;
     let mut stream = None;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while catalog.is_none() || stream.is_none() {
-        let (socket, _) = match listener.accept() {
-            Ok(connection) => connection,
-            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
+    // A full PTY can otherwise block the next redraw before the provider starts.
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        "startup catalog and chat requests",
+        &mut Vec::new(),
+        |_| {
+            let (socket, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    return false;
+                }
+                Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
+            };
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
             }
-            Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
-        };
-        prepare_gate(&socket);
-        let mut reader = BufReader::new(socket);
-        let mut request = String::new();
-        reader.read_line(&mut request).unwrap();
-        let mut length = 0;
-        loop {
-            let mut header = String::new();
-            assert_ne!(reader.read_line(&mut header).unwrap(), 0);
-            if header == "\r\n" {
-                break;
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            match request.trim_end() {
+                "GET /v1/models/user HTTP/1.1" => {
+                    assert!(catalog.replace(reader.into_inner()).is_none());
+                }
+                "POST /v1/chat/completions HTTP/1.1" => {
+                    assert!(stream.replace(reader.into_inner()).is_none());
+                }
+                _ => panic!("unexpected request: {request}"),
             }
-            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        reader.read_exact(&mut vec![0; length]).unwrap();
-        match request.trim_end() {
-            "GET /v1/models/user HTTP/1.1" => {
-                assert!(catalog.replace(reader.into_inner()).is_none());
-            }
-            "POST /v1/chat/completions HTTP/1.1" => {
-                assert!(stream.replace(reader.into_inner()).is_none());
-            }
-            _ => panic!("unexpected request: {request}"),
-        }
-    }
-
+            catalog.is_some() && stream.is_some()
+        },
+        String::new,
+    );
     (catalog.unwrap(), stream.unwrap())
 }
 
@@ -12459,7 +12469,7 @@ fn startup_openrouter_refresh_preserves_streaming_queues() {
     output_until(&mut master, |text| text.contains("Enter to send"));
     master.write_all(b"start a held response\r").unwrap();
 
-    let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&listener);
+    let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&listener, &mut master);
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"held-stream-marker\"},\"finish_reason\":null}]}\n\n").unwrap();
     output_until(&mut master, |text| text.contains("held-stream-marker"));
 
