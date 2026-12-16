@@ -1202,7 +1202,10 @@ fn explicit_prompt_directory_loads_immediate_files_in_rpc() {
     for name in ["missing.md", "missing url.md", "missing[1].md"] {
         let warning = format!("{name}: prompt template path does not exist");
         assert_eq!(
-            stderr.lines().filter(|line| line.ends_with(&warning)).count(),
+            stderr
+                .lines()
+                .filter(|line| line.ends_with(&warning))
+                .count(),
             1,
             "{stderr}"
         );
