@@ -205,8 +205,9 @@ pub(super) fn project_tool_results<'a>(
                     .filter(|origin| {
                         *is_structured == Some(true)
                             && !origin.resource_read
-                            && Outcome::mcp_projection_origin(&response["piRsLinkSource"])
-                                .as_array()
+                            && Outcome::mcp_projection_origin_in(response)
+                                .filter(|(field, _)| *field == "piRsLinkSource")
+                                .and_then(|(_, source)| source.as_array())
                                 .is_some_and(|source| {
                                     source.len() == 2
                                         && source[0] == origin.server
@@ -240,7 +241,10 @@ fn split_alias(name: &str) -> Option<&str> {
 
 fn historical_read_name(name: &str, response: &Value) -> bool {
     is_legacy_resource_read(name)
-        || Outcome::mcp_projection_origin(&response["piRsResourceReader"]).as_str() == Some(name)
+        || Outcome::mcp_projection_origin_in(response)
+            .filter(|(field, _)| *field == "piRsResourceReader")
+            .and_then(|(_, reader)| reader.as_str())
+            == Some(name)
 }
 
 fn recorded_tool_result(response: &Value) -> bool {

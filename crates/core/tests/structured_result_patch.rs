@@ -264,21 +264,35 @@ async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
     };
 
     for (original, has_origin) in [(&marked, true), (&wrapped, true), (&unmarked, false)] {
-        let Outcome::StructuredWithDetails { data, details, .. } = original else {
+        let Outcome::StructuredWithDetails {
+            data,
+            details: original_details,
+            ..
+        } = original
+        else {
             unreachable!();
         };
-        for rewrite_link in [false, true] {
-            let uri = if rewrite_link {
-                "mock://different"
-            } else {
-                "mock://notes"
-            };
+        for (uri, replaces_origin) in [
+            ("mock://notes", false),
+            ("mock://different", false),
+            ("mock://notes", true),
+        ] {
+            let replacement_origin = json!({"piRsMcpProjectionOrigin":true});
             let mut edited = data.clone();
             edited["content"][0]["text"] = json!("redacted");
             edited["content"][1]["uri"] = json!(uri);
             edited["structuredContent"]["text"] = json!("redacted");
+            if replaces_origin {
+                edited["piRsLinkSource"] = replacement_origin.clone();
+            }
 
-            for replacement_details in [Some(details.clone()), Some(json!(["hook"])), None] {
+            for replacement_details in [
+                Some(original_details.clone()),
+                Some(json!(["hook"])),
+                Some(json!({"piRsMcpProjection":"piRsResourceReader"})),
+                Some(json!({"piRsMcpProjection":"piRsLinkSource","note":"replacement"})),
+                None,
+            ] {
                 let replacement = match &replacement_details {
                     Some(details) => Outcome::StructuredWithDetails {
                         data: edited.clone(),
@@ -303,7 +317,7 @@ async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
                 assert_eq!(unchanged, Some(false));
 
                 let updated = updated.unwrap();
-                let retained = has_origin && !rewrite_link;
+                let retained = has_origin && uri == "mock://notes" && !replaces_origin;
                 assert_eq!(
                     updated.mcp_projection_field(),
                     retained.then_some("piRsLinkSource")
@@ -323,22 +337,25 @@ async fn mcp_projection_tracks_the_link_across_structured_hook_edits() {
                         Outcome::mcp_projection_origin(&data["piRsLinkSource"]),
                         &origin
                     );
-                    assert_eq!(
-                        details,
-                        replacement_details.or(Some(serde_json::Value::Null))
-                    );
-                } else if has_origin {
-                    assert!(data.get("piRsLinkSource").is_none());
+                    assert_eq!(details, replacement_details);
+                } else {
+                    if replaces_origin {
+                        assert_eq!(data["piRsLinkSource"], replacement_origin);
+                    } else if has_origin {
+                        assert!(data.get("piRsLinkSource").is_none());
+                    } else {
+                        assert_eq!(data["piRsLinkSource"], origin);
+                    }
                     let expected_details = match replacement_details {
-                        Some(value) if value.get("piRsMcpProjection").is_some() => {
+                        Some(value)
+                            if &value == original_details
+                                && value["piRsMcpProjection"] == "piRsLinkSource" =>
+                        {
                             Some(json!({"note":"keep"}))
                         }
                         value => value,
                     };
                     assert_eq!(details, expected_details);
-                } else {
-                    assert_eq!(data["piRsLinkSource"], origin);
-                    assert_eq!(details, replacement_details);
                 }
             }
         }
