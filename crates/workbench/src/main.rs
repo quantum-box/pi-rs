@@ -4343,7 +4343,10 @@ async fn execute(
         } else if !(unavailable_default
             && model_selection::is_qwen_token_plan(&args.provider)
             && args.retirement_requires_relay_catalog(&args.provider)
+            // --resume resolves its journal below, after the initial catalog
+            // lookup. Its saved selection may be exact even if the default is not.
             && (args.resume_requires_existing()
+                || args.resume_session.is_some()
                 || args.continue_session
                 || (!args.no_session && args.session.is_file())))
         {

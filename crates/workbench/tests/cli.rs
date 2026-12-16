@@ -14471,9 +14471,9 @@ fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume()
 #[test]
 fn qwen_saved_defaults_use_the_advertised_spelling_on_startup_and_new_session() {
     const PROVIDER: &str = "qwen-token-plan-individual";
-    for (saved, advertised) in [
-        ("qwen3.6-flash", "QWEN3.6-FLASH"),
-        ("qwen4-max-preview", "QWEN4-MAX-PREVIEW"),
+    for (saved, advertised, expected_saved_level) in [
+        ("qwen3.6-flash", "QWEN3.6-FLASH", "high"),
+        ("qwen4-max-preview", "QWEN4-MAX-PREVIEW", "xhigh"),
     ] {
         let root = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -14505,7 +14505,7 @@ fn qwen_saved_defaults_use_the_advertised_spelling_on_startup_and_new_session() 
         let first = format!("{PROVIDER}/qwen4-max");
         let scoped = format!("{first},{PROVIDER}/{saved}:low");
         for (flags, expected_level) in [
-            (&[][..], "high"),
+            (&[][..], expected_saved_level),
             (&["--models", scoped.as_str()][..], "low"),
         ] {
             let listed = qwen_relay_catalog_fixture(

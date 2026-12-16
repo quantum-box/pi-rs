@@ -623,8 +623,12 @@ authorization.
 When discovery remains unavailable, RPC `set_model` can return to a retired
 relay model retained at startup or in the scope.
 Retired IDs used on custom relays keep their previous request and thinking
-settings. Model listings show the relay compatibility metadata for advertised
-retired IDs without adding entries.
+settings. At startup and in RPC `new_session`, Pi's thinking-level clamp
+selects the first supported higher level when the requested level is
+unavailable, then searches lower levels if needed. For the retired
+`qwen4-max-preview` on a custom relay, a saved per-model `high` becomes
+`xhigh` and a scoped `:low` remains `low`. Model listings show the relay
+compatibility metadata for advertised retired IDs without adding entries.
 An explicit retired model ID on a custom relay keeps the command-line
 spelling when no configured or discovered ID matches. For scoped discovery
 on a custom Qwen relay, `--model provider/id` checks the spelling of `id`
