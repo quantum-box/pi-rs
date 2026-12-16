@@ -1,4 +1,5 @@
 //! Path input normalization used by Pi's local file tools.
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use pi_rs::{Error, Result};
@@ -7,7 +8,14 @@ pub(super) use normalize_plain as normalize;
 
 /// Normalize a filesystem path while preserving its spaces.
 pub fn normalize_plain(value: &str) -> Result<PathBuf> {
-    plain_input(value, home().as_deref().map(Path::new))
+    #[cfg(unix)]
+    {
+        normalize_unix_path(value, |name| std::env::var_os(name), std::env::home_dir)
+    }
+    #[cfg(not(unix))]
+    {
+        plain_input(value, home().as_deref().map(Path::new))
+    }
 }
 
 /// Normalize an upstream Pi session-directory override.
@@ -106,7 +114,24 @@ fn is_home_relative(value: &str) -> bool {
     value == "~" || value.starts_with("~/") || (cfg!(windows) && value.starts_with("~\\"))
 }
 
-fn home() -> Option<std::ffi::OsString> {
+#[cfg(unix)]
+fn normalize_unix_path(
+    value: &str,
+    variable: impl Fn(&str) -> Option<OsString>,
+    system_home: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
+    if !is_home_relative(value) {
+        return plain_input(value, None);
+    }
+    let home = variable("HOME")
+        .or_else(|| variable("USERPROFILE"))
+        .map(PathBuf::from)
+        .or_else(system_home);
+    plain_input(value, home.as_deref())
+}
+
+#[cfg(not(unix))]
+fn home() -> Option<OsString> {
     #[cfg(windows)]
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
     #[cfg(not(windows))]
@@ -363,6 +388,52 @@ mod tests {
         }
         assert!(validate_file_url_path("/tmp/a%20b/%E6%97%A5", false).is_ok());
         assert!(validate_file_url_path("/tmp/a%252Fb", false).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_home_paths_use_the_account_home_when_both_variables_are_unset() {
+        let account_home = Path::new("/account/home");
+        for (input, expected) in [
+            ("~", account_home.to_owned()),
+            ("~/report.txt", account_home.join("report.txt")),
+        ] {
+            let path = normalize_unix_path(input, |_| None, || Some(account_home.to_owned()));
+            assert_eq!(path.unwrap(), expected);
+        }
+        assert!(matches!(
+            normalize_unix_path("~/report.txt", |_| None, || None),
+            Err(Error::Config(message)) if message == "home directory is unavailable"
+        ));
+        for input in ["./~/report.txt", "~other/report.txt"] {
+            let path = normalize_unix_path(
+                input,
+                |_| panic!("literal paths should not query environment variables"),
+                || panic!("literal paths should not query the account home"),
+            );
+            assert_eq!(path.unwrap(), Path::new(input));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_home_paths_preserve_environment_precedence_and_empty_home() {
+        for (home, profile, expected) in [
+            (Some("/env/home"), Some("/env/profile"), "/env/home"),
+            (None, Some("/env/profile"), "/env/profile"),
+            (Some(""), Some("/env/profile"), ""),
+        ] {
+            let path = normalize_unix_path(
+                "~",
+                |name| match name {
+                    "HOME" => home.map(OsString::from),
+                    "USERPROFILE" => profile.map(OsString::from),
+                    _ => panic!("unexpected variable: {name}"),
+                },
+                || panic!("a set variable should take precedence over the account home"),
+            );
+            assert_eq!(path.unwrap(), Path::new(expected));
+        }
     }
 
     #[cfg(windows)]

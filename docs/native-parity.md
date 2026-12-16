@@ -5352,10 +5352,12 @@ as error-marked text with the tool's diagnostic. Direct and programmatic calls
 keep their native outcome representation.
 
 The file tools preserve a leading `@`, spaces and the spelling of new names.
-They expand home-directory paths and file URLs. Windows input also accepts drive
-paths written in Git Bash, Cygwin and WSL form, with case-insensitive `mnt` and
-`cygdrive` prefixes as in Pi. Dot segments resolve before file lookup. The
-workspace-scoped profile retains its canonical-path and parent traversal checks.
+They expand home-directory paths and file URLs. On Unix, local file tools use
+the account's home directory when both `HOME` and `USERPROFILE` are unset.
+Windows input also accepts drive paths written in Git Bash, Cygwin and WSL form,
+with case-insensitive `mnt` and `cygdrive` prefixes as in Pi. Dot segments resolve
+before file lookup. The workspace-scoped profile retains its canonical-path and
+parent traversal checks.
 
 As in [Pi's path resolver](https://github.com/earendil-works/pi/blob/ffb491c4f7041999b8d01fed3483b2e57d4e5835/packages/coding-agent/src/core/tools/path-utils.ts),
 `read`, `edit`, `ls`, `grep`, `find` and CLI attachments try the spelling as
@@ -8602,7 +8604,8 @@ Relative path completion resolves parent segments lexically before listing the
 directory, including when a canceled component is missing. A shortened path
 that would start with a literal tilde component gains a leading `./` so it
 continues to refer to the workspace path. An explicit `~/` prefix lists the home
-directory and remains home-relative in the draft.
+directory and remains home-relative in the draft. On Unix, completion uses the
+account's home directory when both `HOME` and `USERPROFILE` are unset.
 A directory symlink keeps its link name and gains a trailing slash, so
 completion continues through it. File symlinks and links whose target cannot
 be resolved use file completion. A file adds a separating space. A path such as
