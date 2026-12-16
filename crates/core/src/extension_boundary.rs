@@ -131,7 +131,9 @@ impl BoundaryResult {
 }
 
 pub(crate) enum RecoveredBoundary {
-    Continue { activity_started: bool },
+    Continue {
+        activity_started: bool,
+    },
     TurnContinue,
     ProviderFailure(Error),
     Stop {

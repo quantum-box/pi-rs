@@ -3138,8 +3138,8 @@ impl<'agent> Agent<'agent> {
             RunState::Completed | RunState::Cancelled | RunState::Failed
         );
         let cancelled = state == RunState::Cancelled;
-        let retry_wait_cancelled = retry_wait_cancelled
-            && run_cancellation.is_some_and(|token| !token.is_cancelled());
+        let retry_wait_cancelled =
+            retry_wait_cancelled && run_cancellation.is_some_and(|token| !token.is_cancelled());
         commit(
             session,
             Event::Run {
@@ -13515,7 +13515,10 @@ fn pending_retry_input_batch(
         && let Some(last) = branch.iter().rev().find(|record| {
             record.run_id == Some(run_id)
                 && !summaries.contains(&record.id)
-                && matches!(record.event, Event::ModelRequested { .. } | Event::ModelFinished { .. })
+                && matches!(
+                    record.event,
+                    Event::ModelRequested { .. } | Event::ModelFinished { .. }
+                )
         })
         && !matches!(last.event, Event::ModelFinished { reply: Some(_), .. })
     {
