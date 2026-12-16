@@ -1257,7 +1257,7 @@ def check_manager_enable(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         mode = "exclusive-list" if reenable else "list"
-        configure(root, exposure="deferred", mode=mode, ready=True)
+        configure(root, exposure="deferred", mode=mode, extra_servers=[("ready", "ready")])
         config = root / "mcp.json"
         value = json.loads(config.read_text())
         value["mcpServers"]["slow"]["enabled"] = False

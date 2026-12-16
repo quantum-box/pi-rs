@@ -322,6 +322,16 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         assert!(!updated.has_tool("mcp__sample__old"));
         assert!(updated.has_tool("mcp__sample__shared"));
 
+        // The caller still holds the pre-refresh registry and startup handle.
+        let resolved = catalog
+            .ready_tool_namespace(&reused.registry, &old_namespace)
+            .unwrap()
+            .expect("the refreshed server retains its startup namespace");
+        assert_eq!(
+            resolved.registry.callable_tool_names(),
+            ["mcp__sample__shared"]
+        );
+
         updated
             .register_mcp_server("fixture-owner", server("new"))
             .unwrap();
