@@ -409,7 +409,7 @@ pub(super) fn run(
                     emit(event)?;
                 }
                 if finished.busy && stream.rpc_agent_active() {
-                    for event in stream.settle(false, status.success()) {
+                    for event in stream.settle_rpc(&args, false, status.success(), None) {
                         emit(event)?;
                     }
                     emit(json!({"type":"agent_settled","aborted":stream.aborted()}))?;
@@ -3660,7 +3660,12 @@ fn forward_event(
                 }
             }
             if started {
-                for mapped in stream.settle(aborted, event["success"] == true) {
+                for mapped in stream.settle_rpc(
+                    args,
+                    aborted,
+                    event["success"] == true,
+                    event["_rpc_error"].as_str(),
+                ) {
                     emit(mapped)?;
                 }
             }

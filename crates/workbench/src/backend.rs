@@ -3047,7 +3047,7 @@ async fn run_worker(
                 committed_initial_input || (rpc_agent && started),
                 &cancel,
             );
-        output(json!({
+        let mut settlement = json!({
             "type":"agent_settled",
             "success":result.is_ok(),
             "aborted":aborted,
@@ -3055,7 +3055,11 @@ async fn run_worker(
             "preflight":agent_preflight,
             "_rpc_operation":rpc_operation,
             "_rpc_committed_initial_input":committed_initial_input
-        }));
+        });
+        if rpc_agent && let Err(error) = &result {
+            settlement["_rpc_error"] = json!(error.to_string());
+        }
+        output(settlement);
         #[cfg(debug_assertions)]
         if queued_prompt && let Some(path) = &queue_resume_gate {
             let _ = std::fs::write(path.join("queue-resume-settled"), "");

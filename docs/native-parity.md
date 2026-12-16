@@ -824,11 +824,14 @@ In JSON and RPC, a failed model attempt that will be retried emits
 `agent_end` with `willRetry: true` before `auto_retry_start`. The next
 attempt emits its own `agent_start` at dispatch. Each `agent_end` carries the
 messages from that attempt. When request preparation schedules a retry before
-dispatch, RPC closes the active activity. If its turn already started and has
-no assistant response, RPC emits an assistant error with empty text and zero
-usage, followed by `turn_end`. In this case, `agent_end.messages` contains the
-assistant error. Further preparation failures while waiting emit
-`auto_retry_start` for each scheduled retry.
+dispatch, RPC closes any preceding tool turn and emits the preparation failure
+in its own turn. The failure response has empty text and zero usage. Its
+`turn_end` has no tool results, and `agent_end.messages` contains only that
+response. If the RPC run ends unsuccessfully before dispatch with a turn
+already open and no assistant response, the same failure response closes the
+turn before `agent_end` and `agent_settled`. Rejected prompts before
+`agent_start` do not start a turn. Further preparation failures while waiting
+emit `auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The
 cancelled wait emits `auto_retry_end` and allows the usual settlement boundary
 to run. An explicit `abort` prevents
