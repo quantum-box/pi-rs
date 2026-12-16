@@ -140,6 +140,14 @@ fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
 
+// Submit the literal model query without accepting an argument suggestion.
+#[track_caller]
+fn submit_model_query(master: &mut File, query: &str) {
+    master
+        .write_all(format!("\x1b[200~/model {query}\x1b[201~\r").as_bytes())
+        .unwrap();
+}
+
 fn prestart_compaction_command(root: &std::path::Path, endpoint: &str) -> Command {
     let session_path = root.join("session.jsonl");
     let mut events = vec![pi_rs::Event::Created {
@@ -2693,7 +2701,7 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("keybindings.json"),
-            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"],"app.message.followUp":"alt+enter"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2707,6 +2715,9 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::write(&companion, r#"#!/usr/bin/env python3
 import json, sys
 session = '00000000-0000-0000-0000-000000000001'
+child = '00000000-0000-0000-0000-000000000002'
+image = dict(type='image', mimeType='image/png',
+             data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
            {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
 for line in sys.stdin:
@@ -2718,13 +2729,34 @@ for line in sys.stdin:
         data = dict(messages=[])
     elif command == 'durable_get_pending_inputs':
         data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'list_foreground_subagents':
+        data = dict(sessionId=session, conversationIds=[child])
+    elif command == 'get_foreground_subagent':
+        assert request['conversationId'] == child
+        data = dict(conversationId=child, isRunning=False,
+                    messages=[dict(role='user', content='CHILD-TRANSCRIPT')])
+    elif command == 'prompt':
+        if pending:
+            assert request['message'] == '/mcp-other' and request['images'] == [], request
+            answer = 'EDITED-PROMPT-RECEIVED'
+        else:
+            expected = '/mcp-other reconnect FIRST-QUEUED\n\nSECOND-QUEUED\n\nLATER-DRAFT'
+            assert request['message'] == expected and request['images'] == [image], request
+            answer = 'EDITED-ATTACHMENT-RECEIVED'
+        data = {}
     elif command == 'clear_queue':
         assert request['includeContent'] and pending
-        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        data = dict(inputs=[
+            dict(inputMode='steer', content=[dict(type='text', text='FIRST-QUEUED')]),
+            dict(inputMode='followUp', content=[dict(type='text', text='SECOND-QUEUED'), image]),
+        ])
         pending = []
     else:
         raise AssertionError(command)
     print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+    if command == 'prompt':
+        message = dict(role='assistant', content=[dict(type='text', text=answer)])
+        print(json.dumps(dict(type='message_end', message=message)), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(binary);
@@ -2744,6 +2776,26 @@ for line in sys.stdin:
                     && frame.contains("Ctrl+Q to edit all queued messages")
             })
         });
+        master.write_all(b"/agents\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Subagent 00000000"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("CHILD-TRANSCRIPT"))
+        });
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Steering: FIRST-QUEUED"))
+        });
+
+        master.write_all(b"/mcp\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("MCP management is unavailable in Durable mode.")
+        });
+        master.write_all(b"-other\r").unwrap();
+        output_until(&mut master, |text| text.contains("EDITED-PROMPT-RECEIVED"));
+
         master.write_all(b"LATER-DRAFT").unwrap();
         output_until(&mut master, |text| {
             completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
@@ -2766,6 +2818,21 @@ for line in sys.stdin:
                     && !frame.contains("Steering:")
                     && !frame.contains("edit all queued messages")
             })
+        });
+
+        // Ctrl+PageUp, then Ctrl+A to prepend the command to the restored draft.
+        master.write_all(b"\x1b[5;5~\x01/mcp reconnect ").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                completion_terminal_text(frame).contains("/mcp reconnect FIRST-QUEUED")
+            })
+        });
+        // Place the caret after /mcp, try Alt+Enter, then edit and submit with Enter.
+        master
+            .write_all(b"\x01\x06\x06\x06\x06\x1b\r-other\r")
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("EDITED-ATTACHMENT-RECEIVED")
         });
     }
 }
@@ -3600,6 +3667,14 @@ fn llama_hub_download_confirms_start_and_stop_and_refreshes_the_selected_target(
 }
 
 fn durable_retry_countdown_updates_without_input_or_rpc_events() {
+    durable_retry_countdown_terminal_case(false);
+}
+
+fn durable_reconnected_retry_countdown_survives_compaction_before_history() {
+    durable_retry_countdown_terminal_case(true);
+}
+
+fn durable_retry_countdown_terminal_case(reconnect_during_compaction: bool) {
     use std::os::unix::fs::PermissionsExt;
 
     for mode in ["regular", "fullscreen"] {
@@ -3617,15 +3692,30 @@ fn durable_retry_countdown_updates_without_input_or_rpc_events() {
         std::fs::write(
             &companion,
             r#"#!/usr/bin/env python3
-import json, sys, time
+import json, os, sys, time
 for command in ('get_state', 'get_messages'):
     assert json.loads(sys.stdin.readline())['type'] == command
 now = int(time.time() * 1000)
-for command, data in [
-    ('get_state', {'isStreaming':True, 'durableModelRetry':{'from':now,'at':now+30000}}),
-    ('get_messages', {'messages':[]}),
-]:
-    print(json.dumps(dict(type='response', command=command, success=True, data=data)), flush=True)
+model_retry = {'from':now,'at':now+30000,'attempt':2,'maxAttempts':3}
+def send(frame):
+    print(json.dumps(frame), flush=True)
+if os.environ['TEST_RECONNECT_DURING_COMPACTION'] == '1':
+    operation = '00000000-0000-0000-0000-000000000042'
+    submission = '00000000-0000-0000-0000-000000000043'
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':False,'isCompacting':True,
+        'durableCompaction':{'version':1,'operationId':operation,'cancelWaiting':True},
+        'durableCompactionRetry':dict(model_retry, attempt=1)}})
+    send({'type':'durable_compaction_retry','operationId':operation,'window':None})
+    send({'type':'durable_compaction_end','operationId':operation,'status':'Applied',
+          'deferredInputs':{'operationId':operation,'disposition':'activated','submissionIds':[submission]}})
+    send({'type':'agent_start'})
+    # Send the generation window once, before the terminal can replay the compaction end.
+    send({'type':'durable_model_retry','window':model_retry})
+else:
+    send({'type':'response','command':'get_state','success':True,'data':{
+        'isStreaming':True,'durableModelRetry':model_retry}})
+send({'type':'response','command':'get_messages','success':True,'data':{'messages':[]}})
 sys.stdin.read()
 "#,
         )
@@ -3637,6 +3727,14 @@ sys.stdin.read()
             .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
+            .env(
+                "TEST_RECONNECT_DURING_COMPACTION",
+                if reconnect_during_compaction {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
             .args(["--durable", "--tui"]);
         set_fixture_intro_seen(&command).unwrap();
         let (mut master, _slave, _process) = spawn_child_pty_with_size(&mut command, 18, 100);
@@ -3651,7 +3749,7 @@ sys.stdin.read()
                         continue;
                     };
                     let text = completion_terminal_text(frame);
-                    let Some((_, status)) = text.split_once("再試行待ち ") else {
+                    let Some((_, status)) = text.split_once("再試行待ち (2/3) ") else {
                         continue;
                     };
                     let Some((seconds, _)) = status.split_once('s') else {
@@ -4063,6 +4161,190 @@ for line in sys.stdin:
 }
 
 fn durable_compaction_command_and_cancel_preserve_draft() {
+    for deferred in [false, true] {
+        durable_compaction_terminal_case(deferred, false);
+    }
+}
+
+fn durable_compaction_dequeue_and_recovery_use_late_capability() {
+    durable_compaction_terminal_case(true, true);
+}
+
+fn durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const BLOCKED: &str =
+        "This companion cannot safely edit the queue with deferred inputs enabled.";
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        r#"{"tuiMode":"regular","quietStartup":true,"theme":"dark"}"#,
+    )
+    .unwrap();
+    let binary = root.path().join("pi");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi"), &binary).unwrap();
+    let companion = root.path().join("pi-rs-durable");
+    std::fs::write(
+        &companion,
+        r#"#!/usr/bin/env python3
+import json, sys, time
+from pathlib import Path
+
+session = '00000000-0000-0000-0000-000000000001'
+operation = '00000000-0000-0000-0000-000000000042'
+receipt = Path('receipt')
+reopened = receipt.exists()
+pending = json.loads(receipt.read_text()) if reopened else []
+queued = [] if reopened else [dict(message='ORDINARY-QUEUED', inputMode='steer')]
+running = None
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+def message(item):
+    return dict(role='user', content=[dict(type='text', text=item['message'])])
+
+for line in sys.stdin:
+    request = json.loads(line)
+    command = request['type']
+    with open('requests', 'a') as log:
+        log.write(line)
+    if command == 'get_state':
+        active = operation if reopened else None
+        data = dict(sessionId=session, isStreaming=False, durablePendingInputs=1,
+                    pendingMessageCount=len(queued),
+                    durableCompaction=dict(version=1, operationId=active, cancelWaiting=True),
+                    durableDeferredCompactionInputs=dict(version=1, operationId=active,
+                        terminalStatus=True, statusQuery=True, detachedRecovery=True))
+    elif command == 'get_messages':
+        data = dict(messages=[])
+    elif command == 'durable_get_pending_inputs':
+        data = dict(sessionId=session, total=len(queued), inputs=[
+            dict(inputMode=item['inputMode'], text=item['message'], imageCount=0)
+            for item in queued])
+    elif command == 'durable_compact_with_retry':
+        assert not reopened
+        data = dict(operationId=operation, deferredInputAdmission=True)
+    elif command == 'durable_defer_compaction_input':
+        assert not reopened and request['operationId'] == operation
+        assert request['streamingBehavior'] == 'followUp'
+        pending.append(dict(request, inputMode='followUp'))
+        receipt.write_text(json.dumps(pending))
+        data = dict(disposition='deferred', submissionId=request['submissionId'])
+    elif command == 'clear_queue':
+        # The old handler ignores the scope and withdraws the waiting follow-up.
+        assert request['includeContent']
+        data = dict(inputs=[dict(message(item), inputMode=item['inputMode']) for item in queued])
+        queued = []
+    elif command == 'get_last_assistant_text':
+        assert reopened and running is not None
+        data = dict(text=None)
+    elif command == 'prompt':
+        assert reopened and running is not None and request['message'] == 'REOPENED-DRAFT'
+        assert [item['message'] for item in queued] == ['DEFERRED-SECOND']
+        data = dict(disposition='queued')
+    else:
+        raise AssertionError(command)
+    emit(type='response', command=command, success=True, id=request.get('id'), data=data)
+    if command == 'durable_compact_with_retry':
+        now = int(time.time() * 1000)
+        emit(type='durable_compaction_retry', operationId=operation,
+             window={'from':now, 'at':now + 60000})
+    if command == 'get_messages' and reopened:
+        # Apply after the startup state snapshot. Hold the events until after
+        # the first Alt+Up so the TUI still sees an in-progress compaction.
+        running, waiting = pending
+        queued.append(waiting)
+    if command == 'get_last_assistant_text':
+        emit(type='durable_compaction_end', operationId=operation, status='Applied',
+             deferredInputs=dict(operationId=operation, disposition='activated',
+                                 submissionIds=[item['submissionId'] for item in pending]))
+        emit(type='agent_start')
+        emit(type='message_start', durableSubmissionId=running['submissionId'],
+             message=message(running))
+    if command == 'prompt':
+        emit(type='message_end', message=dict(role='assistant',
+             content=[dict(type='text', text='DRAFT-VERIFIED')]))
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(binary);
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .current_dir(root.path())
+        .args(["--durable", "--tui", "--resume-deferred-compaction-inputs"]);
+
+    let (mut master, process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"/compact\r").unwrap();
+    output_until(&mut master, |text| text.contains("再試行待ち"));
+    for input in ["DEFERRED-FIRST", "DEFERRED-SECOND"] {
+        master
+            .write_all(format!("{input}\x1b\r").as_bytes())
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
+    master.write_all(b"UNSENT-DRAFT").unwrap();
+    output_until(&mut master, |text| text.contains("UNSENT-DRAFT"));
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
+    output_until(&mut master, |text| {
+        text.contains(BLOCKED)
+            && completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Steering: ORDINARY-QUEUED")
+                    && frame.contains("UNSENT-DRAFT")
+                    && !frame.contains("to edit all queued messages")
+            })
+    });
+    drop(process);
+    drop(master);
+
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Durable session ID"));
+    master.write_all(b"REOPENED-DRAFT").unwrap();
+    output_until(&mut master, |text| text.contains("REOPENED-DRAFT"));
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up before the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
+    master.write_all(b"\x18").unwrap(); // Ctrl+X releases the fixture's events
+    output_until(&mut master, |text| {
+        text.contains("Compaction completed")
+            && text.contains("DEFERRED-FIRST")
+            && completed_frame(text, |frame| {
+                let frame = completion_terminal_text(frame);
+                frame.contains("Follow-up: DEFERRED-SECOND") && frame.contains("REOPENED-DRAFT")
+            })
+    });
+    master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up after the compaction event
+    output_until(&mut master, |text| text.contains(BLOCKED));
+    master.write_all(b"\r").unwrap();
+    output_until(&mut master, |text| text.contains("DRAFT-VERIFIED"));
+
+    let log = std::fs::read_to_string(root.path().join("requests")).unwrap();
+    let requests: Vec<serde_json::Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let staged: Vec<_> = requests
+        .iter()
+        .filter(|r| r["type"] == "durable_defer_compaction_input")
+        .collect();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0]["message"], "DEFERRED-FIRST");
+    assert_eq!(staged[1]["message"], "DEFERRED-SECOND");
+    assert!(!requests.iter().any(|r| r["type"] == "clear_queue"));
+}
+
+fn durable_compaction_terminal_case(deferred: bool, dequeue: bool) {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
@@ -4078,28 +4360,77 @@ fn durable_compaction_command_and_cancel_preserve_draft() {
     std::fs::write(&companion, r##"#!/usr/bin/env python3
 import json, os, sys, time
 operation = '00000000-0000-0000-0000-000000000042'
+detached_operation = '00000000-0000-0000-0000-000000000043'
+detached_submission = '00000000-0000-0000-0000-000000000044'
+run_settled = False
+deferred = '--resume-deferred-compaction-inputs' in sys.argv
+dequeue = os.environ['TEST_DEQUEUE'] == '1'
+receipts = []
+queries = 0
 for line in sys.stdin:
     r = json.loads(line)
     with open(os.environ['TEST_REQUEST_LOG'], 'a') as f:
         f.write(json.dumps(r) + '\n')
     t = r['type']
     if t == 'get_state':
-        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':False,'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True}}
+        data = {'sessionId':'00000000-0000-0000-0000-000000000001','isStreaming':dequeue and not run_settled,
+                'durableCompaction':{'version':1,'operationId':None,'cancelWaiting':True},
+                'durableClearQueuePreservesActivated':1}
+        if deferred and (not dequeue or run_settled):
+            data['durableDeferredCompactionInputs'] = {'version':1,'operationId':None,'terminalStatus':True,'statusQuery':True,'detachedRecovery':True}
     elif t == 'get_messages':
         data = {'messages':[]}
     elif t == 'durable_compact_with_retry':
-        data = {'operationId':operation}
+        data = {'operationId':operation,'deferredInputAdmission':deferred}
+    elif t == 'durable_defer_compaction_input':
+        receipts.append(r['submissionId'])
+        data = {'disposition':'deferred','submissionId':r['submissionId']}
+    elif t == 'clear_queue' and dequeue:
+        scope = r['deferredCompaction']
+        assert r['includeContent'] and scope['operationId'] == operation and scope['submissionIds'] == receipts
+        assert scope['draftRequestSize']['hasText'] and not scope['draftRequestSize']['hasImages']
+        data = {'inputs':[], 'deferredCompaction':{'operationId':operation, 'submissionIds':receipts}}
+        receipts = []
     elif t == 'durable_cancel_compaction':
         data = {'cancelled':True}
+    elif t == 'prompt':
+        assert not deferred and r['message'] == '/recover-deferred'
+        data = {'disposition':'started'}
+    elif t == 'durable_list_detached_compaction_batches':
+        assert deferred and run_settled
+        data = {'operationIds':[detached_operation],'nextCursor':None}
+    elif t == 'durable_get_deferred_compaction_status' and r['operationId'] == detached_operation:
+        data = {'operationId':detached_operation,'disposition':'detached','submissionIds':[detached_submission]}
+    elif t == 'durable_get_detached_compaction_input':
+        assert (r['operationId'], r['submissionId']) == (detached_operation, detached_submission)
+        data = {'operationId':detached_operation,'submissionId':detached_submission,
+            'payload':{'type':'text','content':'RESTORED_AFTER_ADAPTER'}}
+    elif t == 'durable_get_deferred_compaction_status':
+        queries += 1
+        data = {'operationId':operation,'disposition':'detached','submissionIds':receipts}
     else:
         data = None
     response = {'type':'response','command':t,'success':True,'id':r.get('id'),'data':data}
+    if t == 'durable_get_deferred_compaction_status' and r['operationId'] == operation and queries == 1:
+        response.update(success=False, data=None, error='temporary read failure')
     print(json.dumps(response), flush=True)
+    if t == 'get_messages' and dequeue:
+        run_settled = True
+        print(json.dumps({'type':'agent_end','success':True}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[{'type':'text','text':'RECOVERED_TURN'}]}}), flush=True)
+    if t == 'clear_queue' and dequeue:
+        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Applied','error':None,
+            'deferredInputs':{'operationId':operation,'disposition':'detached','submissionIds':receipts}}), flush=True)
     if t == 'durable_compact_with_retry':
         now = int(time.time() * 1000)
-        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000}}), flush=True)
+        print(json.dumps({'type':'durable_compaction_retry','operationId':operation,'window':{'from':now,'at':now+60000,'attempt':1,'maxAttempts':3}}), flush=True)
+    if t == 'prompt':
+        print(json.dumps({'type':'agent_end','success':True}), flush=True)
+        print(json.dumps({'type':'message_end','message':{'role':'assistant',
+            'content':[{'type':'text','text':'RECOVERY_LITERAL_RECEIVED'}]}}), flush=True)
     if t == 'durable_cancel_compaction':
-        print(json.dumps({'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}), flush=True)
+        end = {'type':'durable_compaction_end','operationId':operation,'status':'Aborted','error':None}
+        print(json.dumps(end), flush=True)
 "##).unwrap();
     std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o755)).unwrap();
     let log = root.path().join("requests");
@@ -4109,17 +4440,73 @@ for line in sys.stdin:
         .env("PI_RS_HOME", &home)
         .env("TERM", "xterm-256color")
         .env("TEST_REQUEST_LOG", &log)
+        .env("TEST_DEQUEUE", if dequeue { "1" } else { "0" })
         .args(["--durable", "--tui"]);
+    if deferred {
+        command.arg("--resume-deferred-compaction-inputs");
+    }
     let (mut master, _process) = spawn_capability_test_terminal(&mut command);
-    output_until(&mut master, |text| text.contains("Durable session ID"));
+    output_until(&mut master, |text| {
+        text.contains("Durable session ID") && (!dequeue || text.contains("RECOVERED_TURN"))
+    });
+    if dequeue {
+        master.write_all(b"/recover-deferred\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Restored detached input")
+                && completed_frame(text, |frame| {
+                    completion_terminal_text(frame).contains("RESTORED_AFTER_ADAPTER")
+                })
+        });
+        master.write_all(b"\x03").unwrap();
+    } else if !deferred {
+        master.write_all(b"/recover-deferred\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("RECOVERY_LITERAL_RECEIVED")
+        });
+    }
     master.write_all(b"/compact instructions\r").unwrap();
-    output_until(&mut master, |text| text.contains("再試行待ち"));
+    output_until(&mut master, |text| text.contains("再試行待ち (1/3)"));
+    if deferred {
+        master.write_all(b"deferred draft\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
+    if dequeue {
+        master.write_all(b"deferred follow-up\x1b\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Input deferred until compaction completes")
+        });
+    }
     master.write_all(b"unsent draft").unwrap();
     output_until(&mut master, |text| text.contains("unsent draft"));
-    master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| {
-        text.contains("Compaction cancelled") && text.contains("unsent draft")
-    });
+    if dequeue {
+        master.write_all(b"\x1b[1;3A").unwrap(); // Alt+Up
+        output_until(&mut master, |text| {
+            text.contains("Compaction completed")
+                && completed_frame(text, |frame| {
+                    let frame = completion_terminal_text(frame);
+                    let Some((_, remaining)) = frame.split_once("deferred draft") else {
+                        return false;
+                    };
+                    let Some((_, remaining)) = remaining.split_once("deferred follow-up") else {
+                        return false;
+                    };
+                    remaining.contains("unsent draft")
+                        && frame.matches("deferred draft").count() == 1
+                        && frame.matches("deferred follow-up").count() == 1
+                })
+        });
+    } else {
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Compaction cancelled")
+                && text.contains("unsent draft")
+                && (!deferred
+                    || (text.contains("Restored deferred input")
+                        && text.contains("deferred draft")))
+        });
+    }
     let requests = std::fs::read_to_string(log).unwrap();
     let requests: Vec<serde_json::Value> = requests
         .lines()
@@ -4130,6 +4517,101 @@ for line in sys.stdin:
         .find(|r| r["type"] == "durable_compact_with_retry")
         .unwrap();
     assert_eq!(compact["customInstructions"], "instructions");
+    if dequeue {
+        let staged: Vec<_> = requests
+            .iter()
+            .filter(|request| request["type"] == "durable_defer_compaction_input")
+            .collect();
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0]["streamingBehavior"], "steer");
+        assert_eq!(staged[1]["streamingBehavior"], "followUp");
+        let clear = requests
+            .iter()
+            .find(|request| request["type"] == "clear_queue")
+            .unwrap();
+        // Rebuild the follow-up as it would appear on the wire, including the delimiter.
+        let mut draft = (*staged[1]).clone();
+        draft["message"] =
+            serde_json::json!("deferred draft\n\ndeferred follow-up\n\nunsent draft");
+        assert_eq!(
+            clear["deferredCompaction"],
+            serde_json::json!({
+                "operationId":staged[0]["operationId"],
+                "submissionIds":[staged[0]["submissionId"], staged[1]["submissionId"]],
+                "draftRequestSize":{
+                    "bytes":serde_json::to_vec(&draft).unwrap().len() + 1,
+                    "hasText":true,
+                    "hasImages":false
+                }
+            })
+        );
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|request| request["type"].as_str().unwrap())
+            .collect();
+        assert!(commands.starts_with(&[
+            "get_state",
+            "get_messages",
+            "get_state",
+            "durable_list_detached_compaction_batches",
+            "durable_get_deferred_compaction_status",
+            "durable_get_detached_compaction_input",
+            "durable_get_deferred_compaction_status",
+            "durable_compact_with_retry",
+        ]));
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|&&command| command == "get_state")
+                .count(),
+            2
+        );
+        assert!(!requests.iter().any(|request| matches!(
+            request["type"].as_str(),
+            Some("abort" | "durable_cancel_compaction" | "prompt" | "follow_up")
+        )));
+
+        return;
+    }
+    if deferred {
+        let staged = requests
+            .iter()
+            .find(|r| r["type"] == "durable_defer_compaction_input")
+            .unwrap();
+        assert_eq!(staged["streamingBehavior"], "steer");
+        assert_eq!(staged["message"], "deferred draft");
+        assert_eq!(staged["id"], staged["submissionId"]);
+        assert_eq!(
+            staged["operationId"],
+            "00000000-0000-0000-0000-000000000042"
+        );
+        let queries: Vec<_> = requests
+            .iter()
+            .filter(|r| r["type"] == "durable_get_deferred_compaction_status")
+            .collect();
+        assert!(queries.len() >= 2);
+        assert!(
+            queries
+                .iter()
+                .all(|query| query["operationId"] == staged["operationId"])
+        );
+        assert_ne!(queries[0]["id"], queries[1]["id"]);
+    } else {
+        let commands: Vec<_> = requests
+            .iter()
+            .map(|request| request["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "get_state",
+                "get_messages",
+                "prompt",
+                "durable_compact_with_retry",
+                "durable_cancel_compaction",
+            ]
+        );
+    }
     let cancel = requests
         .iter()
         .find(|r| r["type"] == "durable_cancel_compaction")
@@ -5518,10 +6000,11 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -5564,74 +6047,66 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
         }
     });
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/cold:high\r").unwrap();
+    submit_model_query(&mut master, "company/cold:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/cold:high" is ambiguous"#)
     });
 
-    master.write_all(b"/model qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
     server.join().unwrap();
 
-    master
-        .write_all(b"/model company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/ambiguous:high" is ambiguous"#)
     });
-    master
-        .write_all(b"/model ollama/company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "ollama/company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/ambiguous:high")
     });
 
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| text.contains("Model: company/shared"));
     profiles["providers"]["anthropic"]["models"]
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"id": "company/shared"}));
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/shared" is ambiguous"#)
     });
 
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains("Model: inactive/stale-model")
     });
     // The exact literal belongs to Anthropic even when Ollama is active.
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
-    master.write_all(b"/model COMPANY/LITERAL:HIGH\r").unwrap();
+    submit_model_query(&mut master, "COMPANY/LITERAL:HIGH");
     output_until(&mut master, |text| {
         text.contains("Model: company/literal:high")
     });
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
 
     std::fs::write(&models, "{,}").unwrap();
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "inactive""#)
     });
-    master.write_all(b"/model company/private-model\r").unwrap();
+    submit_model_query(&mut master, "company/private-model");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model")
     });
-    master
-        .write_all(b"/model anthropic/claude-opus-4-6\r")
-        .unwrap();
+    submit_model_query(&mut master, "anthropic/claude-opus-4-6");
     output_until(&mut master, |text| text.contains("Model: claude-opus-4-6"));
-    master
-        .write_all(b"/model company/private-model:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/private-model:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model:high")
     });
-    master.write_all(b"/model company/private\r").unwrap();
+    submit_model_query(&mut master, "company/private");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "company""#)
     });
@@ -7197,7 +7672,12 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     std::fs::create_dir_all(root.path().join(".pi")).unwrap();
     std::fs::write(
         home.join("models.json"),
-        r#"{"providers":{"openai":{"models":[{"id":"second"}]}}}"#,
+        r#"{"providers":{
+            "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+            "openai":{
+                "baseUrl":"http://127.0.0.1:0/v1","apiKey":"test-key","models":[{"id":"second"}]
+            }
+        }}"#,
     )
     .unwrap();
     std::fs::write(
@@ -7240,13 +7720,16 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
-            .env("OPENAI_API_KEY", "test-key")
             .env("TERM", "xterm-256color")
             .args([
                 "--trust",
                 "--no-mcp",
                 "--offline",
+                "--provider",
+                "ollama",
                 "--model",
                 "fixture",
                 "--context-window",
@@ -7290,7 +7773,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
         master.write_all(b"\x1b").unwrap();
         output_until(&mut master, |text| text.contains("Enter to send"));
     }
-    master.write_all(b"/model openai/second\r").unwrap();
+    submit_model_query(&mut master, "openai/second");
     output_until(&mut master, |text| text.contains("Model: second"));
     master.write_all(b"test worker restart\r").unwrap();
     output_until(&mut master, |text| {
@@ -7785,21 +8268,26 @@ else:
 
 fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
     let home = tempfile::tempdir().unwrap();
-    let profiles = serde_json::json!({"providers":{"fixture":{
-        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
-        "models":[
-            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
-            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
-            {"id":"vendor/literal:high", "name":"Literal"}
-        ]
-    }}});
+    // Exercise the configured rows with a local, unavailable discovery endpoint.
+    let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
+            "models":[
+                {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+                {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+                {"id":"vendor/literal:high", "name":"Literal"}
+            ]
+        }
+    }});
     std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
     let (mut master, _slave, _process) = spawn_child_pty(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
             .env("PI_RS_HOME", home.path())
             .env("TERM", "xterm-256color")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -7815,23 +8303,21 @@ fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"/model fixture/lagn\r").unwrap();
+    submit_model_query(&mut master, "fixture/lagn");
     output_until(&mut master, |text| {
         text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
     });
     master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Model: zeta"));
 
-    master.write_all(b"/model fixture/beta\r").unwrap();
+    submit_model_query(&mut master, "fixture/beta");
     output_until(&mut master, |text| text.contains("Model: beta"));
-    master
-        .write_all(b"/model fixture/vendor/literal:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "fixture/vendor/literal:high");
     output_until(&mut master, |text| {
         text.contains("Model: vendor/literal:high")
     });
 
-    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    submit_model_query(&mut master, "fixture/uncatalogued");
     output_until(&mut master, |text| text.contains("Model: uncatalogued"));
 }
 
@@ -7839,12 +8325,13 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
     let home = tempfile::tempdir().unwrap();
     let session_path = home.path().join("session.jsonl");
     let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
         "fixture":{
-            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
             "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
         },
         "fixture-alt":{
-            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/other/v1", "apiKey":"fixture",
             "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
                 {"id":"fixture/colliding-model"}]
         }
@@ -7880,14 +8367,561 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
         ("fixture/new-model", "new-model"),
         ("fixture/colliding-model", "colliding-model"),
     ] {
-        master
-            .write_all(format!("/model {query}\r").as_bytes())
-            .unwrap();
+        submit_model_query(&mut master, query);
         output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
         let session = pi_rs::Session::snapshot(&session_path).unwrap();
         assert_eq!(session.model_provider(), Some("fixture"), "{query}");
         assert_eq!(session.model_selection().unwrap().0, id, "{query}");
     }
+}
+
+fn model_argument_completion_inserts_before_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let home = tempfile::tempdir().unwrap();
+        let journal = home.path().join("session.jsonl");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let profiles = serde_json::json!({"providers":{"fixture":{
+            "api":"openai-completions", "baseUrl": endpoint, "apiKey":"fixture",
+            "models":[{"id":"initial"}, {
+                "id":"vendor/switch:high", "label":"router97-completion"
+            }]
+        }}});
+        std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(home.path())
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PI_RS_HOME", home.path())
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    "initial",
+                    "--session",
+                ])
+                .arg(&journal),
+        );
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
+        let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+        master.write_all(b"/model router97-complet").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-complet")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"i").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-completi")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model fixture/vendor/switch:high") && !text.contains("Autocomplete")
+        });
+        assert_eq!(
+            pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+            initial,
+            "{mode}: selecting an argument should only edit the draft",
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Model: vendor/switch:high");
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"));
+        assert_eq!(session.model_selection().unwrap().0, "vendor/switch:high");
+    }
+}
+
+fn model_argument_enter_after_credential_reload_keeps_the_draft() {
+    for mode in ["regular", "fullscreen"] {
+        check_model_argument_enter_after_credential_reload(mode, &[]);
+        check_model_argument_enter_after_credential_reload(
+            mode,
+            &["--models", "fixture/*,gated/*"],
+        );
+    }
+}
+
+fn check_model_argument_enter_after_credential_reload(mode: &str, scope_args: &[&str]) {
+    const DRAFT: &str = "/model gated/refresh98-lock";
+    const SELECTED: &str = "› gated/refresh98-locked";
+
+    let scoped = !scope_args.is_empty();
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let auth = home.path().join("auth.json");
+    let lock = home.path().join("auth.json.lock");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"initial"}, {"id":"other"}]
+        },
+        "gated":{
+            "api":"openai-responses", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"refresh98-locked"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    std::fs::write(
+        &auth,
+        br#"{"gated":{"type":"api_key","key":"fixture-key","endpoint":"http://127.0.0.1:0/v1/responses"}}"#,
+    )
+    .unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                mode,
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal)
+            .args(scope_args),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
+
+    std::fs::create_dir(&lock).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Reloaded settings");
+    master.write_all(DRAFT.as_bytes()).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains(DRAFT) && text.contains(SELECTED)
+    });
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    if scoped {
+        // Fullscreen shows the picker in place of the transcript. Dismiss it
+        // before releasing the reload, then reopen it after seeing the notice.
+        master.write_all(b"\x1b").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains(DRAFT) && !text.contains("Autocomplete")
+        });
+    }
+    std::fs::write(&auth, "{}").unwrap();
+    std::fs::remove_dir(lock).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("Provider credentials reloaded")
+            && text.contains(DRAFT)
+            && !text.contains("Autocomplete")
+    });
+
+    if scoped {
+        // As in Pi, a credential-only reload retains the resolved session scope.
+        master.write_all(b"e").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locke") && text.contains(SELECTED)
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locked") && !text.contains("Autocomplete")
+        });
+    } else {
+        // The reload removed the open picker. The first Enter still belongs to it.
+        master.write_all(b"\rx").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            home.path(),
+            mode,
+            "/model gated/refresh98-lockx",
+        );
+    }
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+
+    master.write_all(b"\x15").unwrap();
+    submit_model_query(&mut master, "fixture/other");
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Model: other");
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal)
+            .unwrap()
+            .model_selection()
+            .unwrap()
+            .0,
+        "other",
+    );
+}
+
+fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
+    use serde_json::{Value, json};
+    use std::net::TcpListener;
+
+    const OLD_MODEL: &str = "openai/gpt-6.2-sol";
+    const NEW_MODEL: &str = "~openai/gpt-sol-latest";
+    const ANSWER: &str = "Reply from the reloaded route.";
+    let home = tempfile::tempdir().unwrap();
+    let loopback_listener = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    };
+    let old_listener = loopback_listener();
+    let new_listener = loopback_listener();
+    let models_path = home.path().join("models.json");
+    let cache_path = home.path().join("openrouter-models.json");
+    let write_profiles = |listener: &TcpListener, route: &str, key: &str| {
+        let base = format!("http://{}/{route}/v1", listener.local_addr().unwrap());
+        let profiles = json!({"providers":{"openrouter":{"baseUrl":base,"apiKey":key}}});
+        std::fs::write(&models_path, profiles.to_string()).unwrap();
+    };
+    let wait_for_request = |master: &mut File, listener: &TcpListener, request: &str, key: &str| {
+        let mut received = None;
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            request,
+            &mut Vec::new(),
+            |_| {
+                let (socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return false;
+                    }
+                    Err(error) => panic!("waiting for {request}: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), request);
+                let mut authorization = None;
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                assert_eq!(authorization, Some(format!("Bearer {key}")), "{request}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                received = Some((reader.into_inner(), body));
+                true
+            },
+            String::new,
+        );
+        received.unwrap()
+    };
+    let serve_catalog = |master: &mut File,
+                         listener: &TcpListener,
+                         route: &str,
+                         key: &str,
+                         model: &str| {
+        let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+        let (mut socket, request_body) = wait_for_request(master, listener, &request, key);
+        assert!(request_body.is_empty());
+        let body = json!({"data":[{"id":model}]}).to_string();
+        write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        drop(socket);
+        output_until(master, |_| {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|cache| cache["models"] == json!({(model):{}}))
+        });
+    };
+
+    write_profiles(&old_listener, "old", "fixture-old");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "openrouter",
+                "--model",
+                OLD_MODEL,
+                "--thinking",
+                "off",
+            ]),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+    serve_catalog(&mut master, &old_listener, "old", "fixture-old", OLD_MODEL);
+
+    write_profiles(&new_listener, "new", "fixture-new");
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Provider credentials reloaded")
+    });
+
+    // Send on the current model before /model can reload the profiles itself.
+    master
+        .write_all(b"Check the reloaded connection\r")
+        .unwrap();
+    let (mut socket, body) = wait_for_request(
+        &mut master,
+        &new_listener,
+        "POST /new/v1/chat/completions HTTP/1.1",
+        "fixture-new",
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], OLD_MODEL);
+    let delta = json!({"choices":[{"index":0,"delta":{"content":ANSWER},"finish_reason":null}]});
+    let done = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let body = format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(socket);
+    let mut answer_visible = false;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut Vec::new(),
+        "completed reply from the reloaded route",
+        |frame| {
+            let frame = completion_terminal_text(frame);
+            answer_visible |= frame.contains(ANSWER);
+            answer_visible && !frame.contains("Escで取消")
+        },
+    );
+
+    // This model is absent from the old account cache. Its exact selection
+    // must succeed before the new account has returned its catalog.
+    submit_model_query(&mut master, &format!("openrouter/{NEW_MODEL}"));
+    output_until(&mut master, |text| {
+        text.contains(&format!("Model: {NEW_MODEL}"))
+    });
+    serve_catalog(&mut master, &new_listener, "new", "fixture-new", NEW_MODEL);
+}
+
+fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let profiles = json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "openrouter":{"baseUrl":endpoint, "apiKey":"fixture-key"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[
+                {"id":"initial"},
+                {"id":"vendor/decoy", "name":"refresh9 decoy"},
+                {"id":"vendor/first", "name":"refresh98 display", "label":"Shared label", "rank":10},
+                {"id":"vendor/pinned:high", "name":"refresh98 display", "label":"Shared label", "rank":12}
+            ]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+
+    let accept_get = |master: &mut File, route: &str| {
+        let mut received = None;
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            route,
+            &mut Vec::new(),
+            |_| match listener.accept() {
+                Ok((socket, _)) => {
+                    received = Some(socket);
+                    true
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
+                Err(error) => panic!("expected GET {route}: {error}"),
+            },
+            String::new,
+        );
+        let socket = received.expect("expected a catalog request");
+        prepare_gate(&socket);
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let reply = |mut socket: std::net::TcpStream, status: &str, body: &str| {
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    };
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            // Account refresh needs online mode. Route every non-fixture request
+            // to a closed loopback port, including credential metadata traffic.
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+
+    // Startup on fixture leaves OpenRouter alone. An explicit model command
+    // prepares the account cache before the next command exercises relay fallback.
+    submit_model_query(&mut master, "fixture/vendor/decoy");
+    reply(
+        accept_get(&mut master, "/v1/models/user"),
+        "200 OK",
+        r#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#,
+    );
+    // The parent publishes the account cache on its UI thread. Drain the
+    // selection redraws so bounded PTYs cannot block that thread.
+    let cache = home.path().join("openrouter-models.json");
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "account catalog publication",
+        |_| cache.is_file(),
+        String::new,
+    );
+
+    submit_model_query(&mut master, "fixture/initial");
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Model: initial");
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    reply(
+        accept_get(&mut master, "/v1/models/user"),
+        "404 Not Found",
+        "{}",
+    );
+    let relay = accept_get(&mut master, "/v1/models");
+
+    master.write_all(b"/model refresh9").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh9") && text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"8").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/first")
+            && text.contains("Shared label")
+            && !text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "› fixture/vendor/pinned:high",
+    );
+
+    reply(relay, "200 OK", r#"{"data":[{"id":"~vendor/refresh98"}]}"#);
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/pinned:high")
+            && text.contains("openrouter/~vendor/refresh98")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model fixture/vendor/pinned:high") && !text.contains("Autocomplete")
+    });
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+    master.write_all(b"\r").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "Model: vendor/pinned:high",
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert_eq!(session.model_provider(), Some("fixture"));
+    assert_eq!(session.model_selection().unwrap().0, "vendor/pinned:high");
 }
 
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
@@ -8257,6 +9291,11 @@ fn start_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process) {
+    let executable = write_autocomplete_fixture(root, scenario);
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+}
+
+fn write_autocomplete_fixture(root: &std::path::Path, scenario: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let executable = root.join(scenario);
@@ -8271,7 +9310,7 @@ fn start_autocomplete_fixture(
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+    executable
 }
 
 fn start_gated_autocomplete(
@@ -8288,6 +9327,13 @@ fn start_gated_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
+    let listener = autocomplete_callback_gate(root);
+    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
+    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
+    (master, process, listener)
+}
+
+fn autocomplete_callback_gate(root: &std::path::Path) -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     std::fs::write(
@@ -8295,9 +9341,7 @@ fn start_gated_autocomplete_fixture(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
-    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
-    (master, process, listener)
+    listener
 }
 
 fn wait_for_autocomplete_callback(
@@ -8400,6 +9444,172 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
         });
         master.write_all(b"\r!").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "report.txt !");
+    }
+}
+
+fn wait_for_cancelled_autocomplete(
+    master: &mut File,
+    mut socket: std::net::TcpStream,
+    reason: &str,
+) {
+    // The terminal has to finish writing the previous frame before it can handle
+    // the cancelling key. Require EOF from the blocked callback while draining it.
+    socket.set_nonblocking(true).unwrap();
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(5),
+        reason,
+        &mut Vec::new(),
+        |_| match socket.read(&mut [0]) {
+            Ok(0) => true,
+            Ok(n) => panic!("expected EOF from the cancelled callback, received {n} bytes"),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for callback cancellation: {error}"),
+        },
+        String::new,
+    );
+}
+
+fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) =
+            start_gated_autocomplete_fixture(root.path(), mode, "model-refresh", "success");
+
+        master.write_all(b"\x1b[200~/model fres\x1b[201~h").unwrap();
+        let _first_lookup = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master
+            .write_all(b"\x03\x1b[200~new draft\x1b[201~")
+            .unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("new draft") && !text.contains("/model fresh")
+        });
+
+        for cancel in [b"\x03", b"\x1b"] {
+            master
+                .write_all(b"\x15\x1b[200~/model f\x1b[201~i")
+                .unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            master.write_all(cancel).unwrap();
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fix!") && !text.contains("Autocomplete")
+            });
+        }
+    }
+}
+
+fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    for mode in ["regular", "fullscreen"] {
+        for cancel in [b"\x03", b"\x1b"] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{"openrouter":{"baseUrl":endpoint,"apiKey":"fixture"}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let gate = autocomplete_callback_gate(root.path());
+            let extension = write_autocomplete_fixture(root.path(), "model-refresh");
+            let (mut master, slave, mut process) = spawn_child_pty(
+                terminal_fixture_command(root.path(), "success")
+                    .env("HOME", &home)
+                    .env("PI_RS_HOME", &home)
+                    .env("TERM", "xterm-256color")
+                    .env("http_proxy", "http://127.0.0.1:0")
+                    .env("https_proxy", "http://127.0.0.1:0")
+                    .env("all_proxy", "http://127.0.0.1:0")
+                    .env("no_proxy", "127.0.0.1")
+                    .env("AWS_EC2_METADATA_DISABLED", "true")
+                    .env_remove("OPENROUTER_API_KEY")
+                    .args(["--no-trust", "--no-mcp", "--tui-mode", mode])
+                    .args([
+                        "--provider",
+                        "openrouter",
+                        "--model",
+                        MODEL,
+                        "--thinking",
+                        "off",
+                    ])
+                    .arg("--extension")
+                    .arg(extension),
+            );
+            send_primary_device_attributes(&mut master, &slave, || {
+                assert!(process.0.try_wait().unwrap().is_none());
+            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+            master.write_all(b"start a held response\r").unwrap();
+            let (mut catalog, mut stream) =
+                accept_openrouter_catalog_and_chat(&server, &mut master);
+            stream.write_all(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Held response started.\"},\"finish_reason\":null}]}\n\n",
+            ).as_bytes()).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Held response started.");
+
+            master.write_all(b"\x1b[200~/model  f\x1b[201~i").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let edit = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+            // Publishing the startup account catalog replaces the outstanding edit lookup.
+            let body = json!({"data":[{"id":MODEL}]}).to_string();
+            write!(
+                catalog,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            drop(catalog);
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            wait_for_cancelled_autocomplete(&mut master, edit, &format!("{mode}: edit request"));
+
+            master.write_all(cancel).unwrap();
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fix!") && !text.contains("Autocomplete")
+            });
+
+            stream.write_all(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Response continued after cancel.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ).as_bytes()).unwrap();
+            drop(stream);
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                "Response continued after cancel.",
+            );
+        }
     }
 }
 
@@ -9830,7 +11040,7 @@ elif event['type'] == 'model_select':
         serde_json::from_slice(&std::fs::read(root.path().join("home/settings.json")).unwrap())
             .unwrap();
     assert_eq!(settings["theme"], "light");
-    master.write_all(b"/model ollama/alternate\r").unwrap();
+    submit_model_query(&mut master, "ollama/alternate");
     output_until_with_timeout(&mut master, Duration::from_secs(5), |text| {
         assert!(!text.contains("timed out"), "{text}");
         text.contains("Model callback finished with dark theme")
@@ -10147,7 +11357,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 })
             );
             assert!(received.try_recv().is_err());
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
             std::fs::write(root.path().join("release-before-agent-start"), b"").unwrap();
         }
@@ -10270,7 +11480,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             || "stream is held open by the model fixture".into(),
         );
         if model_switch == ImageModelSwitch::FollowUp {
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
         }
         if switch_model {
@@ -10822,7 +12032,7 @@ elif event['type'] == 'model_select':
         output_until(&mut master, |text| {
             text.contains("Widget progress 76 light")
         });
-        master.write_all(b"/model ollama/alternate\r").unwrap();
+        submit_model_query(&mut master, "ollama/alternate");
         output_until(&mut master, |text| text.contains("Static replacement"));
     }
 }
@@ -12006,6 +13216,159 @@ fn check_setting_cycle(
         master.write_all(label.as_bytes()).unwrap();
         output_until(&mut master, |text| settings_row_shows(text, label, "7"));
     }
+}
+
+fn accept_openrouter_catalog_and_chat(
+    listener: &std::net::TcpListener,
+    master: &mut File,
+) -> (std::net::TcpStream, std::net::TcpStream) {
+    let mut catalog = None;
+    let mut stream = None;
+    // A full PTY can otherwise block the next redraw before the provider starts.
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        "startup catalog and chat requests",
+        &mut Vec::new(),
+        |_| {
+            let (socket, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    return false;
+                }
+                Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
+            };
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            match request.trim_end() {
+                "GET /v1/models/user HTTP/1.1" => {
+                    assert!(catalog.replace(reader.into_inner()).is_none());
+                }
+                "POST /v1/chat/completions HTTP/1.1" => {
+                    assert!(stream.replace(reader.into_inner()).is_none());
+                }
+                _ => panic!("unexpected request: {request}"),
+            }
+            catalog.is_some() && stream.is_some()
+        },
+        String::new,
+    );
+    (catalog.unwrap(), stream.unwrap())
+}
+
+fn startup_openrouter_refresh_preserves_streaming_queues() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let journal = root.path().join("session.jsonl");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        json!({"providers":{"openrouter":{"baseUrl":format!("{base}/v1"),"apiKey":"fixture"}}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("keybindings.json"),
+        br#"{"app.message.followUp":"ctrl+q"}"#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("HTTP_PROXY", &base)
+        .env("HTTPS_PROXY", &base)
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["--no-trust", "--no-mcp", "--no-extensions", "--session"])
+        .arg(&journal)
+        .args([
+            "--tui-mode",
+            "regular",
+            "--provider",
+            "openrouter",
+            "--model",
+            MODEL,
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"start a held response\r").unwrap();
+
+    let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&listener, &mut master);
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"held-stream-marker\"},\"finish_reason\":null}]}\n\n").unwrap();
+    output_until(&mut master, |text| text.contains("held-stream-marker"));
+
+    let body = json!({"data":[{"id":MODEL,"top_provider":{"max_completion_tokens":768}}]});
+    let body = body.to_string();
+    write!(
+        catalog,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+    drop(catalog);
+
+    // The parent commits the cache and updates its profiles in the same loop iteration.
+    let cache = home.join("openrouter-models.json");
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "startup catalog publication",
+        |text| {
+            assert!(
+                !text.contains("cannot redirect controls for an active session"),
+                "{text}"
+            );
+            cache.is_file()
+        },
+        String::new,
+    );
+
+    master.write_all(b"queued steering\r").unwrap();
+    master.write_all(b"queued follow-up\x11").unwrap();
+    output_until(&mut master, |text| {
+        assert!(
+            !text.contains("cannot redirect controls for an active session"),
+            "{text}"
+        );
+        pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+            let queued = session.queued_inputs();
+            [
+                (pi_rs::InputKind::Steer, "queued steering"),
+                (pi_rs::InputKind::FollowUp, "queued follow-up"),
+            ]
+            .into_iter()
+            .all(|(kind, text)| {
+                queued
+                    .iter()
+                    .any(|message| message.input.kind == kind && message.input.content == text)
+            })
+        })
+    });
+    // Keep the first response open until both inputs reached the same session's queue.
+    drop(stream);
 }
 
 fn settings_stays_open_after_changes_and_editor_cancel() {
@@ -14518,7 +15881,11 @@ request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'slow-transition', 'dependencies':[], 'commands':[], 'tools':[], 'session_transition_hook':True}
 elif request['type'] == 'before_session_transition':
-    with open(os.path.join(os.environ['PI_RS_HOME'], 'transition-started'), 'w') as f: f.write(str(os.getpid()))
+    # The PTY driver reads the PID as soon as the marker exists.
+    marker = os.path.join(os.environ['PI_RS_HOME'], 'transition-started')
+    with open(marker + '.tmp', 'w') as f:
+        f.write(str(os.getpid()))
+    os.replace(marker + '.tmp', marker)
     time.sleep(30)
     result = False
 else:
@@ -16828,10 +18195,13 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         regular_scrollback_keeps_live_prefix_when_durable_draft_shrinks,
         durable_pending_inputs_stay_out_of_history_and_restore_the_draft,
         durable_retry_countdown_updates_without_input_or_rpc_events,
+        durable_reconnected_retry_countdown_survives_compaction_before_history,
         durable_delayed_history_preserves_messages_and_startup_warning,
         durable_early_interrupt_restores_legacy_companion_input,
         durable_empty_snapshot_keeps_overtaking_events,
         durable_compaction_command_and_cancel_preserve_draft,
+        durable_compaction_dequeue_and_recovery_use_late_capability,
+        durable_legacy_dequeue_preserves_activated_follow_ups_across_reconnect,
         hotkeys_keeps_active_bindings_until_reload,
         explicit_text_mode_opens_interactive_terminal,
         package_config_picker_saves_only_the_selected_scope,
@@ -16869,6 +18239,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         malformed_models_json_warns_at_terminal_startup_and_reload,
         model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
         model_command_preserves_qualified_literal_and_unlisted_routes,
+        model_argument_completion_inserts_before_submitting_in_both_modes,
+        model_argument_enter_after_credential_reload_keeps_the_draft,
+        model_argument_completion_refreshes_while_relay_discovery_finishes,
+        model_catalog_refresh_uses_reloaded_openrouter_route_and_key,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
@@ -16899,6 +18273,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes,
+        model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream,
         forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
         slash_path_refresh_blocks_quit_in_both_modes,
         nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,
@@ -16954,6 +18330,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fork_picker_uses_original_imported_messages_across_branches,
         settings_live_wheel_speed_resets_when_forking_or_cloning,
         settings_switching_into_fullscreen_reapplies_project_wheel_speed,
+        startup_openrouter_refresh_preserves_streaming_queues,
         settings_stays_open_after_changes_and_editor_cancel,
         resize_and_suspend_preserve_input_and_restore_terminal,
         external_suspend_restores_the_terminal_and_preserves_the_draft,

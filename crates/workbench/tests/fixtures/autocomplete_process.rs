@@ -22,11 +22,16 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
             "lifecycle_hook":true, "lifecycle_host_calls":true, "session_lifecycle_hook":true,
             "model_selection_hook":true, "autocomplete_hook":true,
         }),
+        // Migration uses the versioned protocol, even when lifecycle events use host calls.
+        Some("migrate") => request["state"].clone(),
+        // Streaming scenarios must pass the model request through both legacy hooks.
+        Some("context" | "before_request") => request["request"].clone(),
         Some("autocomplete") => match scenario {
             "joint" => joint_autocomplete_fixture_reply(&request),
             "range" => range_autocomplete_fixture_reply(&request),
             "rewrite" => rewrite_autocomplete_fixture_reply(&request),
             "file-refresh" => file_refresh_fixture_reply(&request),
+            "model-refresh" => model_refresh_fixture_reply(&request),
             "slash-file-refresh" | "slash-catalog-refresh" => {
                 slash_file_refresh_fixture_reply(&request, scenario == "slash-catalog-refresh")
             }
@@ -53,6 +58,7 @@ pub(super) fn run(scenario: &str, mut output: impl Write) {
                     "range" => &["alias"],
                     "rewrite" => &["alias"],
                     "file-refresh"
+                    | "model-refresh"
                     | "slash-file-refresh"
                     | "slash-catalog-refresh"
                     | "file-provenance" => &["inner"],
@@ -237,6 +243,27 @@ fn file_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value 
         return Value::Null;
     }
     json!({"type":"next"})
+}
+
+fn model_refresh_fixture_reply(request: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Value, json};
+
+    let call = &request["call"];
+    if call["method"] != "getSuggestions" {
+        return Value::Null;
+    }
+    let Some(draft) = call["draft"]["text"].as_str() else {
+        return Value::Null;
+    };
+    match draft {
+        "/model fi" | "/model  fi" => {}
+        "/model fix" | "/model  fix" | "/model fresh" if wait_for_release() => {}
+        _ => return Value::Null,
+    }
+    let prefix = draft.strip_prefix("/model ").unwrap();
+    json!({"type":"suggestions","prefix":prefix,"items":[
+        {"value":"ollama/fixture","label":"Model fixture choice"}
+    ]})
 }
 
 fn slash_file_refresh_fixture_reply(

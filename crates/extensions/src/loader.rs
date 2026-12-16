@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
-use pi_rs_core::{Error, Extension, ExtensionFlagValue, Registry, Result};
+use pi_rs_core::{Error, Extension, ExtensionFlagValue, ExtensionPackageOrigin, Registry, Result};
 
 use crate::ExecutableExtension;
 
@@ -37,6 +37,15 @@ impl NativeExtensionLoader {
     /// can have external effects even if its discovered ID is later disabled.
     /// Omit the executable source to prevent discovery.
     pub async fn load(&self) -> Result<Registry> {
+        self.load_with_package_origins(&BTreeMap::new()).await
+    }
+
+    /// Attach package origins by exact path to the executable sources the host
+    /// has already authorized in this loader.
+    pub async fn load_with_package_origins(
+        &self,
+        origins: &BTreeMap<PathBuf, ExtensionPackageOrigin>,
+    ) -> Result<Registry> {
         for source in &self.sources {
             if let NativeExtensionSource::Executable { path, .. } = source
                 && (!path.is_absolute()
@@ -59,6 +68,9 @@ impl NativeExtensionLoader {
                 }
                 NativeExtensionSource::Executable { path, flags } => {
                     let mut extension = ExecutableExtension::load_async(path).await?;
+                    if let Some(origin) = origins.get(path) {
+                        extension.set_package_origin(origin.clone());
+                    }
                     let mut flags = flags.clone();
                     extension.apply_flags(&mut flags)?;
                     if let Some(name) = flags.keys().next() {
