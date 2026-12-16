@@ -33,11 +33,15 @@ impl Viewport {
     }
 
     pub fn scrollbar(&self) -> Option<Range<usize>> {
+        self.scrollbar_at(self.top())
+    }
+
+    pub fn scrollbar_at(&self, top: usize) -> Option<Range<usize>> {
         if self.height == 0 || self.max == 0 {
             return None;
         }
         let size = (self.height * self.height / (self.height + self.max)).max(1);
-        let top = self.top() * (self.height - size) / self.max;
+        let top = top * (self.height - size) / self.max;
         Some(top..top + size)
     }
 
