@@ -13402,13 +13402,15 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
         }
         std::fs::remove_file(pause).unwrap();
     }
+    // Opening the store can take a write lock. Set up the reader before the
+    // child deliberately holds the writer, then poll using read queries only.
+    let store = durable_store::Store::open(dir.path().join("db")).unwrap();
     let mut resumed = launch(true, false);
     // A contended write waits for SQLite's busy timeout before the retry.
     let terminal_timeout = Duration::from_secs(if contend_recovery { 20 } else { 5 });
     let (child_id, interrupted) = tokio::time::timeout(terminal_timeout, async {
         loop {
             assert!(resumed.try_wait().unwrap().is_none());
-            let store = durable_store::Store::open(dir.path().join("db")).unwrap();
             let records = crate::task_store::TaskStore::new(&store).list().unwrap();
             let root = records
                 .iter()
@@ -13482,6 +13484,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWo
     });
     resumed.kill().unwrap();
     resumed.wait().unwrap();
+    drop(store);
     let store = durable_store::Store::open(dir.path().join("db")).unwrap();
     let terminal = crate::task_store::TaskStore::new(&store)
         .load(child_id)
