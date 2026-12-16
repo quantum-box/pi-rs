@@ -8209,10 +8209,11 @@ for chat completions and messages. A key explicitly bound to a single endpoint
 remains bound there. Interactive catalog refreshes use the command-line key
 when its chat endpoint resolves to the same `/models/user` URL, including the
 region and base path. When the connection comes from `models.json`, the next
-catalog refresh after a reload uses the reloaded base URL and its applicable
-credential. The session applies a completed refresh only when the
-OpenRouter route still uses the same catalog URL and credential source as
-the request. Command-line keys, environment keys and credential commands
+chat request on that route and the next eligible catalog refresh after
+`/reload` use the reloaded base URL and its applicable credential. The session
+applies a completed refresh only when the OpenRouter route still uses the
+same catalog URL and credential source as the request. Command-line keys,
+environment keys and credential commands
 use session-only catalogs. `pi update --models` can publish OpenRouter results
 obtained with a literal key or login from the agent directory's configuration.
 

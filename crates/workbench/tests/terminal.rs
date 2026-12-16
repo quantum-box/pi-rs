@@ -7948,30 +7948,41 @@ fn check_model_argument_enter_after_credential_reload(mode: &str, scope_args: &[
 
 fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
     use serde_json::{Value, json};
+    use std::net::TcpListener;
 
     const OLD_MODEL: &str = "openai/gpt-6.2-sol";
     const NEW_MODEL: &str = "~openai/gpt-sol-latest";
+    const ANSWER: &str = "Reply from the reloaded route.";
     let home = tempfile::tempdir().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let loopback_listener = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    };
+    let old_listener = loopback_listener();
+    let new_listener = loopback_listener();
     let models_path = home.path().join("models.json");
     let cache_path = home.path().join("openrouter-models.json");
-    let write_profiles = |route: &str, key: &str| {
+    let write_profiles = |listener: &TcpListener, route: &str, key: &str| {
         let base = format!("http://{}/{route}/v1", listener.local_addr().unwrap());
         let profiles = json!({"providers":{"openrouter":{"baseUrl":base,"apiKey":key}}});
         std::fs::write(&models_path, profiles.to_string()).unwrap();
     };
-    let serve_catalog = |master: &mut File, route: &str, key: &str, model: &str| {
-        let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+    let wait_for_request = |master: &mut File, listener: &TcpListener, request: &str, key: &str| {
+        let mut received = None;
         read_terminal_output_until(
             master,
             Duration::from_secs(10),
-            &request,
+            request,
             &mut Vec::new(),
             |_| {
                 let (socket, _) = match listener.accept() {
                     Ok(pair) => pair,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
+                    Err(error)
+                        if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                    {
+                        return false;
+                    }
                     Err(error) => panic!("waiting for {request}: {error}"),
                 };
                 prepare_gate(&socket);
@@ -7980,39 +7991,53 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
                 reader.read_line(&mut line).unwrap();
                 assert_eq!(line.trim_end(), request);
                 let mut authorization = None;
+                let mut length = 0;
                 loop {
                     line.clear();
                     assert_ne!(reader.read_line(&mut line).unwrap(), 0);
                     if line == "\r\n" {
                         break;
                     }
-                    if let Some((name, value)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("authorization")
-                    {
-                        authorization = Some(value.trim().to_owned());
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
                     }
                 }
-                assert_eq!(authorization, Some(format!("Bearer {key}")));
-                let body = json!({"data":[{"id":model}]}).to_string();
-                write!(
-                    reader.into_inner(),
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                )
-                .unwrap();
+                assert_eq!(authorization, Some(format!("Bearer {key}")), "{request}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                received = Some((reader.into_inner(), body));
                 true
             },
             String::new,
         );
-        output_until(master, |_| {
-            std::fs::read(&cache_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .is_some_and(|cache| cache["models"] == json!({(model):{}}))
-        });
+        received.unwrap()
     };
+    let serve_catalog =
+        |master: &mut File, listener: &TcpListener, route: &str, key: &str, model: &str| {
+            let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+            let (mut socket, request_body) = wait_for_request(master, listener, &request, key);
+            assert!(request_body.is_empty());
+            let body = json!({"data":[{"id":model}]}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            drop(socket);
+            output_until(master, |_| {
+                std::fs::read(&cache_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                    .is_some_and(|cache| cache["models"] == json!({(model):{}}))
+            });
+        };
 
-    write_profiles("old", "fixture-old");
+    write_profiles(&old_listener, "old", "fixture-old");
     let (mut master, _slave, _process) = spawn_child_pty(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
@@ -8040,13 +8065,45 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
             ]),
     );
     wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
-    serve_catalog(&mut master, "old", "fixture-old", OLD_MODEL);
+    serve_catalog(&mut master, &old_listener, "old", "fixture-old", OLD_MODEL);
 
-    write_profiles("new", "fixture-new");
+    write_profiles(&new_listener, "new", "fixture-new");
     master.write_all(b"/reload\r").unwrap();
     output_until(&mut master, |text| {
         text.contains("Provider credentials reloaded")
     });
+
+    // Send on the current model before /model can reload the profiles itself.
+    master.write_all(b"Check the reloaded connection\r").unwrap();
+    let (mut socket, body) = wait_for_request(
+        &mut master,
+        &new_listener,
+        "POST /new/v1/chat/completions HTTP/1.1",
+        "fixture-new",
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], OLD_MODEL);
+    let delta = json!({"choices":[{"index":0,"delta":{"content":ANSWER},"finish_reason":null}]});
+    let done = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let body = format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(socket);
+    let mut answer_visible = false;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut Vec::new(),
+        "completed reply from the reloaded route",
+        |frame| {
+            let frame = completion_terminal_text(frame);
+            answer_visible |= frame.contains(ANSWER);
+            answer_visible && !frame.contains("Escで取消")
+        },
+    );
 
     // This model is absent from the old account cache. Its exact selection
     // must succeed before the new account has returned its catalog.
@@ -8054,7 +8111,7 @@ fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
     output_until(&mut master, |text| {
         text.contains(&format!("Model: {NEW_MODEL}"))
     });
-    serve_catalog(&mut master, "new", "fixture-new", NEW_MODEL);
+    serve_catalog(&mut master, &new_listener, "new", "fixture-new", NEW_MODEL);
 }
 
 fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
