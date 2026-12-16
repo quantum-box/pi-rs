@@ -4290,9 +4290,8 @@ impl Store {
         // A failure drops the transaction and rolls back every mutation.
         // Scan the batch before the final cancellation check. After it
         // succeeds, the only remaining check before COMMIT is one clock read.
-        let first_deadline = checks
-            .iter()
-            .filter_map(|check| match check.expected {
+        let deadline_checks = || {
+            checks.iter().filter_map(|check| match check.expected {
                 Expected::VersionBefore(_, deadline)
                 | Expected::MissingBefore(deadline)
                 | Expected::MissingUnchangedSinceBefore(_, deadline) => {
@@ -4300,14 +4299,21 @@ impl Store {
                 }
                 _ => None,
             })
-            .min_by_key(|(deadline, _)| *deadline);
+        };
+        let earliest_deadline = deadline_checks().min_by_key(|(deadline, _)| *deadline);
         let check_deadlines = || {
-            if let Some((deadline, key)) = first_deadline {
-                if Instant::now() >= deadline {
-                    return Err(Error::Conflict { key: key.clone() });
-                }
+            let Some((deadline, earliest_key)) = earliest_deadline else {
+                return Ok(());
+            };
+            let now = Instant::now();
+            if now < deadline {
+                return Ok(());
             }
-            Ok(())
+            // Keep reporting the first failed check in batch order.
+            let key = deadline_checks()
+                .find_map(|(deadline, key)| (now >= deadline).then_some(key))
+                .unwrap_or(earliest_key);
+            Err(Error::Conflict { key: key.clone() })
         };
         check_deadlines()?;
         if let Some(check) = validate {
@@ -4551,6 +4557,53 @@ mod document_history_tests {
         assert_eq!(store.put_version().unwrap(), before);
         assert_eq!(updates.current(), sequence);
         assert!(store.get(&key).unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_commit_deadlines_report_first_failed_check_in_batch_order() {
+        let store = Store::memory().unwrap();
+        let before = store.put_version().unwrap();
+        let mut updates = store.subscribe_commits().unwrap();
+        let sequence = updates.current();
+        let first_key = b"guarded/first".to_vec();
+        let earlier_deadline = Instant::now() + Duration::from_millis(500);
+        let later_deadline = earlier_deadline + Duration::from_millis(10);
+        let mut reached_before_commit = false;
+        let mut validate = |phase| {
+            if matches!(phase, CommitPhase::BeforeCommit) {
+                assert!(Instant::now() < earlier_deadline);
+                reached_before_commit = true;
+                std::thread::sleep(later_deadline.saturating_duration_since(Instant::now()));
+            }
+            Ok(())
+        };
+
+        let result = store.commit_task_documents_with_validation(
+            &[
+                Check {
+                    key: first_key.clone(),
+                    expected: Expected::MissingBefore(later_deadline),
+                },
+                Check {
+                    key: b"guarded/second".to_vec(),
+                    expected: Expected::MissingUnchangedSinceBefore(before, earlier_deadline),
+                },
+            ],
+            &[Mutation::Put {
+                key: first_key.clone(),
+                value: b"value".to_vec(),
+            }],
+            &[],
+            &[b"guarded/"],
+            before,
+            Some(&mut validate),
+        );
+
+        assert!(reached_before_commit);
+        assert!(matches!(result, Err(Error::Conflict { key }) if key == first_key));
+        assert_eq!(store.put_version().unwrap(), before);
+        assert_eq!(updates.current(), sequence);
+        assert!(store.get(&first_key).unwrap().is_none());
     }
 
     #[cfg(unix)]
