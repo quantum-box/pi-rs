@@ -17,11 +17,14 @@ pub(super) enum TurnPreparation {
     ArgumentRejected(String),
 }
 
+const TOOL_UNAVAILABLE: &str = "tool is not registered or advertised";
+
 enum TurnNormalized {
     Ready {
         tool: Arc<RegisteredTool>,
         args: serde_json::Value,
     },
+    Unavailable,
     Skipped(String),
     ArgumentRejected(String),
 }
@@ -2233,9 +2236,7 @@ impl Agent<'_> {
             .tool(&call.name)
             .filter(|_| advertised.contains(&call.name))
         else {
-            return Ok(TurnNormalized::Skipped(
-                "tool is not registered or advertised".into(),
-            ));
+            return Ok(TurnNormalized::Unavailable);
         };
         let validated = decision
             .map(|decision| {
@@ -2320,6 +2321,9 @@ impl Agent<'_> {
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
+            TurnNormalized::Unavailable => {
+                return Ok(TurnPreparation::Skipped(TOOL_UNAVAILABLE.into()));
+            }
             TurnNormalized::Skipped(reason) => return Ok(TurnPreparation::Skipped(reason)),
             TurnNormalized::ArgumentRejected(output) => {
                 return Ok(TurnPreparation::ArgumentRejected(output));
@@ -3027,7 +3031,10 @@ impl Agent<'_> {
                             let mut collect = |event: Notification<'_>| if let Notification::ExtensionLifecycleError { extension, event, message } = event { errors.push((extension.to_owned(), event, message.to_owned())); };
                             tokio::select! { biased; _ = cancel.cancelled() => {}, _ = crate::lifecycle::notify_with_host(&registry, event, &state_snapshot, model_timeout, &mut collect, hook_host) => {} }
                         }
-                        let result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
+                        let result = Self::turn_normalize(
+                            &registry, tool_timeout, &invocation, &advertised, &cancel,
+                            decision.as_deref(),
+                        ).await;
                         TurnEvent::Normalized(index, result, errors)
                     }.boxed());
                     if !parallel {
@@ -3302,6 +3309,28 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
+                            Ok(TurnNormalized::Unavailable) => {
+                                let call = &calls[index];
+                                let name = &call.invocation.call.name;
+                                // Dispatch uses the request's declarations. Advice uses the refreshed
+                                // catalog and loadout changes committed by earlier calls in this reply.
+                                let advice = if call.depth == 0
+                                    && !scope.advertised.contains(name)
+                                    && !call.cancellation.is_cancelled()
+                                {
+                                    dispatch_registry.missing_tool_error(
+                                        name,
+                                        scope.advertised,
+                                        specs.as_slice(),
+                                        states,
+                                    )
+                                } else {
+                                    None
+                                };
+                                calls[index].phase = TurnPhase::Prepared(TurnPreparation::Skipped(
+                                    advice.unwrap_or_else(|| TOOL_UNAVAILABLE.into()),
+                                ));
+                            }
                             Ok(normalized) => {
                                 let registry = call_registry(&calls[index], &dispatch_registry); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;

@@ -3192,6 +3192,32 @@ inference; model discovery and resolution remain available while those slots are
 
 ### Native codemode checkpoint
 
+When the model directly calls an undeclared tool it can reach through Native
+Codemode, the tool result can show the script call to use, such as
+`await tools.mcp__docs__search(args)`. The example uses a property exposed by
+the native sandbox, including exact bracket access when a normalized alias
+would be ambiguous.
+
+For a missing direct call, registered tools in the effective declaration set
+can supply a diagnostic through `Tool::direct_call_error`. The set combines the
+current tool selection, including advisors loaded by an earlier call in the
+same reply, with declarations added to the original request. An active
+advisor can still supply a diagnostic when an SDK hook omits it from that
+request. Every eligible advisor receives the same loadout, and the first
+diagnostic in tool-name order wins. When search refreshes the MCP catalog during
+a reply, both the effective declarations and the callable tool list use the
+refreshed catalog. Codemode leaves tools in the effective
+declaration set to other advisors or to the default missing-tool diagnostic.
+
+Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
+changes in registration order. If Codemode runs after search in only mode,
+the discovered tool stays script-only and can still get a script hint. Other
+request hooks can filter individual requests. Diagnostics do not rerun those
+hooks, and a request-only removal leaves the tool's committed selection
+intact. Direct dispatch still uses the declarations from the original
+request.
+[Pinned coding-agent loadout](https://github.com/earendil-works/pi/blob/219c7ed4504087d6fcc0e43ab0a2f56ed4868f86/packages/coding-agent/src/core/agent-session.ts#L746-L770)
+
 Model catalogue search checks provider and ID argument types before dispatch,
 including the sandbox's JSON conversion of omitted and non-finite values.
 Tool discovery also validates string queries and names, string namespace
