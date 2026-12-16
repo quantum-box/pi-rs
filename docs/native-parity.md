@@ -2667,9 +2667,12 @@ previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
 Positive package prompt and theme path globs resolve parents in their literal
 prefix before matching. On Windows, a path rooted without its own volume uses
-the package's drive or share. Theme globs still use the package scan and its
-ignore rules. Prompt path globs retain bounded traversal, and a parent after
-an unresolved glob component does not widen the search.
+the package's drive or share. Theme matching expands home-relative paths and
+file URLs. On Windows it recognizes Git Bash/MSYS, Cygwin, and WSL drive
+spellings before detecting volume-relative paths. Theme glob scans stay
+inside the package and honor its ignore rules. Prompt path globs retain
+bounded traversal, and a parent after an unresolved glob component does not
+widen the search.
 When an in-progress package command is cancelled, the host requests termination
 of its process group (or Windows job) while the direct child is still owned. The
 host retains the child identity until inherited output pipes close, including when

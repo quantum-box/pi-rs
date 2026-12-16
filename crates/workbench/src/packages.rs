@@ -668,6 +668,14 @@ fn startup_package(
 }
 
 fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
+    collect_package_themes_with_home(root, pi, filter_home_dir)
+}
+
+fn collect_package_themes_with_home(
+    root: &Path,
+    pi: &Value,
+    home: impl Fn() -> Option<PathBuf>,
+) -> Result<Vec<PathBuf>> {
     let explicit = ["extensions", "skills", "prompts", "themes"]
         .iter()
         .any(|name| pi.get(name).is_some());
@@ -686,6 +694,12 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
     if patterns.is_empty() {
         return Ok(Vec::new());
     }
+    let selects = |path: &Path, patterns: &[String]| {
+        select_resource_with(patterns, |pattern, exact| {
+            package_filter::matches_resource(path, root, pattern, exact, true, &home)
+                .unwrap_or(false)
+        })
+    };
     let mut themes = Vec::new();
     // Explicit files are authoritative: ignore files and symlink traversal
     // rules for directory scans must not hide a named manifest entry.
@@ -697,7 +711,7 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
         let path = root.join(candidate.replace('\\', "/"));
         if path.is_file()
             && path.extension().is_some_and(|ext| ext == "json")
-            && manifest_selected(&path, root, &patterns)
+            && selects(&path, &patterns)
         {
             themes.push(path);
         }
@@ -720,7 +734,7 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
     {
         if entry.file_type().is_some_and(|kind| kind.is_file())
             && entry.file_name().to_string_lossy().ends_with(".json")
-            && manifest_selected(entry.path(), root, &patterns)
+            && selects(entry.path(), &patterns)
         {
             themes.push(entry.into_path());
         }
@@ -1816,7 +1830,17 @@ fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
     if pattern.starts_with(['!', '+', '-']) || !is_pattern(&pattern) {
         return pattern;
     }
-    let input = package_glob_path(&pattern);
+    // Resource matching already expands home paths and file URLs.
+    if pattern.starts_with("~/")
+        || (cfg!(windows) && pattern.starts_with("~\\"))
+        || pattern.starts_with("file://")
+    {
+        return pattern;
+    }
+    let spelling = pattern.as_str();
+    #[cfg(windows)]
+    let spelling = &pi_rs_workbench::windows_shell_path(spelling);
+    let input = package_glob_path(spelling);
     let rooted_on_package_volume = input.has_root() && !input.is_absolute();
     if !rooted_on_package_volume && !input.components().any(|part| part == Component::ParentDir) {
         return pattern;
@@ -3692,6 +3716,86 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
             "themes": ["assets/missing/../review*.json", "-assets/review-a.json"],
         });
         assert!(collect_package_themes(&root, &manifest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn package_theme_globs_keep_home_expansion_and_override_precedence() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = dunce::canonicalize(directory.path()).unwrap();
+        let root = home.join("package");
+        for base in [&home, &root] {
+            std::fs::create_dir_all(base.join("assets")).unwrap();
+            std::fs::write(base.join("assets/review-a.json"), "{}").unwrap();
+        }
+        let theme = root.join("assets/review-a.json");
+        let select = |patterns: &[&str]| {
+            collect_package_themes_with_home(&root, &json!({"themes": patterns}), || {
+                Some(home.clone())
+            })
+            .unwrap()
+        };
+
+        let include = "~/package/assets/missing/../review*.json";
+        let exclude = "!~/package/assets/missing/../review*.json";
+        let force_include = "+~/package/assets/review-a.json";
+        let force_exclude = "-assets/review-a.json";
+        assert_eq!(select(&[include]), [theme.clone()]);
+        #[cfg(windows)]
+        assert_eq!(
+            select(&[r"~\package\assets\missing\..\review*.json"]),
+            [theme.clone()]
+        );
+        assert!(select(&[include, exclude]).is_empty());
+        assert_eq!(select(&[include, exclude, force_include]), [theme]);
+        assert!(select(&[include, exclude, force_include, force_exclude]).is_empty());
+
+        for outside in [
+            "~/assets/missing/../review*.json",
+            "../assets/missing/../review*.json",
+        ] {
+            assert!(select(&[outside]).is_empty(), "{outside}");
+        }
+    }
+
+    #[test]
+    fn package_theme_glob_preserves_file_url_expansion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
+        let theme = root.join("review-a.json");
+        std::fs::write(&theme, "{}").unwrap();
+        let url = reqwest::Url::from_directory_path(&root).unwrap();
+        let manifest = json!({"themes": [format!("{url}missing/../review*.json")]});
+        assert_eq!(collect_package_themes(&root, &manifest).unwrap(), [theme]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn package_theme_globs_distinguish_shell_drives_from_volume_relative_paths() {
+        for (root, pattern) in [
+            (r"C:\package", "/c/package/assets/review*.json"),
+            (r"C:\package", "/mnt/c/package/assets/missing/../review*.json"),
+            (r"C:\package", "/cygdrive/C/package/assets/review*.json"),
+            (r"D:\package", r"D:\package\assets\missing\..\review*.json"),
+            (r"D:\package", r"\package\assets\missing\..\review*.json"),
+            (r"D:\package", "/package/assets/missing/../review*.json"),
+            (
+                r"\\server\share\package",
+                "//server/share/package/assets/missing/../review*.json",
+            ),
+            (
+                r"\\server\share\package",
+                r"\package\assets\missing\..\review*.json",
+            ),
+            (
+                r"\\?\UNC\server\share\package",
+                r"\package\assets\missing\..\review*.json",
+            ),
+        ] {
+            let root = Path::new(root);
+            let patterns = [normalize_package_theme_glob(root, pattern.to_owned())];
+            let theme = root.join(r"assets\review-a.json");
+            assert!(manifest_selected(&theme, root, &patterns), "{pattern}");
+        }
     }
 
     #[cfg(windows)]
