@@ -250,6 +250,7 @@ pub(super) fn resolve_with_package_selection(
     mut selected_package: impl FnMut(&Path, &Path, Option<TopLevelExtensionOrigin>),
 ) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
+    let spelling_workspace = extension_spelling_base(kind, &args.workspace, &workspace);
     let mut paths = Vec::new();
     let mut explicit_spellings = BTreeMap::new();
     for input in explicit {
@@ -303,6 +304,12 @@ pub(super) fn resolve_with_package_selection(
             append(&mut paths, vec![path.to_owned()]);
             continue;
         }
+        let spelling_roots = match (input, &spelling_workspace) {
+            (ExplicitPath::Cli(value), Some(base)) => cli_input(base, value)
+                .ok()
+                .and_then(|spelling| selected.extension_spelling_roots(spelling)),
+            _ => None,
+        };
         let mut found = match selected {
             SelectedPath::Glob(pattern) => expand_glob(&pattern, kind, Origin::Cli, warnings)?,
             SelectedPath::Literal(path) => collect(&path, kind, true, warnings)?,
@@ -313,7 +320,7 @@ pub(super) fn resolve_with_package_selection(
             }
             found.sort_unstable();
         }
-        for (path, spelling) in canonicalize_extensions(kind, &mut found)? {
+        for (path, spelling) in canonicalize_extensions(kind, &mut found, spelling_roots)? {
             explicit_spellings.entry(path).or_insert(spelling);
         }
         append(&mut paths, found);
@@ -336,13 +343,21 @@ pub(super) fn resolve_with_package_selection(
             .iter()
             .any(|(base, _)| base.canonicalize().as_ref().unwrap_or(base) == &project)
     {
-        layers.push((project, Vec::new()));
+        let base = if kind == Kind::Extension {
+            args.workspace.join(".pi")
+        } else {
+            project
+        };
+        layers.push((base, Vec::new()));
     }
     let mut seen_prompts = Vec::new();
     // An excluded theme still wins against aliases from lower-priority sources.
     let mut seen_themes = HashSet::new();
-    for (layer_index, (base, entries)) in layers.into_iter().enumerate().rev() {
-        let base = base.canonicalize().unwrap_or(base);
+    for (layer_index, (settings_base, entries)) in layers.into_iter().enumerate().rev() {
+        let base = settings_base
+            .canonicalize()
+            .unwrap_or_else(|_| settings_base.clone());
+        let spelling_base = extension_spelling_base(kind, &settings_base, &base);
         let entries: Vec<_> = entries
             .into_iter()
             .filter(|entry| {
@@ -378,7 +393,11 @@ pub(super) fn resolve_with_package_selection(
             if found.is_empty() && (matches!(&selected, SelectedPath::Glob(_)) || !path.exists()) {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
-            configured_spellings.extend(canonicalize_extensions(kind, &mut found)?);
+            let spelling_roots = spelling_base
+                .as_deref()
+                .and_then(|base| configured_input(base, entry).ok())
+                .and_then(|spelling| selected.extension_spelling_roots(spelling));
+            configured_spellings.extend(canonicalize_extensions(kind, &mut found, spelling_roots)?);
             if kind == Kind::Theme {
                 // Match settings against the discovered spelling. Use the real
                 // path for precedence and pass it to the theme loader.
@@ -443,7 +462,10 @@ pub(super) fn resolve_with_package_selection(
                 Kind::Prompt | Kind::Theme => auto_resources(&root, kind, warnings)?,
                 _ => collect(&root, kind, false, warnings)?,
             };
-            let spellings = canonicalize_extensions(kind, &mut discovered)?;
+            let spelling_roots = spelling_base
+                .as_ref()
+                .map(|base| (root.clone(), base.join(kind.key())));
+            let spellings = canonicalize_extensions(kind, &mut discovered, spelling_roots)?;
             discovered.retain(|path| {
                 if kind == Kind::Prompt {
                     let previous = seen_prompts.len();
@@ -606,9 +628,21 @@ fn append_with_selection(
     }
 }
 
+// Package declarations record their base before following symlinks. Keep that
+// same base for provenance while continuing to resolve resources from the load base.
+fn extension_spelling_base(kind: Kind, base: &Path, load_base: &Path) -> Option<PathBuf> {
+    if kind != Kind::Extension || base == load_base {
+        return None;
+    }
+    std::path::absolute(base)
+        .ok()
+        .filter(|base| base.as_path() != load_base)
+}
+
 fn canonicalize_extensions(
     kind: Kind,
     paths: &mut Vec<PathBuf>,
+    spelling_roots: Option<(PathBuf, PathBuf)>,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
     if kind != Kind::Extension {
         return Ok(Vec::new());
@@ -616,9 +650,16 @@ fn canonicalize_extensions(
     let mut spellings = paths
         .iter()
         .map(|path| {
+            let spelling = spelling_roots
+                .as_ref()
+                .and_then(|(load_root, spelling_root)| {
+                    path.strip_prefix(load_root)
+                        .ok()
+                        .map(|suffix| spelling_root.join(suffix))
+                });
             Ok((
                 path.canonicalize()?,
-                normalize_resource_path(dunce::simplified(path)),
+                normalize_resource_path(dunce::simplified(spelling.as_deref().unwrap_or(path))),
             ))
         })
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -650,6 +691,24 @@ impl SelectedPath {
             Self::Literal(path) => path,
             Self::Glob(pattern) => &pattern.path,
         }
+    }
+
+    fn extension_spelling_roots(&self, spelling: InputPaths) -> Option<(PathBuf, PathBuf)> {
+        let (load_root, spelling_root) = match self {
+            Self::Literal(path) => (path.clone(), spelling.literal),
+            Self::Glob(pattern) => {
+                let (_, written) = spelling.pattern?;
+                if pattern.path == written.path {
+                    return None;
+                }
+                // Extension glob walks use the literal prefix of the selected pattern.
+                (
+                    split_glob_path(pattern, false, false).0,
+                    split_glob_path(&written, false, false).0,
+                )
+            }
+        };
+        (load_root != spelling_root).then_some((load_root, spelling_root))
     }
 }
 

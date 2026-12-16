@@ -642,6 +642,89 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         rpc.finish().await;
     }
 
+    // Using the symlink as the settings directory must preserve the spelling
+    // shared by relative package and extension entries.
+    let real_agent = root.join("agent-real");
+    let linked_agent = root.join("agent-link");
+    let linked_workspace = root.join("linked-agent-workspace");
+    fs::create_dir_all(real_agent.join("extensions")).unwrap();
+    fs::create_dir(&linked_workspace).unwrap();
+    symlink(&real_agent, &linked_agent).unwrap();
+    let addon = real_agent.join("extensions/addon");
+    let linked_addon = linked_agent.join("extensions/addon");
+    let other = linked_workspace.join("path-only");
+    executable(&addon, "linked-agent-addon");
+    executable(&other, "linked-agent-path-only");
+    let package_source = "./extensions/addon";
+    let package_info = json!({
+        "path": addon, "source": package_source, "scope": "user", "origin": "package",
+    });
+    let other_info = json!({
+        "path": other, "source": "local", "scope": "project", "origin": "top-level",
+    });
+    let real_path_info = json!({
+        "path": addon, "source": "local", "scope": "user", "origin": "top-level",
+    });
+    let real_cli_info = json!({
+        "path": addon, "source": "cli", "scope": "temporary", "origin": "top-level",
+    });
+    fs::create_dir_all(linked_workspace.join(".pi")).unwrap();
+    fs::write(
+        linked_workspace.join(".pi/settings.json"),
+        json!({"extensions": ["../path-only"]}).to_string(),
+    )
+    .unwrap();
+    let linked_cli = [other.as_path(), linked_addon.as_path()];
+    let real_cli = [other.as_path(), addon.as_path()];
+    for (id, entry, cli, expected) in [
+        (
+            "linked-agent-settings",
+            Some(package_source),
+            &[][..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-cli",
+            Some(package_source),
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-glob",
+            Some("./extensions/add*"),
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-discovery",
+            None,
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-absolute-setting",
+            Some(addon.to_str().unwrap()),
+            &[][..],
+            [&other_info, &real_path_info],
+        ),
+        (
+            "linked-agent-real-path-cli",
+            Some(package_source),
+            &real_cli[..],
+            [&other_info, &real_cli_info],
+        ),
+    ] {
+        let entries: Vec<_> = entry.into_iter().collect();
+        fs::write(
+            linked_agent.join("settings.json"),
+            json!({"packages": [package_source], "extensions": entries}).to_string(),
+        )
+        .unwrap();
+        let mut rpc = Rpc::start(&linked_workspace, &linked_agent, cli);
+        assert_rpc_commands(rpc.request("get_commands", id).await, expected);
+        rpc.finish().await;
+    }
+
     assert_eq!(
         current.snapshot.extension_candidates,
         [second.join("extensions/native-addon")]
