@@ -524,9 +524,18 @@ impl Keys {
         Self {
             entries,
             revision: format!("{:x}", Sha256::digest(value.to_string())),
-            openrouter_revision: value
-                .get("openrouter")
-                .map(|entry| Sha256::digest(entry.to_string()).into()),
+            openrouter_revision: value.as_object().and_then(|entries| {
+                let mut digest = Sha256::new();
+                let mut found = false;
+                for (name, entry) in entries {
+                    if name.eq_ignore_ascii_case("openrouter") {
+                        digest.update(name.as_bytes());
+                        digest.update(entry.to_string().as_bytes());
+                        found = true;
+                    }
+                }
+                found.then(|| digest.finalize().into())
+            }),
         }
     }
 

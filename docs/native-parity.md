@@ -3689,7 +3689,9 @@ A scope with zero available matches stays active. The scope picker displays
 unavailable entries with strikethrough and an `[unavailable]` label. Enter removes
 the highlighted unavailable entry from the session scope. Ctrl+S saves the
 remaining patterns and IDs, including thinking suffixes, even if they cover
-every model in the current snapshot. Enabling every model clears the scope
+every model in the current snapshot. When patterns overlap, the first
+matching pattern supplies the thinking level. Editing an unrelated row
+keeps those overlapping patterns available for future catalog matches. Enabling every model clears the scope
 restriction when the selection consists of exactly the available catalog
 and carries no model-specific thinking levels. Saving that selection removes
 the user-level `enabledModels` setting. A bulk action with no search
@@ -8185,21 +8187,25 @@ The built-in OpenRouter provider accepts its standard and documented
 [US and EU regional API origins](https://openrouter.ai/blog/announcements/us-in-region-routing/)
 for chat completions and messages. A key explicitly bound to a single endpoint
 remains bound there. Interactive catalog refreshes use the command-line key
-when its OpenRouter chat endpoint resolves to the same `/models/user` URL,
-including the region and base path. Those results stay in the session. If the
-URL differs, the session skips the refresh. A shared cache refresh holds the
-auth lock from the OpenRouter login comparison through publication. Signing
-out of another provider leaves that comparison unchanged.
+when its chat endpoint resolves to the same `/models/user` URL, including the
+region and base path. A different server or authentication route skips the
+account catalog. Command-line keys, environment keys and credential commands
+use session-only catalogs. `pi update --models` can publish OpenRouter results
+obtained with a literal key or login from the agent directory's configuration.
 
 The native workbench starts from its pinned model snapshot. It does not download
-a newer pi.dev catalog during refresh. The agent directory's
-`openrouter-models.json` holds only the endpoint digest, format version and
-recognized model IDs with normalized limits and prices. If an empty account
-snapshot leaves the selected OpenRouter provider without a default candidate,
-interactive startup refreshes it before selecting a model. RPC, print mode,
-`--list-models` and offline startup reuse this snapshot. A changed key takes
-effect at the next refresh. The snapshot applies only to its catalog URL.
-A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
+a newer pi.dev catalog during refresh. The shared `openrouter-models.json`
+records the catalog URL digest, format version, credential source,
+configuration file metadata, and recognized model IDs with normalized limits
+and prices. It contains no keys or key fingerprints. RPC, print mode,
+`--list-models` and offline startup reuse the snapshot when its route and
+configuration match. Readers ignore older snapshots without source metadata. Shared publication holds the auth lock and checks that the
+OpenRouter login and models file still match the request. An unrelated
+auth edit can leave the OpenRouter login comparison unchanged.
+
+When interactive startup needs to select an OpenRouter default and there is
+no matching nonempty snapshot, it refreshes the current account before
+choosing the model. A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. Removing a
 previously applied account filter restarts ordinary discovery in the
 interactive session, including at startup with the pickers closed. The

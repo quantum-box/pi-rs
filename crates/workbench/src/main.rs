@@ -1098,7 +1098,13 @@ impl Cli {
     }
 
     fn replace_model_keys(&mut self, keys: model_auth::Keys) -> Result<()> {
+        let previous = openrouter_catalog::account(self, &self.model_profiles);
         self.model_keys = keys;
+        if previous != openrouter_catalog::account(self, &self.model_profiles) {
+            self.model_profiles = self.model_profiles.with_openrouter_catalog(None)?;
+            self.openrouter_session_catalog = false;
+            self.thinking_profile = None;
+        }
         if self.model_profiles.cloudflare_gateway_route()
             != self.model_keys.cloudflare_gateway_route().as_ref()
             || self.model_profiles.cloudflare_saved_account()
@@ -1118,14 +1124,15 @@ impl Cli {
         let keep_session_catalog = self.openrouter_session_catalog
             && !overridden
             && profiles.warning().is_none()
-            && openrouter_catalog::endpoint(&profiles)
-                == openrouter_catalog::endpoint(&self.model_profiles);
+            && profiles.base_revision() == self.model_profiles.base_revision()
+            && openrouter_catalog::account(self, &profiles)
+                == openrouter_catalog::account(self, &self.model_profiles);
         let profiles = if overridden {
             profiles
         } else if keep_session_catalog {
             profiles.with_openrouter_catalog(self.model_profiles.openrouter_snapshot())?
         } else {
-            openrouter_catalog::cached(profiles)
+            openrouter_catalog::cached(self, profiles)
         };
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
@@ -2533,11 +2540,11 @@ async fn run_cli(
         } else {
             model_profiles::Profiles::load_for_cli(&args.model_keys)?
         };
-        args.model_profiles = if args.worker_settings_stdin {
-            args.model_profiles.with_openrouter_catalog(worker_catalog.as_ref())?
-        } else {
-            openrouter_catalog::cached(args.model_profiles)
-        };
+        let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
+        if args.worker_settings_stdin {
+            args.model_profiles =
+                args.model_profiles.with_openrouter_catalog(worker_catalog.as_ref())?;
+        }
         if args.worker_settings_stdin
             && std::env::var_os(process::MODEL_PROFILE_REVISION_ENV)
                 .is_some_and(|expected| expected != std::ffi::OsStr::new(args.model_profiles.revision()))
@@ -2589,7 +2596,6 @@ async fn run_cli(
             .clone()
             .or_else(|| configured_model.and_then(provider_prefix))
             .unwrap_or_default();
-        let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         let managed_worker = matches!(args.command, Some(Command::Serve));
         if !args.model_profiles.google_ai_ultra_enabled()
             && (args.provider_argument.as_deref().is_some_and(|name| {
@@ -2617,6 +2623,9 @@ async fn run_cli(
             && !explicit_endpoint
             && !managed_worker
         {
+            if !inline {
+                args.model_profiles = openrouter_catalog::cached(&args, args.model_profiles.clone());
+            }
             model_selection::cli_catalog_model(&args, &args.model, inline)?
         } else {
             None
@@ -2654,9 +2663,6 @@ async fn run_cli(
             args.endpoint = args.model_profiles.endpoint(&args.provider).into();
         }
         args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
-        if !args.worker_settings_stdin && openrouter_catalog::overridden(&args, &args.model_profiles) {
-            args.model_profiles = args.model_profiles.with_openrouter_catalog(None)?;
-        }
         let require_builtin =
             catalog_fallback && args.model_explicit && !explicit_endpoint && !managed_worker;
         let explicit_custom_endpoint = explicit_endpoint
@@ -2739,6 +2745,12 @@ async fn run_cli(
             }
         }
         args.bind_initial_model_endpoint();
+        if !args.worker_settings_stdin {
+            args.model_profiles = openrouter_catalog::cached(
+                &args,
+                args.model_profiles.with_openrouter_catalog(None)?,
+            );
+        }
         if args.tui_mode.is_none() {
             args.tui_mode = Some(if args.settings.string("tuiMode") == Some("regular") {
                 TuiMode::Regular
@@ -2932,7 +2944,7 @@ async fn execute(
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal();
     let openrouter_refreshed =
-        openrouter_catalog::refresh_empty_startup_catalog(&mut args, interactive_terminal).await;
+        openrouter_catalog::refresh_startup_catalog(&mut args, interactive_terminal).await;
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
         && !args.connection_explicit

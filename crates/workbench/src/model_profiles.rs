@@ -97,6 +97,11 @@ impl RequestHeaders {
     pub fn environment(&self) -> Option<&serde_json::Map<String, Value>> {
         self.env.as_ref()
     }
+    pub(super) fn overrides_catalog_authorization(&self) -> bool {
+        (!self.auth_header && self.values.contains_key(AUTHORIZATION.as_str()))
+            || self.values.contains_key("x-api-key")
+    }
+
     /// Check the static route headers without running a header command.
     pub(super) fn has_explicit_authorization(&self) -> bool {
         !self.auth_header
@@ -1108,7 +1113,7 @@ impl Profiles {
         Ok(profiles)
     }
 
-    fn load_data(keys: &super::model_auth::Keys, data: &Value) -> Result<Self> {
+    pub(super) fn load_data(keys: &super::model_auth::Keys, data: &Value) -> Result<Self> {
         let account = std::env::var("CLOUDFLARE_ACCOUNT_ID").ok();
         let mut profiles = Self::parse_with_provider_environment(
             data,
@@ -1768,12 +1773,15 @@ impl Profiles {
     }
 
     pub fn credential(&self, provider: &Provider, endpoint: &str) -> Option<Credential> {
+        Credential::configured(self.configured_api_key(provider, endpoint)?)
+    }
+
+    pub(super) fn configured_api_key(&self, provider: &Provider, endpoint: &str) -> Option<&str> {
         let profile = self.entries.get(provider.id())?;
-        let key = profile
+        profile
             .api_key
             .as_deref()
-            .filter(|_| profile.configured_credential_matches(endpoint))?;
-        Credential::configured(key)
+            .filter(|_| profile.configured_credential_matches(endpoint))
     }
 
     pub fn has_provider_endpoint(&self, provider: &Provider, endpoint: &str) -> bool {

@@ -236,6 +236,7 @@ struct ModelScope {
     catalog: Vec<String>,
     enabled: Vec<String>,
     explicitly_empty: bool,
+    enabled_all_by_edit: bool,
 }
 impl ModelScope {
     fn all_enabled(&self) -> bool {
@@ -713,6 +714,7 @@ impl Picker {
                 catalog: Vec::new(),
                 enabled: Vec::new(),
                 explicitly_empty: false,
+                enabled_all_by_edit: false,
             }),
             ..Self::new("Model Configuration", vec![]).with_input_query(String::new())
         };
@@ -748,10 +750,17 @@ impl Picker {
             .map(|scope| (scope.catalog.as_slice(), scope.enabled.as_slice()))
     }
 
+    #[cfg(test)]
     pub(crate) fn model_scope_all_enabled(&self) -> bool {
         self.model_scope
             .as_ref()
             .is_some_and(ModelScope::all_enabled)
+    }
+
+    pub(crate) fn model_scope_enabled_all_by_edit(&self) -> bool {
+        self.model_scope
+            .as_ref()
+            .is_some_and(|scope| scope.enabled_all_by_edit)
     }
 
     pub(crate) fn model_scope_cleared(&self) -> bool {
@@ -879,6 +888,8 @@ impl Picker {
         }
         // A cleared picker stays empty while the session falls back to all models.
         scope.explicitly_empty = scope.enabled.is_empty();
+        scope.enabled_all_by_edit =
+            (enable || scope.enabled.len() > previous.len()) && scope.all_enabled();
         self.refresh_model_scope(selected.map(String::as_str));
         Some(Input::UpdateModelScope { save: false })
     }

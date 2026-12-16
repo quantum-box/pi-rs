@@ -1989,6 +1989,16 @@ impl View {
         true
     }
 
+    fn refresh_openrouter_after_login(&mut self, args: &mut Cli, was_filtered: bool) {
+        if was_filtered
+            && !args.model_profiles.has_openrouter_catalog()
+            && let Some(intent) = self.reconcile_openrouter_refresh(args, true)
+        {
+            start_model_discovery(args, self, intent);
+        }
+        self.start_openrouter_refresh(args, OpenRouterRefreshSource::Credentials);
+    }
+
     fn publish_openrouter(&mut self, args: &mut Cli, update: openrouter_catalog::Update) -> bool {
         let was_filtered = args.model_profiles.has_openrouter_catalog();
         match update.publish(args) {
@@ -8218,10 +8228,13 @@ async fn run_terminal(
                     if args.model_keys.revision() == task.revision {
                         let credentials_changed = keys.revision() != task.revision;
                         let profile_revision = args.model_profiles.revision().to_owned();
-                        let openrouter_before = openrouter_authorization(&args);
+                        let openrouter_before =
+                            openrouter_catalog::account(&args, &args.model_profiles);
+                        let was_filtered = args.model_profiles.has_openrouter_catalog();
                         let result = args.replace_model_keys(keys);
                         let refresh_openrouter = task.openrouter_login
-                            || openrouter_before != openrouter_authorization(&args);
+                            || openrouter_before
+                                != openrouter_catalog::account(&args, &args.model_profiles);
                         if credentials_changed || args.model_profiles.revision() != profile_revision
                         {
                             view.invalidate_model_catalog();
@@ -8230,10 +8243,7 @@ async fn run_terminal(
                             Ok(()) => {
                                 view.append("Provider credentials reloaded");
                                 if refresh_openrouter {
-                                    view.start_openrouter_refresh(
-                                        &args,
-                                        OpenRouterRefreshSource::Credentials,
-                                    );
+                                    view.refresh_openrouter_after_login(&mut args, was_filtered);
                                 }
                             }
                             Err(error) => view.append(&format!("Model profile reload: {error}")),
@@ -9643,11 +9653,12 @@ async fn run_terminal(
                                 )
                                 .and_then(|()| super::model_auth::Keys::load())
                                 .and_then(|keys| {
+                                    let was_filtered = args.model_profiles.has_openrouter_catalog();
                                     args.replace_model_keys(keys)?;
                                     view.invalidate_model_catalog();
                                     view.append(&format!("API key saved for {}", provider.id()));
                                     if provider.id() == "openrouter" {
-                                        view.start_openrouter_refresh(&args, OpenRouterRefreshSource::Credentials);
+                                        view.refresh_openrouter_after_login(&mut args, was_filtered);
                                     }
                                     Ok(())
                                 }),
@@ -11062,10 +11073,11 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
     let removed = super::model_auth::remove(&provider)?;
     let mut keys = args.model_keys.clone();
     keys.forget(provider.id());
+    let was_filtered = args.model_profiles.has_openrouter_catalog();
     let result = args.replace_model_keys(keys);
     view.invalidate_model_catalog();
     if result.is_ok() && provider.id() == "openrouter" {
-        view.start_openrouter_refresh(args, OpenRouterRefreshSource::Credentials);
+        view.refresh_openrouter_after_login(args, was_filtered);
     }
     if provider.is_google_ai_ultra() {
         view.append(if removed {
@@ -11085,11 +11097,6 @@ fn remove_provider_key(provider: super::Provider, args: &mut Cli, view: &mut Vie
         provider.id()
     ));
     result
-}
-
-fn openrouter_authorization(args: &Cli) -> Option<super::model_auth::Credential> {
-    let provider = args.model_profiles.provider("openrouter")?;
-    args.model_credential_for(&provider, args.endpoint_for(&provider))
 }
 
 fn openrouter_model_ids(args: &Cli) -> Vec<String> {
@@ -12245,8 +12252,11 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         return;
     };
     if enabled.is_empty()
-        || (picker.model_scope_all_enabled()
-            && args.model_scope.iter().all(|choice| choice.thinking.is_none()))
+        || (picker.model_scope_enabled_all_by_edit()
+            && args
+                .model_scope
+                .iter()
+                .all(|choice| choice.thinking.is_none()))
     {
         args.model_scope_patterns.clear();
         args.model_scope.clear();
@@ -12256,14 +12266,19 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     let available: BTreeSet<_> = catalog.iter().map(String::as_str).collect();
     let catalogs = catalogs_from_references(args, catalog);
     let patterns = model_scope_patterns(args);
-    let matches: Vec<_> = patterns
+    let mut matches: Vec<_> = patterns
         .iter()
         .map(|pattern| {
-            scoped_choices([pattern.as_str()], &catalogs)
-                .0
-                .iter()
-                .map(ScopedChoice::pattern)
-                .collect::<Vec<_>>()
+            let choices = scoped_choices([pattern.as_str()], &catalogs).0;
+            let rows = if choices.is_empty() {
+                vec![(pattern.clone(), pattern.clone())]
+            } else {
+                choices
+                    .iter()
+                    .map(|choice| (choice.qualified(), choice.pattern()))
+                    .collect()
+            };
+            Some(rows)
         })
         .collect();
     let mut selected = Vec::new();
@@ -12282,28 +12297,45 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
                 model: model.into(),
                 thinking,
             };
-            remaining.push(choice.pattern());
+            remaining.push((id.clone(), choice.pattern()));
             selected.push(choice);
         } else {
-            remaining.push(id.clone());
+            remaining.push((id.clone(), id.clone()));
         }
     }
+
     let mut remaining = remaining.as_slice();
+    let mut emitted = BTreeSet::new();
     let mut edited = Vec::new();
-    while let Some(first) = remaining.first() {
-        // Keep patterns that still describe the selected rows. Unavailable
-        // entries remain as individual rows until the user removes them.
-        if let Some((pattern, rows)) = patterns
-            .iter()
-            .zip(&matches)
-            .find(|(_, rows)| !rows.is_empty() && remaining.starts_with(rows))
-        {
+    loop {
+        // Scope resolution gives each model to its first matching pattern.
+        // A kept pattern only needs to describe the rows not already emitted.
+        let retained = matches.iter().enumerate().find_map(|(index, rows)| {
+            let mut count = 0;
+            for row in rows
+                .as_ref()?
+                .iter()
+                .filter(|(id, _)| !emitted.contains(id))
+            {
+                if remaining.get(count) != Some(row) {
+                    return None;
+                }
+                count += 1;
+            }
+            Some((index, count))
+        });
+        let count = if let Some((index, count)) = retained {
+            edited.push(patterns[index].clone());
+            matches[index] = None;
+            count
+        } else if let Some((_, pattern)) = remaining.first() {
             edited.push(pattern.clone());
-            remaining = &remaining[rows.len()..];
+            1
         } else {
-            edited.push(first.clone());
-            remaining = &remaining[1..];
-        }
+            break;
+        };
+        emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
+        remaining = &remaining[count..];
     }
     args.model_scope_patterns = edited;
     args.model_scope = selected;
@@ -21176,6 +21208,75 @@ exit {exit}
         assert!(args.model_scope.iter().any(|choice| {
             choice.qualified() == added && choice.thinking.as_deref() == Some("low")
         }));
+    }
+
+    #[test]
+    fn saving_after_an_unrelated_toggle_preserves_overlapping_thinking_patterns() {
+        use super::*;
+        use clap::Parser;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let first = "openrouter/openai/gpt-5.6-sol";
+        let second = "openrouter/openai/gpt-6.2-sol";
+        let unrelated = "openrouter/anthropic/claude-fable-5.2";
+        let patterns = [
+            "openrouter/openai/gpt-5.6-sol:high",
+            "openrouter/openai/gpt-*:low",
+        ];
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let mut view = View {
+            available_models: [first, second, unrelated].map(str::to_owned).to_vec(),
+            ..Default::default()
+        };
+        let catalogs =
+            crate::model_selection::catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(
+            patterns
+                .into_iter()
+                .chain([unrelated])
+                .map(str::to_owned)
+                .collect(),
+            &catalogs,
+        );
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        let keys = Keys::default();
+        let picker = view.picker.as_mut().unwrap();
+        picker.paste("claude-fable-5.2");
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == unrelated));
+        assert!(matches!(
+            picker.input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        assert!(matches!(
+            picker.input(keys.first_binding("app.models.save").unwrap(), &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(
+            crate::config::read_object(&path).unwrap()["enabledModels"],
+            json!(patterns)
+        );
+
+        let added = "openrouter/openai/gpt-5.5";
+        view.update_available_models(
+            &mut args,
+            [first, second, added].map(str::to_owned).to_vec(),
+        );
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| (choice.qualified(), choice.thinking.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (first.to_owned(), Some("high")),
+                (second.to_owned(), Some("low")),
+                (added.to_owned(), Some("low"))
+            ]
+        );
     }
 
     #[test]

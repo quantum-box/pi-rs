@@ -2443,12 +2443,16 @@ mod openrouter_catalog_update {
         }
 
         fn configure(&self, route: &str, with_key: bool) {
+            self.configure_key(route, with_key.then_some(KEY));
+        }
+
+        fn configure_key(&self, route: &str, key: Option<&str>) {
             std::fs::write(
                 self.agents.join("models.json"),
                 json!({"providers":{
                     "openrouter":{
                         "baseUrl":format!("{}/{route}/v1/", self.url),
-                        "apiKey":with_key.then_some(KEY)
+                        "apiKey":key
                     },
                     "anthropic":{"baseUrl":format!("{}/unrelated/v1", self.url)}
                 }})
@@ -2677,6 +2681,42 @@ mod openrouter_catalog_update {
         fixture.configure("alternate", true);
         assert_eq!(fixture.list(false, false).await, bundled);
         assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), saved);
+    }
+
+    #[tokio::test]
+    async fn same_endpoint_does_not_reuse_a_different_accounts_offline_catalog() {
+        let fixture = Fixture::new().await;
+        // Ensure a detectable file edit even on a filesystem with coarse mtimes.
+        filetime::set_file_mtime(
+            fixture.agents.join("models.json"),
+            filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        )
+        .unwrap();
+        fixture
+            .update(false, Some((200, account_models())), true)
+            .await;
+        assert!(!fixture.list(true, true).await.contains_key(BLOCKED));
+
+        let (inline, _) = fixture
+            .run(
+                &[
+                    "--offline",
+                    "--provider",
+                    "openrouter",
+                    "--api-key",
+                    "fixture-inline",
+                    "--mode",
+                    "json",
+                    "--list-models",
+                ],
+                None,
+            )
+            .await;
+        assert!(inline.status.success(), "{inline:?}");
+        assert!(String::from_utf8(inline.stdout).unwrap().contains(BLOCKED));
+
+        fixture.configure_key("fixture", Some("fixture-rotated"));
+        assert!(fixture.list(true, false).await.contains_key(BLOCKED));
     }
 
     #[tokio::test]
