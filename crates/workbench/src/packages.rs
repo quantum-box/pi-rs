@@ -23,7 +23,7 @@ use pi_rs_workbench::package_manifest::{
     extension_stem_matches, has_resource_fields, local_startup_manifest, manifest_pi,
     resource_patterns, select_resource_with, validate_resource_patterns,
 };
-use pi_rs_workbench::package_pattern::has_path_glob;
+use pi_rs_workbench::package_pattern::{has_extglob, has_path_glob};
 use pi_rs_workbench::process_cleanup::Children;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -702,6 +702,10 @@ fn collect_package_themes(root: &Path, pi: &Value) -> Result<Vec<PathBuf>> {
             themes.push(path);
         }
     }
+    let patterns: Vec<_> = patterns
+        .into_iter()
+        .map(|pattern| normalize_package_theme_glob(root, pattern))
+        .collect();
     for entry in ignore::WalkBuilder::new(root)
         .hidden(false)
         .git_ignore(false)
@@ -1755,76 +1759,98 @@ fn expand_prompt_braces(pattern: &str) -> Option<Vec<String>> {
     Some(vec![pattern.to_owned()])
 }
 
-fn expand_prompt_glob_variant(root: &Path, pattern: &str) -> Vec<PathBuf> {
-    let root = dunce::simplified(root);
-    let input = dunce::simplified(Path::new(pattern));
-    let mut literal_prefix = if input.is_absolute() {
-        PathBuf::new()
-    } else {
-        root.to_path_buf()
-    };
-    let mut pattern_path = if input.is_absolute() {
-        PathBuf::new()
-    } else {
-        root.to_path_buf()
-    };
-    let mut saw_wildcard = false;
-    for component in input.components() {
-        if matches!(component, std::path::Component::CurDir) {
-            continue;
-        }
-        if matches!(component, std::path::Component::ParentDir) {
-            // Resolving a parent after a wildcard would widen the search unpredictably.
-            if saw_wildcard || !pattern_path.pop() {
-                return Vec::new();
+fn package_glob_path(pattern: &str) -> PathBuf {
+    PathBuf::from(pattern.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR))
+}
+
+fn split_package_glob<'a>(
+    root: &Path,
+    input: &'a Path,
+    is_pattern: impl Fn(&str) -> bool,
+) -> Option<(PathBuf, &'a Path)> {
+    use std::path::Component;
+
+    let mut literal = root.to_path_buf();
+    let mut components = input.components();
+    loop {
+        let suffix = components.as_path();
+        match components.next() {
+            Some(Component::Normal(name)) if is_pattern(&name.to_string_lossy()) => {
+                // A parent after a pattern component would widen the search.
+                if components.any(|part| part == Component::ParentDir) {
+                    return None;
+                }
+                return Some((literal, suffix));
             }
-            if literal_prefix.starts_with(&pattern_path) {
-                literal_prefix = pattern_path.clone();
+            Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                if matches!(literal.components().next_back(), Some(Component::Normal(_))) {
+                    literal.pop();
+                } else if !literal.has_root() {
+                    return None;
+                }
             }
-        } else {
-            saw_wildcard |= component
-                .as_os_str()
-                .to_string_lossy()
-                .contains(['*', '?', '[', '{']);
-            pattern_path.push(component.as_os_str());
+            // On Windows a root without a prefix replaces the directories and
+            // keeps the package's drive or share.
+            Some(part) => literal.push(part),
+            None => return Some((literal, suffix)),
         }
     }
-    let literal_count = literal_prefix
+}
+
+fn package_glob_spelling(literal: &Path, suffix: &Path) -> String {
+    let mut pattern = globset::escape(&literal.to_string_lossy().replace('\\', "/"));
+    if !suffix.as_os_str().is_empty() {
+        if (literal.has_root() || literal.parent().is_some()) && !pattern.ends_with('/') {
+            pattern.push('/');
+        }
+        pattern.push_str(&suffix.to_string_lossy().replace('\\', "/"));
+    }
+    pattern
+}
+
+fn normalize_package_theme_glob(root: &Path, pattern: String) -> String {
+    use std::path::Component;
+
+    let is_pattern = |part: &str| has_path_glob(part) || has_extglob(part);
+    if pattern.starts_with(['!', '+', '-']) || !is_pattern(&pattern) {
+        return pattern;
+    }
+    let input = package_glob_path(&pattern);
+    let rooted_on_package_volume = input.has_root() && !input.is_absolute();
+    if !rooted_on_package_volume && !input.components().any(|part| part == Component::ParentDir) {
+        return pattern;
+    }
+    // Keep the theme walk and its ignore rules. Only rebase positive path
+    // patterns that need lexical resolution.
+    match split_package_glob(dunce::simplified(root), &input, is_pattern) {
+        Some((literal, suffix)) if !suffix.as_os_str().is_empty() => {
+            package_glob_spelling(dunce::simplified(&literal), suffix)
+        }
+        _ => pattern,
+    }
+}
+
+fn expand_prompt_glob_variant(root: &Path, pattern: &str) -> Vec<PathBuf> {
+    let root = dunce::simplified(root);
+    let input = package_glob_path(pattern);
+    let Some((literal, suffix)) = split_package_glob(root, &input, has_path_glob) else {
+        return Vec::new();
+    };
+    let literal_count = literal
         .components()
         .filter(|c| matches!(c, std::path::Component::Normal(_)))
         .count();
-    let suffix = pattern_path
-        .strip_prefix(&literal_prefix)
-        .unwrap_or(&pattern_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    let mut normalized = globset::escape(&literal_prefix.to_string_lossy().replace('\\', "/"));
-    if !normalized.is_empty() && !normalized.ends_with('/') && !suffix.is_empty() {
-        normalized.push('/');
-    }
-    normalized.push_str(&suffix);
-    let Ok(glob) = globset::GlobBuilder::new(&normalized)
-        .literal_separator(true)
-        .backslash_escape(false)
-        .build()
-    else {
+    let suffix: PathBuf = suffix.components().collect();
+    let pattern_path = literal.join(&suffix);
+    let Ok(glob) = pi_rs_workbench::package_manifest::resource_glob(
+        &package_glob_spelling(&literal, &suffix),
+        false,
+    ) else {
         return Vec::new();
     };
     let matcher = glob.compile_matcher();
-    let mut base = PathBuf::new();
-    let mut normal_count = 0;
-    for component in pattern_path.components() {
-        let part = component.as_os_str();
-        let literal =
-            matches!(component, std::path::Component::Normal(_)) && normal_count < literal_count;
-        if !literal && part.to_string_lossy().contains(['*', '?', '[', '{']) {
-            break;
-        }
-        if matches!(component, std::path::Component::Normal(_)) {
-            normal_count += 1;
-        }
-        base.push(part);
-    }
+    let mut base = literal;
     // A wildcard directly under a filesystem root must not cause a root-wide scan.
     if base.parent().is_none() {
         if root.starts_with(&base) {
@@ -3627,6 +3653,106 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
                 .themes,
             files
         );
+    }
+
+    #[test]
+    fn package_prompt_and_theme_globs_resolve_only_literal_parents() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(directory.path()).unwrap();
+        std::fs::create_dir_all(root.join("assets/group-a")).unwrap();
+        let theme = root.join("assets/review-a.json");
+        let prompt = root.join("assets/review-a.md");
+        std::fs::write(&theme, "{}").unwrap();
+        std::fs::write(&prompt, "fixture").unwrap();
+        std::fs::write(root.join("assets/review-ignored.json"), "{}").unwrap();
+        std::fs::write(root.join(".ignore"), "assets/review-ignored.json\n").unwrap();
+
+        for base in [
+            "assets".to_owned(),
+            root.join("assets").display().to_string(),
+        ] {
+            let manifest = json!({
+                "themes": [format!("{base}/missing/../review*.json")],
+                "prompts": [format!("{base}/missing/../review*.md")],
+            });
+            let resources = collect_package_resources(&root, &manifest, Vec::new()).unwrap();
+            assert_eq!(resources.themes.as_slice(), std::slice::from_ref(&theme));
+            assert_eq!(resources.prompts.as_slice(), std::slice::from_ref(&prompt));
+
+            let manifest = json!({
+                "themes": [format!("{base}/group-*/../review*.json")],
+                "prompts": [format!("{base}/group-*/../review*.md")],
+            });
+            let resources = collect_package_resources(&root, &manifest, Vec::new()).unwrap();
+            assert!(resources.themes.is_empty());
+            assert!(resources.prompts.is_empty());
+        }
+
+        let manifest = json!({
+            "themes": ["assets/missing/../review*.json", "-assets/review-a.json"],
+        });
+        assert!(collect_package_themes(&root, &manifest).unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn package_globs_rooted_on_the_volume_use_the_package_drive() {
+        fn volume_relative(path: &Path) -> &Path {
+            let mut components = path.components();
+            assert!(matches!(
+                components.next(),
+                Some(std::path::Component::Prefix(_))
+            ));
+            let path = components.as_path();
+            assert!(path.has_root() && !path.is_absolute());
+            path
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let package = directory.path().join("package");
+        let shared = directory.path().join("shared");
+        std::fs::create_dir_all(package.join("themes")).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let theme = package.join("themes/review-a.json");
+        let prompt = shared.join("review-a.md");
+        std::fs::write(&theme, "{}").unwrap();
+        std::fs::write(&prompt, "fixture").unwrap();
+
+        let package = package.canonicalize().unwrap();
+        let theme_dir = theme.parent().unwrap().canonicalize().unwrap();
+        let shared = shared.canonicalize().unwrap();
+        let manifest = json!({
+            "themes": [format!(r"{}\missing\..\review*.json", volume_relative(&theme_dir).display())],
+            "prompts": [format!(r"{}\missing\..\review*.md", volume_relative(&shared).display())],
+        });
+        let resources = collect_package_resources(&package, &manifest, Vec::new()).unwrap();
+        assert_eq!(resources.themes.len(), 1);
+        assert_eq!(resources.prompts.len(), 1);
+        assert_eq!(
+            resources.themes[0].canonicalize().unwrap(),
+            theme.canonicalize().unwrap()
+        );
+        assert_eq!(
+            resources.prompts[0].canonicalize().unwrap(),
+            prompt.canonicalize().unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn package_glob_parents_stop_at_drive_and_unc_share_roots() {
+        let input = package_glob_path(r"\missing\..\..\assets\review*.md");
+        for (package, expected) in [
+            (r"C:\pkg", r"C:\assets"),
+            (r"\\server\share\pkg", r"\\server\share\assets"),
+            (r"\\?\C:\pkg", r"\\?\C:\assets"),
+            (r"\\?\UNC\server\share\pkg", r"\\?\UNC\server\share\assets"),
+        ] {
+            let (literal, suffix) =
+                split_package_glob(Path::new(package), &input, has_path_glob).unwrap();
+            assert_eq!(literal, Path::new(expected));
+            assert_eq!(suffix, Path::new("review*.md"));
+        }
     }
 
     #[test]

@@ -2665,6 +2665,11 @@ packages indexed by older versions gain their declared themes without a build.
 An explicit Pi `package.json` resource list contributes themes only and prevents
 previously cached native resources from being loaded. Unreadable local manifests
 are skipped instead of falling back to cached resources.
+Positive package prompt and theme path globs resolve parents in their literal
+prefix before matching. On Windows, a path rooted without its own volume uses
+the package's drive or share. Theme globs still use the package scan and its
+ignore rules. Prompt path globs retain bounded traversal, and a parent after
+an unresolved glob component does not widen the search.
 When an in-progress package command is cancelled, the host requests termination
 of its process group (or Windows job) while the direct child is still owned. The
 host retains the child identity until inherited output pipes close, including when
@@ -3391,7 +3396,7 @@ A configured skill path that exists after lexical resolution takes precedence
 over glob expansion, including when a missing component with brackets is
 removed by a parent segment. CLI and configured skill globs expand the
 pattern that remains after resolving parent segments.
-Native positive globs resolve parent segments in the literal prefix before
+CLI and settings positive globs resolve parent segments in the literal prefix before
 walking the filesystem. This applies to relative and absolute paths, including
 Windows paths rooted on the base directory's volume. The suffix beginning at
 the first unresolved glob component keeps its spelling. During expansion a
