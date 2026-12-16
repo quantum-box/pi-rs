@@ -917,11 +917,11 @@ responses can precede those writes' responses. The rejected changes do not take
 effect, and a client may retry after pending writes finish. Pi's handler forwards
 the mode without native's enum validation. This bound applies
 to mode changes, not to all RPC input. Shutdown waits for accepted mode writes
-while abort and extension UI responses remain available. When an unapplied
-mode follows unacknowledged input in worker dispatch order, RPC starts the
-five-second input grace on shutdown or stdin EOF. If shutdown was queued
-during startup, the grace starts once both the input and the mode have been
-sent to the worker. Stdin EOF also starts grace for a pending clear. On either
+while abort and extension UI responses remain available. After the worker
+reports startup complete, shutdown or stdin EOF starts a five-second input
+grace if an unacknowledged prompt, steering input, follow-up input, or clear
+precedes an unapplied mode in worker dispatch order. Stdin EOF also starts a
+five-second drain for pending clears, including deferred clears. On either
 exit path, the deadline ends once the input wait and any EOF clear have
 finished, provided RPC has yet to begin an explicit shutdown. If the mode has
 applied and only its settings write is pending, a later input that blocks

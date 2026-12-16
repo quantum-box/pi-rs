@@ -439,13 +439,19 @@ pub(super) fn run(
             .filter(|drain| drain.contains(received));
         let last_unapplied_mode = pending_modes.iter().rfind(|pending| !pending.applied);
         let mode_application_pending = last_unapplied_mode.is_some();
-        // Both lists retain dispatch order as replies remove entries. A clear
-        // sent after the last unapplied mode cannot be holding that mode up.
+        let first_queue_input = pending_inputs.iter().find(|input| {
+            matches!(
+                input.request["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up" | "clear_queue")
+            )
+        });
+        // Start mode input grace after worker readiness, for queue work
+        // dispatched before the unapplied mode.
         let blocked_mode_order = last_unapplied_mode
             .filter(|mode| {
-                pending_inputs
-                    .first()
-                    .is_some_and(|input| input.dispatch_order < mode.dispatch_order)
+                pending_start.is_none()
+                    && first_queue_input
+                        .is_some_and(|input| input.dispatch_order < mode.dispatch_order)
             })
             .map(|mode| mode.dispatch_order);
         let input_pending_before_mode = blocked_mode_order.is_some();
@@ -463,7 +469,7 @@ pub(super) fn run(
             input_grace_mode_order = input_grace_mode_order.max(Some(order));
         } else if !shutting_down
             && !eof_waiting_for_clear
-            && pending_inputs.first().is_none_or(|input| {
+            && first_queue_input.is_none_or(|input| {
                 input_grace_mode_order.is_some_and(|order| input.dispatch_order >= order)
             })
         {

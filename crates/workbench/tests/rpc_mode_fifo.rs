@@ -574,6 +574,89 @@ fn shutdown_queued_at_startup_preserves_input_then_mode_when_hook_completes() {
 
 #[cfg(unix)]
 #[test]
+fn mode_input_grace_waits_for_session_start_at_shutdown_and_eof() {
+    let mut runs = Vec::new();
+    for close_stdin in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut rpc = start_input_gated_rpc(root, true);
+        wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+        // Dispatch the input and mode during startup by sending no snapshot first.
+        rpc.send(json!({"type":"steer","id":"steer","message":"hold"}));
+        rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+        if !close_stdin {
+            rpc.send(json!({"type":"shutdown","id":"stop"}));
+        }
+        rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+        assert_eq!(rpc.response("barrier")["success"], true);
+        if close_stdin {
+            drop(rpc.input.take());
+        }
+        runs.push((dir, rpc, close_stdin));
+    }
+
+    // Startup outlasts the input grace on both exit paths.
+    std::thread::sleep(Duration::from_secs(6));
+    for (dir, mut rpc, close_stdin) in runs {
+        std::fs::write(dir.path().join("hook-release"), "").unwrap();
+        std::fs::write(dir.path().join("start-release"), "").unwrap();
+        assert_eq!(rpc.response("steer")["success"], true);
+        assert_eq!(rpc.response("mode")["success"], true);
+        if !close_stdin {
+            assert_eq!(rpc.response("stop")["success"], true);
+        }
+        assert!(rpc.child.wait().unwrap().success());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_waits_for_mode_behind_busy_session_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut rpc = start_input_gated_rpc(root, true);
+    wait_for_callback_file(root, "startup", "start-entered", Duration::from_secs(20));
+    std::fs::write(root.join("start-release"), "").unwrap();
+
+    rpc.send(json!({"type":"set_session_name","id":"name","name":"Hold the journal owner"}));
+    assert_eq!(rpc.response("name")["success"], true);
+    wait_for_callback_file(root, "rename", "rename-entered", Duration::from_secs(20));
+    // A running shell makes RPC send the second rename to the worker.
+    rpc.send(json!({"type":"bash","id":"shell","command":"sleep 15","excludeFromContext":true}));
+    rpc.send(json!({"type":"set_session_name","id":"busy-name","name":"Second name"}));
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort","id":"barrier"}));
+    assert_eq!(rpc.response("barrier")["success"], true);
+
+    std::thread::sleep(Duration::from_secs(6));
+    std::fs::write(root.join("rename-release"), "").unwrap();
+    let (mut name_seen, mut mode_seen) = (false, false);
+    loop {
+        let event = rpc.next();
+        if event["type"] != "response" {
+            continue;
+        }
+        match event["id"].as_str() {
+            Some("busy-name") => name_seen = true,
+            Some("mode") => mode_seen = true,
+            Some("stop") => {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => continue,
+        }
+        assert_eq!(event["success"], true, "{event}");
+    }
+    assert!(
+        name_seen && mode_seen,
+        "shutdown overtook the rename or mode"
+    );
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[cfg(unix)]
+#[test]
 fn startup_shutdown_waits_for_mode_with_clear_queued_after_it() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
