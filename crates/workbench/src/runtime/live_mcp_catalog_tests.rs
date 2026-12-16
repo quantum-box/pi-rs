@@ -1260,6 +1260,120 @@ async fn first_model_request_uses_current_direct_mcp_registrations() {
     }
 }
 
+#[tokio::test]
+async fn first_prompt_retries_earlier_attempt_but_not_failed_replacement() {
+    use pi_rs::RegistryRefresher as _;
+
+    struct Owner;
+    impl Extension for Owner {
+        fn id(&self) -> &str {
+            "fixture-owner"
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let changes = Arc::new(FixtureChanges::default());
+    let peer = serve_mcp_fixture(listener, events.clone(), changes.clone());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+
+    let declaration = |name: &str, path: &str| pi_rs::McpServerDeclaration {
+        name: name.into(),
+        config: json!({
+            "url": format!("{url}/{path}"),
+            "oauth": false,
+            "exposure": "direct"
+        }),
+    };
+    let attempts = |path: &str| {
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| event.as_str() == path)
+            .count()
+    };
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(Arc::new(Owner)).unwrap();
+        registry
+            .register_mcp_server("fixture-owner", declaration("sample", "old"))
+            .unwrap();
+        registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        catalog.next_startup().await;
+        registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        assert!(registry.has_tool("mcp__sample__old"));
+
+        changes.reject_listing.store(true, Ordering::SeqCst);
+        registry
+            .register_mcp_server("fixture-owner", declaration("earlier", "earlier"))
+            .unwrap();
+        registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        catalog.next_startup().await;
+        assert_eq!(attempts("/earlier"), 1);
+
+        registry
+            .register_mcp_server("fixture-owner", declaration("sample", "replacement"))
+            .unwrap();
+        catalog.first_model_wait_deadline(Duration::from_secs(10));
+        let mut started = BTreeMap::new();
+        registry = catalog
+            .reconcile(&registry, McpRefresh::FirstPrompt(&mut started))
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
+        assert_eq!(attempts("/replacement"), 1);
+        assert_eq!(
+            catalog.startups.lock().unwrap().status("sample"),
+            Some("failed")
+        );
+
+        registry = catalog
+            .reconcile(&registry, McpRefresh::RetryMissing(&started))
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
+        assert_eq!(attempts("/replacement"), 1);
+        assert_eq!(attempts("/earlier"), 2);
+        assert!(!registry.has_tool("mcp__sample__old"));
+        assert!(!registry.has_tool("mcp__sample__replacement"));
+
+        changes.reject_listing.store(false, Ordering::SeqCst);
+        let updated = catalog
+            .reconcile(&registry, McpRefresh::RetryMissing(&BTreeMap::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempts("/replacement"), 2);
+        assert!(updated.registry.has_tool("mcp__sample__replacement"));
+    };
+    let result = tokio::time::timeout(Duration::from_secs(7), scenario).await;
+    catalog.close().await;
+    peer.abort();
+    result.expect("MCP prompt preparation did not finish");
+}
+
 #[tokio::test(start_paused = true)]
 async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     use pi_rs::{LifecycleEvent, McpServerDeclaration, ModelEvent, SessionBuilder};
@@ -1381,6 +1495,7 @@ async fn live_mcp_catalog_direct_registrations_share_first_prompt_deadline() {
     let started = tokio::time::Instant::now();
     let deadline = started + limits.model_timeout + Duration::from_millis(250);
     let answer = tokio::time::timeout_at(deadline, async {
+        use pi_rs::RegistryRefresher as _;
         catalog.first_model_wait_deadline(limits.model_timeout);
         let _ = catalog.refresh(&registry).await.unwrap();
         assert!(started.elapsed() >= limits.model_timeout);

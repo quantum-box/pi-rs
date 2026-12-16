@@ -2021,6 +2021,8 @@ Before waiting, native reconciles the current registrations. It cancels
 withdrawn or superseded attempts. A replacement starts after cleanup of the
 previous connection. Current attempts share the same deadline, including time
 spent waiting for that cleanup.
+If worker prompt preparation starts a declared connection that fails, its
+automatic retry is deferred to a later prompt.
 Once a server publishes tools, model requests and tool dispatch use the last successful
 catalog while automatic `tools/list` rechecks run in the background. Each server
 has at most one outstanding recheck, bounded by its request timeout and ten
