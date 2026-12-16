@@ -15045,7 +15045,13 @@ elif request["type"] == "tool_result":
             target = os.path.join(os.path.dirname(__file__), "edit-details.json")
             with open(target, "w") as f:
                 json.dump(request["outcome"]["detail"]["details"], f)
-        result = {"status":"succeeded","detail":"Fixture edit committed"}
+        if os.environ.get("PI_RS_TEST_KEEP_EDIT_PATCH"):
+            result = request["outcome"]
+            details = result["detail"]["details"]
+            assert details.pop("diff") and details["patch"]
+            result["detail"]["output"] = "Fixture edit committed"
+        else:
+            result = {"status":"succeeded","detail":"Fixture edit committed"}
     elif renderer == "result":
         # The test releases the result only after it sees the live diagnostic.
         deadline = time.monotonic() + 20
@@ -15112,6 +15118,7 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
                 .arg(&session_path);
         }
         if edit_enabled && mode == "regular" {
+            command.env("PI_RS_TEST_KEEP_EDIT_PATCH", "1");
             command.arg("--no-session");
         } else if !edit_enabled {
             let session_path = root.path().join("plan.jsonl");
@@ -15176,6 +15183,7 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
                         return false;
                     };
                     assert!(first < second);
+                    assert!(!plain.contains("@@ -"), "duplicate unified edit patch");
                     plain.contains("+1 updated-value")
                         && plain.contains("+1 final-value")
                         && plain.contains("Fixture edit committed")

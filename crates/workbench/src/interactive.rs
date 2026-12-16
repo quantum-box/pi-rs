@@ -4820,6 +4820,10 @@ impl View {
                         };
                         if structured_blocks.is_none() && *is_error && text == diagnostic {
                             output.clear();
+                        } else if structured_blocks.is_none() && !*failed && !*omitted {
+                            // The matching preview already shows this edit. A hook can
+                            // remove the numbered diff but leave the unified patch.
+                            *output = outcome.tool_content();
                         }
                         rendered_parts.push(part);
                     }
@@ -19557,6 +19561,42 @@ exit {exit}
             None,
         );
         assert_eq!(text(&view, 1, false).matches("match failed").count(), 1);
+    }
+
+    #[test]
+    fn edit_result_patch_is_a_fallback_for_a_missing_or_stale_preview() {
+        use super::*;
+
+        for (digest, retain) in [("same", true), ("stale", false)] {
+            let mut view = View::default();
+            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                {"operation_id":"op","call":{"id":"edit","name":"edit","arguments":"{}"}}
+            ]}}}));
+            view.receive(&json!({
+                "type":"internal_edit_preview","operationId":"op","text":"+1 updated",
+                "authorizedArgs":true,"path":"sample.txt","diffSha256":digest,
+            }));
+            view.receive(&json!({
+                "type":"internal_edit_execution_diff","operationId":"op","diffSha256":"same",
+            }));
+            view.finish_tool(
+                "op",
+                &pi_rs::Outcome::SucceededWithDetails {
+                    output: "committed".into(),
+                    details: json!({"patch":"@@ -1 +1 @@\n-old\n+updated"}),
+                },
+                None,
+            );
+            let Entry::Tool { output, parts, .. } = &view.lines[0] else {
+                panic!("expected edit entry");
+            };
+            assert!(output.contains("committed"));
+            assert_eq!(output.contains("@@ -1"), !retain);
+            assert_eq!(
+                parts.iter().any(|part| matches!(part, ToolPart::EditPreview { .. })),
+                retain
+            );
+        }
     }
 
     #[test]

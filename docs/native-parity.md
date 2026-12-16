@@ -4061,6 +4061,8 @@ calls in their parent's row. A diff supplied by the successful result takes
 precedence. If the result omits the diff, the standard rows retain a preview
 only when its full numbered diff matches the built-in edit's diff before hooks
 for the same operation. The comparison uses the diff before either side is truncated.
+If a hook leaves only the unified patch, a matching preview replaces that patch
+in the standard rows. A stale preview still falls back to the patch.
 [Pi tool event handling](https://github.com/earendil-works/pi/blob/a4df6c799a87e5aa5788ac38da3e7c0a27f11717/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L3866-L3909)
 An identical preview and execution error appears once with either a call-only
 or a result-only renderer. As in [Pi's edit renderer](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/coding-agent/src/core/tools/renderers/edit.ts#L97-L105),
