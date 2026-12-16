@@ -1704,30 +1704,33 @@ impl Cli {
                 .header_settings(provider, endpoint, Some(model))
                 .overrides_catalog_authorization()
         };
-        let overrides = self
-            .model_profiles
-            .model_overrides(provider)
-            .filter_map(|(id, metadata)| {
-                // Metadata can refine an existing ID. An explicit authorization
-                // override can also identify a model-specific route.
-                let endpoint = self.model_endpoint_for(provider, Some(id));
-                let known = self
-                    .model_profiles
-                    .has_model_definition_for_endpoint(provider, id, endpoint);
-                (known || (metadata.supplies_authorization_header() && overrides_authorization(id)))
+        let advertised_on_route: Vec<_> = advertised
+            .iter()
+            .map(String::as_str)
+            .filter(|id| self.models_share_catalog_route(provider, Some(id), None))
+            .collect();
+        let overrides =
+            self.model_profiles
+                .model_overrides(provider)
+                .filter_map(|(id, metadata)| {
+                    let known = self.model_profiles.has_model_definition(provider, id);
+                    let confirmed_retired = model_selection::retired_builtin_model_id(provider, id)
+                        .is_some()
+                        && advertised_on_route
+                            .iter()
+                            .any(|listed| listed.eq_ignore_ascii_case(id));
+                    (known
+                        || confirmed_retired
+                        || (metadata.supplies_authorization_header()
+                            && overrides_authorization(id)))
                     .then_some(id)
-            });
+                });
         let configured: Vec<_> = self
             .model_profiles
             .configured_model_ids(provider)
             .chain(overrides)
             .collect();
         let known = self.model_profiles.model_ids(provider);
-        let advertised_on_route: Vec<_> = advertised
-            .iter()
-            .map(String::as_str)
-            .filter(|id| self.models_share_catalog_route(provider, Some(id), None))
-            .collect();
         let mut searchable = known.clone();
         for &id in &advertised_on_route {
             if !searchable.iter().any(|model| model == id) {
@@ -1758,9 +1761,7 @@ impl Cli {
                     && !self.models_share_catalog_route(provider, Some(left), Some(right)))
         };
         let exact = |id: &str| {
-            configured.contains(&id)
-                || searchable.iter().any(|candidate| candidate == id)
-                || model_selection::retired_builtin_model_id(provider, id) == Some(id)
+            configured.contains(&id) || searchable.iter().any(|candidate| candidate == id)
         };
         let folded = |id: &str| -> Result<Option<String>> {
             let matches = |candidate: &&str| candidate.eq_ignore_ascii_case(id);
@@ -1772,16 +1773,10 @@ impl Cli {
                     .filter(matches)
                     .collect(),
             )?;
-            let retired = model_selection::retired_builtin_model_id(provider, id);
-            if retired.is_some()
-                && listed.is_none()
-                && !known.iter().any(|model| model.eq_ignore_ascii_case(id))
-            {
-                // An override alone cannot confirm a retired model's relay spelling.
-                return Ok(Some(id.to_owned()));
-            }
             let catalog = known.iter().map(String::as_str).filter(matches).chain(
-                retired.filter(|_| listed.is_some() || configured.is_some()),
+                // A relay listing can confirm a retired ID for compatibility metadata.
+                model_selection::retired_builtin_model_id(provider, id)
+                    .filter(|_| listed.is_some()),
             );
             let preferred = match configured {
                 Some(model) => Some(model),
@@ -1813,6 +1808,12 @@ impl Cli {
                         break;
                     }
                 }
+            }
+            if model.is_none()
+                && model_selection::retired_builtin_model_id(provider, named).is_some()
+            {
+                // Keep the input spelling after checking both literal IDs.
+                model = Some(named.to_owned());
             }
             if model.is_none()
                 && let Some(matched) = model_selection::fuzzy_profile_model(

@@ -629,11 +629,10 @@ unavailable, then searches lower levels if needed. For the retired
 `qwen4-max-preview` on a custom relay, a saved per-model `high` becomes
 `xhigh` and a scoped `:low` remains `low`. Model listings show the relay
 compatibility metadata for advertised retired IDs without adding entries.
-An explicit retired model ID on a custom relay keeps the command-line
-spelling when no configured or discovered ID matches. For scoped discovery
-on a custom Qwen relay, `--model provider/id` checks the spelling of `id`
-first, then checks the spelling of the literal `provider/id`. A matching
-configured model or known ID with model overrides keeps its request settings.
+For scoped discovery on a custom Qwen relay, `--model provider/id` looks for
+both the short `id` and the literal `provider/id`, with exact matches taking
+precedence over case-insensitive matches. A matching configured model or
+known ID with model overrides keeps its request settings.
 Metadata-only `modelOverrides` keys require a known or advertised ID to
 participate in selection. Overrides that supply model-specific authorization
 can also identify a separate route.
@@ -650,9 +649,10 @@ model scope names only other providers. The original ID is used when the
 list has that exact spelling or offers no unique match on the same route.
 A case-insensitive configured match has precedence over the advertised
 spelling when both use the same route.
-With an explicitly supplied retired ID and no matching configured or advertised
-model, the relay request uses the command-line spelling. Model overrides and
-per-model thinking settings apply to that exact spelling.
+An explicitly supplied retired ID keeps its command-line spelling when neither
+form matches a configured model, an advertised model, or an override with
+model-specific authorization. Model overrides and per-model thinking settings
+apply to the selected ID.
 For a reference without an exact match, conflicting endpoints or authorization,
 including authorization from `modelOverrides`, require an exact model ID.
 Multiple configured or advertised spellings also require an exact ID. The

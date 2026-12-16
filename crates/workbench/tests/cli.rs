@@ -16040,6 +16040,56 @@ fn qwen_relay_explicit_retired_model_keeps_its_spelling_when_unlisted() {
 }
 
 #[test]
+fn qwen_relay_explicit_retired_model_prefers_a_matching_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const RETIRED: &str = "qwen4-max-preview";
+    const UPPER: &str = "QWEN4-MAX-PREVIEW";
+    const PREFIXED: &str = "QWEN-TOKEN-PLAN-INDIVIDUAL/QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    for (requested, authorized, advertised, expected_id) in [
+        (UPPER, Some(RETIRED), CURRENT, RETIRED),
+        ("Qwen4-Max-Preview", Some(UPPER), CURRENT, UPPER),
+        (UPPER, None, PREFIXED, PREFIXED),
+        (RETIRED, None, PREFIXED, PREFIXED),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let overrides = match authorized {
+            Some(id) => json!({(id):{"headers":{"Authorization":"Bearer fixture-model"}}}),
+            None => json!({(RETIRED):{"maxTokens":8192}}),
+        };
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":base_url,
+                "apiKey":"fixture-provider",
+                "modelOverrides":overrides,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let reference = format!("{PROVIDER}/{requested}");
+        let scope = format!("{PROVIDER}/{CURRENT}");
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &["--models", &scope, "--model", &reference],
+            listener,
+            &[advertised],
+        );
+        let expected_auth = if authorized.is_some() {
+            "Bearer fixture-model"
+        } else {
+            "Bearer fixture-provider"
+        };
+        assert_eq!(body["model"], expected_id, "{reference}: {body}");
+        assert_eq!(authorization.as_deref(), Some(expected_auth), "{reference}");
+    }
+}
+
+#[test]
 fn qwen_relay_startup_scope_prefers_exact_model_spelling() {
     let provider = "qwen-token-plan-individual";
     let preview = "qwen4-max-preview";
