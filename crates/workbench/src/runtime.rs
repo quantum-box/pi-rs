@@ -1946,10 +1946,10 @@ async fn report_edit_preview_failure(
     }
 }
 
-fn report_edit_execution_diff(operation: Uuid, digest: &str) {
+fn report_edit_execution_diff(operation: Uuid, diff: &str, equivalent_patch: Option<&str>) {
     output(json!({
         "type": "internal_edit_execution_diff", "operationId": operation,
-        "diffSha256": digest,
+        "diffSha256": diff, "equivalentPatchSha256": equivalent_patch,
     }));
 }
 

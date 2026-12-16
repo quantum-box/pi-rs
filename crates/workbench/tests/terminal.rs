@@ -14813,6 +14813,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
+        edit_preview_preserves_eof_and_rewritten_patches_in_both_modes,
         batched_edit_previews_in_short_regular_terminal_are_acknowledged,
         batched_edit_previews_in_short_fullscreen_are_acknowledged,
         oversized_edit_preview_shows_both_sides_in_short_fullscreen,
@@ -14986,7 +14987,7 @@ fn edit_preview_command(root: &std::path::Path, endpoint: &str) -> Command {
 fn edit_preview_extension(workspace: &std::path::Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
-    // Replace successful results with text so a settled diff can only come from the preview.
+    // Remove the result's numbered diff so retained preview rows can be tested.
     let extension = workspace.join("edit-preview-fixture.py");
     std::fs::write(
         &extension,
@@ -15045,10 +15046,16 @@ elif request["type"] == "tool_result":
             target = os.path.join(os.path.dirname(__file__), "edit-details.json")
             with open(target, "w") as f:
                 json.dump(request["outcome"]["detail"]["details"], f)
-        if os.environ.get("PI_RS_TEST_KEEP_EDIT_PATCH"):
+        patch_mode = os.environ.get("PI_RS_TEST_EDIT_PATCH")
+        if patch_mode:
             result = request["outcome"]
             details = result["detail"]["details"]
             assert details.pop("diff") and details["patch"]
+            if patch_mode == "rewrite" and details["patch"].startswith("--- rewritten.txt\n"):
+                assert "+rewritten-after\n" in details["patch"]
+                details["patch"] = details["patch"].replace(
+                    "+rewritten-after\n", "+hook-patch-after\n"
+                )
             result["detail"]["output"] = "Fixture edit committed"
         else:
             result = {"status":"succeeded","detail":"Fixture edit committed"}
@@ -15117,8 +15124,10 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
                 .arg("--session")
                 .arg(&session_path);
         }
+        if edit_enabled {
+            command.env("PI_RS_TEST_EDIT_PATCH", "keep");
+        }
         if edit_enabled && mode == "regular" {
-            command.env("PI_RS_TEST_KEEP_EDIT_PATCH", "1");
             command.arg("--no-session");
         } else if !edit_enabled {
             let session_path = root.path().join("plan.jsonl");
@@ -15203,6 +15212,63 @@ fn fast_edit_previews_render_in_regular_and_restored_fullscreen() {
             } else {
                 "original-value\n"
             },
+        );
+        server.join().unwrap();
+    }
+}
+
+fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
+    use serde_json::json;
+
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let newline = workspace.join("newline.txt");
+        let rewritten = workspace.join("rewritten.txt");
+        std::fs::write(&newline, "same-line").unwrap();
+        std::fs::write(&rewritten, "rewritten-before\n").unwrap();
+        let extension = edit_preview_extension(workspace);
+        let (endpoint, server) = edit_preview_model(
+            vec![
+                json!({"path":"newline.txt","oldText":"same-line","newText":"same-line\n"}),
+                json!({"path":"rewritten.txt","oldText":"rewritten-before","newText":"rewritten-after"}),
+            ],
+            1,
+        );
+        let mut command = edit_preview_command(workspace, &endpoint);
+        command
+            .env("PI_RS_TEST_EDIT_PATCH", "rewrite")
+            .args(["--tui-mode", mode, "--no-session", "--extension"])
+            .arg(extension);
+        let (mut master, _process) = spawn_capability_test_terminal_sized(&mut command, 110, 40);
+        output_until(&mut master, |text| text.contains("Ctrl+O"));
+        master.write_all(b"edit both files\r").unwrap();
+        read_terminal_until(
+            &mut master,
+            Duration::from_secs(30),
+            "edit previews with the EOF marker and hook's replacement patch",
+            |text| {
+                let has_results = |frame: &str| {
+                    let plain = completion_terminal_text(frame);
+                    plain.contains("+1 rewritten-after")
+                        && plain.contains(r"\ No newline at end of file")
+                        && plain.contains("+1 hook-patch-after")
+                };
+                let plain = completion_terminal_text(text);
+                assert!(!plain.contains("Edit preview omitted"), "{mode}: {plain}");
+                plain.contains("Edit fixture finished")
+                    && if mode == "fullscreen" {
+                        completed_frame(text, has_results)
+                    } else {
+                        has_results(text)
+                    }
+            },
+            || format!("terminal mode: {mode}"),
+        );
+        assert_eq!(std::fs::read_to_string(newline).unwrap(), "same-line\n");
+        assert_eq!(
+            std::fs::read_to_string(rewritten).unwrap(),
+            "rewritten-after\n"
         );
         server.join().unwrap();
     }

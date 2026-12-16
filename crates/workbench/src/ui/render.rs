@@ -400,6 +400,7 @@ pub enum ToolPart {
         awaiting_frame: Option<uuid::Uuid>,
         diff_sha256: Option<String>,
         matches_execution: bool,
+        equivalent_patch_sha256: Option<String>,
     },
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
@@ -8110,6 +8111,7 @@ mod tests {
                     awaiting_frame: Some(operation),
                     diff_sha256: None,
                     matches_execution: false,
+                    equivalent_patch_sha256: None,
                 }],
             };
             let lines = entry.render(

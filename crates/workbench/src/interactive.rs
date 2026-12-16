@@ -4808,6 +4808,7 @@ impl View {
                         is_error,
                         omitted,
                         matches_execution,
+                        equivalent_patch_sha256,
                         ..
                     } = &part
                         && (*omitted
@@ -4820,10 +4821,13 @@ impl View {
                         };
                         if structured_blocks.is_none() && *is_error && text == diagnostic {
                             output.clear();
-                        } else if structured_blocks.is_none() && !*failed && !*omitted {
-                            // The matching preview already shows this edit. A hook can
-                            // remove the numbered diff but leave the unified patch.
-                            *output = outcome.tool_content();
+                        } else if !*failed
+                            && !*omitted
+                            && let Some(digest) = equivalent_patch_sha256
+                            && let Some((text, patch)) = tool_result_patch(outcome)
+                            && *digest == format!("{:x}", Sha256::digest(patch.as_bytes()))
+                        {
+                            *output = text.to_owned();
                         }
                         rendered_parts.push(part);
                     }
@@ -5003,6 +5007,7 @@ render_call_id: None,
                                 .flatten(),
                             diff_sha256: value["diffSha256"].as_str().map(str::to_owned),
                             matches_execution: false,
+                            equivalent_patch_sha256: None,
                         });
                     }
                 }
@@ -5023,10 +5028,15 @@ render_call_id: None,
                             is_error: false,
                             omitted: false,
                             matches_execution,
+                            equivalent_patch_sha256,
                             ..
                         } = part
                         {
                             *matches_execution = diff_sha256.as_deref() == Some(digest);
+                            *equivalent_patch_sha256 = value["equivalentPatchSha256"]
+                                .as_str()
+                                .filter(|_| *matches_execution)
+                                .map(str::to_owned);
                         }
                     }
                 }
@@ -6705,15 +6715,24 @@ fn display_tool_blocks(blocks: &[Value], omit_text: bool) -> String {
         .join("\n")
 }
 
+fn tool_result_patch(outcome: &pi_rs::Outcome) -> Option<(&str, &str)> {
+    let (output, details) = match outcome {
+        pi_rs::Outcome::SucceededWithDetails { output, details }
+        | pi_rs::Outcome::TextResult {
+            output,
+            details: Some(details),
+            is_error: false,
+        } => (output, details),
+        _ => return None,
+    };
+    let patch = details["patch"]
+        .as_str()
+        .filter(|patch| !patch.is_empty())?;
+    Some((output, patch))
+}
+
 fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
-    if let pi_rs::Outcome::SucceededWithDetails { output, details }
-    | pi_rs::Outcome::TextResult {
-        output,
-        details: Some(details),
-        is_error: false,
-    } = outcome
-        && let Some(patch) = details["patch"].as_str().filter(|patch| !patch.is_empty())
-    {
+    if let Some((output, patch)) = tool_result_patch(outcome) {
         return format!("{output}\n{patch}");
     }
     outcome.tool_content()
@@ -19564,37 +19583,60 @@ exit {exit}
     }
 
     #[test]
-    fn edit_result_patch_is_a_fallback_for_a_missing_or_stale_preview() {
+    fn edit_result_hides_only_a_verified_equivalent_patch() {
         use super::*;
 
-        for (digest, retain) in [("same", true), ("stale", false)] {
+        let built_in = "@@ -1 +1 @@\n-old\n+updated";
+        let rewritten = "@@ -1 +1 @@\n-old\n+rewritten";
+        let newline = "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+old";
+        let built_in_digest = format!("{:x}", Sha256::digest(built_in.as_bytes()));
+        let equivalent = Some(built_in_digest.as_str());
+        for (preview_digest, patch_digest, patch, keep_preview, keep_patch) in [
+            (Some("same"), equivalent, built_in, true, false),
+            (Some("stale"), equivalent, built_in, false, true),
+            (None, equivalent, built_in, false, true),
+            (Some("same"), equivalent, rewritten, true, true),
+            (Some("same"), None, newline, true, true),
+            (Some("same"), None, built_in, true, true),
+        ] {
             let mut view = View::default();
-            view.receive(&json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
-                {"operation_id":"op","call":{"id":"edit","name":"edit","arguments":"{}"}}
-            ]}}}));
-            view.receive(&json!({
-                "type":"internal_edit_preview","operationId":"op","text":"+1 updated",
-                "authorizedArgs":true,"path":"sample.txt","diffSha256":digest,
-            }));
+            view.receive(
+                &json!({"type":"record","record":{"event":{"type":"assistant","invocations":[
+                    {"operation_id":"op","call":{"id":"edit","name":"edit","arguments":"{}"}}
+                ]}}}),
+            );
+            if let Some(digest) = preview_digest {
+                view.receive(&json!({
+                    "type":"internal_edit_preview","operationId":"op","text":"+1 updated",
+                    "authorizedArgs":true,"path":"sample.txt","diffSha256":digest,
+                }));
+            }
             view.receive(&json!({
                 "type":"internal_edit_execution_diff","operationId":"op","diffSha256":"same",
+                "equivalentPatchSha256":patch_digest,
             }));
             view.finish_tool(
                 "op",
                 &pi_rs::Outcome::SucceededWithDetails {
                     output: "committed".into(),
-                    details: json!({"patch":"@@ -1 +1 @@\n-old\n+updated"}),
+                    details: json!({"patch":patch}),
                 },
                 None,
             );
             let Entry::Tool { output, parts, .. } = &view.lines[0] else {
                 panic!("expected edit entry");
             };
-            assert!(output.contains("committed"));
-            assert_eq!(output.contains("@@ -1"), !retain);
+            let expected = if keep_patch {
+                format!("committed\n{patch}")
+            } else {
+                "committed".into()
+            };
+            assert_eq!(output, &expected);
             assert_eq!(
-                parts.iter().any(|part| matches!(part, ToolPart::EditPreview { .. })),
-                retain
+                parts
+                    .iter()
+                    .any(|part| matches!(part, ToolPart::EditPreview { .. })),
+                keep_preview
             );
         }
     }

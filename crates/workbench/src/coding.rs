@@ -96,7 +96,7 @@ impl UserShellExecution {
     }
 }
 
-type EditDiffObserver = fn(uuid::Uuid, &str);
+type EditDiffObserver = fn(uuid::Uuid, &str, Option<&str>);
 
 pub struct CodingTools {
     root: PathBuf,
@@ -237,9 +237,9 @@ impl CodingTools {
         Ok(self)
     }
 
-    /// Observe the full numbered diff's SHA-256 for a successful local edit before result hooks.
+    /// Observe the numbered diff and any equivalent patch digests before result hooks.
     #[doc(hidden)]
-    pub fn with_edit_diff_observer(mut self, observer: fn(uuid::Uuid, &str)) -> Self {
+    pub fn with_edit_diff_observer(mut self, observer: fn(uuid::Uuid, &str, Option<&str>)) -> Self {
         self.edit_diff_observer = Some(observer);
         self
     }
@@ -1890,7 +1890,7 @@ impl Tool for RemoteEditTool {
                     }
                 }
                 tokio::task::spawn_blocking(move || {
-                    edit_success(&display, &original, &output, count, |_| {})
+                    edit_success(&display, &original, &output, count, |_, _| {})
                 })
                 .await
                 .map_err(|error| Error::Config(error.to_string()))
@@ -1917,15 +1917,14 @@ fn edit_success(
     original: &str,
     output: &str,
     count: usize,
-    observe_diff: impl FnOnce(&str),
+    observe_diff: impl FnOnce(&str, &str),
 ) -> Outcome {
     let (original, edited) = crate::text_edit::normalized_diff_inputs(original, output);
     let diff = crate::text_edit::EditDiff::new(&original, &edited);
     let first_changed_line = diff.first_changed_line();
     let display = diff.numbered_diff();
-    // Match the preview against the complete diff before truncating the result.
-    observe_diff(&display);
     let patch = diff.unified_patch(display_path);
+    observe_diff(&display, &patch);
     Outcome::SucceededWithDetails {
         output: format!("Successfully replaced {count} block(s) in {display_path}."),
         details: json!({"diff":bounded(display),"patch":bounded(patch),"firstChangedLine":first_changed_line}),
@@ -3700,20 +3699,28 @@ impl CodingTool {
         let cancellation = context.cancellation.child_token();
         let _guard = cancellation.clone().drop_guard();
         let result = tokio::task::spawn_blocking(move || {
-            let mut digest = None;
-            let outcome = tool.edit_cancellable(&args, &cancellation, |diff| {
+            let mut digests = None;
+            let outcome = tool.edit_cancellable(&args, &cancellation, |diff, patch| {
                 if observer.is_some() && !diff.is_empty() {
-                    digest = Some(edit_diff_sha256(diff));
+                    // The numbered preview drops EOF newline markers and may be clipped.
+                    // Only a complete preview can stand in for the built-in patch.
+                    let equivalent_patch = (diff.len() <= MAX_OUTPUT_BYTES
+                        && patch.len() <= MAX_OUTPUT_BYTES
+                        && !patch
+                            .lines()
+                            .any(|line| line == r"\ No newline at end of file"))
+                    .then(|| edit_diff_sha256(patch));
+                    digests = Some((edit_diff_sha256(diff), equivalent_patch));
                 }
             })?;
-            Ok((outcome, digest))
+            Ok((outcome, digests))
         })
         .await
         .unwrap_or_else(|error| Err(Error::Config(error.to_string())));
         match result {
-            Ok((outcome, digest)) => {
-                if let (Some(observe), Some(digest)) = (observer, digest) {
-                    observe(operation, &digest);
+            Ok((outcome, digests)) => {
+                if let (Some(observe), Some((diff, patch))) = (observer, digests) {
+                    observe(operation, &diff, patch.as_deref());
                 }
                 outcome
             }
@@ -3724,14 +3731,14 @@ impl CodingTool {
 
     #[cfg(test)]
     fn edit(&self, args: &Value) -> Result<Outcome> {
-        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_| {})
+        self.edit_cancellable(args, &pi_rs::CancellationToken::new(), |_, _| {})
     }
 
     fn edit_cancellable(
         &self,
         args: &Value,
         cancellation: &pi_rs::CancellationToken,
-        observe_diff: impl FnOnce(&str),
+        observe_diff: impl FnOnce(&str, &str),
     ) -> Result<Outcome> {
         check_mutation_cancelled(cancellation)?;
         let display_path = string(args, "path")?;
