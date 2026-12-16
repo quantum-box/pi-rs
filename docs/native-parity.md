@@ -2045,9 +2045,10 @@ Closing a stdio connection gives the server stdin EOF and drains stdout
 during its shutdown grace period. Native then terminates any remaining
 members of its process group or job and waits for the direct child. The
 same cleanup runs before respawning after a protocol rejection. On
-Unix, the adopting process reaps orphaned descendants. A runtime configuration
-error cancels pending discovery and waits for startup cleanup, including a
-bounded DELETE for an assigned HTTP session, before returning.
+Unix, the adopting process reaps orphaned descendants. Runtime configuration
+errors and worker startup resource reload errors cancel pending discovery and
+wait for cleanup before returning. Cleanup includes a bounded DELETE for an
+assigned HTTP session.
 
 Native gives the outstanding catalog up to ten seconds
 (capped by the model timeout) after argument preparation and authorization for

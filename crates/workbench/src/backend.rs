@@ -407,7 +407,6 @@ impl LiveModelRun {
         args: &Cli,
         rpc: bool,
         session_id: Uuid,
-        selection_hooks: Option<&RpcSelectionHooks>,
         mcp_catalog: Option<Arc<super::runtime::LiveMcpCatalog>>,
     ) -> Self {
         Self {
@@ -415,9 +414,7 @@ impl LiveModelRun {
             id: Uuid::new_v4(),
             session_id,
             args: args.clone(),
-            control: selection_hooks.map_or_else(pi_rs::LiveModelControl::default, |hooks| {
-                pi_rs::LiveModelControl::with_catalog_usage(hooks.catalog_usage.clone())
-            }),
+            control: pi_rs::LiveModelControl::default(),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
         }
@@ -1684,10 +1681,19 @@ async fn run_worker(
         Ok::<_, Error>(startup_trigger)
     };
     // Stop after the parent has given startup and accepted controls their grace period.
-    let mut startup_trigger = tokio::select! {
+    let startup_result = tokio::select! {
         biased;
-        _ = stop.cancelled(), if rpc_phase.is_some() => None,
-        result = startup => result?,
+        _ = stop.cancelled(), if rpc_phase.is_some() => Ok(None),
+        result = startup => result,
+    };
+    let mut startup_trigger = match startup_result {
+        Ok(trigger) => trigger,
+        Err(error) => {
+            // Discovery can already own MCP sessions. Join cleanup before
+            // exiting the worker and preserve the startup error.
+            let _ = runtime.close().await;
+            return Err(error);
+        }
     };
     if args.terminal_managed_worker {
         let messages = runtime.registry.custom_message_renderers();
@@ -2171,13 +2177,16 @@ async fn run_worker(
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
             .then(|| {
-                LiveModelRun::new(
+                let mut run = LiveModelRun::new(
                     &args,
                     rpc_agent,
                     session_id,
-                    rpc_selection_hooks.filter(|_| rpc_agent),
                     runtime.provider.mcp_catalog.clone(),
-                )
+                );
+                if let Some(hooks) = rpc_selection_hooks.filter(|_| rpc_agent) {
+                    run.control = pi_rs::LiveModelControl::with_catalog_usage(hooks.catalog_usage.clone());
+                }
+                run
             });
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);

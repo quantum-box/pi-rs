@@ -237,6 +237,18 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
     )
     os.close(slave)
 
+    def wait_for_server(event, timeout):
+        # Drain redraws while the UI makes progress on a bounded PTY.
+        deadline = time.monotonic() + timeout
+        while not event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return event.is_set()
+            if select.select([master], [], [], min(.05, remaining))[0]:
+                if not os.read(master, 65536):
+                    break
+        return event.is_set()
+
     def expect(*patterns, timeout=12, absent=False):
         data = b""
         deadline = time.monotonic() + timeout
@@ -287,15 +299,15 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         expect("Sign in to MCP fixture", "Open the browser to connect")
         send(b"y")
         if OAuth.hold_initialized:
-            assert OAuth.initialized.wait(8), "initialized notification did not arrive"
+            assert wait_for_server(OAuth.initialized, 8), "initialized notification did not arrive"
         else:
             if OAuth.hold_listing:
-                assert OAuth.listing.wait(8), "post-sign-in tool listing did not arrive"
+                assert wait_for_server(OAuth.listing, 8), "post-sign-in tool listing did not arrive"
                 data = json.loads(saved)
                 data["mcpServers"]["fixture"]["exposure"] = "hidden"
                 config.write_text(json.dumps(data))
                 OAuth.release_listing.set()
-            assert OAuth.deleting.wait(8), "post-sign-in session cleanup did not start"
+            assert wait_for_server(OAuth.deleting, 8), "post-sign-in session cleanup did not start"
         assert OAuth.token_requests == 1
 
         send(b"\x1b[27u")
@@ -303,7 +315,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         assert not Chat.offered, Chat.offered
         hold_delete_until = 0.0
         if OAuth.hold_initialized:
-            assert OAuth.deleting.wait(3), "interruption did not promptly start session cleanup"
+            assert wait_for_server(OAuth.deleting, 3), "interruption did not promptly start session cleanup"
             # Keep 202 blocked through reconnect and hold DELETE past the short startup deadline.
             hold_delete_until = time.monotonic() + 2.25
         if OAuth.hold_listing:
@@ -312,7 +324,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
         send(b"r")
         expect("Status · connecting", timeout=2)
         pending_delete_wait = max(.3, hold_delete_until - time.monotonic())
-        assert not OAuth.initialize_before_delete.wait(pending_delete_wait), (
+        assert not wait_for_server(OAuth.initialize_before_delete, pending_delete_wait), (
             "initialize raced the pending DELETE"
         )
         assert not OAuth.deleted.is_set()
@@ -365,7 +377,7 @@ with socket.create_connection((parts.hostname, parts.port), timeout=5) as redire
             if state == "fixture-wrong-state":
                 expect("Invalid redirect URL")
                 assert OAuth.token_requests == 1
-        assert OAuth.deleting.wait(8), "post-sign-in tool listing failure did not start cleanup"
+        assert wait_for_server(OAuth.deleting, 8), "post-sign-in tool listing failure did not start cleanup"
         assert OAuth.token_requests == 2
         expect("Status · failed", timeout=0.5, absent=True)
         assert not OAuth.deleted.is_set()
