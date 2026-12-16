@@ -3701,6 +3701,7 @@ fn forward_event(
                         | "auto_retry_start"
                         | "auto_retry_end"
                         | "internal_request_thinking"
+                        | super::rpc_events::REQUEST_PREPARATION_EVENT
                         | "internal_tool_result_metadata"
                         | "internal_tool_attempt"
                 )

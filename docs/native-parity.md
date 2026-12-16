@@ -827,9 +827,10 @@ messages from that attempt. When request preparation schedules a retry before
 dispatch, RPC closes any preceding tool turn and emits the preparation failure
 in its own turn. The failure response has empty text and zero usage. Its
 `turn_end` has no tool results, and `agent_end.messages` contains only that
-response. If the RPC run ends unsuccessfully before dispatch with a turn
-already open and no assistant response, the same failure response closes the
-turn before `agent_end` and `agent_settled`. Rejected prompts before
+response. If request preparation fails without scheduling a retry, RPC emits
+the same failure response before `agent_end` and `agent_settled`, even when
+the preceding tool turn still needs to close. The tool turn retains its
+original assistant message and tool results. Rejected prompts before
 `agent_start` do not start a turn. Further preparation failures while waiting
 emit `auto_retry_start` for each scheduled retry.
 pi-rs acknowledges `abort_retry` when the backend handles the command. The

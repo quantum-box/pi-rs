@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::Cli;
 
 const PREPARATION_RETRY_FORMAT: &str = "pi-rs:preparation-retry-v1";
+pub(super) const REQUEST_PREPARATION_EVENT: &str = "internal_request_preparation";
 
 #[derive(Default)]
 pub(super) struct Stream {
@@ -46,6 +47,7 @@ pub(super) struct Stream {
     aborted: bool,
     summary: bool,
     retryable_failure: bool,
+    request_preparing: bool,
     preparation_retry_scheduled: bool,
     retry_attempt: RetryAttempt,
     retry_inputs: Vec<Value>,
@@ -152,6 +154,9 @@ impl Stream {
     pub fn observe(&mut self, event: &Value, args: &Cli) -> Vec<Value> {
         let mut events = Vec::new();
         match event["type"].as_str() {
+            Some(REQUEST_PREPARATION_EVENT) if self.rpc_agent_active() => {
+                self.request_preparing = true;
+            }
             Some("internal_request_thinking") => {
                 self.set_request_thinking(event["level"].as_str().map(str::to_owned));
             }
@@ -368,6 +373,9 @@ impl Stream {
         if event["type"] == "auto_retry_start" {
             let response_failed = std::mem::take(&mut self.retryable_failure);
             let preparation_failed = std::mem::take(&mut self.preparation_retry_scheduled);
+            if preparation_failed {
+                self.request_preparing = false;
+            }
             // A newly scheduled preparation retry can end an already started
             // RPC activity even if it never reached ModelRequested.
             let active_preparation_failed = preparation_failed
@@ -467,7 +475,16 @@ impl Stream {
             return Vec::new();
         }
         let mut events = Vec::new();
-        if !success && self.turn && self.assistant.is_null() {
+        let request_preparing = std::mem::take(&mut self.request_preparing);
+        // Admission and migration may publish user input before a model attempt.
+        // Only an actual preparation failure starts a synthetic assistant message.
+        if !success
+            && request_preparing
+            && matches!(
+                self.retry_attempt,
+                RetryAttempt::Initial | RetryAttempt::Resumed
+            )
+        {
             let aborted = self.aborted || aborted;
             let error = error.unwrap_or(if aborted {
                 "Model request cancelled"
@@ -538,6 +555,7 @@ impl Stream {
             Event::ModelRequested {
                 model, request_id, ..
             } => {
+                self.request_preparing = false;
                 // The journal closes a logical turn after its final answer.
                 // Pi emits a turn for every assistant response and tool batch.
                 self.finish_turn(events);
@@ -1678,6 +1696,10 @@ mod streaming_tool_tests {
             let mut observer = |notification: Notification<'_>| {
                 let event = match notification {
                     Notification::Committed(record) => json!({"type":"record","record":record}),
+                    Notification::ToolInventory {
+                        phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                        ..
+                    } => json!({"type":REQUEST_PREPARATION_EVENT}),
                     Notification::Retry(event) => {
                         if matches!(event, RetryEvent::Start { attempt, .. } if attempt == failures)
                         {
@@ -1929,7 +1951,7 @@ mod streaming_tool_tests {
             }
         }
 
-        for after_tool in [false, true] {
+        for (after_tool, retry) in [(false, false), (true, false), (true, true)] {
             let model = Arc::new(PreparingModel {
                 after_tool,
                 failed: AtomicBool::new(false),
@@ -1942,7 +1964,7 @@ mod streaming_tool_tests {
             let control = session.controls();
             control
                 .set_retry_settings(RetrySettings {
-                    enabled: after_tool,
+                    enabled: retry,
                     max_retries: 1,
                     base_delay_ms: 10,
                     max_agent_delay_ms: 10,
@@ -1960,6 +1982,10 @@ mod streaming_tool_tests {
                     let wire = match event {
                         Notification::Committed(record) => json!({"type":"record","record":record}),
                         Notification::Retry(event) => serde_json::to_value(event).unwrap(),
+                        Notification::ToolInventory {
+                            phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                            ..
+                        } => json!({"type":REQUEST_PREPARATION_EVENT}),
                         _ => return,
                     };
                     events.extend(stream.observe(&wire, &args));
@@ -1989,13 +2015,15 @@ mod streaming_tool_tests {
                 .collect();
             let mut expected = vec!["agent_start", "turn_start"];
             if after_tool {
-                assert_eq!(result.unwrap(), "recovered");
                 expected.extend(["turn_end", "turn_start"]);
+            }
+            if retry {
+                assert_eq!(result.unwrap(), "recovered");
             } else {
                 assert!(matches!(result, Err(Error::RetryableModel(_))));
             }
             expected.extend(["turn_end", "agent_end"]);
-            if after_tool {
+            if retry {
                 expected.extend([
                     "auto_retry_start",
                     "agent_start",
@@ -2017,7 +2045,7 @@ mod streaming_tool_tests {
             let failure = &events[failed_turn]["message"];
             assert_eq!(failure["errorMessage"], error.as_deref().unwrap_or(FAILURE));
             assert_eq!(events[failed_turn]["toolResults"], json!([]));
-            assert_eq!(events[failed_turn + 1]["willRetry"], after_tool);
+            assert_eq!(events[failed_turn + 1]["willRetry"], retry);
             assert_eq!(events[failed_turn + 1]["success"], false);
             assert_eq!(events[failed_turn + 1]["messages"], json!([failure]));
             assert_eq!(
@@ -2028,11 +2056,14 @@ mod streaming_tool_tests {
                 ]
             );
 
-            let roles = if after_tool {
-                &["user", "assistant", "toolResult", "assistant", "assistant"][..]
-            } else {
-                &["user", "assistant"][..]
-            };
+            let mut roles = vec!["user"];
+            if after_tool {
+                roles.extend(["assistant", "toolResult"]);
+            }
+            roles.push("assistant");
+            if retry {
+                roles.push("assistant");
+            }
             for kind in ["message_start", "message_end"] {
                 let published: Vec<_> = events
                     .iter()
@@ -2050,6 +2081,13 @@ mod streaming_tool_tests {
                 let result = &first_turn["toolResults"][0];
                 assert_eq!(result["content"][0]["text"], TOOL_RESULT);
                 assert_eq!(first_turn["toolResults"].as_array().unwrap().len(), 1);
+                let mut tool_ends = events
+                    .iter()
+                    .filter(|event| event["type"] == "tool_execution_end");
+                let end = tool_ends.next().unwrap();
+                assert_eq!(end["toolCallId"], result["toolCallId"]);
+                assert_eq!(end["isError"], false);
+                assert!(tool_ends.next().is_none());
                 assert!(events.iter().any(|event| {
                     event["type"] == "message_end" && event["message"] == first_turn["message"]
                 }));
@@ -2057,6 +2095,77 @@ mod streaming_tool_tests {
                     event["type"] == "message_end" && &event["message"] == result
                 }));
             }
+        }
+    }
+
+    #[test]
+    fn rpc_settlement_preserves_tools_when_the_next_request_has_not_started_preparing() {
+        let args = Cli::parse_from(["pi", "--mode", "rpc", "--model", "fixture"]);
+        for aborted in [false, true] {
+            let mut stream = Stream::default();
+            assert!(stream.start_rpc_agent().is_empty());
+            let mut events = stream.observe(&json!({"type":REQUEST_PREPARATION_EVENT}), &args);
+            let request_id = Uuid::new_v4();
+            stream.record(
+                Event::ModelRequested {
+                    model: "fixture".into(),
+                    messages: 1,
+                    tools: 1,
+                    max_output_tokens: 128,
+                    request_id: Some(request_id),
+                    context_head: None,
+                    context_sha256: None,
+                    context_transformed: None,
+                    context_configuration_sha256: None,
+                    tool_decision: None,
+                },
+                &args,
+                &mut events,
+            );
+            let operation_id = Uuid::new_v4();
+            stream.record(
+                Event::Assistant {
+                    content: String::new(),
+                    invocations: vec![Invocation {
+                        operation_id,
+                        call: ToolCall {
+                            id: "call-1".into(),
+                            name: "fixture_tool".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                    usage: None,
+                    request_id: Some(request_id),
+                },
+                &args,
+                &mut events,
+            );
+            events.extend(stream.start_tool(operation_id));
+            if !aborted {
+                stream.record(
+                    Event::ToolFinished {
+                        operation_id,
+                        outcome: Outcome::Failed("tool failed".into()),
+                        states: Default::default(),
+                    },
+                    &args,
+                    &mut events,
+                );
+            }
+
+            let settled = stream.settle_rpc(&args, aborted, false, Some("run failed"));
+            assert_eq!(settled.len(), 2, "{settled:?}");
+            assert_eq!(settled[0]["type"], "turn_end");
+            assert_eq!(settled[0]["message"]["stopReason"], "toolUse");
+            assert_eq!(settled[1]["type"], "agent_end");
+            assert_eq!(settled[1]["messages"][0], settled[0]["message"]);
+            if aborted {
+                assert_eq!(settled[0]["toolResults"], json!([]));
+            } else {
+                assert_eq!(settled[0]["toolResults"][0]["isError"], true);
+                assert_eq!(settled[1]["messages"][1], settled[0]["toolResults"][0]);
+            }
+            assert_eq!(stream.aborted(), aborted);
         }
     }
 

@@ -2253,6 +2253,12 @@ async fn run_worker(
             let mut observer = |event: pi_rs::Notification<'_>| {
                 match &event {
                     pi_rs::Notification::RunStarted { .. } => retry_wait_cancelled = false,
+                    pi_rs::Notification::ToolInventory {
+                        phase: pi_rs::ToolInventoryPhase::RequestPreparation,
+                        ..
+                    } if rpc_agent => {
+                        output(json!({"type":super::rpc_events::REQUEST_PREPARATION_EVENT}));
+                    }
                     pi_rs::Notification::Committed(record) => {
                         if let (pi_rs::Event::Run { state, .. }, Some(run_id)) =
                             (&record.event, record.run_id)
