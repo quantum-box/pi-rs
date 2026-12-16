@@ -576,9 +576,8 @@ impl Conversation {
         if view.durable_queue.observe(&event) {
             return;
         }
-        if self.awaiting_history
-            && matches!(
-                event["type"].as_str(),
+        let buffer_for_history = self.awaiting_history
+            && match event["type"].as_str() {
                 Some(
                     "message_start"
                         | "message_update"
@@ -586,10 +585,24 @@ impl Conversation {
                         | "tool_execution_start"
                         | "tool_execution_update"
                         | "tool_execution_end"
-                        | "durable_compaction_end"
-                )
-            )
-        {
+                        | "durable_compaction_end",
+                ) => true,
+                Some(
+                    "agent_start"
+                    | "agent_end"
+                    | "durable_model_retry"
+                    | "durable_foreground_subagents",
+                ) => self.compaction_operation.is_some_and(|operation| {
+                    // Replay the deferred turn after the matching end releases
+                    // the compaction status.
+                    self.pending_events.iter().any(|pending| {
+                        pending["type"] == "durable_compaction_end"
+                            && entry_id(&pending["operationId"]) == Some(operation)
+                    })
+                }),
+                _ => false,
+            };
+        if buffer_for_history {
             // Before the initial snapshot, the companion may finish the
             // operation it reopened before get_state can identify it.
             if event["type"] == "durable_compaction_end"
@@ -6496,6 +6509,77 @@ for line in sys.stdin:
         c.event(&mut view, &mut args, json!({"type":"durable_compaction_end","operationId":Uuid::new_v4(),"status":"Applied","error":null}));
         assert_eq!(view.lines.len(), count);
         assert_eq!(c.compaction_operation, Some(current));
+    }
+
+    #[test]
+    fn startup_replays_deferred_turn_retry_updates_and_settlement_after_compaction() {
+        let clear = json!({"type":"durable_model_retry","window":null});
+        let aborted = json!({"type":"agent_end","success":false});
+        for (tail, expected_attempt, active) in [
+            (vec![], Some(2), true),
+            (vec![clear.clone()], None, true),
+            (vec![clear, aborted], None, false),
+        ] {
+            let mut args = Cli::try_parse_from(["pi"]).unwrap();
+            let mut view = View::default();
+            let mut conversation = Conversation {
+                awaiting_history: true,
+                deferred_compaction_opt_in: true,
+                ..Default::default()
+            };
+            let operation = Uuid::new_v4();
+            for event in [
+                json!({
+                    "type":"response", "command":"get_state", "success":true,
+                    "data":{
+                        "isStreaming":false, "durableAbortRestore":1,
+                        "durableAbortRestorePreservesActivated":1,
+                        "durableCompaction":{"version":1,"operationId":operation,"cancelWaiting":true},
+                        "durableCompactionRetry":{"at":1,"attempt":3,"maxAttempts":3}
+                    }
+                }),
+                json!({"type":"durable_compaction_retry","operationId":operation,"window":null}),
+                json!({
+                    "type":"durable_compaction_end","operationId":operation,"status":"Applied",
+                    "deferredInputs":{"operationId":operation,"disposition":"activated","submissionIds":[Uuid::new_v4()]}
+                }),
+                json!({"type":"agent_start"}),
+                json!({"type":"durable_model_retry","window":{"at":2,"attempt":1,"maxAttempts":3}}),
+                json!({"type":"durable_model_retry","window":null}),
+                json!({"type":"durable_model_retry","window":{"at":3,"attempt":2,"maxAttempts":3}}),
+            ]
+            .into_iter()
+            .chain(tail)
+            {
+                conversation.event(&mut view, &mut args, event);
+            }
+            conversation.event(
+                &mut view,
+                &mut args,
+                json!({
+                    "type":"response","command":"get_messages","success":true,"data":{"messages":[]}
+                }),
+            );
+            assert!(conversation.compaction_operation.is_none());
+            assert_eq!(conversation.busy(), active);
+            assert_eq!(
+                view.durable_retry,
+                expected_attempt.map(|attempt| RetryWindow {
+                    deadline_ms: 3,
+                    attempts: Some((attempt, 3)),
+                })
+            );
+            if expected_attempt.is_some() {
+                let mut requests = Vec::new();
+                conversation
+                    .interrupt(&mut view, |request| {
+                        requests.push(request);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(requests, [json!({"type":"abort","restoreQueue":true})]);
+            }
+        }
     }
 
     #[test]
