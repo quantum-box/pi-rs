@@ -3443,7 +3443,7 @@ impl<'agent> Agent<'agent> {
                     && active.model.uses_tool_transcript(&request.model)
                 {
                     let branch = session.branch();
-                    let conversation = model_conversation_entries(&branch, session.operations());
+                    let conversation = model_conversation_entries(session, &branch);
                     let sources: Vec<_> = conversation.iter().map(|(source, _)| *source).collect();
                     let inserted = transcript
                         .as_ref()
@@ -4879,7 +4879,7 @@ impl<'agent> Agent<'agent> {
             system_prompt.set_model_section(text.clone());
         }
         let conversation_start = 1 + usize::from(summary.is_some());
-        let mut conversation = model_conversation_entries(&branch, session.operations());
+        let mut conversation = model_conversation_entries(session, &branch);
         if let Some(boundary) = before {
             let mut keep_group = false;
             conversation.retain(|(source, message)| {
@@ -5201,7 +5201,7 @@ impl<'agent> Agent<'agent> {
         if !safe {
             return self.model.estimate_request_tokens(request);
         }
-        let entries = model_conversation_entries(&branch, session.operations());
+        let entries = model_conversation_entries(session, &branch);
         // The measured output already includes generated reasoning on providers
         // such as Google. Only replay beyond that measurement is additional.
         let anchor_extra =
@@ -8755,12 +8755,10 @@ impl<'agent> Agent<'agent> {
     }
 }
 
-fn model_conversation_entries(
-    path: &[&Record],
-    operations: Vec<(Invocation, OperationState)>,
-) -> Vec<(u64, Message)> {
+fn model_conversation_entries(session: &Session, path: &[&Record]) -> Vec<(u64, Message)> {
     let excluded = crate::journal::failed_assistant_records(path);
-    conversation_entries(path, operations)
+    session
+        .conversation_entries(path, session.operations())
         .into_iter()
         .filter(|(source, _)| !excluded.contains(source))
         .collect()
@@ -11965,9 +11963,22 @@ impl BoundedToolReply {
 
     fn record_metadata(&self, name: &str, duration_ms: Option<u64>) -> Option<serde_json::Value> {
         let mut metadata = duration_ms.map(|duration| serde_json::json!({"durationMs":duration}));
-        if self.omitted_reader.as_deref() == Some(name) && self.reply.outcome.is_structured() {
+        let outcome = &self.reply.outcome;
+        if self.omitted_reader.as_deref() == Some(name) && outcome.is_structured() {
             let fields = metadata.get_or_insert_with(|| serde_json::json!({}));
             fields["piRsResourceReader"] = serde_json::json!(name);
+        } else if name.starts_with("mcp__")
+            && matches!(outcome,
+                Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. }
+                    if data["contents"].is_array()
+                        && data.get("content").is_none()
+                        && data.get("piRsResourceReader").is_some()
+            )
+            && outcome.mcp_projection_field() != Some("piRsResourceReader")
+        {
+            // Distinguish an application field from bare origins in older journals.
+            let fields = metadata.get_or_insert_with(|| serde_json::json!({}));
+            fields["piRsResourceReader"] = serde_json::Value::Bool(false);
         }
         metadata
     }
@@ -12988,7 +12999,7 @@ mod tree_tests {
             })
             .unwrap();
         assert_eq!(session.current_message_entries().len(), 2);
-        let messages = model_conversation_entries(&session.branch(), session.operations());
+        let messages = model_conversation_entries(&session, &session.branch());
         assert!(
             matches!(messages.as_slice(), [(_, Message::User { content })] if content == "question")
         );
@@ -18841,8 +18852,8 @@ mod tree_tests {
         }
     }
 
-    #[test]
-    fn oversized_mcp_reader_keeps_the_image_assignment_outside_the_bounded_payload() {
+    #[tokio::test]
+    async fn oversized_mcp_reader_keeps_the_image_assignment_outside_the_bounded_payload() {
         use serde_json::json;
 
         let name = "mcp__docs__read_resource_05b6ccda";
@@ -18923,20 +18934,84 @@ mod tree_tests {
         .unwrap();
         let source = session.records().last().unwrap().id;
         let expected = session.current_messages();
-        drop(session);
-        let reopened = Session::open_existing(&file).unwrap();
-        assert_eq!(reopened.current_messages(), expected);
-        assert_eq!(reopened.model_conversation_at(source).unwrap(), expected);
-        assert_eq!(reopened.conversation_at(source).unwrap(), expected);
-        assert!(
-            matches!(&reopened.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &plain)
-        );
+        let agent = Agent {
+            model: &NoModel,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "fixture",
+            limits: Limits::default(),
+        };
+        for reopen in [false, true] {
+            if reopen {
+                drop(session);
+                session = Session::open_existing(&file).unwrap();
+            }
+            assert_eq!(session.current_messages(), expected);
+            assert_eq!(session.model_conversation_at(source).unwrap(), expected);
+            assert_eq!(session.conversation_at(source).unwrap(), expected);
+            assert!(
+                matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &plain)
+            );
+            let (request, ..) = agent
+                .request(
+                    &mut session,
+                    &ExtensionStates::new(),
+                    10,
+                    None,
+                    RequestPurpose::Turn,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(&request.messages[1..], expected.as_slice());
+        }
         let Some(Message::Tool { content, .. }) = expected.last() else {
             panic!("missing tool response")
         };
         let displayed: serde_json::Value = serde_json::from_str(content).unwrap();
         assert_eq!(displayed["data"]["piRsResourceReader"], name);
         assert_eq!(displayed["data"]["contents"][0]["blob"], "YQ==");
+    }
+
+    #[test]
+    fn unmarked_reader_fields_are_recorded_as_application_data() {
+        use serde_json::json;
+
+        let name = "mcp__docs__read_resource_05b6ccda";
+        let data = json!({
+            "contents":[{"uri":"mock://notes","text":"Notes"}],
+            "piRsResourceReader":name,
+        });
+        for details in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(json!(["extension"])),
+            Some(json!({"piRsMcpProjection":"piRsResourceReader","note":"application"})),
+        ] {
+            let outcome = match details {
+                None => Outcome::Structured {
+                    data: data.clone(),
+                    attachments: vec![],
+                },
+                Some(details) => Outcome::StructuredWithDetails {
+                    data: data.clone(),
+                    attachments: vec![],
+                    details,
+                },
+            };
+            let limit = encoded_tool_output_bytes(&outcome).unwrap();
+            let bounded = BoundedToolReply::new(outcome.clone().into(), limit).unwrap();
+            assert_eq!(bounded.reply.outcome, outcome);
+            assert_eq!(
+                bounded.record_metadata(name, None),
+                Some(json!({"piRsResourceReader":false})),
+            );
+
+            let bounded = BoundedToolReply::new(outcome.into(), limit - 1).unwrap();
+            assert!(matches!(bounded.reply.outcome, Outcome::Truncated { .. }));
+            assert!(bounded.record_metadata(name, None).is_none());
+        }
     }
 
     #[test]
