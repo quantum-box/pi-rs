@@ -7412,10 +7412,13 @@ assignment can drop the field.
 `/share` and `pi share` honor `sessionShareDestination`. The default
 `auto` uses Radius with a nonblank `RADIUS_API_KEY` or with saved OAuth
 for the configured gateway when the share endpoint has the same origin.
-Without an eligible credential, `auto` selects a secret Gist. This includes
-a cross-origin `PI_RS_RADIUS_SHARE_URL` override when only OAuth is available.
-Set `radius` to require Radius and receive an error if no credential applies.
-An upload failure never sends the session to the other destination.
+If credential lookup succeeds but finds no applicable credential, `auto`
+selects a secret Gist. A cross-origin `PI_RS_RADIUS_SHARE_URL` override
+skips the OAuth lookup and also selects Gist when no API key is set.
+If the same-origin OAuth lookup reports an unresolved token refresh,
+sharing stops and asks for a new sign-in. Credential lookup errors and
+failed uploads never trigger a second destination. Set `radius` to
+require Radius and receive an error if no credential applies.
 Radius receives the current branch as Pi v3 JSONL with organization
 visibility. Gist returns both the Pi viewer link and the Gist URL. The
 terminal shows upload progress and accepts Escape to cancel.
