@@ -21,15 +21,16 @@ The `source` identifies the winning settings declaration, `scope` is `user` or
 `project`, `origin` is `package`, and `path` is the executable path. Git URL userinfo is redacted for
 display. The SDK catalog follows the registry installed at reload acceptance.
 When an enabled package and a top-level entry use the same resolved path spelling,
-RPC retains the package declaration's source and scope. For relative entries
+the executable takes its place in package order after top-level extensions.
+RPC reports the package declaration's source and scope. For relative entries
 and auto-discovered extensions, RPC preserves a symlinked settings directory's
 spelling when the normalized path resolves to the loaded executable. It falls
 back to the load path's spelling if that path is missing or resolves elsewhere.
 A top-level entry using a different symlink to the executable can win through
-settings or discovery and keep its own source and scope. An explicit `-e` for
-that executable keeps its CLI load position and inherits the winning
-declaration's source and scope when the path spelling matches. A different
-spelling reports `cli` with `temporary` scope. Each executable is loaded once.
+settings or discovery and keep its own position, source and scope. An explicit
+`-e` keeps its CLI load position and inherits the winning declaration's source and
+scope when the path spelling matches. A different spelling reports `cli` with
+`temporary` scope. Each executable is loaded once.
 
 The RPC catalog uses Pi-style `builtin:<id>` and `<inline:<id>>` synthetic paths
 for built-in and inline extensions. Inline sources use temporary scope and

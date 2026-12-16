@@ -581,12 +581,12 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
     let second_executable = second.join("extensions/native-addon");
     let project_addon = workspace.join("project-addon");
     symlink(&second_executable, &project_addon).unwrap();
-    let configure_top_level = |addon: &str| {
+    let configure_top_level = |extensions: &[&str]| {
         fs::write(
             project.join("settings.json"),
             json!({
                 "packages": project_packages,
-                "extensions": [addon, "../path-only"],
+                "extensions": extensions,
             })
             .to_string(),
         )
@@ -606,39 +606,64 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
     });
     let cli_package = [path_only.as_path(), cli_package_executable.as_path()];
     let cli_project = [path_only.as_path(), Path::new("./project-addon")];
-    for (id, configured_path, cli, expected) in [
+    let package_entry = "../current/extensions/native-addon";
+    let project_entry = "../project-addon";
+    let exact_match = [package_entry, "../path-only"];
+    let distinct_alias = [project_entry, "../path-only"];
+    let later_alias = [package_entry, "../path-only", project_entry];
+    let cli_package_first = [cli_package_executable.as_path()];
+    let cli_project_first = [Path::new("./project-addon")];
+    for (id, configured_paths, cli, expected) in [
         (
             "same-spelling",
-            "../current/extensions/native-addon",
+            &exact_match[..],
             &[][..],
-            [&second_info, &path_only_info],
+            [&path_only_info, &second_info],
         ),
         (
             "same-spelling-cli",
-            "../current/extensions/native-addon",
+            &exact_match[..],
             &cli_package[..],
             [&path_only_info, &second_info],
         ),
         (
+            "same-spelling-cli-first",
+            &exact_match[..],
+            &cli_package_first[..],
+            [&second_info, &path_only_info],
+        ),
+        (
             "distinct-symlinks",
-            "../project-addon",
+            &distinct_alias[..],
             &[][..],
             [&project_info, &path_only_info],
         ),
         (
+            "later-alias",
+            &later_alias[..],
+            &[][..],
+            [&path_only_info, &project_info],
+        ),
+        (
+            "later-alias-cli-first",
+            &later_alias[..],
+            &cli_project_first[..],
+            [&project_info, &path_only_info],
+        ),
+        (
             "project-symlink-cli",
-            "../project-addon",
+            &distinct_alias[..],
             &cli_project[..],
             [&path_only_info, &project_info],
         ),
         (
             "package-symlink-cli",
-            "../project-addon",
+            &distinct_alias[..],
             &cli_package[..],
             [&path_only_info, &cli_info],
         ),
     ] {
-        configure_top_level(configured_path);
+        configure_top_level(configured_paths);
         let mut rpc = Rpc::start(&workspace, &agent, cli);
         assert_rpc_commands(rpc.request("get_commands", id).await, expected);
         rpc.finish().await;
