@@ -395,30 +395,19 @@ impl Runtime {
         &self,
         args: &'a Cli,
         session: &Session,
-    ) -> impl FnMut(&pi_rs::Record) + use<'a> {
+    ) -> impl FnMut(&str, &str, Option<&str>) + use<'a> {
         let shell = self.shell.clone();
         let policy = self.read_image_model.clone();
         let profiles = &args.model_profiles;
         let mut context = shell_session_context(args, session);
         let external_id = session.external_session_id();
-        move |record| {
-            let pi_rs::Event::ModelSelected {
-                model,
-                provider,
-                thinking,
-            } = &record.event
-            else {
-                return;
-            };
-            let provider = provider
-                .as_deref()
-                .unwrap_or(super::providers::Provider::Ollama.id());
+        move |provider, model, thinking| {
             if let Some(provider) = profiles.provider(provider) {
                 set_read_image_policy(&policy, args, &provider, model);
             }
             context.provider = provider.into();
-            context.model = model.clone();
-            context.reasoning_level = Some(thinking.clone().unwrap_or_else(|| "off".into()));
+            context.model = model.into();
+            context.reasoning_level = Some(thinking.unwrap_or("off").into());
             shell.set_context_with_external_id(context.clone(), external_id.clone());
         }
     }

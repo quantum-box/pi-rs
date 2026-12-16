@@ -12322,6 +12322,223 @@ fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model
     assert!(fresh.get("reasoning_effort").is_none(), "{fresh}");
 }
 
+#[tokio::test]
+async fn qwen_token_plan_rpc_live_thinking_keeps_the_advertised_image_profile() {
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let journal = workspace.join("history.jsonl");
+    {
+        let mut session = Session::open(&journal).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, Some("xhigh"))
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
+    image::RgbImage::new(40, 20)
+        .save(workspace.join("fixture.png"))
+        .unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":PROVIDER, "defaultModel":"qwen4-max"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{(PROVIDER):{"modelOverrides":{
+            (SAVED):{"inputLimits":{"images":{"resize":{"maxWidth":64}}}},
+            (ADVERTISED):{"inputLimits":{"images":{"resize":{"maxWidth":16}}}}
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, first_request) = tokio::sync::oneshot::channel();
+    let (release, thinking_changed) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut started = Some(started);
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let (content_type, response) = if first.starts_with("GET /v1/models ") {
+                (
+                    "application/json",
+                    json!({"data":[{"id":ADVERTISED}]}).to_string(),
+                )
+            } else if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            } else {
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let Some(started) = started.take() else {
+                    let events = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    return Some(request);
+                };
+                started.send(request).unwrap();
+                thinking_changed
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+                let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":"fixture-read","type":"function",
+                    "function":{"name":"read","arguments":"{\"path\":\"fixture.png\"}"}
+                }]},"finish_reason":null}]});
+                let finish =
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                (
+                    "text/event-stream",
+                    format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+                )
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            None
+        })
+    });
+
+    let mut child = tokio::process::Command::from(relay_fixture_cli(&workspace, false))
+        .args([
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+            "--no-extensions",
+            "--tools",
+            "read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut events = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let output = tokio::time::timeout(Duration::from_secs(25), async {
+        let switch = json!({"type":"switch_session", "id":"resume", "sessionPath":journal});
+        input
+            .write_all(format!("{switch}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = events.next_line().await.unwrap().expect("switch response");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == "resume" {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["cancelled"], false, "{event}");
+                break;
+            }
+        }
+
+        let prompt = json!({"type":"prompt", "id":"prompt", "message":"Read fixture.png"});
+        input
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        let first = first_request.await.unwrap();
+        assert_eq!(first["model"], ADVERTISED, "{first}");
+        assert_eq!(first["reasoning_effort"], "xhigh", "{first}");
+
+        // Hold the first model response until the worker has committed the change.
+        let thinking = json!({"type":"set_thinking_level", "id":"thinking", "level":"low"});
+        input
+            .write_all(format!("{thinking}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = events
+                .next_line()
+                .await
+                .unwrap()
+                .expect("thinking response");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(event["type"], "agent_end", "{event}");
+            if event["id"] == "thinking" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        release.send(()).unwrap();
+
+        loop {
+            let line = events.next_line().await.unwrap().expect("agent_end");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "agent_end" {
+                break;
+            }
+        }
+        drop(input);
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("RPC live thinking and image tool round trip timed out");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let second = server.join().unwrap();
+    assert_eq!(second["model"], ADVERTISED, "{second}");
+    assert_eq!(second["reasoning_effort"], "low", "{second}");
+    let image_url = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find_map(|part| part["image_url"]["url"].as_str())
+        .expect("read image in the follow-up model request");
+    let (_, data) = image_url.split_once(";base64,").unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
+
+    let session = Session::open(&journal).unwrap();
+    assert_eq!(
+        session.model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+}
+
 #[test]
 fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
     let provider = "qwen-token-plan-individual";

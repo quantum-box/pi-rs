@@ -1985,20 +1985,31 @@ async fn run_worker(
             let mut summary_request = false;
             let mut observer = |event: pi_rs::Notification<'_>| {
                 if let pi_rs::Notification::Committed(record) = &event
-                    && let pi_rs::Event::ModelSelected { provider, model, .. } = &record.event
+                    && let pi_rs::Event::ModelSelected {
+                        provider,
+                        model,
+                        thinking,
+                    } = &record.event
                 {
-                    let provider = provider
-                        .as_deref()
-                        .unwrap_or(super::providers::Provider::Ollama.id());
+                    // RPC can only change thinking while a run is active. The journal
+                    // can name a saved relay ID while the run uses the advertised ID.
+                    let (provider, model) = if rpc_agent {
+                        (args.provider.id(), args.model.as_str())
+                    } else {
+                        (
+                            provider
+                                .as_deref()
+                                .unwrap_or(super::providers::Provider::Ollama.id()),
+                            model.as_str(),
+                        )
+                    };
                     active.lock().expect("worker control").input_image_profile =
                         args.model_profiles.provider(provider).and_then(|provider| {
                             args.model_image_resize_for(&provider, model)
                         });
-                }
-                if let Some(update) = tool_model_context.as_mut()
-                    && let pi_rs::Notification::Committed(record) = &event
-                {
-                    update(record);
+                    if let Some(update) = tool_model_context.as_mut() {
+                        update(provider, model, thinking.as_deref());
+                    }
                 }
                 snapshot
                     .lock()
@@ -2436,11 +2447,11 @@ async fn run_worker(
         let operation = pi_rs::with_user_image_preparer(
             move |mut text, mut images, delivery| {
                 let profile = match delivery {
-                    pi_rs::UserImagePreparation::Initial(Some(selection)) => profiles
+                    pi_rs::UserImagePreparation::Initial(Some(selection)) if !rpc_agent => profiles
                         .provider(&selection.request_provider)
                         .and_then(|provider| profiles.model(&provider, &selection.model))
                         .and_then(|model| model.image_resize()),
-                    pi_rs::UserImagePreparation::Initial(None) => {
+                    pi_rs::UserImagePreparation::Initial(_) => {
                         image_control.lock().expect("worker control").input_image_profile
                     }
                     pi_rs::UserImagePreparation::Queued => {

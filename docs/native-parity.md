@@ -566,8 +566,10 @@ saved ID still matches, restoration sends the relay's advertised spelling
 and keeps the saved ID in the session selection. Later resumes can resolve
 the current relay spelling and reuse the saved ID's overrides. An RPC thinking
 level change during a request preserves the saved ID even if the request fails
-before recording an assistant reply. When the history has no recorded thinking
-level, restoration can use the saved model's configured level. Explicit RPC
+before recording an assistant reply. During that run, image resizing and tool
+execution keep using the advertised model's effective settings. When the
+history has no recorded thinking level, restoration can use the saved model's
+configured level. Explicit RPC
 selection uses the advertised ID's
 own settings. A scope that excludes the saved model can select another model.
 RPC `new_session` uses
