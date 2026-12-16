@@ -325,7 +325,10 @@ pub fn rank_with_original_names<'a>(
             continue;
         }
         if full_local_name(&document.local)
-            || document.original_local.as_ref().is_some_and(full_local_name)
+            || document
+                .original_local
+                .as_ref()
+                .is_some_and(full_local_name)
         {
             score += full_name_bonus;
         }

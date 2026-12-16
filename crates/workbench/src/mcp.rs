@@ -2806,7 +2806,9 @@ fn mcp_tool_names<'a>(
     let mut legacy_counts = BTreeMap::<String, usize>::new();
     for definition in definitions {
         *counts.entry(normalize(&definition.name)).or_default() += 1;
-        *legacy_counts.entry(legacy_normalize(&definition.name)).or_default() += 1;
+        *legacy_counts
+            .entry(legacy_normalize(&definition.name))
+            .or_default() += 1;
     }
     let legacy_prefix = format!("mcp__{}__", legacy_normalize(server));
     let mut names: BTreeMap<_, _> = definitions
@@ -4674,8 +4676,14 @@ for line in sys.stdin:
         let names = mcp_tool_names("docs", "mcp__docs__", &definitions);
         assert_eq!(names["A😀B"].published, "mcp__docs__A__B");
         assert_eq!(names["A_B"].published, "mcp__docs__A_B");
-        assert_eq!(names["A😀B"].legacy.as_deref(), Some("mcp__docs__A_B_aacfb663"));
-        assert_eq!(names["A_B"].legacy.as_deref(), Some("mcp__docs__A_B_6c1908f9"));
+        assert_eq!(
+            names["A😀B"].legacy.as_deref(),
+            Some("mcp__docs__A_B_aacfb663")
+        );
+        assert_eq!(
+            names["A_B"].legacy.as_deref(),
+            Some("mcp__docs__A_B_6c1908f9")
+        );
     }
 
     #[test]
