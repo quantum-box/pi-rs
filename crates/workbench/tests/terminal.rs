@@ -8363,6 +8363,9 @@ fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
     );
     wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
 
+    // Startup on fixture leaves OpenRouter alone. An explicit model command
+    // prepares the account cache before the next command exercises relay fallback.
+    submit_model_query(&mut master, "fixture/vendor/decoy");
     reply(
         accept_get("/v1/models/user"),
         "200 OK",
