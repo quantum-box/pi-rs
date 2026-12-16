@@ -7899,6 +7899,7 @@ pub(super) fn select_startup_session(args: &mut Cli) -> Result<Option<PathBuf>> 
 pub(super) async fn run(
     args: Cli,
     follow_up_prompts: Vec<String>,
+    openrouter_refreshed: bool,
     ready: Option<tokio::sync::oneshot::Sender<()>>,
     resume_token: Option<String>,
 ) -> Result<()> {
@@ -7906,6 +7907,7 @@ pub(super) async fn run(
     let result = run_terminal(
         args,
         follow_up_prompts,
+        openrouter_refreshed,
         ready,
         resume_token,
         &mut package_updates,
