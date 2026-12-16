@@ -710,6 +710,54 @@ mod tests {
     }
 
     #[test]
+    fn historical_bound_envelope_with_invalid_image_stays_literal() {
+        let text = image_read_envelope().replace("aGk=", "!");
+        let mut request = read_request("", Some(true));
+        let blocks = vec![json!({"type":"text","text":text})];
+        let mut expanded = blocks.clone();
+        expand_bound_tool_images(&mut expanded, Some(true));
+        assert_eq!(expanded, blocks);
+        request.request.tool_blocks.insert(
+            1,
+            MessageContentBlocks {
+                message_id: uuid::Uuid::new_v4(),
+                blocks,
+            },
+        );
+        assert_eq!(read_output(&request, None), text);
+    }
+
+    #[test]
+    fn image_shaped_output_with_warning_respects_bound_and_inline_type() {
+        let envelope = image_read_envelope();
+        let warning = "[warn] tool result metadata exceeded 65536 bytes";
+        let text = format!("{envelope}\r\n{warning}");
+        for bound in [false, true] {
+            for structured in [false, true] {
+                let mut request = read_request(if bound { "" } else { &text }, Some(structured));
+                if bound {
+                    request.request.tool_blocks.insert(
+                        1,
+                        MessageContentBlocks {
+                            message_id: uuid::Uuid::new_v4(),
+                            blocks: vec![json!({"type":"text", "text":text})],
+                        },
+                    );
+                }
+                let expected = if structured {
+                    json!([
+                        {"type":"input_text","text":format!("Read image file [image/png]\n{warning}")},
+                        {"type":"input_image","detail":"auto","image_url":"data:image/png;base64,aGk="}
+                    ])
+                } else {
+                    json!(text)
+                };
+                assert_eq!(read_output(&request, None), expected);
+            }
+        }
+    }
+
+    #[test]
     fn inline_legacy_read_recovers_an_image_from_the_outcome_envelope() {
         let envelope = image_read_envelope();
         let image = read_request(&envelope, None);
