@@ -16635,7 +16635,16 @@ exit 1
             });
         }
         set_fixture_intro_seen(&command).unwrap();
-        let (mut master, slave, _process) = spawn_child_pty_with_size(&mut command, 12, 76);
+        let (master, terminal, child) = spawn_pty_child(&mut command, 12, 76);
+        drop(command);
+        // Release both PTY ends before waiting for the session leader. macOS
+        // can wait for pending terminal output during process teardown.
+        let mut process = BoundedProcess {
+            child,
+            master: Some(master),
+        };
+        let slave = terminal;
+        let master = process.master.as_mut().unwrap();
         let tty_modes = || {
             let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
             assert_eq!(
@@ -16664,7 +16673,7 @@ exit 1
             }
         };
 
-        output_until(&mut master, |text| {
+        output_until(master, |text| {
             if !text.contains("history-23") {
                 return false;
             }
@@ -16675,7 +16684,7 @@ exit 1
             true
         });
         master.write_all(b"ORIGINAL_DRAFT").unwrap();
-        output_until(&mut master, |text| text.contains("ORIGINAL_DRAFT"));
+        output_until(master, |text| text.contains("ORIGINAL_DRAFT"));
 
         let mut expected_draft = String::from("EDITED_DRAFT");
         for action in ["save", "cancel", "missing"] {
@@ -16695,7 +16704,7 @@ exit 1
 
             if mode == "fullscreen" && action != "missing" {
                 read_terminal_output_until(
-                    &mut master,
+                    master,
                     Duration::from_secs(10),
                     "main-screen scrollback purge",
                     &mut output,
@@ -16710,7 +16719,7 @@ exit 1
 
             if action != "missing" {
                 read_terminal_output_until(
-                    &mut master,
+                    master,
                     Duration::from_secs(10),
                     "external editor ready",
                     &mut output,
@@ -16753,7 +16762,7 @@ exit 1
                 std::fs::rename(ready, &release).unwrap();
             }
 
-            output_until(&mut master, |text| {
+            output_until(master, |text| {
                 let resumed = if mode == "fullscreen" {
                     let Some((handoff, resumed)) = text.split_once("\x1b[?1049h") else {
                         return false;
@@ -16790,7 +16799,7 @@ exit 1
                 // input after resume must still append to that draft.
                 master.write_all(b"-AFTER-SAVE").unwrap();
                 expected_draft.push_str("-AFTER-SAVE");
-                output_until(&mut master, |text| {
+                output_until(master, |text| {
                     completed_frame(text, |frame| frame.contains(expected_draft.as_str()))
                 });
             }
@@ -16799,7 +16808,7 @@ exit 1
                 // the existing draft without any of the replay probe.
                 master.write_all(b"-AFTER-CANCEL").unwrap();
                 expected_draft.push_str("-AFTER-CANCEL");
-                output_until(&mut master, |text| {
+                output_until(master, |text| {
                     assert!(!text.contains("PRIVATE_TYPEAHEAD"), "{text:?}");
                     text.contains(expected_draft.as_str())
                 });
@@ -16808,7 +16817,7 @@ exit 1
         assert_eq!(tty_modes().c_lflag & (libc::ECHO | libc::ICANON), 0);
         master.write_all(b"-AFTER-FAILURE").unwrap();
         expected_draft.push_str("-AFTER-FAILURE");
-        output_until(&mut master, |text| text.contains(expected_draft.as_str()));
+        output_until(master, |text| text.contains(expected_draft.as_str()));
     }
 }
 
