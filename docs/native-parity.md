@@ -653,7 +653,10 @@ spelling when both use the same route.
 An explicitly supplied retired ID keeps its command-line spelling when neither
 form matches a configured model, an advertised model, or an override with
 model-specific authorization. Model overrides and per-model thinking settings
-apply to the selected ID.
+apply to the selected ID. If a retired short ID resolves to a differently
+cased spelling on the same relay route, session refresh matches against the
+original command-line spelling. Request metadata follows the exact ID
+selected for each request.
 For a reference without an exact match, conflicting endpoints or authorization,
 including authorization from `modelOverrides`, require an exact model ID.
 Multiple configured or advertised spellings also require an exact ID. The

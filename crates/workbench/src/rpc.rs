@@ -6882,43 +6882,58 @@ mod tests {
         use std::net::TcpListener;
 
         const FIXTURE: &str = "PI_RS_TEST_EXPLICIT_QWEN_RELAY_PROXY_REFRESH";
-        if std::env::var_os(FIXTURE).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.env_clear();
-            for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
-                if let Some(value) = std::env::var_os(name) {
-                    child.env(name, value);
+        let Ok(case) = std::env::var(FIXTURE) else {
+            for case in ["bundled", "retired"] {
+                let home = tempfile::tempdir().unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_clear();
+                for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        child.env(name, value);
+                    }
                 }
+                let output = child
+                    .args([
+                        "--exact",
+                        "rpc::tests::qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope",
+                    ])
+                    .env(FIXTURE, case)
+                    .env("PI_RS_HOME", home.path())
+                    .current_dir(home.path())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{case}: {stdout}\n{stderr}"
+                );
             }
-            let output = child
-                .args([
-                    "--exact",
-                    "rpc::tests::qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope",
-                ])
-                .env(FIXTURE, "1")
-                .env("PI_RS_HOME", home.path())
-                .current_dir(home.path())
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{stderr}"
-            );
             return;
-        }
+        };
 
         const PROVIDER: &str = "qwen-token-plan-individual";
-        const ORIGINAL: &str = "qwen3.6-flash";
-        const OLD: &str = "QWEN3.6-FLASH";
-        const NEW: &str = "Qwen3.6-Flash";
+        let retired = case == "retired";
+        let (original, old, refreshed, refreshed_ids) = if retired {
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "qwen4-max-preview",
+                vec!["qwen4-max-preview", "Qwen4-Max-Preview"],
+            )
+        } else {
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "Qwen3.6-Flash",
+                vec!["Qwen3.6-Flash"],
+            )
+        };
         const BASE: &str = "http://127.0.0.1:1/v1";
         const KEY: &str = "invalid-fixture-key";
         let home = super::super::config::agent_dir().canonicalize().unwrap();
         let settings = home.join("settings.json");
-        let start_proxy = |listener: TcpListener, id: &'static str| {
+        let start_proxy = |listener: TcpListener, ids: Vec<&'static str>| {
             listener.set_nonblocking(true).unwrap();
             std::fs::write(
                 &settings,
@@ -6934,7 +6949,7 @@ mod tests {
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             assert!(
                                 Instant::now() < deadline,
-                                "missing catalog request for {id}"
+                                "missing catalog request for {ids:?}"
                             );
                             std::thread::sleep(Duration::from_millis(5));
                         }
@@ -6978,7 +6993,8 @@ mod tests {
                     }
                 }
                 assert!(authorized, "expected the Qwen relay credential");
-                let body = json!({"data":[{"id":id}]}).to_string();
+                let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+                let body = json!({"data":models}).to_string();
                 write!(
                     reader.get_mut(),
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -6990,7 +7006,7 @@ mod tests {
 
         let startup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let refreshed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let startup_proxy = start_proxy(startup_listener, OLD);
+        let startup_proxy = start_proxy(startup_listener, vec![old]);
         let mut args = Cli::parse_from([
             "pi",
             "--offline",
@@ -6999,17 +7015,24 @@ mod tests {
             "--provider",
             PROVIDER,
             "--model",
-            ORIGINAL,
+            original,
             "--models",
             "ollama/fixture",
+            "--max-output-tokens",
+            "20000",
         ]);
         args.workspace = home.clone();
         args.session = home.join("launch.jsonl");
         args.settings =
             super::super::config::Settings::load_from_paths(&home, false, &settings).unwrap();
+        let overrides = if retired {
+            json!({(original):{"maxTokens":8192}})
+        } else {
+            json!({})
+        };
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {
-                (PROVIDER): {"baseUrl":BASE, "apiKey":KEY},
+                (PROVIDER): {"baseUrl":BASE, "apiKey":KEY, "modelOverrides":overrides},
                 "ollama": {"baseUrl":"https://ollama.invalid", "models":[{"id":"fixture"}]}
             }
         }))
@@ -7030,28 +7053,35 @@ mod tests {
         startup_proxy.join().unwrap();
         let catalog = args.complete_catalog(&catalog, 0).unwrap();
         args.remember_advertised_models(catalog);
-        let (choice, relay_override) = args
-            .explicit_qwen_relay_choice(ORIGINAL, args.advertised_models(&provider).unwrap())
+        let resolved = args
+            .explicit_qwen_relay_choice(original, args.advertised_models(&provider).unwrap())
             .unwrap();
-        args.model = choice.model;
+        args.model = resolved.choice.model;
         args.model_is_literal = true;
-        args.model_profiles.relay_model_override = relay_override;
+        args.model_profiles.relay_model_override = resolved.relay_override;
         let catalogs = model_selection::cached_catalogs(&args);
         args.resolve_model_scope(vec![args.models.clone().unwrap()], &catalogs);
         args.bind_initial_model_endpoint();
         args.remember_initial_selection();
-        assert_eq!(args.model, OLD);
-        assert_eq!(args.recorded_model(), ORIGINAL);
+        if let Some(model) = resolved.retired_lookup {
+            args.cli_qwen_relay_model =
+                Some(super::super::CliQwenRelayModel::RetiredSpelling(model));
+        }
+        assert_eq!(args.model, old);
+        assert_eq!(args.recorded_model(), if retired { old } else { original });
+        if retired {
+            assert_eq!(args.effective_max_output_tokens(), 20_000);
+        }
 
         // First change the proxy. Then change the workspace without changing the proxy.
         let other = home.join("another");
         std::fs::create_dir(&other).unwrap();
-        for (workspace, id) in [(&home, NEW), (&other, OLD)] {
+        for (workspace, id, ids) in [(&home, refreshed, refreshed_ids), (&other, old, vec![old])] {
             let empty_session = workspace.join("empty.jsonl");
             let mut session = Session::open(&empty_session).unwrap();
             session.set_working_directory(workspace).unwrap();
             drop(session);
-            let refreshed_proxy = start_proxy(refreshed_listener.try_clone().unwrap(), id);
+            let refreshed_proxy = start_proxy(refreshed_listener.try_clone().unwrap(), ids.clone());
             let response = command(
                 &json!({"type":"switch_session","sessionPath":empty_session}),
                 &mut args,
@@ -7063,8 +7093,12 @@ mod tests {
             assert_eq!(args.workspace, *workspace);
             assert_eq!(args.provider, provider);
             assert_eq!(args.model, id);
-            assert_eq!(args.recorded_model(), ORIGINAL);
-            assert_eq!(args.advertised_models(&provider).unwrap(), [id]);
+            assert_eq!(args.recorded_model(), if retired { id } else { original });
+            assert_eq!(args.advertised_models(&provider).unwrap(), ids.as_slice());
+            if retired {
+                let expected_limit = if id == original { 8192 } else { 20_000 };
+                assert_eq!(args.effective_max_output_tokens(), expected_limit);
+            }
             assert_eq!(
                 args.model_endpoint_for(&provider, Some(&args.model)),
                 format!("{BASE}/chat/completions")
@@ -7173,14 +7207,14 @@ mod tests {
             args.model_explicit = true;
             args.model_is_literal = true;
             remember(&mut args, &[launch]);
-            let (choice, relay_override) = args
+            let resolved = args
                 .explicit_qwen_relay_choice(
                     ORIGINAL,
                     args.advertised_models(&args.provider).unwrap(),
                 )
                 .unwrap();
-            args.model = choice.model;
-            args.model_profiles.relay_model_override = relay_override;
+            args.model = resolved.choice.model;
+            args.model_profiles.relay_model_override = resolved.relay_override;
             args.bind_initial_model_endpoint();
             args.remember_initial_selection();
             assert_eq!(args.model, launch);

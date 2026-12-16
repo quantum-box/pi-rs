@@ -110,7 +110,7 @@ struct Cli {
     #[arg(skip)]
     cli_selection: Option<InitialSelection>,
     #[arg(skip)]
-    cli_qwen_relay_model: Option<String>,
+    cli_qwen_relay_model: Option<CliQwenRelayModel>,
     #[arg(skip)]
     cli_thinking: Option<String>,
     #[arg(skip)]
@@ -415,6 +415,18 @@ struct InitialSelection {
     endpoint: String,
     model: String,
     relay_model_override: Option<model_profiles::RelayModelOverride>,
+}
+
+#[derive(Clone, Debug)]
+enum CliQwenRelayModel {
+    Original(String),
+    RetiredSpelling(String),
+}
+
+struct ExplicitQwenRelayChoice {
+    choice: model_selection::Choice,
+    relay_override: Option<model_profiles::RelayModelOverride>,
+    retired_lookup: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1691,10 +1703,7 @@ impl Cli {
         &self,
         reference: &str,
         advertised: &[String],
-    ) -> Result<(
-        model_selection::Choice,
-        Option<model_profiles::RelayModelOverride>,
-    )> {
+    ) -> Result<ExplicitQwenRelayChoice> {
         use model_selection::{Choice, literal_choice, thinking_suffix, unqualified};
 
         let provider = &self.provider;
@@ -1816,12 +1825,25 @@ impl Cli {
                 model = folded(&matched)?;
             }
             if let Some(model) = model {
+                // Keep the original short spelling for catalog refresh. Request settings
+                // belong to the advertised ID and must not inherit from the CLI spelling.
+                let retired_lookup = (model != named
+                    && model.eq_ignore_ascii_case(named)
+                    && advertised_on_route.contains(&model.as_str())
+                    && !configured.contains(&model.as_str())
+                    && self.is_retired_qwen_relay_model(provider, named)
+                    && self.models_share_catalog_route(provider, Some(named), None))
+                .then(|| named.to_owned());
                 let relay_override =
                     self.explicit_qwen_relay_override(provider, &model, advertised);
                 let model = relay_override
                     .as_ref()
                     .map_or(model, |alias| alias.advertised.clone());
-                return Ok((Choice { model, thinking }, relay_override));
+                return Ok(ExplicitQwenRelayChoice {
+                    choice: Choice { model, thinking },
+                    relay_override,
+                    retired_lookup,
+                });
             }
             let Some((base, level)) = thinking_suffix(text) else {
                 break;
@@ -1829,7 +1851,11 @@ impl Cli {
             thinking.get_or_insert_with(|| level.to_owned());
             text = base;
         }
-        literal_choice(unqualified(reference, provider.id()), true).map(|choice| (choice, None))
+        Ok(ExplicitQwenRelayChoice {
+            choice: literal_choice(unqualified(reference, provider.id()), true)?,
+            relay_override: None,
+            retired_lookup: None,
+        })
     }
 
     fn resolve_saved_qwen_relay_model(
@@ -2542,11 +2568,14 @@ impl Cli {
         self.cli_qwen_relay_model = self.cli_selection.as_ref().and_then(|selection| {
             let provider = &selection.provider;
             let model = &selection.model;
-            self.saved_relay_model().map(str::to_owned).or_else(|| {
-                (self.saved_qwen_model_uses_catalog(provider, model)
-                    && !self.model_profiles.has_model_override(provider, model))
-                .then(|| model.clone())
-            })
+            self.saved_relay_model()
+                .map(str::to_owned)
+                .or_else(|| {
+                    (self.saved_qwen_model_uses_catalog(provider, model)
+                        && !self.model_profiles.has_model_override(provider, model))
+                    .then(|| model.clone())
+                })
+                .map(CliQwenRelayModel::Original)
         });
         self.cli_thinking = self
             .thinking_explicit
@@ -2554,9 +2583,9 @@ impl Cli {
             .flatten();
     }
 
-    fn explicit_qwen_relay_selection(&self) -> Option<(&InitialSelection, &str)> {
+    fn explicit_qwen_relay_selection(&self) -> Option<(&InitialSelection, &CliQwenRelayModel)> {
         let selection = self.cli_selection.as_ref()?;
-        let model = self.cli_qwen_relay_model.as_deref()?;
+        let model = self.cli_qwen_relay_model.as_ref()?;
         let provider = &selection.provider;
         (model_selection::keeps_relay_catalog(self, provider)
             && self.endpoint_for(provider) == selection.endpoint
@@ -2575,14 +2604,27 @@ impl Cli {
         let provider = &selection.provider;
 
         // The CLI reference already resolved to an ID at startup. Only refresh its relay spelling.
-        selection.relay_model_override = self
-            .advertised_models(provider)
-            .and_then(|advertised| self.explicit_qwen_relay_override(provider, model, advertised));
-        selection.model = selection
-            .relay_model_override
-            .as_ref()
-            .map_or(model, |alias| alias.advertised.as_str())
-            .to_owned();
+        let advertised = self.advertised_models(provider);
+        match model {
+            CliQwenRelayModel::Original(model) => {
+                selection.relay_model_override = advertised
+                    .and_then(|ids| self.explicit_qwen_relay_override(provider, model, ids));
+                selection.model = selection
+                    .relay_model_override
+                    .as_ref()
+                    .map_or(model.as_str(), |alias| alias.advertised.as_str())
+                    .to_owned();
+            }
+            CliQwenRelayModel::RetiredSpelling(model) => {
+                if !self.saved_qwen_model_uses_catalog(provider, model) {
+                    return;
+                }
+                selection.model = advertised
+                    .and_then(|ids| self.unique_qwen_relay_spelling(provider, model, ids))
+                    .unwrap_or(model)
+                    .to_owned();
+            }
+        }
         self.cli_selection = Some(selection);
     }
 
@@ -2741,16 +2783,23 @@ impl Cli {
             retry => retry,
         };
         // The explicit model can use a separate provider from the cycling scope.
-        let explicit_relay_provider = self
-            .explicit_qwen_relay_selection()
-            .filter(|(selection, model)| {
-                patterns.iter().any(|pattern| !pattern.trim().is_empty())
-                    && self.saved_qwen_model_needs_catalog(&selection.provider, model)
-                    && !self
-                        .model_profiles
-                        .has_model_override(&selection.provider, model)
-            })
-            .map(|(selection, _)| selection.provider.clone());
+        let explicit_relay_provider =
+            self.explicit_qwen_relay_selection()
+                .and_then(|(selection, lookup)| {
+                    let provider = &selection.provider;
+                    let model = match lookup {
+                        CliQwenRelayModel::Original(model)
+                            if self.model_profiles.has_model_override(provider, model) =>
+                        {
+                            return None;
+                        }
+                        CliQwenRelayModel::Original(model)
+                        | CliQwenRelayModel::RetiredSpelling(model) => model,
+                    };
+                    (patterns.iter().any(|pattern| !pattern.trim().is_empty())
+                        && self.saved_qwen_model_needs_catalog(provider, model))
+                    .then(|| provider.clone())
+                });
         if !degraded
             && (discovery != SelectionDiscovery::Idle
                 || saved_relay_provider.is_some()
@@ -3759,7 +3808,7 @@ async fn run_cli(
             // Discovery can still disambiguate an advertised exact spelling.
             args.explicit_qwen_relay_choice(reference, &[])
                 .ok()
-                .map(|(choice, _)| choice)
+                .map(|resolved| resolved.choice)
         } else {
             match resolved {
                 Some(model) => Some(model_selection::Choice {
@@ -4229,19 +4278,22 @@ async fn execute(
         .iter()
         .find(|catalog| catalog.provider == args.provider);
     let available = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
-    if let Some(reference) = relay_model_reference {
+    let retired_qwen_lookup = if let Some(reference) = relay_model_reference {
         let advertised = catalog
             .and_then(|catalog| catalog.advertised_models.as_deref())
             .unwrap_or_default();
-        let (selected, relay_override) = args.explicit_qwen_relay_choice(&reference, advertised)?;
-        args.model = selected.model;
+        let resolved = args.explicit_qwen_relay_choice(&reference, advertised)?;
+        args.model = resolved.choice.model;
         args.model_is_literal = true;
-        args.model_profiles.relay_model_override = relay_override;
-        if !args.thinking_explicit && selected.thinking.is_some() {
-            args.thinking = selected.thinking;
+        args.model_profiles.relay_model_override = resolved.relay_override;
+        if !args.thinking_explicit && resolved.choice.thinking.is_some() {
+            args.thinking = resolved.choice.thinking;
             args.thinking_explicit = true;
         }
-    }
+        resolved.retired_lookup
+    } else {
+        None
+    };
     // The hidden worker command receives an already-resolved, literal model ID.
     if !args.model.is_empty()
         && !args.model_is_literal
@@ -4389,6 +4441,9 @@ async fn execute(
         args.apply_model_thinking_defaults();
     }
     args.remember_initial_selection();
+    if let Some(model) = retired_qwen_lookup {
+        args.cli_qwen_relay_model = Some(CliQwenRelayModel::RetiredSpelling(model));
+    }
 
     if let Some(Command::Package(command)) = args.command.as_ref() {
         return packages::command(&args, command.clone()).await;
