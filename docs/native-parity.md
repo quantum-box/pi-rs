@@ -3031,7 +3031,9 @@ after `models` definitions and match the provider, model type, and ID.
 entry of its type and ID. A replacement that inherits its model-level URL
 keeps the provider key and headers when the declared routes identify a single
 endpoint. Explicit URLs from earlier declarations still count when checking
-whether the provider credentials can be bound to an endpoint.
+whether the provider credentials can be bound to an endpoint. In a Pi-only
+operation profile, a metadata-only replacement that keeps its bundled route
+leaves credentials available to a separate, unambiguous configured route.
 Overrides merge partial cost rates and nested input
 limits, and support image `output` or classifier `contextWindow` and `compat`.
 Model override headers take precedence at the configured endpoint. Pi-only

@@ -713,7 +713,11 @@ struct OperationDefinition {
 }
 
 // A declaration replaces an entry in place, or appends to the provider's list.
-fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<OperationDefinition> {
+fn model_definitions<'a>(
+    bundled: &Value,
+    profile: &'a Value,
+    isolated: bool,
+) -> (Vec<OperationDefinition>, Vec<&'a Value>) {
     let mut models: Vec<_> = bundled["models"]
         .as_array()
         .into_iter()
@@ -725,6 +729,7 @@ fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<Op
             separate_bundled_route: isolated,
         })
         .collect();
+    let mut declared_routes = Vec::new();
     for definition in profile["models"].as_array().into_iter().flatten() {
         if !matches!(definition["type"].as_str(), Some("classifier" | "image")) {
             continue;
@@ -751,6 +756,9 @@ fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<Op
             previous.model = model;
             previous.declared = true;
             previous.separate_bundled_route = keep_bundled;
+            if keep_bundled {
+                continue;
+            }
         } else {
             models.push(OperationDefinition {
                 model,
@@ -758,8 +766,10 @@ fn model_definitions(bundled: &Value, profile: &Value, isolated: bool) -> Vec<Op
                 separate_bundled_route: false,
             });
         }
+        // Preserve superseded configured declarations for credential binding.
+        declared_routes.push(definition);
     }
-    models
+    (models, declared_routes)
 }
 
 impl Catalogue {
@@ -839,19 +849,15 @@ impl Catalogue {
             // Include superseded routes when binding credentials. A typed
             // replacement may inherit a route from an earlier declaration.
             let configured_binding = configured_model_binding(name, profile);
-            let mut inferred_profile = profile.clone();
-            if isolated
-                && let Some(models) = inferred_profile
-                    .get_mut("models")
-                    .and_then(Value::as_array_mut)
-            {
-                models
-                    .retain(|model| matches!(model["type"].as_str(), Some("classifier" | "image")));
-            }
-            let inferred_base = if profile["baseUrl"].as_str().is_none()
-                && (isolated || official_base(name).is_none())
-            {
-                unambiguous_model_base(&inferred_profile)
+            let (definitions, declared_routes) = model_definitions(bundled, user_profile, isolated);
+            let inferred_base = if profile["baseUrl"].as_str().is_some() {
+                None
+            } else if isolated {
+                unambiguous_model_base(declared_routes)
+            } else if official_base(name).is_none() {
+                profile["models"]
+                    .as_array()
+                    .and_then(unambiguous_model_base)
             } else {
                 None
             };
@@ -860,7 +866,7 @@ impl Catalogue {
                 model,
                 declared,
                 separate_bundled_route,
-            } in model_definitions(bundled, user_profile, isolated)
+            } in definitions
             {
                 let provider = if separate_bundled_route {
                     bundled
@@ -1138,7 +1144,7 @@ fn model_level_binding(provider: &Value) -> Option<Option<String>> {
                 .iter()
                 .any(|model| model["baseUrl"].as_str().is_some())
         })
-        .map(|_| unambiguous_model_base(provider))
+        .map(unambiguous_model_base)
 }
 
 pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
@@ -1170,9 +1176,11 @@ pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<O
 
 // Keep each declared route in the binding check, even if a later definition
 // replaces it. Only a typed replacement can inherit a missing base URL.
-fn model_binding_bases(models: &[Value]) -> impl Iterator<Item = Option<&str>> {
+fn model_binding_bases<'a>(
+    models: impl IntoIterator<Item = &'a Value>,
+) -> impl Iterator<Item = Option<&'a str>> {
     let mut previous_bases = BTreeMap::new();
-    models.iter().map(move |model| {
+    models.into_iter().map(move |model| {
         let base = &model["baseUrl"];
         let (Some(kind @ ("image" | "classifier")), Some(id)) =
             (model["type"].as_str(), model["id"].as_str())
@@ -1191,8 +1199,7 @@ fn model_binding_bases(models: &[Value]) -> impl Iterator<Item = Option<&str>> {
     })
 }
 
-fn unambiguous_model_base(provider: &Value) -> Option<String> {
-    let models = provider["models"].as_array()?;
+fn unambiguous_model_base<'a>(models: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     let mut bases = BTreeSet::new();
     for base in model_binding_bases(models) {
         let mut base = Url::parse(base?).ok()?;
@@ -6639,6 +6646,79 @@ mod tests {
         assert!(!headers.contains_key("x-first"));
         assert!(!headers.contains_key("x-provider"));
         assert!(classifier.api_key.is_none());
+    }
+
+    #[test]
+    fn bundled_replacements_preserve_credentials_on_the_single_configured_route() {
+        let id = "black-forest-labs/flux-3-image";
+        let earlier_image = json!({"type":"image","id":id,"name":"Earlier image"});
+        let image_replacement = json!({"type":"image","id":id,"name":"Replacement image"});
+        let classifier_route = json!({
+            "type":"classifier","id":id,"api":"pi-decision","baseUrl":"https://relay.example/v1"
+        });
+        let classifier_replacement =
+            json!({"type":"classifier","id":id,"name":"Replacement classifier"});
+
+        for models in [
+            vec![
+                &image_replacement,
+                &classifier_route,
+                &classifier_replacement,
+            ],
+            vec![
+                &classifier_route,
+                &classifier_replacement,
+                &image_replacement,
+            ],
+            vec![
+                &earlier_image,
+                &classifier_route,
+                &image_replacement,
+                &classifier_replacement,
+            ],
+        ] {
+            let config = json!({"openrouter":{
+                "apiKey":"fixture-key",
+                "headers":{"X-Provider":"fixture-header"},
+                "models":models
+            }});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = |kind| {
+                catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == "openrouter"
+                            && entry.model.id == id
+                            && entry.api.kind() == kind
+                    })
+                    .unwrap()
+            };
+            let image = entry(Kind::Image);
+            assert_eq!(image.descriptor()["name"], "Replacement image");
+            assert_eq!(
+                image.endpoint.as_str(),
+                "https://openrouter.ai/api/v1/images"
+            );
+            assert!(image.api_key.is_none());
+            assert!(
+                !image
+                    .configured_headers(&image.endpoint)
+                    .contains_key("x-provider")
+            );
+
+            let classifier = entry(Kind::Classifier);
+            assert_eq!(classifier.descriptor()["name"], "Replacement classifier");
+            assert_eq!(
+                classifier.endpoint.as_str(),
+                "https://relay.example/v1/decision"
+            );
+            assert_eq!(classifier.api_key.as_deref(), Some("fixture-key"));
+            assert_eq!(
+                classifier.configured_headers(&classifier.endpoint)["x-provider"],
+                "fixture-header"
+            );
+        }
     }
 
     #[tokio::test]
