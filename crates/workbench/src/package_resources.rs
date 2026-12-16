@@ -10,8 +10,9 @@ use serde_json::Value;
 use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, literal_theme_path,
-    local_startup_manifest, manifest_pi, order_manifest_extensions, resource_patterns,
-    select_resource_with, select_resource_with_includes, validate_resource_patterns,
+    local_startup_manifest, manifest_pi, order_manifest_extensions_with_filter_root,
+    resource_patterns, select_resource_with, select_resource_with_includes,
+    validate_resource_patterns,
 };
 
 use crate::package_pattern::{
@@ -430,9 +431,10 @@ impl PackageResourcePaths {
                     && output.len() - output_start > 1
                 {
                     let patterns = resource_patterns(pi, name)?;
-                    order_manifest_extensions(
+                    order_manifest_extensions_with_filter_root(
                         &mut output[output_start..],
                         root,
+                        grant.filter_root,
                         &patterns,
                         settings_patterns.is_some(),
                         || home.map(Path::to_owned),

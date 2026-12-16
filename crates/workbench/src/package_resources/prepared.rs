@@ -10,7 +10,7 @@ use super::{
 };
 use crate::package_install::{
     InstalledPackage, PackageInstallPermissions, PackageSource,
-    cli::apply_local_home_extension_overrides, install_or_reuse, validate_source,
+    cli::refresh_local_extension_candidates, install_or_reuse, validate_source,
 };
 
 /// One prepared declaration in the configured package plan's precedence order.
@@ -40,6 +40,7 @@ pub struct PreparedConfiguredPackages {
 /// installed root, including targets reached by following symlinks during
 /// resource discovery. That approval applies to all slots reusing the target
 /// in this call. The plan already approves reads for direct local roots.
+/// Without a supplied home, tilde overrides match package-relative paths.
 /// Executable candidates still require separate host authorization to run.
 ///
 /// Slot counts, filters, grant paths and install sources are checked before staging.
@@ -57,12 +58,12 @@ pub async fn prepare_configured_packages(
 
 /// Prepare configured packages with an optional absolute home supplied by the host.
 ///
-/// After installed-resource read approval, apply home-relative manifest overrides
-/// to the prepared candidates for each installed local declaration. Exact
-/// home-relative inclusions can restore explicitly declared executables inside
-/// the installed root. The approval callback receives the original installation
-/// and its receipt candidates. Discovery uses the prepared candidates, and
-/// execution still requires separate host authorization.
+/// After installed-resource read approval, reapply the current manifest to
+/// local candidates. The supplied home resolves tilde overrides. Explicitly
+/// declared executables inside the installed root can be restored when an
+/// override applies. The approval callback receives the original receipt
+/// candidates. Discovery uses the prepared candidates, and execution still
+/// requires separate host authorization.
 pub async fn prepare_configured_packages_with_home(
     plan: &ConfiguredPackagePlan,
     cache: &Path,
@@ -151,8 +152,8 @@ pub async fn prepare_configured_packages_with_home(
                 };
                 let installed = &installed_sources[install_index];
                 let mut candidates = installed.executable_candidates.clone();
-                if let (Some(home), Some(filter_root)) = (home, filter_root.as_deref()) {
-                    apply_local_home_extension_overrides(
+                if let Some(filter_root) = filter_root.as_deref() {
+                    refresh_local_extension_candidates(
                         &installed.root,
                         filter_root,
                         home,

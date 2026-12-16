@@ -2,8 +2,9 @@
 use super::{PackageInstallPermissions, PackageTool, contained_file, open_package_directory};
 use crate::package_filter::{normalize_filter_home, normalize_filter_path, resolve_filter_pattern};
 use crate::package_manifest::{
-    PackageManifest, extension_stem_matches, is_native_executable, local_startup_manifest_with,
-    manifest_pi, read_optional_manifest, read_scoped_manifest, resource_patterns,
+    PackageManifest, extension_stem_matches, has_resource_fields, is_native_executable,
+    local_startup_manifest_with, manifest_pi, read_optional_manifest, read_scoped_manifest,
+    resource_patterns, select_resource_with_includes,
 };
 use crate::package_pattern::{
     ResourceMatcher, comparable_path, has_extglob, has_path_glob, relative_path,
@@ -502,96 +503,103 @@ pub fn collect_executables(
     Ok(extensions)
 }
 
-/// Apply explicit-home manifest overrides to a copy of the receipt candidates.
-pub(crate) fn apply_local_home_extension_overrides(
+pub(super) fn local_extension_selected(
+    path: &Path,
+    root: &Path,
+    patterns: &[String],
+    alias: Option<(&Path, &Path)>,
+    home: Option<&Path>,
+) -> bool {
+    select_resource_with_includes(
+        patterns,
+        // Plain manifest entries use package-relative spelling, even under ~/.
+        |pattern| {
+            ResourceMatcher::new(pattern, false, true).matches(path, root)
+                || extension_stem_matches(path, pattern)
+        },
+        |pattern, exact| matches_local_extension_override(path, root, alias, home, pattern, exact),
+    )
+}
+
+fn matches_local_extension_override(
+    path: &Path,
+    root: &Path,
+    alias: Option<(&Path, &Path)>,
+    home: Option<&Path>,
+    pattern: &str,
+    exact: bool,
+) -> bool {
+    let target = if exact {
+        pattern
+            .strip_prefix("./")
+            .or_else(|| pattern.strip_prefix(".\\"))
+            .unwrap_or(pattern)
+    } else {
+        pattern
+    };
+    let expanded_home = home.zip(home_filter_suffix(target));
+    if let Some((home, suffix)) = expanded_home
+        && exact
+    {
+        // Preserve the OS path for exact home comparisons.
+        let target = normalize_filter_home(home, suffix);
+        let target = comparable_path(&target);
+        return comparable_path(path) == target
+            || alias.is_some_and(|(path, _)| comparable_path(path) == target);
+    }
+
+    let Ok((resolved, _)) = resolve_filter_pattern(pattern, exact, || home.map(Path::to_owned))
+    else {
+        return false;
+    };
+    // Expanded home globs require an explicit dot to match hidden components.
+    let matcher = ResourceMatcher::new(&resolved, exact, expanded_home.is_none());
+    matcher.matches(path, root)
+        || if expanded_home.is_some() {
+            alias.is_some_and(|(path, root)| matcher.matches(path, root))
+        } else {
+            extension_stem_matches(path, pattern)
+        }
+}
+
+/// Recheck local receipt candidates after the host approves installed-resource reads.
+pub(crate) fn refresh_local_extension_candidates(
     root: &Path,
     filter_root: &Path,
-    home: &Path,
+    home: Option<&Path>,
     candidates: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let scope = open_package_directory(root)?;
     let manifest =
-        local_startup_manifest_with(root, |name| read_scoped_manifest(&scope, root, name))?;
-    let patterns = resource_patterns(manifest_pi(&manifest.manifest)?, "extensions")?;
-
-    let exact_overrides = |prefix| {
-        let mut home_paths = HashSet::new();
-        let mut other = Vec::new();
-        for target in patterns.iter().filter_map(|rule| rule.strip_prefix(prefix)) {
-            let unprefixed = target
-                .strip_prefix("./")
-                .or_else(|| target.strip_prefix(".\\"))
-                .unwrap_or(target);
-            if let Some(suffix) = home_filter_suffix(unprefixed) {
-                let path = normalize_filter_home(home, suffix);
-                home_paths.insert(comparable_path(&path).into_owned());
-            } else {
-                let (resolved, _) = resolve_filter_pattern(target, true, || None)
-                    .unwrap_or_else(|_| (target.to_owned(), false));
-                other.push((target, resolved));
-            }
-        }
-        (home_paths, other)
-    };
-    let (home_includes, other_includes) = exact_overrides('+');
-    let (home_force_excludes, other_force_excludes) = exact_overrides('-');
-    let exclusions = patterns
-        .iter()
-        .filter_map(|rule| rule.strip_prefix('!'))
-        .filter(|target| home_filter_suffix(target).is_some())
-        .map(|target| {
-            resolve_filter_pattern(target, false, || Some(home.to_owned()))
-                .map(|(resolved, _)| resolved)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if home_includes.is_empty() && home_force_excludes.is_empty() && exclusions.is_empty() {
+        match local_startup_manifest_with(root, |name| read_scoped_manifest(&scope, root, name)) {
+            // The no-home API can still stage an empty receipt. Discovery validates
+            // the manifest when it reads package resources.
+            Err(_) if home.is_none() && candidates.is_empty() => return Ok(()),
+            result => result?,
+        };
+    let pi = manifest_pi(&manifest.manifest)?;
+    if !has_resource_fields(pi) {
         return Ok(());
     }
-    let exclusions: Vec<_> = exclusions
-        .iter()
-        .map(|pattern| ResourceMatcher::new(pattern, false, false))
-        .collect();
-
+    let patterns = resource_patterns(pi, "extensions")?;
     let comparison_root = comparable_path(root);
-    let selected = |path: &Path, in_receipt: bool| {
+    let alias_for = |path: &Path| {
         let comparison = comparable_path(path);
-        // The declared spelling is an alias for matching only. Follow the
-        // installed root for all manifest and executable reads.
-        let alias = relative_path(path, root, &comparison, &comparison_root)
-            .map(|relative| normalize_filter_path(&filter_root.join(relative)));
-        let matches_home = |paths: &HashSet<PathBuf>| {
-            paths.contains(comparison.as_ref())
-                || alias
-                    .as_deref()
-                    .is_some_and(|alias| paths.contains(comparable_path(alias).as_ref()))
-        };
-        let matches = |matcher: &ResourceMatcher<'_>| {
-            matcher.matches(path, root)
-                || alias
-                    .as_deref()
-                    .is_some_and(|alias| matcher.matches(alias, filter_root))
-        };
-        let matches_exact = |rules: &[(&str, String)]| {
-            rules.iter().any(|(target, resolved)| {
-                matches(&ResourceMatcher::new(resolved, true, true))
-                    || matches(&ResourceMatcher::new(target, true, true))
-                    || extension_stem_matches(path, target)
-            })
-        };
-        // The receipt has already applied the native manifest rules.
-        // Only exact home inclusions can add files to that baseline.
-        let home_included = matches_home(&home_includes);
-        let receipt_included =
-            in_receipt && (!exclusions.iter().any(&matches) || matches_exact(&other_includes));
-        (home_included || receipt_included)
-            && !matches_home(&home_force_excludes)
-            && (!home_included || !matches_exact(&other_force_excludes))
+        // The configured spelling is only used for matching.
+        relative_path(path, root, &comparison, &comparison_root)
+            .map(|relative| normalize_filter_path(&filter_root.join(relative)))
     };
-    candidates.retain(|path| selected(path, true));
-    if home_includes.is_empty() {
+    let selected = |path: &Path| {
+        let alias = alias_for(path);
+        let alias = alias.as_deref().map(|path| (path, filter_root));
+        local_extension_selected(path, root, &patterns, alias, home)
+    };
+    candidates.retain(|path| selected(path));
+
+    let force_includes = patterns.iter().filter_map(|rule| rule.strip_prefix('+'));
+    if home.is_none() && force_includes.clone().next().is_none() {
         return Ok(());
     }
-
     let mut seen: HashSet<_> = candidates.iter().cloned().collect();
     for source in patterns
         .iter()
@@ -605,10 +613,18 @@ pub(crate) fn apply_local_home_extension_overrides(
             continue;
         }
         let path = root.join(relative);
-        if !seen.contains(&path)
-            && selected(&path, false)
-            && scoped_executable_at(&scope, relative)?
-        {
+        if seen.contains(&path) || !selected(&path) {
+            continue;
+        }
+        let alias = alias_for(&path);
+        let alias = alias.as_deref().map(|path| (path, filter_root));
+        let forced = force_includes.clone().any(|pattern| {
+            matches_local_extension_override(&path, root, alias, home, pattern, true)
+        });
+        // A receipt prepared without home may have excluded a literal ~/ source.
+        let released_by_home =
+            home.is_some() && !local_extension_selected(&path, root, &patterns, None, None);
+        if (forced || released_by_home) && scoped_executable_at(&scope, relative)? {
             seen.insert(path.clone());
             candidates.push(path);
         }

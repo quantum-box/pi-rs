@@ -712,6 +712,93 @@ async fn explicit_home_filters_receipt_candidates_per_approved_source_spelling()
 
 #[cfg(unix)]
 #[tokio::test]
+async fn explicit_home_orders_restored_extensions_using_the_approved_source_spelling() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages_with_home,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let fixture = fixture.path().canonicalize().unwrap();
+    let actual_home = fixture.join("actual-home");
+    let linked_home = fixture.join("linked-home");
+    let root = actual_home.join("package");
+    let cache = fixture.join("cache");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    symlink(&actual_home, &linked_home).unwrap();
+
+    let [first, second, kept] = ["bin/first", "bin/second", "bin/kept"].map(|name| root.join(name));
+    for path in [&first, &second, &kept] {
+        fs::write(path, "").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        root.join("pi-package.json"),
+        json!({"pi": {"extensions": [
+            "bin/first",
+            "bin/second",
+            "bin/kept",
+            "!bin/first",
+            "+~/package/bin/first",
+            "!~/package/bin/s*",
+            "+bin/second",
+        ]}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let plan = ConfiguredPackagePlan {
+        slots: vec![ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            target: ConfiguredPackageTarget::Install(PackageSource::Local(
+                linked_home.join("package"),
+            )),
+            filters: PackageResourceFilters {
+                extensions: Some(vec!["bin/*".into()]),
+                ..PackageResourceFilters::default()
+            },
+        }],
+        excluded: Vec::new(),
+    };
+    let mut prepared = prepare_configured_packages_with_home(
+        &plan,
+        &cache,
+        &PackageInstallPermissions::default(),
+        Some(&linked_home),
+        |installed| installed.root == root,
+    )
+    .await
+    .unwrap();
+    let load = |prepared: &PreparedConfiguredPackages| {
+        ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                prepared,
+                Some(&linked_home),
+            )
+            .unwrap()
+            .0
+            .extension_candidates
+    };
+    assert_eq!(
+        load(&prepared),
+        [kept.clone(), first.clone(), second.clone()]
+    );
+
+    prepared.slots[0].grant.filters.extensions = None;
+    assert_eq!(load(&prepared), [first, second, kept]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn package_manifest_sources_order_colliding_commands_in_sdk_and_rpc() {
     use std::sync::Arc;
 
@@ -1435,4 +1522,201 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         [first.join("extensions/native-addon")]
     );
     session.close().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_home_overrides_preserve_literal_tilde_extension_sources() {
+    use command_fixture::executable;
+    use pi_rs_workbench::package_install::{
+        PackageInstallPermissions, PackageSource, install_or_reuse,
+    };
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages_with_home,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let root = home.join("pkg");
+    let literal = root.join("~/pkg/bin/run");
+    let expanded = root.join("bin/run");
+    for path in [&literal, &expanded] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        executable(path, "fixture");
+    }
+
+    let source = PackageSource::Local(root.clone());
+    let plan = ConfiguredPackagePlan {
+        slots: vec![ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            target: ConfiguredPackageTarget::Install(source.clone()),
+            filters: PackageResourceFilters::default(),
+        }],
+        excluded: Vec::new(),
+    };
+    let permissions = PackageInstallPermissions::default();
+    for (id, exclusion) in [("exact", "-~/pkg/bin/run"), ("glob", "!~/pkg/bin/run")] {
+        let cache = home.join(id);
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            root.join("pi-package.json"),
+            json!({"pi": {"extensions": ["~/pkg/bin/run", "bin/run", exclusion]}}).to_string(),
+        )
+        .unwrap();
+        let receipt = install_or_reuse(source.clone(), &cache, &permissions)
+            .await
+            .unwrap();
+        assert_eq!(receipt.executable_candidates, [expanded.clone()], "{id}");
+
+        let prepared = prepare_configured_packages_with_home(
+            &plan,
+            &cache,
+            &permissions,
+            Some(&home),
+            |installation| {
+                assert_eq!(installation, &receipt, "{id}");
+                true
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.slots[0].extension_candidates.as_deref(),
+            Some(std::slice::from_ref(&literal)),
+            "{id}"
+        );
+        assert_eq!(
+            install_or_reuse(source.clone(), &cache, &permissions)
+                .await
+                .unwrap(),
+            receipt,
+            "{id}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn approved_local_preparation_refreshes_old_hidden_extension_candidates() {
+    use command_fixture::executable;
+    use pi_rs_workbench::package_install::{
+        PackageInstallPermissions, PackageSource, install_or_reuse,
+    };
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages,
+    };
+    use serde_json::json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let fixture = fixture.path().canonicalize().unwrap();
+    let root = fixture.join("package");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir(root.join("extensions")).unwrap();
+    let stale = root.join("bin/.stale");
+    let restored = root.join("bin/.restored");
+    for path in [
+        &stale,
+        &restored,
+        &root.join("bin/.new"),
+        &root.join("extensions/unlisted"),
+    ] {
+        executable(path, "fixture");
+    }
+    let source = PackageSource::Local(root.clone());
+    let plan = ConfiguredPackagePlan {
+        slots: vec![ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            target: ConfiguredPackageTarget::Install(source.clone()),
+            filters: PackageResourceFilters::default(),
+        }],
+        excluded: Vec::new(),
+    };
+    let permissions = PackageInstallPermissions::default();
+    let manifest = root.join("pi-package.json");
+    for (id, initial, force, expected) in [
+        ("stale", "bin/.stale", "-bin/.restored", &[][..]),
+        (
+            "restore",
+            "bin/.stale",
+            "+./bin/.restored",
+            std::slice::from_ref(&restored),
+        ),
+        (
+            "restore-empty",
+            "!bin/.stale",
+            "+./bin/.restored",
+            std::slice::from_ref(&restored),
+        ),
+    ] {
+        let cache = fixture.join(id);
+        fs::create_dir(&cache).unwrap();
+        fs::write(
+            &manifest,
+            json!({"pi": {"extensions": [initial, "!extensions/unlisted"]}}).to_string(),
+        )
+        .unwrap();
+        let receipt = install_or_reuse(source.clone(), &cache, &permissions)
+            .await
+            .unwrap();
+        let old_candidates: &[PathBuf] = if id == "restore-empty" {
+            &[]
+        } else {
+            std::slice::from_ref(&stale)
+        };
+        assert_eq!(receipt.executable_candidates, old_candidates, "{id}");
+
+        fs::write(
+            &manifest,
+            json!({"pi": {"extensions": [
+                "bin/.stale",
+                "bin/.restored",
+                "bin/.new",
+                "!bin/.@(stale|restored)",
+                force,
+                "+./extensions/unlisted",
+            ]}})
+            .to_string(),
+        )
+        .unwrap();
+        let prepared = prepare_configured_packages(&plan, &cache, &permissions, |installation| {
+            assert_eq!(installation, &receipt, "{id}");
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            prepared.slots[0].extension_candidates.as_deref(),
+            Some(expected),
+            "{id}"
+        );
+        assert_eq!(
+            install_or_reuse(source.clone(), &cache, &permissions)
+                .await
+                .unwrap(),
+            receipt,
+            "{id}"
+        );
+
+        fs::write(
+            &manifest,
+            json!({"pi": {"extensions": ["extensions/unlisted"]}}).to_string(),
+        )
+        .unwrap();
+        let (snapshot, _) = ResourceFactory::default()
+            .load_with_prepared_package_settings(
+                &ResourceReadGrants::default(),
+                &[],
+                &prepared,
+                None,
+            )
+            .unwrap();
+        assert_eq!(snapshot.extension_candidates, expected, "{id}");
+    }
 }

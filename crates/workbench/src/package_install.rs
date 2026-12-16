@@ -196,6 +196,9 @@ pub async fn install_or_reuse(
         prepared.installed_binaries,
         Some(&resource_root),
         |path, root, filters| {
+            if matches!(&source, PackageSource::Local(_)) {
+                return cli::local_extension_selected(path, root, filters, None, None);
+            }
             select_resource_with(filters, |pattern, exact| {
                 ResourceMatcher::new(pattern, exact, true).matches(path, root)
                     || extension_stem_matches(path, pattern)

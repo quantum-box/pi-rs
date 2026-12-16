@@ -11060,9 +11060,18 @@ spelling and full commit ID so a home-relative path stays relative.
 The native SDK also requires the host's SSH command on a cache miss.
 
 `prepare_configured_packages` installs or reuses exact host-approved sources.
-It requires host approval of resource reads after acquisition, then
-`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
-filters manifest and receipt candidates.
+It requires host approval of resource reads after acquisition. The approval
+callback sees the receipt candidates. Preparation reapplies the current
+manifest to installed local candidates and preserves the receipt. An exact
+force-include such as `+./bin/.restored` can restore an explicitly listed
+executable after a scoped check inside the installed root. As in Pi, plain
+`~/` source entries are package-relative. Only
+`prepare_configured_packages_with_home` uses a host-supplied home to expand
+manifest overrides. Without a supplied home, tilde overrides use their
+package-relative spelling. Home expansion can recover a literal source
+excluded under that spelling. Discovery applies
+settings filters to the prepared executable list, including an empty list.
+[Pinned Pi manifest sources](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L2578-L2631), [pinned Pi override matching](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L764-L891)
 `ResourceFactory::load_with_prepared_package_resource_provenance` combines
 the same prepared package resources with direct and approved extension grants
 and reports the winning grant of each loaded skill, template and theme.

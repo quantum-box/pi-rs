@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use crate::package_filter::{normalize_filter_path, resolve_filter_pattern};
 use crate::package_pattern::{
-    ResourceMatcher, has_extglob, has_path_glob, is_literal_theme_source,
+    ResourceMatcher, comparable_path, has_extglob, has_path_glob, is_literal_theme_source,
+    relative_path,
 };
 
 pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -324,6 +325,26 @@ pub fn order_manifest_extensions<T>(
     home: impl Fn() -> Option<PathBuf>,
     path_of: impl Fn(&T) -> &Path,
 ) {
+    order_manifest_extensions_with_filter_root(
+        entries,
+        root,
+        None,
+        patterns,
+        settings_filtered,
+        home,
+        path_of,
+    );
+}
+
+pub(crate) fn order_manifest_extensions_with_filter_root<T>(
+    entries: &mut [T],
+    root: &Path,
+    filter_root: Option<&Path>,
+    patterns: &[String],
+    settings_filtered: bool,
+    home: impl Fn() -> Option<PathBuf>,
+    path_of: impl Fn(&T) -> &Path,
+) {
     let sources: Vec<_> = patterns
         .iter()
         .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
@@ -358,22 +379,31 @@ pub fn order_manifest_extensions<T>(
             } else {
                 (rule.strip_prefix('+')?, true)
             };
-            let (resolved, _) = resolve_filter_pattern(pattern, exact, &home).ok()?;
-            Some((pattern, exact, resolved))
+            let (resolved, absolute) = resolve_filter_pattern(pattern, exact, &home).ok()?;
+            Some((pattern, exact, resolved, absolute))
         })
         .collect();
     let override_matchers: Vec<_> = overrides
         .iter()
-        .map(|(pattern, exact, resolved)| {
+        .map(|(pattern, exact, resolved, absolute)| {
             (
                 *pattern,
                 *exact,
+                *absolute,
                 // Ordering uses filter glob visibility, including explicit dots.
                 ResourceMatcher::new(resolved, *exact, false),
             )
         })
         .collect();
     let lexical_root = normalize_filter_path(root);
+    let comparison_root = comparable_path(root);
+    let filter_root = filter_root
+        .filter(|_| {
+            override_matchers
+                .iter()
+                .any(|(_, _, absolute, _)| *absolute)
+        })
+        .map(normalize_filter_path);
 
     entries.sort_by_cached_key(|entry| {
         let path = path_of(entry);
@@ -406,12 +436,28 @@ pub fn order_manifest_extensions<T>(
                     matcher.matches(path, root) || extension_stem_matches(path, pattern)
                 })
             });
+        // Use the approved source spelling for absolute overrides on files
+        // inside the installed root. The original path supplies the source position.
+        let alias = filter_root.as_deref().and_then(|filter_root| {
+            let comparison = comparable_path(path);
+            relative_path(path, root, &comparison, &comparison_root).map(|relative| {
+                (
+                    normalize_filter_path(&filter_root.join(relative)),
+                    filter_root,
+                )
+            })
+        });
         let matches_override = |exact| {
             override_matchers
                 .iter()
-                .any(|(pattern, is_exact, matcher)| {
+                .any(|(pattern, is_exact, absolute, matcher)| {
                     *is_exact == exact
-                        && (matcher.matches(path, root) || extension_stem_matches(path, pattern))
+                        && (matcher.matches(path, root)
+                            || extension_stem_matches(path, pattern)
+                            || (*absolute
+                                && alias
+                                    .as_ref()
+                                    .is_some_and(|(path, root)| matcher.matches(path, root))))
                 })
         };
         // Keep source order within both groups, including lexical order
