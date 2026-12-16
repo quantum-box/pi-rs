@@ -583,6 +583,7 @@ impl StartupExposure {
 pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Error>>;
 
 pub(super) struct BackgroundDiscovery {
+    pub namespace: pi_rs::PendingToolNamespace,
     pub config: ServerConfig,
     // A declared server can be replaced while this attempt is still running.
     pub(super) declaration: Option<Value>,
@@ -602,7 +603,7 @@ impl BackgroundDiscovery {
         wait_for_close: impl Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, false, move |startup| async move {
+        Self::spawn(name.clone(), config, false, move |startup| async move {
             let result = async {
                 wait_for_close.await?;
                 connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
@@ -625,13 +626,14 @@ impl BackgroundDiscovery {
         wait_for_close: impl std::future::Future<Output = Result<()>> + Send + 'static,
     ) -> Self {
         let task_config = config.clone();
-        Self::spawn(config, true, |startup| async move {
+        Self::spawn(name.clone(), config, true, |startup| async move {
             wait_for_close.await?;
             connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
         })
     }
 
     pub(super) fn spawn<F>(
+        name: String,
         config: ServerConfig,
         reconnecting: bool,
         connect: impl FnOnce(Arc<McpStartupConnection>) -> F + Send + 'static,
@@ -639,15 +641,23 @@ impl BackgroundDiscovery {
     where
         F: std::future::Future<Output = Result<McpExtension>> + Send + 'static,
     {
+        let namespace = pi_rs::PendingToolNamespace::new(
+            pi_rs_workbench::mcp::tool_namespace(&name),
+            vec![name],
+        );
+        let task_namespace = namespace.clone();
         let (sender, outcome) = tokio::sync::watch::channel(None);
         let cancel = CancellationToken::new();
         let cancelled = cancel.clone();
         let task = tokio::spawn(async move {
             if let Some(result) = connect_until_cancelled(&cancelled, connect).await {
-                sender.send_replace(Some(result.map(Arc::new).map_err(Arc::new)));
+                let result =
+                    result.map(|server| Arc::new(server.with_startup_namespace(task_namespace)));
+                sender.send_replace(Some(result.map_err(Arc::new)));
             }
         });
         Self {
+            namespace,
             config,
             declaration: None,
             reconnecting,

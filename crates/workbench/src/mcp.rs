@@ -478,7 +478,7 @@ struct Connection {
 }
 impl Connection {
     fn tool_namespace(&self) -> String {
-        format!("mcp__{}", normalize(&self.name))
+        tool_namespace(&self.name)
     }
 
     fn identity(&self) -> ConnectionIdentity {
@@ -656,6 +656,7 @@ impl McpStartupConnection {
 #[derive(Clone)]
 pub struct McpExtension {
     id: String,
+    startup_namespace: Option<pi_rs::PendingToolNamespace>,
     tools: Vec<Arc<McpTool>>,
     server_tool_names: Vec<String>,
     deferred: BTreeSet<String>,
@@ -1177,7 +1178,12 @@ impl McpExtension {
     /// Reload definitions while keeping the established transport and remote state.
     pub async fn refresh(&self) -> Result<Self> {
         drop(self.connection.active_service().await?);
-        Self::discover(self.connection.clone(), self.exposure.clone()).await
+        Self::discover(self.connection.clone(), self.exposure.clone())
+            .await
+            .map(|mut server| {
+                server.startup_namespace = self.startup_namespace.clone();
+                server
+            })
     }
 
     /// Keep a notified catalog between turns and poll when notifications are unavailable.
@@ -1215,6 +1221,7 @@ impl McpExtension {
         drop(service);
         let connection = self.connection.clone();
         let exposure = self.exposure.clone();
+        let startup_namespace = self.startup_namespace.clone();
         let timeout = connection.timeout.min(STARTUP_LIMIT);
         Some(async move {
             match Self::list_catalog(
@@ -1227,7 +1234,10 @@ impl McpExtension {
             )
             .await
             {
-                Ok(refreshed) => Some(refreshed),
+                Ok(mut refreshed) => {
+                    refreshed.startup_namespace = startup_namespace;
+                    Some(refreshed)
+                }
                 Err(_) => {
                     eprintln!(
                         "MCP {}: tool catalog refresh failed. Keeping the previous catalog.",
@@ -1260,11 +1270,24 @@ impl McpExtension {
 
     /// Rebuild the local declarations from the last catalog without restarting the server.
     pub fn with_exposure(&self, exposure: String) -> Self {
-        Self::from_catalog(
+        let mut server = Self::from_catalog(
             self.connection.clone(),
             self.catalog.clone(),
             Some(exposure),
-        )
+        );
+        server.startup_namespace = self.startup_namespace.clone();
+        server
+    }
+
+    #[doc(hidden)]
+    pub fn with_startup_namespace(mut self, namespace: pi_rs::PendingToolNamespace) -> Self {
+        self.startup_namespace = Some(namespace);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn startup_namespace(&self) -> Option<&pi_rs::PendingToolNamespace> {
+        self.startup_namespace.as_ref()
     }
 
     async fn discover(connection: Arc<Connection>, exposure: Option<String>) -> Result<Self> {
@@ -1378,6 +1401,7 @@ impl McpExtension {
                     name.shared_exclusion_name.clone(),
                 ),
                 spec,
+                pre_registration_name: None,
                 script_output_schema: Some(Arc::new(mcp_script_output_schema(
                     definition.output_schema.as_deref(),
                 ))),
@@ -1450,6 +1474,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    pre_registration_name: None,
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
@@ -1501,6 +1526,7 @@ impl McpExtension {
                         description: description.into(),
                         parameters,
                     },
+                    pre_registration_name: None,
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
@@ -1514,6 +1540,7 @@ impl McpExtension {
         .to_owned();
         Self {
             id: format!("mcp-{}", normalize(&name)),
+            startup_namespace: None,
             tools,
             server_tool_names,
             deferred,
@@ -1690,6 +1717,7 @@ struct McpTool {
     legacy_name: Option<String>,
     exclusions: McpToolExclusions,
     spec: ToolSpec,
+    pre_registration_name: Option<String>,
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
     resource: bool,
@@ -2814,6 +2842,9 @@ impl Tool for McpTool {
         Some(self.connection.tool_namespace())
     }
 
+    fn script_pre_registration_name(&self) -> Option<&str> {
+        self.pre_registration_name.as_deref()
+    }
     fn script_tool_original_name(&self) -> Option<String> {
         self.unshortened_search_name().map(str::to_owned)
     }
@@ -2991,6 +3022,11 @@ fn wrap_process(process: tokio::process::Command) -> process_wrap::tokio::Comman
     wrapped.wrap(process_wrap::tokio::JobObject);
     wrapped.wrap(process_wrap::tokio::KillOnDrop);
     wrapped
+}
+
+#[doc(hidden)]
+pub fn tool_namespace(server: &str) -> String {
+    format!("mcp__{}", normalize(server))
 }
 
 fn normalize(name: &str) -> String {
@@ -3322,7 +3358,8 @@ impl McpToolNameOwners {
                 if extension.deferred.remove(&tool.spec.name) {
                     deferred.push(name.clone());
                 }
-                tool.spec.name = name;
+                let declared_name = std::mem::replace(&mut tool.spec.name, name);
+                tool.pre_registration_name.get_or_insert(declared_name);
             }
             extension.deferred.extend(deferred);
         }
@@ -4085,6 +4122,7 @@ for line in sys.stdin:
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            pre_registration_name: None,
             script_output_schema: None,
             model_declarable: true,
             resource: false,
@@ -4727,6 +4765,7 @@ for line in sys.stdin:
                 description: "fixture".into(),
                 parameters: json!({"type":"object"}),
             },
+            pre_registration_name: None,
             script_output_schema: None,
             model_declarable: true,
             resource: false,
@@ -5207,6 +5246,10 @@ for line in sys.stdin:
             );
             assert_ne!(fallback, &shared);
             assert_eq!(renamed.tools[0].remote_name, remote);
+            assert_eq!(
+                renamed.tools[0].script_pre_registration_name(),
+                Some(shared.as_str())
+            );
             registry.register(renamed.clone()).unwrap();
             owners.remember(&renamed);
             assert_eq!(
@@ -5216,6 +5259,10 @@ for line in sys.stdin:
 
             let refreshed = owners.resolve(Arc::new(second.refresh().await.unwrap()));
             assert_eq!(&refreshed.tools[0].spec.name, fallback);
+            assert_eq!(
+                refreshed.tools[0].script_pre_registration_name(),
+                Some(shared.as_str())
+            );
             assert!(registry.replace(refreshed.clone()).unwrap());
 
             let deferred = owners.resolve(Arc::new(refreshed.with_exposure("deferred".into())));
@@ -5290,6 +5337,10 @@ for line in sys.stdin:
         ));
         owners.remember(&docs);
         assert_eq!(docs.tools[0].spec.name, alias);
+        assert_eq!(
+            docs.tools[0].script_pre_registration_name(),
+            Some("mcp__docs__api__lookup")
+        );
         let mut added = None;
         for present in [true, false, true] {
             docs = owners.resolve(Arc::new(docs.refresh().await.unwrap()));

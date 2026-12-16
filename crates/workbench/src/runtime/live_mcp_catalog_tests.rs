@@ -236,6 +236,9 @@ async fn reply_to_mcp(
                     tools.push(json!({"name":"A_B","inputSchema":{"type":"object"}}));
                 }
             }
+            if path == "/gone" {
+                tools.push(json!({"name":"legacy😀name","inputSchema":{"type":"object"}}));
+            }
             if path == "/schemas" {
                 tools.extend([
                     json!({"name":"late","inputSchema":schema}),
@@ -348,6 +351,15 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(updated.has_tool("mcp__sample__old"));
         let old_connection = catalog.servers()[0].clone();
+        let old_namespace = old_connection.startup_namespace().unwrap().clone();
+        assert!(
+            catalog
+                .ready_tool_namespace(&registry, &old_namespace)
+                .unwrap()
+                .unwrap()
+                .registry
+                .has_tool("mcp__sample__shared")
+        );
         assert!(updated.has_tool("mcp__sample__shared"));
         changes.hide_old.store(true, Ordering::SeqCst);
         let reused = catalog.refresh(&updated).await.unwrap().unwrap();
@@ -362,6 +374,16 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
             .registry;
         assert!(!updated.has_tool("mcp__sample__old"));
         assert!(updated.has_tool("mcp__sample__shared"));
+
+        // The caller still holds the pre-refresh registry and startup handle.
+        let resolved = catalog
+            .ready_tool_namespace(&reused.registry, &old_namespace)
+            .unwrap()
+            .expect("the refreshed server retains its startup namespace");
+        assert_eq!(
+            resolved.registry.callable_tool_names(),
+            ["mcp__sample__shared"]
+        );
 
         updated
             .register_mcp_server("fixture-owner", server("new"))
@@ -394,6 +416,20 @@ async fn live_mcp_catalog_connects_replaces_and_retires_declared_tools() {
         assert!(updated.has_tool("mcp__sample__new"));
         assert!(updated.has_tool("mcp__sample__shared"));
         assert!(old_connection.is_retired());
+        assert!(
+            catalog
+                .ready_tool_namespace(&registry, &old_namespace)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            catalog
+                .wait_for_tool_namespace(&registry, &old_namespace)
+                .await
+                .err()
+                .unwrap()
+                .contains("no longer available")
+        );
 
         assert!(updated.unregister_mcp_server("fixture-owner", "sample"));
         let removed = catalog.refresh(&updated).await.unwrap().unwrap();
@@ -705,14 +741,14 @@ async fn manager_reconnect_publishes_the_updated_registration() {
 
         let config = register(&mut registry, "new");
         // The manager sees the new declaration before the next model refresh.
-        assert!(catalog.publish_startups(&registry).await.unwrap().is_none());
+        assert!(catalog.publish_startups(&registry, false).await.unwrap().is_none());
         catalog.queue_manager_reconnect(
             &catalog.args,
             &name,
             &config,
             &registry.registered_mcp_servers(),
         );
-        let update = match catalog.publish_startups(&registry).await.unwrap() {
+        let update = match catalog.publish_startups(&registry, false).await.unwrap() {
             Some(update) => update,
             None => {
                 assert_eq!(
@@ -720,14 +756,14 @@ async fn manager_reconnect_publishes_the_updated_registration() {
                     Some("connecting")
                 );
                 catalog.next_startup().await;
-                catalog.publish_startups(&registry).await.unwrap().unwrap()
+                catalog.publish_startups(&registry, false).await.unwrap().unwrap()
             }
         };
         assert!(!update.registry.has_tool(&old_tool));
         assert!(update.registry.has_tool(&format!("mcp__{name}__new")));
         assert!(
             catalog
-                .publish_startups(&update.registry)
+                .publish_startups(&update.registry, false)
                 .await
                 .unwrap()
                 .is_none()
@@ -823,7 +859,7 @@ async fn check_live_mcp_tool_name_owners(allow_background: bool) {
     async fn refresh_ready(catalog: &LiveMcpCatalog, registry: &Registry) -> Registry {
         let registry = catalog.refresh(registry).await.unwrap().unwrap().registry;
         catalog.wait_for_startups(&registry, Duration::from_secs(5)).await;
-        match catalog.publish_startups(&registry).await.unwrap() {
+        match catalog.publish_startups(&registry, false).await.unwrap() {
             Some(update) => update.registry,
             None => registry,
         }
@@ -1025,7 +1061,7 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
         let mut registry = Registry::default();
         registry.register(Arc::new(Owner)).unwrap();
         register(&mut registry, pending_url, "codemode");
-        let mut registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
+        let registry = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(!registry.has_tool("mcp__sample__pending"));
         initializing.await.unwrap();
         assert_eq!(
@@ -1033,18 +1069,39 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
             Some("connecting")
         );
 
-        register(&mut registry, ready_url, "direct");
+        let obsolete = catalog.startups.lock().unwrap().pending["sample"]
+            .namespace
+            .clone();
+        let mut replacement = registry.clone();
+        register(&mut replacement, ready_url, "direct");
+        let (wait, ()) = tokio::join!(
+            catalog.wait_for_tool_namespace(&registry, &obsolete),
+            async {
+                assert!(
+                    catalog
+                        .refresh_for_dispatch(&replacement)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(catalog.startup_rows().is_empty());
+            },
+        );
+        assert!(wait.err().unwrap().contains("no longer available"));
+
+        catalog.first_model_wait_deadline(Duration::from_secs(8));
+        let updated = catalog
+            .refresh(&replacement)
+            .await
+            .unwrap()
+            .unwrap()
+            .registry;
         assert!(
             catalog
-                .refresh_for_dispatch(&registry)
-                .await
+                .ready_tool_namespace(&updated, &obsolete)
                 .unwrap()
                 .is_none()
         );
-        assert!(catalog.startup_rows().is_empty());
-
-        catalog.first_model_wait_deadline(Duration::from_secs(8));
-        let updated = catalog.refresh(&registry).await.unwrap().unwrap().registry;
         assert!(!updated.has_tool("mcp__sample__pending"));
         assert!(updated.has_tool("mcp__sample__replacement"));
         catalog.close().await;
@@ -1053,6 +1110,933 @@ async fn live_mcp_catalog_retires_an_unfinished_registration_before_replacement(
     stalled_peer.abort();
     ready_peer.abort();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn codemode_pending_mcp_dispatches_through_hooks_and_survives_next_script() {
+    verify_pending_mcp_dispatch(true).await;
+}
+
+#[tokio::test]
+async fn codemode_pending_mcp_stays_script_only_without_tool_search() {
+    verify_pending_mcp_dispatch(false).await;
+}
+
+async fn verify_pending_mcp_dispatch(builtin_tool_search: bool) {
+    use pi_rs::{
+        Decision, ExtensionState, LifecycleEvent, Message, ModelEvent, ModelRequest, ModelStream,
+        Outcome, RegistryRefresher as _, SessionBuilder, Tool, ToolCall, ToolContext, ToolHost,
+        ToolSpec,
+    };
+    use serde_json::Value;
+    use std::sync::Mutex;
+    use tokio::sync::Notify;
+
+    const REMOTE: &str = "mcp__slow_docs__shared";
+    const EXCLUDED: &str = "mcp__slow_docs__legacy__name";
+
+    #[derive(Default)]
+    struct Fixture {
+        release: Arc<Notify>,
+        lifecycle: Mutex<Vec<&'static str>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Extension for Fixture {
+        fn id(&self) -> &str {
+            "codemode"
+        }
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![
+                Arc::new(Script(Some(self.release.clone()))),
+                Arc::new(Script(None)),
+            ]
+        }
+        async fn tool_call(
+            &self,
+            name: &str,
+            args: &mut Value,
+            _: &ToolContext,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<Decision> {
+            if name == REMOTE {
+                if args["deny"] == true {
+                    return Ok(Decision::Deny("fixture denial".into()));
+                }
+                args["allowed"] = json!("hook");
+            }
+            Ok(Decision::Allow)
+        }
+        fn handles_tool_result(&self) -> bool {
+            true
+        }
+        async fn tool_result(
+            &self,
+            call: &ToolCall,
+            outcome: &Outcome,
+            _: &ToolContext,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<Option<Outcome>> {
+            if call.name == REMOTE && !outcome.is_error() {
+                assert!(outcome.tool_content().contains("hook"));
+                return Ok(Some(Outcome::Succeeded("transformed".into())));
+            }
+            Ok(None)
+        }
+        fn handles_lifecycle(&self) -> bool {
+            true
+        }
+        fn handles_tool_execution_lifecycle(&self) -> bool {
+            true
+        }
+        async fn lifecycle(
+            &self,
+            event: &LifecycleEvent,
+            _: Option<&ExtensionState>,
+        ) -> ExtensionResult<()> {
+            match event {
+                LifecycleEvent::ToolExecutionStart {
+                    tool_name,
+                    parent_tool_call_id,
+                    ..
+                } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
+                    assert!(matches!(
+                        parent_tool_call_id.as_deref(),
+                        Some("script" | "again")
+                    ));
+                    self.lifecycle.lock().unwrap().push("start");
+                }
+                LifecycleEvent::ToolExecutionEnd {
+                    tool_name,
+                    parent_tool_call_id,
+                    ..
+                } if tool_name == REMOTE && parent_tool_call_id.is_some() => {
+                    assert!(matches!(
+                        parent_tool_call_id.as_deref(),
+                        Some("script" | "again")
+                    ));
+                    self.lifecycle.lock().unwrap().push("end");
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    struct Script(Option<Arc<Notify>>);
+
+    #[async_trait::async_trait]
+    impl Tool for Script {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: if self.0.is_some() {
+                    "codemode"
+                } else {
+                    "ready"
+                }
+                .into(),
+                description: "Fixture tool".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+        fn reaches_tools(&self) -> bool {
+            self.0.is_some()
+        }
+        fn resolves_pending_tool_namespaces(&self) -> bool {
+            self.0.is_some()
+        }
+        async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+            Outcome::Succeeded("ready".into())
+        }
+        async fn invoke_with_host(
+            &self,
+            args: Value,
+            context: ToolContext,
+            state: Option<&ExtensionState>,
+            host: Arc<dyn ToolHost>,
+        ) -> Outcome {
+            let Some(release) = &self.0 else {
+                return self.invoke_with_state(args, context, state).await;
+            };
+            let namespaces = host.pending_tool_namespaces();
+            assert_eq!(namespaces.len(), 2);
+            let target = namespaces
+                .iter()
+                .find(|namespace| namespace.name == "mcp__slow_docs")
+                .unwrap();
+            assert_eq!(target.aliases, ["slow-docs"]);
+            let blocked = namespaces
+                .iter()
+                .find(|namespace| namespace.name == "mcp__blocked")
+                .unwrap();
+            if args["again"] == true {
+                let ready = host.ready_tool_namespace(target).unwrap().unwrap();
+                assert_eq!(ready.tools.len(), 1);
+                assert_eq!(ready.tools[0].name, REMOTE);
+                assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+                assert_eq!(
+                    host.call_pending_tool(target, "shared", json!({}), context.cancellation)
+                        .await,
+                    Outcome::Succeeded("transformed".into())
+                );
+                return Outcome::Succeeded("reused".into());
+            }
+            assert!(host.ready_tool_namespace(target).unwrap().is_none());
+            let (catalog, result, ()) = tokio::join!(
+                host.wait_for_tool_namespace(target, context.cancellation.clone()),
+                host.call_pending_tool(target, "SHARED", json!({}), context.cancellation.clone()),
+                async {
+                    assert_eq!(
+                        host.call("ready", json!({})).await,
+                        Outcome::Succeeded("ready".into())
+                    );
+                    assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+                    release.notify_one();
+                },
+            );
+            let catalog = catalog.unwrap();
+            assert_eq!(
+                catalog
+                    .tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<Vec<_>>(),
+                [REMOTE]
+            );
+            assert!(catalog.output_schemas.contains_key(REMOTE));
+            assert_eq!(result, Outcome::Succeeded("transformed".into()));
+            assert!(host.ready_tool_namespace(blocked).unwrap().is_none());
+            let excluded = host
+                .call_pending_tool_exact(
+                    target,
+                    EXCLUDED,
+                    json!({}),
+                    context.cancellation.clone(),
+                )
+                .await;
+            assert!(matches!(
+                excluded,
+                Outcome::Skipped(reason)
+                    if reason == format!("mcp__slow_docs has no callable tool named {EXCLUDED}")
+            ));
+            let denied = host
+                .call_pending_tool(
+                    target,
+                    "shared",
+                    json!({"deny":true}),
+                    context.cancellation.clone(),
+                )
+                .await;
+            assert!(matches!(denied, Outcome::Skipped(reason) if reason == "fixture denial"));
+            let hidden = host
+                .call_pending_tool(target, "gone", json!({}), context.cancellation)
+                .await;
+            assert!(
+                matches!(hidden, Outcome::Skipped(reason) if reason.contains("no callable tool"))
+            );
+            Outcome::Succeeded("checked".into())
+        }
+    }
+
+    struct FixtureModel;
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+            // Even after a script installs the tool, the model must not see it
+            // without a tool_search result authorizing its declaration.
+            assert!(!request.tools.iter().any(|tool| tool.name == REMOTE));
+            let mut events = Vec::new();
+            let calls = if request.messages.iter().any(|message| {
+                matches!(
+                    message, Message::Tool { call_id, content, is_error: false, .. }
+                        if call_id == "script" && content == "checked"
+                )
+            }) {
+                assert!(request.messages.iter().any(|message| matches!(
+                    message, Message::Tool { call_id, content, is_error: false, .. }
+                        if call_id == "again" && content == "reused"
+                )));
+                assert!(request.messages.iter().any(|message| matches!(
+                    message, Message::Tool { call_id, content, is_error: true, .. }
+                        if call_id == "guessed" && content.contains("not registered or advertised")
+                )));
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                [
+                    ("script", "codemode", json!({})),
+                    ("again", "codemode", json!({"again":true})),
+                    ("guessed", REMOTE, json!({})),
+                ]
+                .map(|(id, name, arguments)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                })
+                .to_vec()
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_url = format!("http://{}/gone", target.local_addr().unwrap());
+    let blocked_url = format!("http://{}/blocked", blocked.local_addr().unwrap());
+    let fixture = Arc::new(Fixture::default());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let peer = tokio::spawn({
+        let release = fixture.release.clone();
+        let requests = requests.clone();
+        async move {
+            release.notified().await;
+            let changes = Arc::new(FixtureChanges::default());
+            while let Ok((socket, _)) = target.accept().await {
+                let _ = reply_to_mcp(socket, requests.clone(), changes.clone()).await;
+            }
+        }
+    });
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode",
+        "--exclude-tools",
+        "mcp__slow_docs__legacy_name",
+    ])
+    .unwrap();
+    args.workspace = workspace.path().into();
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+
+    let scenario = async {
+        let mut registry = Registry::default();
+        registry.register(fixture.clone()).unwrap();
+        if builtin_tool_search {
+            registry
+                .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+                    vec![],
+                )))
+                .unwrap();
+        }
+        for (name, url) in [("slow-docs", target_url), ("blocked", blocked_url)] {
+            registry
+                .register_mcp_server(
+                    "codemode",
+                    pi_rs::McpServerDeclaration {
+                        name: name.into(),
+                        config: json!({
+                            "url": url, "oauth": false, "exposure": "codemode",
+                            "toolExposure":{"gone":"hidden"}
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        let initial = catalog.refresh(&registry).await.unwrap().unwrap();
+        let blocked_namespace = catalog
+            .pending_tool_namespaces(&initial.registry, "codemode")
+            .into_iter()
+            .find(|namespace| namespace.name == "mcp__blocked")
+            .unwrap();
+        let mut registry = initial.registry;
+        registry.set_refresher(catalog.clone());
+        let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+            .registry(registry.clone())
+            .system_prompt(initial.system_prompt.unwrap())
+            .in_memory()
+            .unwrap();
+        assert_eq!(
+            session.prompt("Check late MCP tools").await.unwrap(),
+            "done"
+        );
+        assert_eq!(
+            *fixture.lifecycle.lock().unwrap(),
+            ["start", "end", "start", "end", "start", "end"]
+        );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["/gone", "/gone:call", "/gone:call"]
+        );
+        let update = catalog.refresh(&registry).await.unwrap().unwrap();
+        assert!(update.registry.has_tool(REMOTE));
+        assert!(!update.registry.has_tool(EXCLUDED));
+        assert!(!update.registry.has_tool("mcp__slow_docs__gone"));
+        assert!(catalog.servers().iter().any(|server| {
+            server
+                .deferred_tools()
+                .iter()
+                .any(|tool| tool.name == REMOTE)
+        }));
+        if !builtin_tool_search {
+            assert!(
+                !update
+                    .registry
+                    .active_tool_specs()
+                    .iter()
+                    .any(|tool| tool.name == REMOTE)
+            );
+        }
+
+        // The existing disable path removes and aborts this still-pending attempt.
+        catalog.stop_startup("blocked");
+        let error = catalog
+            .wait_for_tool_namespace(&registry, &blocked_namespace)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains("no longer available"));
+        drop(blocked);
+        catalog.close().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(8), scenario).await;
+    peer.abort();
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn codemode_search_sees_a_finished_startup_without_waiting_for_other_servers() {
+    use pi_rs::{Message, ModelEvent, ModelRequest, ModelStream, SessionBuilder, ToolCall};
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    struct FixtureModel {
+        catalog: Arc<LiveMcpCatalog>,
+        release: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let release = self.release.lock().unwrap().take();
+            let events = if let Some(release) = release {
+                // The startup completes during the model request. At script
+                // entry it still has no tools in the dispatch registry.
+                assert!(
+                    !request
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == "mcp__docs__shared")
+                );
+                let ready = {
+                    let startups = self.catalog.startups.lock().unwrap();
+                    assert_eq!(startups.status("Docs"), Some("failed"));
+                    assert_eq!(startups.status("docs"), Some("connecting"));
+                    assert_eq!(startups.status("blocked"), Some("connecting"));
+                    startups.pending["docs"].readiness()
+                };
+                release.send(()).unwrap();
+                ready.await;
+                {
+                    let startups = self.catalog.startups.lock().unwrap();
+                    assert!(matches!(startups.pending["docs"].result(), Some(Ok(_))));
+                    assert_eq!(startups.status("blocked"), Some("connecting"));
+                }
+                vec![Ok(ModelEvent::Complete {
+                    calls: vec![ToolCall {
+                        id: "search".into(),
+                        name: "codemode".into(),
+                        arguments: json!({"code":r#"
+                            const found = await searchTools("shared");
+                            if (!found.some(tool => tool.name === "mcp__docs__shared")) throw Error(JSON.stringify(found));
+                            const apiText = await api("mcp__docs");
+                            if (!apiText.includes("mcp__docs__shared") || apiText.includes("mcp__docs__excluded")) throw Error(apiText);
+                            const catalog = await api({query:"shared"});
+                            if (!catalog.includes("still connecting: mcp__blocked") ||
+                                catalog.includes("mcp__Docs") || catalog.includes("mcp__DOCS")) throw Error(catalog);
+                            const scoped = await searchTools("shared", {namespace:"docs"});
+                            if (scoped[0]?.name !== "mcp__docs__shared") throw Error(JSON.stringify(scoped));
+                            if ((await searchTools("shared", {namespace:"Docs"})).length) {
+                                throw Error("failed server resolved to the ready peer");
+                            }
+                            if (await describeNamespace("Docs")) throw Error("failed namespace listed");
+                            const failed = await api("Docs", {query:"shared", namespace:"Docs"});
+                            if (failed.includes("tools.mcp__docs__") || failed.includes("still connecting")) {
+                                throw Error(failed);
+                            }
+                            let error;
+                            try { await tools.mcp.Docs.shared(); } catch (caught) { error = caught; }
+                            if (!error?.message.includes("mcp__Docs failed to connect")) throw Error(String(error));
+                            let folded;
+                            try { await tools.mcp.DOCS.shared(); } catch (caught) { folded = caught; }
+                            if (!folded?.message.includes("Ambiguous namespace")) throw Error(String(folded));
+                            text("found ready docs");
+                        "#}).to_string(),
+                    }],
+                    usage: None,
+                })]
+            } else {
+                assert!(
+                    request.messages.iter().any(|message| matches!(
+                        message, Message::Tool { call_id, content, is_error: false, .. }
+                            if call_id == "search" && content.contains("found ready docs")
+                    )),
+                    "{:?}",
+                    request.messages.last()
+                );
+                vec![
+                    Ok(ModelEvent::Text("done".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ]
+            };
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode",
+        "--exclude-tools",
+        "mcp__docs__excluded",
+    ])
+    .unwrap();
+    args.workspace = workspace.path().into();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/excluded", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(json!({
+        "url":url, "oauth":false, "exposure":"codemode"
+    }))
+    .unwrap();
+    let (release, gate) = oneshot::channel();
+    let target = mcp_config::BackgroundDiscovery::spawn("docs".into(), config.clone(), false, {
+        let args = args.clone();
+        let config = config.clone();
+        |_| async move {
+            gate.await.unwrap();
+            mcp_config::connect(&args, "docs", &config, &pi_rs::CancellationToken::new()).await
+        }
+    });
+    let mut startups = McpStartups::default();
+    for (name, exposure) in [("Docs", "codemode"), ("DOCS", "hidden")] {
+        let mut config = config.clone();
+        config.exposure = Some(exposure.into());
+        let failed = mcp_config::BackgroundDiscovery::spawn(name.into(), config, false, |_| async {
+            Err(pi_rs::Error::Config("fixture connection failure".into()))
+        });
+        failed.readiness().await;
+        startups.pending.insert(name.into(), failed);
+    }
+    assert!(startups.take_ready(None, |_, _, result| result).is_empty());
+    let blocked = mcp_config::BackgroundDiscovery::spawn(
+        "blocked".into(),
+        config,
+        false,
+        |_| std::future::pending(),
+    );
+    startups.pending.insert("docs".into(), target);
+    startups.pending.insert("blocked".into(), blocked);
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Mutex::new(startups),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
+    registry.set_refresher(catalog.clone());
+    let mut session = SessionBuilder::new(
+        Arc::new(FixtureModel {
+            catalog: catalog.clone(),
+            release: Mutex::new(Some(release)),
+        }),
+        "fixture",
+    )
+    .registry(registry)
+    .system_prompt(system_prompt)
+    .in_memory()
+    .unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(8), session.prompt("Search ready tools")).await;
+    assert_eq!(
+        catalog.startups.lock().unwrap().status("blocked"),
+        Some("connecting")
+    );
+    catalog.close().await;
+    peer.abort();
+    assert_eq!(result.unwrap().unwrap(), "done");
+}
+
+#[tokio::test]
+async fn codemode_excludes_failed_direct_only_startups_from_namespace_candidates() {
+    use mcp_config::BackgroundDiscovery;
+    use pi_rs::RegistryRefresher as _;
+
+    let mut startups = McpStartups::default();
+    for (name, tool_exposure) in [
+        ("docs", json!({})),
+        ("mixed_code", json!({"lookup": "codemode"})),
+        ("mixed_deferred", json!({"lookup": "deferred"})),
+    ] {
+        let config = serde_json::from_value(json!({
+            "command": "fixture-not-spawned",
+            "exposure": "direct",
+            "toolExposure": tool_exposure,
+        }))
+        .unwrap();
+        let failed = BackgroundDiscovery::spawn(name.into(), config, false, |_| async {
+            Err(pi_rs::Error::Config("fixture connection failure".into()))
+        });
+        failed.readiness().await;
+        assert!(matches!(failed.result(), Some(Err(_))));
+        startups.pending.insert(name.into(), failed);
+    }
+    let connecting = serde_json::from_value(json!({
+        "command": "fixture-not-spawned",
+        "exposure": "codemode",
+    }))
+    .unwrap();
+    startups.pending.insert(
+        "docs__v2".into(),
+        BackgroundDiscovery::spawn("docs__v2".into(), connecting, false, |_| {
+            std::future::pending()
+        }),
+    );
+    let catalog = LiveMcpCatalog {
+        args: Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap(),
+        builtin_tool_search: false,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: std::sync::Mutex::new(startups),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    };
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+
+    // Check completed failures both before and after the catalog records them.
+    for recorded in [false, true] {
+        if recorded {
+            let mut startups = catalog.startups.lock().unwrap();
+            assert!(startups.take_ready(None, |_, _, result| result).is_empty());
+            assert_eq!(startups.status("docs"), Some("failed"));
+        }
+        let mut namespaces: Vec<_> = catalog
+            .pending_tool_namespaces(&registry, "codemode")
+            .into_iter()
+            .map(|namespace| namespace.name)
+            .collect();
+        namespaces.sort();
+        assert_eq!(
+            namespaces,
+            ["mcp__docs__v2", "mcp__mixed_code", "mcp__mixed_deferred"],
+            "recorded failures: {recorded}",
+        );
+    }
+    catalog.close().await;
+}
+
+#[tokio::test]
+async fn tool_search_loads_mcp_tools_published_by_codemode_in_the_same_reply() {
+    use pi_rs::{
+        Message, ModelEvent, ModelRequest, ModelStream, RegistryRefresher as _, SessionBuilder,
+        ToolCall,
+    };
+    use std::sync::Mutex;
+    use tokio::sync::oneshot;
+
+    const REMOTE: &str = "mcp__docs__shared";
+
+    struct FixtureModel(Mutex<Option<oneshot::Sender<()>>>);
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let declares = |name| request.tools.iter().any(|tool| tool.name == name);
+            let result = |id: &str| {
+                request.messages.iter().find_map(|message| match message {
+                    Message::Tool {
+                        call_id,
+                        content,
+                        is_error,
+                        ..
+                    } if call_id == id => Some((content.as_str(), *is_error)),
+                    _ => None,
+                })
+            };
+            let call = |id: &str, name: &str, args: serde_json::Value| ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments: args.to_string(),
+            };
+            let release = self.0.lock().unwrap().take();
+            let mut events = Vec::new();
+            let calls = if let Some(release) = release {
+                assert!(declares("codemode"));
+                assert!(declares("tool_search"));
+                assert!(!declares(REMOTE));
+                release.send(()).unwrap();
+                vec![
+                    call(
+                        "script",
+                        "codemode",
+                        json!({"code":r#"
+                            const declaration = await api("docs");
+                            if (!declaration.includes("mcp__docs__shared")) throw Error(declaration);
+                            text("docs published");
+                        "#}),
+                    ),
+                    call("load", "tool_search", json!({"query":"shared"})),
+                    call("repeat", "tool_search", json!({"query":"shared"})),
+                    call("guessed", REMOTE, json!({})),
+                ]
+            } else if let Some((output, is_error)) = result("actual") {
+                assert!(!is_error && output.contains("received"), "{output}");
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                let (script, is_error) = result("script").unwrap();
+                assert!(!is_error && script.contains("docs published"), "{script}");
+                for (id, expected) in [("load", json!([REMOTE])), ("repeat", json!([]))] {
+                    let (output, is_error) = result(id).unwrap();
+                    assert!(!is_error, "{output}");
+                    let output: serde_json::Value = serde_json::from_str(output).unwrap();
+                    assert_eq!(output["data"]["loaded"], expected);
+                }
+                let (output, is_error) = result("guessed").unwrap();
+                assert!(
+                    is_error && output.contains("not registered or advertised"),
+                    "{output}"
+                );
+                assert!(declares(REMOTE));
+                vec![call("actual", REMOTE, json!({}))]
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/docs", listener.local_addr().unwrap());
+    let peer = serve_mcp_fixture(listener, Default::default(), Default::default());
+    let workspace = tempfile::tempdir().unwrap();
+    let mut args = Cli::try_parse_from([
+        "pi",
+        "--offline",
+        "--no-trust",
+        "--tools",
+        "+codemode,+tool_search",
+    ])
+    .unwrap();
+    args.workspace = workspace.path().into();
+
+    let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(json!({
+        "url":url, "oauth":false, "exposure":"codemode"
+    }))
+    .unwrap();
+    let (release, gate) = oneshot::channel();
+    let startup = mcp_config::BackgroundDiscovery::spawn("docs".into(), config.clone(), false, {
+        let args = args.clone();
+        |_| async move {
+            gate.await.unwrap();
+            mcp_config::connect(&args, "docs", &config, &pi_rs::CancellationToken::new()).await
+        }
+    });
+    let catalog = Arc::new(LiveMcpCatalog {
+        args,
+        builtin_tool_search: true,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Mutex::new(McpStartups {
+            pending: [("docs".into(), startup)].into(),
+            ..Default::default()
+        }),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    });
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(pi_rs_extensions::codemode::Codemode::default()))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+            vec![],
+        )))
+        .unwrap();
+    let system_prompt = catalog.select_mcp_tools(&mut registry, &[], None).unwrap();
+    registry.set_refresher(catalog.clone());
+    let mut session =
+        SessionBuilder::new(Arc::new(FixtureModel(Mutex::new(Some(release)))), "fixture")
+            .registry(registry.clone())
+            .system_prompt(system_prompt)
+            .in_memory()
+            .unwrap();
+    let result =
+        tokio::time::timeout(Duration::from_secs(8), session.prompt("Find the tool")).await;
+    let has_pending = !catalog.startups.lock().unwrap().pending.is_empty();
+    let refreshes_stale_registry = catalog.refreshes_before_call(&registry, "tool_search");
+    catalog.close().await;
+    peer.abort();
+    assert_eq!(result.unwrap().unwrap(), "done");
+    assert!(!has_pending);
+    assert!(refreshes_stale_registry);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_search_with_current_catalog_keeps_reads_parallel() {
+    use pi_rs::{
+        Message, ModelEvent, ModelRequest, ModelStream, Outcome, SessionBuilder, Tool, ToolCall,
+        ToolContext, ToolExecution, ToolSpec,
+    };
+    use tokio::sync::Barrier;
+
+    #[derive(Clone)]
+    struct BarrierRead(Arc<Barrier>);
+
+    impl Extension for BarrierRead {
+        fn id(&self) -> &str {
+            "barrier-read"
+        }
+
+        fn tools(&self) -> Vec<Arc<dyn Tool>> {
+            vec![Arc::new(self.clone())]
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for BarrierRead {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "barrier_read".into(),
+                description: "Wait for the other read to start".into(),
+                parameters: json!({"type":"object"}),
+            }
+        }
+
+        fn execution(&self) -> ToolExecution {
+            ToolExecution::ParallelRead
+        }
+
+        async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+            self.0.wait().await;
+            Outcome::Succeeded("both reads started".into())
+        }
+    }
+
+    struct FixtureModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for FixtureModel {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+            let mut events = Vec::new();
+            let has_results = request
+                .messages
+                .iter()
+                .any(|message| matches!(message, Message::Tool { .. }));
+            let calls = if has_results {
+                for id in ["a", "search", "b"] {
+                    assert!(
+                        request.messages.iter().any(|message| matches!(
+                            message, Message::Tool { call_id, is_error: false, .. } if call_id == id
+                        )),
+                        "expected a successful result for {id}"
+                    );
+                }
+                events.push(Ok(ModelEvent::Text("done".into())));
+                vec![]
+            } else {
+                [
+                    ("a", "barrier_read", json!({})),
+                    ("search", "tool_search", json!({"query":"fixture"})),
+                    ("b", "barrier_read", json!({})),
+                ]
+                .into_iter()
+                .map(|(id, name, args)| ToolCall {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments: args.to_string(),
+                })
+                .collect()
+            };
+            events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+    }
+
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(BarrierRead(Arc::new(Barrier::new(2)))))
+        .unwrap();
+    registry
+        .register(Arc::new(pi_rs_extensions::tool_search::ToolSearch::new(
+            vec![],
+        )))
+        .unwrap();
+    registry.set_refresher(Arc::new(LiveMcpCatalog {
+        args: Cli::try_parse_from(["pi", "--offline", "--no-trust"]).unwrap(),
+        builtin_tool_search: true,
+        resources: Default::default(),
+        configured_namespaces: Default::default(),
+        state: std::sync::Mutex::new(McpCatalogState {
+            servers: Vec::new(),
+            declarations: Default::default(),
+            installed_ids: Default::default(),
+        }),
+        startups: Default::default(),
+        allow_background: true,
+        refresh: tokio::sync::Mutex::new(()),
+        closing: Default::default(),
+    }));
+    let mut session = SessionBuilder::new(Arc::new(FixtureModel), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let answer = tokio::time::timeout(Duration::from_secs(2), session.prompt("Read and search"))
+        .await
+        .expect("the reads must start in the same group")
+        .unwrap();
+    assert_eq!(answer, "done");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1083,7 +2067,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
             refresh: tokio::sync::Mutex::new(()),
             closing: Default::default(),
         });
-        let first = BackgroundDiscovery::spawn(config.clone(), false, |_| async {
+        let first = BackgroundDiscovery::spawn("retrying".into(), config.clone(), false, |_| async {
             Err(Error::Config("fixture connection failure".into()))
         });
         let first_ready = first.readiness();
@@ -1093,7 +2077,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
             startups.pending.insert("retrying".into(), first);
             startups.pending.insert(
                 "initial".into(),
-                BackgroundDiscovery::spawn(config.clone(), false, move |_| async move {
+                BackgroundDiscovery::spawn("initial".into(), config.clone(), false, move |_| async move {
                     initial_gate.await.unwrap();
                     Err(sign_in_required())
                 }),
@@ -1103,14 +2087,15 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
         first_ready.await;
         {
             let mut startups = catalog.startups.lock().unwrap();
-            assert!(startups.take_ready(|_, _, result| result).is_empty());
+            assert!(startups.take_ready(None, |_, _, result| result).is_empty());
             assert_eq!(startups.status("retrying"), Some("failed"));
         }
 
         catalog.stop_startup("retrying");
-        let retry = BackgroundDiscovery::spawn(config.clone(), true, move |_| async move {
-            Err(sign_in_required())
-        });
+        let retry =
+            BackgroundDiscovery::spawn("retrying".into(), config.clone(), true, move |_| async move {
+                Err(sign_in_required())
+            });
         let retry_ready = retry.readiness();
         catalog
             .startups
@@ -1121,7 +2106,7 @@ async fn mcp_startup_auth_notice_excludes_reconnects_and_reports_initial_failure
         retry_ready.await;
         if publish_reconnect {
             let mut startups = catalog.startups.lock().unwrap();
-            assert!(startups.take_ready(|_, _, result| result).is_empty());
+            assert!(startups.take_ready(None, |_, _, result| result).is_empty());
             assert_eq!(startups.status("retrying"), Some("needs sign-in"));
         }
         finish_initial.send(()).unwrap();
@@ -1349,7 +2334,7 @@ async fn first_prompt_keeps_a_configured_startup_when_a_declaration_changes_duri
         let config: pi_rs_workbench::mcp::ServerConfig = serde_json::from_value(config).unwrap();
         let workspace = args.workspace.clone();
         let release = release.clone();
-        mcp_config::BackgroundDiscovery::spawn(config.clone(), false, move |startup| async move {
+        mcp_config::BackgroundDiscovery::spawn(name.clone(), config.clone(), false, move |startup| async move {
             release.cancelled().await;
             McpExtension::connect_with_startup_tracking(
                 &name,
@@ -2071,7 +3056,7 @@ async fn check_shortened_resource_projection(allow_background: bool) {
         };
         let mut registry = Registry::default();
         if allow_background {
-            let attempt = mcp_config::BackgroundDiscovery::spawn(config, false, |_| connect);
+            let attempt = mcp_config::BackgroundDiscovery::spawn(server_name.clone(), config, false, |_| connect);
             let ready = attempt.readiness();
             catalog
                 .startups
@@ -2081,7 +3066,7 @@ async fn check_shortened_resource_projection(allow_background: bool) {
                 .insert(server_name, attempt);
             assert!(!registry.has_tool(READ_TOOL));
             ready.await;
-            registry = catalog.publish_startups(&registry).await.unwrap().unwrap().registry;
+            registry = catalog.publish_startups(&registry, false).await.unwrap().unwrap().registry;
         } else {
             let server = Arc::new(connect.await.unwrap());
             registry.register(server.clone()).unwrap();
@@ -2774,6 +3759,7 @@ async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names
             let name = server.server_name.clone();
             let server = server.as_ref().clone();
             let attempt = mcp_config::BackgroundDiscovery::spawn(
+                name.clone(),
                 serde_json::from_value(json!({"url":url,"oauth":false})).unwrap(),
                 false,
                 |_| async move { Ok(server) },
@@ -2788,7 +3774,7 @@ async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names
         }
         futures_util::future::join_all(ready).await;
         let registry = catalog
-            .publish_startups(&Registry::default())
+            .publish_startups(&Registry::default(), false)
             .await
             .unwrap()
             .unwrap()

@@ -2071,14 +2071,133 @@ errors and worker startup resource reload errors cancel pending discovery and
 wait for cleanup before returning. Cleanup includes a bounded DELETE for an
 assigned HTTP session.
 
-In model tool order, native gives the outstanding catalog up to
-ten seconds (capped by the model timeout) after argument preparation and
-authorization for Codemode or `tool_search`. Blank search queries skip this
-wait, using the query after extension changes.
-Earlier calls settle before this wait, and following calls run after the
-discovery call. The call uses the catalog available when it starts. Upstream Codemode can wait
-for individual namespaces inside a script. Reconnect, reload, and shutdown
-discard superseded attempts. After initial discovery settles, the terminal
+Native gives the outstanding catalog up to ten seconds
+(capped by the model timeout) after argument preparation and authorization for
+`tool_search` or a script host that needs a complete catalog. Blank search
+queries skip this wait, using the query after extension changes. When discovery
+needs a catalog refresh, earlier calls settle first and following calls run
+afterward. With no pending startup or unapplied publication, `tool_search`
+can run alongside other parallel reads.
+A later `tool_search` in the same model reply can discover tools that Codemode
+published. The search results become model-callable on the next request.
+Native Codemode starts while MCP servers connect. Reading a member or
+performing a calculation does not start a wait. As in
+[Pi's discovery helpers](https://github.com/earendil-works/pi/blob/e89292e28adaaff5d033bd1e0bbc4d258d65dcc9/packages/codemode/src/discovery.ts),
+`api`, `searchTools`, `describeTool` and `describeNamespace` can wait for
+the named servers. A search across servers uses the tools already available.
+`api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
+remains a snapshot of the tools visible at script startup. Those names are
+own properties of `tools`. Namespace views also enumerate startup members
+whose paths split unambiguously. Discovering more names during a script
+leaves the startup list and membership unchanged.
+When shortening a tool name to the provider's length limit removes its namespace
+prefix, the alias stays associated with the server that published it. After
+discovery, scripts can call it by that exact registered name.
+Disabling the built-in tool search leaves script-only and deferred tools
+available to nested calls without adding their schemas to model requests.
+An exact tool name listed in `ALL_TOOLS` or returned by discovery routes to its
+registered owner without waiting for other possible owners. `describeTool` and
+`api` can also look up that exact name without waiting for another server.
+Later discovery replies omit late-arriving tools whose publication was
+withdrawn, including when the server is retired. A retired attempt that the
+script has seen settle no longer appears as connecting. A callable bound to a
+published name still requires that exact name in its captured owner's callable
+catalog.
+When a server publishes an unshortened tool name shared by another server,
+that name stops selecting either owner. This also applies when the other
+server's tools were registered before the script started. Calls to withdrawn
+tools reject through saved functions and through fresh lookups of the exact
+published name. A later model call in the same reply also rejects a withdrawn
+name before dispatch. Discovery and loose alias matching omit withdrawn tools,
+while the current script's startup exports remain a snapshot. A call that
+publishes the competing server updates loose alias matching even if that call
+rejects. The next script starts with the updated selection. Tools selected by
+their own published names remain callable.
+The exact name takes precedence over generated and loose aliases in flat
+lookups and within the selected owner in dotted lookups. For example, a
+published `toString` tool is callable as `tools.mcp.docs.toString()` even
+through a namespace saved before discovery. This call can also wait for the
+server during initialization. Discovery exposes exact child members such as
+`tools.mcp.docs.lookup.toString()` in the current script, including through a
+saved reference to the `lookup` namespace. Tool functions retain inherited
+methods such as `.apply()`, `.call()`, and `.bind()`. A loose dotted member
+also prefers a unique discovered tool from that owner over a loose startup
+alias, including through a namespace obtained before discovery. A loose alias
+that matches tools from multiple servers is ambiguous at either `tools` or
+`tools.mcp`. Both views resolve a unique loose alias from the tools currently
+visible to the script, including names learned through discovery. An alias
+without a `__` separator matches the whole name in these views. A withdrawn
+publication stops contributing to the match. An unresolved flat callable uses
+the published owner if that exact name has been discovered by the time it is
+called.
+For an unresolved flat name such as
+`mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
+checks the nested-call limits before waiting for either catalog, then compares
+the original declarations from both before dispatch. Renaming a duplicate
+during registration cannot turn an ambiguous pending call into a unique one.
+A registered alias that matches another server's original declaration is also
+ambiguous until the script discovers its published owner.
+Native rejects incomplete or ambiguous matches. Unresolved dotted
+members appended to a flat tool prefix use the same comparison. A folded
+member match across competing pending server boundaries requires an exact
+flat key. If `docs` exposes `v2__up_date` and `docs__v2` exposes `update`,
+`tools.mcp__docs__v2__upDate()` reports an ambiguous namespace. Each exact
+flat key calls its registered owner. If only one server has a folded match,
+the absent exact key remains unavailable. This also keeps a withdrawn key
+distinct from a surviving case variant. Crossing an embedded `__` in a
+server name through a flat tool prefix requires the server's exact spelling.
+When `docs__v2` is the only candidate,
+`tools.mcp__docs__v2.update()` can call its
+`update` tool while the server is connecting or after it has published.
+Selecting a server namespace explicitly keeps that server for nested members.
+An `api()` selector such as `mcp.search._lookup` waits only for the named
+server, even when the flattened name could also belong to `search_`. For a
+server selected explicitly, discovery and dotted calls match an exact member
+name from before registration renaming ahead of a loose match to a published
+name. This rule applies while discovering the server and in later scripts
+after its catalog is registered. For a server whose name contains `__`, select
+the exact server key first. Both `tools["mcp__docs__v2__items"]["_lookup__item__status"]`
+and `tools["mcp__docs__v2__items"]._lookup.item.status` resolve the same old
+member before and after registration when the server namespace is selected.
+If the exact server key is also a partial path under a shorter pending server,
+it uses flat resolution when both servers were pending at startup and the
+startup catalog had no server declaration at or below that key. For example,
+`tools.mcp__docs__v2.update()` compares both pending owners when `docs` and
+`docs__v2` overlap and the tool key has yet to be published to the script.
+Members appended to a flat prefix keep using flat lookup across embedded
+boundaries. If a server key ends in a segment that matches a property of
+`Object.prototype`, use the complete top-level key, as in
+`tools["mcp__docs__constructor"].lookup()`. To disambiguate, use
+`describeNamespace("docs__v2")` and call the exact tool key it returns.
+Members of a selected namespace stay within its owner. A callable pending
+prefix keeps inherited methods such as `valueOf` and `toString` until a
+matching child is visible to the script. Before discovery, use the complete
+tool key, as in `tools["mcp__docs__v2__valueOf"]({})`.
+A visible old member path can include inherited properties such as
+`toString`, `call`, `bind`, or `apply`. A callable tool at the parent path keeps
+its function methods, and a joined member key can still select its child.
+The exact flat tool name calls the owner that published it.
+Awaiting, serializing, or coercing a namespace view does not call its tools.
+Use the exact flat tool name for members named `then` or `toJSON`, such as
+`tools["mcp__docs__v2__then"]({})`. A pending server with a dedicated namespace
+view supports explicit `toString()` and `valueOf()` tool calls before discovery.
+Exact namespace names take precedence over aliases, including when the selected
+server's connection has already failed. Failed attempts participate in namespace
+lookup only when the server or one of its tools is configured for Code Mode or
+deferred exposure. Native accepts a case-insensitive namespace only when it
+identifies one server. Calls use normal
+nested tool authorization and dispatch. Missing members and failed connections
+reject the call. Each wait is bound to the connection attempt
+captured at script startup. Cancellation stops a wait. Reconnect, reload, and
+shutdown discard superseded attempts.
+
+Live Code Mode scripts can wait for an MCP server that was connecting when
+the script started. Durable scripts use the catalog and namespace records
+saved at admission. Replay keeps the original JavaScript bootstrap and its
+fingerprint, so a later live connection or an updated list of tools cannot
+change a recorded script's discovery results.
+
+After initial discovery settles, the terminal
 reports sign-in requirements from the initial attempts once and points to
 `/mcp`. The MCP manager reports sign-in requirements from reconnects. The
 manager and the worker's next sign-in check can use the challenge.
@@ -3149,7 +3268,8 @@ unshortened name for tools over 64 characters, including server-wide patterns
 such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
-select by published name. Exact and wildcard exclusions also match the shared
+select by published name. Late Codemode discovery checks for this ambiguity
+across all published servers with current configurations. Exact and wildcard exclusions also match the shared
 unshortened name when tools on one server collide after normalization and need
 shortening. Published names and each owner's individual and shared exclusion
 keys survive catalog changes during the session. This includes names published
@@ -3396,11 +3516,15 @@ normalization and discovery answers even when the VM fingerprint is identical.
 Discovery on resume uses the saved tool catalog.
 
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP. A selector such as
-`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
-`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
-MCP tools by their registered server namespace, including when the server name
-contains `__` or the registered tool name is shortened.
+with an explicit `mcp__` prefix stay within MCP. `api()` resolves a name to
+a tool lookup or a namespace before waiting and keeps that choice when
+rendering. A server-qualified tool lookup keeps its original server
+candidates while those connections settle. A selector such as
+`api("mcp.docs_v2.Lookup")` looks up the member only within the selected
+server. `api()`,
+`describeNamespace()` and namespace-filtered `searchTools()` group MCP tools
+by their registered server namespace, including when the server name contains
+`__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds
@@ -3410,10 +3534,13 @@ for additional keys, its string index also includes the fixed field types and
 and the server's optional
 `structuredContent` schema. Local references in that schema resolve within
 `structuredContent`, including URI-encoded JSON Pointer fragments. Native
-Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
-also supports search selectors and compact summaries. Native scripts use
-`searchTools()` for ranked discovery. `describeTool()` and `describeNamespace()`
-retain their existing response shapes and render known result schemas inline.
+Codemode reuses identical rendered bodies across copied schemas. Native scripts can use
+`searchTools(query, {namespace, limit})` for ranked results or
+`api({query, namespace, limit})` for their signatures. The namespace and
+limit are optional. Pi can also summarize large catalogs and search for an
+unrecognized string selector. Native `api()` still treats a string as a name.
+`describeTool()` and `describeNamespace()` retain their existing response
+shapes and render known result schemas inline.
 Tools without output metadata and request-time inline declarations still use
 `Promise<unknown>`.
 [Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)

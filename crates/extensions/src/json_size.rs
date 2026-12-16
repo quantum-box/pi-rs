@@ -7,7 +7,7 @@ use serde::{
     de::{MapAccess, SeqAccess, Visitor},
 };
 
-pub(super) const MAX_NESTED_ARGUMENT_BYTES: usize = 1024 * 1024;
+pub(super) use pi_rs_core::MAX_NESTED_ARGUMENT_BYTES;
 
 struct Counter(usize);
 impl Write for Counter {
