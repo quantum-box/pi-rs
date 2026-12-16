@@ -548,6 +548,57 @@ esac
     }
 
     #[tokio::test]
+    async fn filtered_build_does_not_restore_removed_convention_sources_from_a_receipt() {
+        use pi_rs_workbench::package_resources::{
+            ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+            PackageResourceFilters, PackageSettingsScope, prepare_configured_packages,
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let package = root.join("crate");
+        let cache = root.join("cache");
+        fs::create_dir(&cache).unwrap();
+        init_local_crate(&package);
+        let manifest = package.join("pi-package.json");
+        fs::create_dir(package.join("extensions")).unwrap();
+        let legacy = package.join("extensions/legacy");
+        write_executable(&legacy, "#!/bin/sh\nexit 1\n");
+        fs::write(&manifest, r#"{"pi":{"extensions":["extensions/legacy"]}}"#).unwrap();
+        let source = PackageSource::Local(package);
+        let installed = install_or_reuse(source.clone(), &cache, &approve_cargo())
+            .await
+            .unwrap();
+        assert_eq!(installed.executable_candidates, [legacy]);
+
+        // The build succeeded, but its binary never appeared in the receipt.
+        // Removing the declaration cannot authorize the old source or the binary.
+        fs::write(&manifest, r#"{"pi":{}}"#).unwrap();
+        let plan = ConfiguredPackagePlan {
+            slots: vec![ConfiguredPackageSlot {
+                scope: PackageSettingsScope::User,
+                index: 0,
+                group: 0,
+                target: ConfiguredPackageTarget::Install(source.clone()),
+                filters: PackageResourceFilters::default(),
+            }],
+            excluded: Vec::new(),
+        };
+        let denied = PackageInstallPermissions::default();
+        let prepared = prepare_configured_packages(&plan, &cache, &denied, |package| {
+            assert_eq!(package, &installed);
+            true
+        })
+        .await
+        .unwrap();
+        assert_eq!(prepared.slots[0].extension_candidates, Some(Vec::new()));
+        assert_eq!(
+            install_or_reuse(source, &cache, &denied).await.unwrap(),
+            installed
+        );
+    }
+
+    #[tokio::test]
     async fn local_cargo_build_is_offline_and_reusable() {
         let fixture = tempfile::tempdir().unwrap();
         let package = fixture.path().join("crate");

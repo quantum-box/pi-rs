@@ -587,7 +587,14 @@ pub(crate) fn refresh_local_extension_candidates(
     let declared: HashSet<_> = literal_sources().map(|path| root.join(path)).collect();
     // Reuse only candidates from the approved generation, current literal
     // sources or the convention directory. A cache may live inside the source.
-    let has_binaries = candidates.iter().any(|path| path.starts_with(generation));
+    // Only a build that produced an executable creates bin/ in this local
+    // generation. The previous manifest may have filtered out *every* binary
+    // before the receipt was saved. Never infer a new grant from its contents.
+    let has_binaries = match open_package_directory(generation)?.symlink_metadata("bin") {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if missing_entry(&error) => false,
+        Err(error) => return Err(error.into()),
+    };
     let conventional = root.join("extensions");
     candidates.retain(|path| {
         path.starts_with(generation)

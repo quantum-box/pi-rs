@@ -11062,7 +11062,11 @@ The native SDK also requires the host's SSH command on a cache miss.
 `prepare_configured_packages` installs or reuses exact host-approved sources.
 It requires host approval of resource reads after acquisition. The approval
 callback sees the receipt candidates. Preparation reapplies the current
-manifest to installed local candidates and preserves the receipt. An exact
+manifest to installed local candidates and preserves the receipt. It drops
+removed source declarations. If a local build produced binaries, the
+convention directory stays disabled even when the old manifest filtered out
+every binary. Preparation cannot add those unlisted build outputs. Use a
+new cache to rebuild a changed package. An exact
 force-include such as `+./bin/.restored` can restore an explicitly listed
 executable after a scoped check inside the installed root. As in Pi, plain
 `~/` source entries are package-relative. Only

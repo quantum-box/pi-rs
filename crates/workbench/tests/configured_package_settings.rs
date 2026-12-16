@@ -712,6 +712,63 @@ async fn explicit_home_filters_receipt_candidates_per_approved_source_spelling()
 
 #[cfg(unix)]
 #[tokio::test]
+async fn native_file_url_keeps_its_manifest_position_with_an_explicit_home() {
+    use command_fixture::executable;
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackagePlan, ConfiguredPackageSlot, ConfiguredPackageTarget,
+        prepare_configured_packages_with_home,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().canonicalize().unwrap();
+    let root = home.join("package");
+    let cache = home.join("cache");
+    fs::create_dir_all(root.join("extensions")).unwrap();
+    fs::create_dir(&cache).unwrap();
+    let a = root.join("extensions/a");
+    let z = root.join("extensions/z");
+    executable(&a, "first");
+    executable(&z, "second");
+    let url = reqwest::Url::from_file_path(&a).unwrap();
+    fs::write(
+        root.join("pi-package.json"),
+        serde_json::json!({"pi":{"extensions":[url.as_str(), "extensions/z", "extensions/*"]}})
+            .to_string(),
+    )
+    .unwrap();
+    let plan = ConfiguredPackagePlan {
+        slots: vec![ConfiguredPackageSlot {
+            scope: PackageSettingsScope::User,
+            index: 0,
+            group: 0,
+            target: ConfiguredPackageTarget::Install(PackageSource::Local(root)),
+            filters: PackageResourceFilters::default(),
+        }],
+        excluded: Vec::new(),
+    };
+    let prepared = prepare_configured_packages_with_home(
+        &plan,
+        &cache,
+        &PackageInstallPermissions::default(),
+        Some(&home),
+        |_| true,
+    )
+    .await
+    .unwrap();
+    let (snapshot, _) = ResourceFactory::default()
+        .load_with_prepared_package_settings(
+            &ResourceReadGrants::default(),
+            &[],
+            &prepared,
+            Some(&home),
+        )
+        .unwrap();
+    assert_eq!(snapshot.extension_candidates, [a, z]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn explicit_home_orders_restored_extensions_using_the_approved_source_spelling() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 

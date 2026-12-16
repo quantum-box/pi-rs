@@ -350,7 +350,7 @@ pub(crate) fn order_manifest_extensions_with_filter_root<T>(
         .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
         // Plain sources are resolved from the package, even under a literal
         // "~" directory. Home expansion applies to the overrides below.
-        .map(|pattern| (pattern.replace('\\', "/"), Path::new(pattern).is_absolute()))
+        .filter_map(|pattern| resolve_filter_pattern(pattern, false, || None).ok())
         .collect();
     if sources.is_empty() {
         return;
