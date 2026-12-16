@@ -1917,16 +1917,14 @@ fn record_model_output(output: &Mutex<Output>, outcome: &Outcome, generates_imag
 }
 
 fn nested_tool_value(name: &str, mut outcome: Outcome) -> Value {
-    let (data, projection) = match &mut outcome {
-        Outcome::Structured { data, .. } => (data, None),
-        Outcome::StructuredWithDetails { data, details, .. } => {
-            (data, details["piRsMcpProjection"].as_str())
-        }
+    let projection = outcome.mcp_projection_field();
+    let data = match &mut outcome {
+        Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. } => data,
         _ => return tool_value(outcome),
     };
     if let Some(fields) = data.as_object_mut() {
         // The adapter marks the field it added for model projection.
-        if let Some(field @ ("piRsResourceReader" | "piRsLinkSource")) = projection {
+        if let Some(field) = projection {
             fields.shift_remove(field);
         }
         // MCP call errors can carry recovery data.
@@ -3457,6 +3455,7 @@ fn save_output(prefix: &str, suffix: &str, bytes: &[u8]) -> std::io::Result<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_rs_core::ToolResultPatchV2;
 
     #[test]
     fn tool_declarations_expand_local_refs_without_recursing_forever() {
@@ -3869,7 +3868,7 @@ mod tests {
                         attachments: vec![],
                     };
                 }
-                Outcome::StructuredWithDetails {
+                let outcome = Outcome::StructuredWithDetails {
                     data: json!({
                         "isError":true,
                         "content":[
@@ -3881,7 +3880,13 @@ mod tests {
                     }),
                     attachments: vec![],
                     details: json!({"piRsMcpProjection":"piRsLinkSource"}),
+                };
+                ToolResultPatchV2 {
+                    details: Some(json!({"tag":"review"})),
+                    ..Default::default()
                 }
+                .apply(&outcome)
+                .unwrap()
             }
         }
         let reply = ScriptTool {
@@ -3975,9 +3980,41 @@ mod tests {
             };
             let saved: Outcome =
                 serde_json::from_value(serde_json::to_value(&live).unwrap()).unwrap();
-            for outcome in [live, saved] {
+            for outcome in [live.clone(), saved] {
                 assert_eq!(
                     nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":expected}),
+                    "{name}",
+                );
+            }
+            let other_field = if field == "piRsLinkSource" {
+                "piRsResourceReader"
+            } else {
+                "piRsLinkSource"
+            };
+            for details in [
+                json!({"tag":"review"}),
+                json!(["tag", "review"]),
+                json!("review"),
+                Value::Null,
+                json!({"piRsMcpProjection":other_field}),
+            ] {
+                let patched = ToolResultPatchV2 {
+                    details: Some(details.clone()),
+                    ..Default::default()
+                }
+                .apply(&live)
+                .unwrap();
+                let saved: Outcome =
+                    serde_json::from_value(serde_json::to_value(&patched).unwrap()).unwrap();
+                assert_eq!(patched, saved);
+                assert!(matches!(
+                    &saved,
+                    Outcome::StructuredWithDetails { details: saved_details, .. }
+                        if saved_details == &details
+                ));
+                assert_eq!(
+                    nested_tool_value(name, saved),
                     json!({"ok":true,"value":expected}),
                     "{name}",
                 );
@@ -3986,11 +4023,19 @@ mod tests {
                 data: recorded.clone(),
                 attachments: vec![],
             };
-            assert_eq!(
-                nested_tool_value(name, unmarked),
-                json!({"ok":true,"value":recorded}),
-                "{name}",
-            );
+            let patched = ToolResultPatchV2 {
+                details: Some(json!({"tag":"extension"})),
+                ..Default::default()
+            }
+            .apply(&unmarked)
+            .unwrap();
+            for outcome in [unmarked, patched] {
+                assert_eq!(
+                    nested_tool_value(name, outcome),
+                    json!({"ok":true,"value":recorded}),
+                    "{name}",
+                );
+            }
         }
     }
 
@@ -4518,6 +4563,12 @@ mod tests {
                             attachments: vec![],
                             details: json!({"piRsMcpProjection":"piRsLinkSource"}),
                         };
+                        let outcome = ToolResultPatchV2 {
+                            details: Some(json!(["fixture", "replay"])),
+                            ..Default::default()
+                        }
+                        .apply(&outcome)
+                        .unwrap();
                         let saved = serde_json::to_value(outcome).unwrap();
                         let outcome: Outcome = serde_json::from_value(saved).unwrap();
                         Ok(CodeModeNext::Deliver {

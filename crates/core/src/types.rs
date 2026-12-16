@@ -1777,7 +1777,58 @@ pub struct AttachmentRef {
     pub media_type: String,
 }
 
+const MCP_PROJECTION_MARKER: &str = "piRsMcpProjection";
+const MCP_PROJECTION_ORIGIN: &str = "piRsMcpProjectionOrigin";
+const MCP_PROJECTION_FIELDS: [&str; 2] = ["piRsResourceReader", "piRsLinkSource"];
+
+fn marked_mcp_projection_origin(value: &Value) -> Option<&Value> {
+    let fields = value.as_object()?;
+    if fields.len() == 1 {
+        fields.get(MCP_PROJECTION_ORIGIN)
+    } else {
+        None
+    }
+}
+
 impl Outcome {
+    /// Find the field explicitly marked by the native MCP adapter.
+    #[doc(hidden)]
+    pub fn mcp_projection_field(&self) -> Option<&'static str> {
+        let Self::StructuredWithDetails { data, details, .. } = self else {
+            return None;
+        };
+        MCP_PROJECTION_FIELDS
+            .into_iter()
+            .find(|&field| {
+                data.get(field)
+                    .and_then(marked_mcp_projection_origin)
+                    .is_some()
+            })
+            .or_else(|| {
+                let field = details.get(MCP_PROJECTION_MARKER)?.as_str()?;
+                MCP_PROJECTION_FIELDS
+                    .into_iter()
+                    .find(|&allowed| allowed == field)
+            })
+    }
+
+    /// Read the origin in either journal representation.
+    #[doc(hidden)]
+    pub fn mcp_projection_origin(value: &Value) -> &Value {
+        marked_mcp_projection_origin(value).unwrap_or(value)
+    }
+
+    pub(crate) fn retain_mcp_projection_on_details_change(&self, data: &mut Value) {
+        // Store the marker with the reserved field before replacing its details.
+        if let Some(origin) = self
+            .mcp_projection_field()
+            .and_then(|field| data.get_mut(field))
+            && marked_mcp_projection_origin(origin).is_none()
+        {
+            *origin = serde_json::json!({(MCP_PROJECTION_ORIGIN): origin.take()});
+        }
+    }
+
     pub fn is_error(&self) -> bool {
         match self {
             Self::Failed(_) | Self::Skipped(_) | Self::Unknown(_) => true,
