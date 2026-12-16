@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::before_agent_start::{ImagePromptSource, prepared_image_prompt};
+use crate::before_agent_start::{ImagePromptSource, Plan, prepared_image_prompt};
 use crate::extension::{RegisteredTool, hook};
 use crate::journal::{OVERFLOW_COMPACTION_HOOKS_STARTED, conversation_entries, ensure_settled};
 use crate::{
@@ -1677,7 +1677,7 @@ impl<'agent> Agent<'agent> {
         &self,
         session: &mut Session,
         run_id: Uuid,
-        source: Option<ImagePromptSource>,
+        source: Option<ImagePromptSource<'_>>,
         observer: &mut Observer<'_>,
     ) -> Result<()> {
         if let Some(source) = source
@@ -1688,10 +1688,17 @@ impl<'agent> Agent<'agent> {
             ))
         {
             let event = match source {
-                ImagePromptSource::Interrupted(prompt) => {
-                    // Finalize the admitted input without starting message hooks after abort.
+                ImagePromptSource::Original {
+                    prompt,
+                    edit_unless_cancelled,
+                } => {
                     let prompt = prepare_starting_images(session, prompt, observer).await?;
-                    Session::user_input_event(prompt.text, prompt.images, Some(run_id))?
+                    let event = Session::user_input_event(prompt.text, prompt.images, Some(run_id))?;
+                    if edit_unless_cancelled.is_some_and(|cancel| !cancel.is_cancelled()) {
+                        self.edit_input_event(session, event, observer).await
+                    } else {
+                        event
+                    }
                 }
                 ImagePromptSource::Prepared(source) => {
                     let event = prepared_image_prompt(session, run_id, source)?;
@@ -1699,6 +1706,83 @@ impl<'agent> Agent<'agent> {
                 }
             };
             commit(session, event, observer)?;
+        }
+        Ok(())
+    }
+
+    async fn retain_image_start_after_migration_failure(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        let plan = crate::before_agent_start::plan(session, run_id)?;
+        let source = match plan.as_ref().and_then(|(_, plan)| plan.image_prompt_record) {
+            Some(record) => ImagePromptSource::Prepared(record),
+            None => {
+                // Pre-start compaction migrates before there is a prepared plan.
+                let Some(prompt) = crate::before_agent_start::original_image_prompt(
+                    session,
+                    &session.branch(),
+                    run_id,
+                )?
+                else {
+                    return Ok(());
+                };
+                ImagePromptSource::Original {
+                    prompt,
+                    edit_unless_cancelled: Some(cancel),
+                }
+            }
+        };
+        self.commit_starting_image_prompt(session, run_id, Some(source), observer)
+            .await?;
+        if let Some((queue_cutoff, plan)) = plan
+            && !cancel.is_cancelled()
+        {
+            match self
+                .commit_preflight_messages(session, queue_cutoff, plan, cancel, observer)
+                .await
+            {
+                Err(Error::Cancelled) if cancel.is_cancelled() => {}
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn commit_preflight_messages(
+        &self,
+        session: &mut Session,
+        queue_cutoff: u64,
+        plan: Plan,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<()> {
+        if plan.captures_next_turn {
+            for (queued_at, input) in session.queued_custom_messages() {
+                if queued_at < queue_cutoff
+                    && input.delivery == crate::CustomMessageDelivery::NextTurn
+                {
+                    self.commit_turn_custom_message(session, input, cancel, observer)
+                        .await?;
+                }
+            }
+        }
+        let delivered: HashSet<_> = session
+            .branch()
+            .iter()
+            .filter_map(|record| match record.event {
+                Event::CustomMessageDelivered { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        for (id, message) in plan.messages {
+            if !delivered.contains(&id) {
+                self.commit_custom_message(session, id, message, cancel, observer)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -2707,7 +2791,10 @@ impl<'agent> Agent<'agent> {
                             &session.branch(),
                             run_id,
                         )?
-                        .map(ImagePromptSource::Interrupted)
+                        .map(|prompt| ImagePromptSource::Original {
+                            prompt,
+                            edit_unless_cancelled: None,
+                        })
                     } else {
                         source
                     };
@@ -3417,6 +3504,7 @@ impl<'agent> Agent<'agent> {
             in_process_continuation,
             mut check_turn_continuation,
         } = start;
+        let first_migrated_pass = !*migration_complete;
         let recovery = recover(session, observer);
         let mut states = match recovery {
             // An error boundary can request another activity after migration
@@ -3424,19 +3512,15 @@ impl<'agent> Agent<'agent> {
             Ok(()) if *migration_complete => session.extension_states(),
             Ok(()) => match self.migrate(session, observer) {
                 Ok(states) => states,
-                Err(error) => {
-                    // An extension image prompt is already admitted and saved in the
-                    // preflight plan. Deliver it before the migration error ends the run.
-                    // Direct images and interrupted text are carried in input.
+                Err(error @ Error::Extension { .. }) => {
                     if input.is_none()
                         && !in_process_continuation
                         && resumable_compaction_run(session).is_none_or(|(id, _, _)| id != run_id)
                     {
-                        let source = crate::before_agent_start::plan(session, run_id)?
-                            .and_then(|(_, plan)| plan.image_prompt_record)
-                            .map(ImagePromptSource::Prepared);
-                        self.commit_starting_image_prompt(session, run_id, source, observer)
-                            .await?;
+                        self.retain_image_start_after_migration_failure(
+                            session, run_id, cancel, observer,
+                        )
+                        .await?;
                     } else if let Some((content, images)) = input
                         && (!images.is_empty() || cancel.is_cancelled())
                     {
@@ -3450,6 +3534,7 @@ impl<'agent> Agent<'agent> {
                     }
                     return Err(error);
                 }
+                Err(error) => return Err(error),
             },
             Err(Error::PendingOperation(_)) => {
                 if let Some((invocation, _)) =
@@ -3499,7 +3584,7 @@ impl<'agent> Agent<'agent> {
                 ));
         let recovering_compaction =
             resumable_compaction_run(session).is_some_and(|(id, _, _)| id == run_id);
-        let plan = if !in_process_continuation && !recovering_compaction {
+        let plan = if (!in_process_continuation || first_migrated_pass) && !recovering_compaction {
             crate::before_agent_start::plan(session, run_id)?
         } else {
             None
@@ -3629,31 +3714,8 @@ impl<'agent> Agent<'agent> {
             }
         }
         if let Some((queue_cutoff, plan)) = plan {
-            if captures_next_turn {
-                for (queued_at, input) in session.queued_custom_messages() {
-                    if queued_at < queue_cutoff
-                        && input.delivery == crate::CustomMessageDelivery::NextTurn
-                    {
-                        self.commit_turn_custom_message(session, input, cancel, observer)
-                            .await?;
-                    }
-                }
-            }
-            let delivered: HashSet<_> = session
-                .branch()
-                .iter()
-                .filter_map(|record| match record.event {
-                    Event::CustomMessageDelivered { id, .. } => Some(id),
-                    _ => None,
-                })
-                .collect();
-            for (id, message) in plan.messages {
-                if delivered.contains(&id) {
-                    continue;
-                }
-                self.commit_custom_message(session, id, message, cancel, observer)
-                    .await?;
-            }
+            self.commit_preflight_messages(session, queue_cutoff, plan, cancel, observer)
+                .await?;
         }
         let mut pending = pending_reply(session, run_id);
         let scheduled_retry =
@@ -5076,7 +5138,15 @@ impl<'agent> Agent<'agent> {
         }
 
         let prefix = retention.prepare_summary(session)?;
-        let states = self.migrate(session, observer)?;
+        let states = match self.migrate(session, observer) {
+            Ok(states) => states,
+            Err(error @ Error::Extension { .. }) => {
+                self.retain_image_start_after_migration_failure(session, run_id, cancel, observer)
+                    .await?;
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         commit(
             session,
             Event::SourceEntry {

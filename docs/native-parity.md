@@ -7165,9 +7165,15 @@ hook results before preparing images. With `images.autoResize` enabled,
 Workbench uses the selected model's resize profile when available and Pi's
 defaults otherwise.
 The saved hook results and prepared input are reused on resume. If extension
-state migration fails after image preparation, Workbench records the prepared
-message with its lifecycle edits before failing the run. The message remains
-in the conversation for `get_messages` and subsequent turns. A later switch
+state migration fails during run startup, Workbench records the admitted
+image prompt with its message lifecycle edits. If migration fails before
+automatic pre-start compaction, Workbench prepares the saved original input
+with the current model's resize profile. The preflight hook has yet to run at
+that boundary, so queued next-turn messages remain pending. If a preflight
+plan was already saved, Workbench records that plan's queued next-turn messages
+and hook messages in that order after the image prompt. Migration retries and
+session resume reuse those entries by ID. They remain in the conversation for
+`get_messages` and subsequent turns. A later switch
 during `agent_start` can change the model used for the first request while the
 request and transcript keep the prepared images. When a run is cancelled during
 replay of a prior `turn_end`, automatic pre-start compaction, or

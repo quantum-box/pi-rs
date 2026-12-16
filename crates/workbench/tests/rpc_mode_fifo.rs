@@ -4765,6 +4765,10 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     );
     // Synthetic 1x1 RGB PNG.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    let expected_image = json!([
+        {"type":"text","text":"redacted image prompt"},
+        {"type":"image","mimeType":"image/png","data":PNG}
+    ]);
     let mut prompt = json!({"type":"prompt","id":"prompt","message":"gated prompt"});
     if extension_image {
         prompt["message"] = json!(format!("/ask {PNG}"));
@@ -4778,8 +4782,16 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         let disposition = if extension_image { "handled" } else { "started" };
         assert_eq!(reply["success"], true, "{reply}");
         assert_eq!(reply["data"]["disposition"], disposition, "{reply}");
-        let event = rpc.next();
-        assert_eq!(event["type"], "agent_start", "{event}");
+        loop {
+            let event = rpc.next();
+            match event["type"].as_str() {
+                Some("agent_start") => break,
+                Some("request" | "message_start" | "agent_settled") => {
+                    panic!("unexpected event before agent_start: {event}")
+                }
+                _ => {}
+            }
+        }
     }
 
     if admitted_start {
@@ -4844,15 +4856,42 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(order, expected);
     } else if hook == "migrate_error_continue" || extension_image {
         std::fs::write(root.join("release"), "").unwrap();
+        let mut image_events = Vec::new();
         loop {
             let event = rpc.next();
             assert_ne!(
                 event["type"], "request",
                 "model called after failed migration"
             );
-            if event["type"] == "agent_settled" {
-                break;
+            match event["type"].as_str() {
+                Some("agent_settled") => break,
+                Some("turn_start") if extension_image => image_events.push("turn_start"),
+                Some("message_start") if extension_image => {
+                    assert_eq!(event["message"]["role"], "user", "{event}");
+                    assert_eq!(event["message"]["content"], expected_image, "{event}");
+                    image_events.push("message_start");
+                }
+                Some("message_end") if extension_image => {
+                    assert_eq!(event["message"]["role"], "user", "{event}");
+                    assert_eq!(event["message"]["content"], expected_image, "{event}");
+                    image_events.push("message_end");
+                }
+                Some("agent_end") if extension_image => {
+                    assert_eq!(event["success"], false, "{event}");
+                    let messages = event["messages"].as_array().unwrap();
+                    assert_eq!(messages.len(), 1, "{event}");
+                    assert_eq!(messages[0]["role"], "user", "{event}");
+                    assert_eq!(messages[0]["content"], expected_image, "{event}");
+                    image_events.push("agent_end");
+                }
+                _ => {}
             }
+        }
+        if extension_image {
+            assert_eq!(
+                image_events,
+                ["turn_start", "message_start", "message_end", "agent_end"]
+            );
         }
         assert!(root.join("continuation-requested").exists());
         assert!(root.join("migration-retried").exists());
@@ -5018,10 +5057,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         assert_eq!(messages.len(), 1, "{history}");
         assert_eq!(messages[0]["role"], "user", "{history}");
         let expected = if extension_image {
-            json!([
-                {"type":"text","text":"redacted image prompt"},
-                {"type":"image","mimeType":"image/png","data":PNG}
-            ])
+            expected_image
         } else {
             json!([{"type":"text","text":edited_text}])
         };

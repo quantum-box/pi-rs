@@ -28,8 +28,11 @@ pub(crate) struct ImagePrompt {
     pub(crate) images: Vec<crate::ImageContent>,
 }
 
-pub(crate) enum ImagePromptSource {
-    Interrupted(ImagePrompt),
+pub(crate) enum ImagePromptSource<'a> {
+    Original {
+        prompt: ImagePrompt,
+        edit_unless_cancelled: Option<&'a CancellationToken>,
+    },
     Prepared(u64),
 }
 
@@ -666,7 +669,10 @@ async fn preserve_interrupted_image_prompt(
         Box::pin(agent.commit_starting_image_prompt(
             session,
             run_id,
-            Some(ImagePromptSource::Interrupted(prompt)),
+            Some(ImagePromptSource::Original {
+                prompt,
+                edit_unless_cancelled: None,
+            }),
             observer,
         ))
         .await?;
@@ -3631,6 +3637,203 @@ mod tests {
                 },
                 None => crate::InputAction::Continue,
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn migration_failure_preserves_admitted_images_and_completed_preflight() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct Migration {
+            attempts: AtomicUsize,
+            continued: AtomicBool,
+            retry_succeeds: bool,
+        }
+
+        #[async_trait::async_trait]
+        impl Extension for Migration {
+            fn id(&self) -> &str {
+                "migration"
+            }
+
+            fn migrate(
+                &self,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<Option<ExtensionState>> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 || !self.retry_succeeds {
+                    return Err("migration failed".into());
+                }
+                Ok(None)
+            }
+
+            fn handles_before_agent_start(&self) -> bool {
+                true
+            }
+
+            async fn before_agent_start(
+                &self,
+                _: &BeforeAgentStartEvent,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::BeforeAgentStartResult> {
+                Ok(crate::BeforeAgentStartResult {
+                    message: Some(message("startup supplement")),
+                    ..Default::default()
+                })
+            }
+
+            fn handles_agent_before_settle(&self) -> bool {
+                true
+            }
+
+            async fn agent_before_settle(
+                &self,
+                _: &crate::AgentBeforeSettle,
+                _: Option<&ExtensionState>,
+            ) -> ExtensionResult<crate::BoundaryDecision> {
+                Ok(crate::BoundaryDecision {
+                    should_continue: Some(!self.continued.swap(true, Ordering::SeqCst)),
+                    ..Default::default()
+                })
+            }
+        }
+
+        for (compact, retry_succeeds) in [(false, true), (false, false), (true, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("session.jsonl");
+            let mut journal = Session::open(&path).unwrap();
+            if compact {
+                seed_compaction_history(&mut journal, false);
+            }
+            let next_turn = Uuid::new_v4();
+            crate::agent::queue_custom_message(
+                &mut journal,
+                crate::QueuedCustomMessage {
+                    id: next_turn,
+                    delivery: CustomMessageDelivery::NextTurn,
+                    message: message("queued supplement"),
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+
+            let migration = Arc::new(Migration {
+                attempts: AtomicUsize::new(0),
+                continued: AtomicBool::new(false),
+                retry_succeeds,
+            });
+            let mut registry = Registry::default();
+            registry.register(migration.clone()).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let model = Capture(requests.clone());
+            let agent = Agent {
+                registry: &registry,
+                model: &model,
+                model_name: "fixture",
+                system_prompt: "base prompt",
+                limits: compaction_limits(),
+            };
+            let run_id = Uuid::new_v4();
+            let (_sender, mut inputs) = mpsc::channel::<AgentInput>(1);
+            let cancel = CancellationToken::new();
+            let mut prepared_count = 0;
+            let result = crate::with_user_image_preparer(
+                |text, mut images, _| async move {
+                    assert_eq!(images[0].data, "AA==");
+                    images[0].data = "AQ==".into();
+                    Ok((format!("{text} prepared"), images))
+                },
+                Box::pin(agent.run_correlated_with_start_and_images(
+                    &mut journal,
+                    run_id,
+                    Some("admitted image".into()),
+                    vec![crate::ImageContent {
+                        data: "AA==".into(),
+                        mime_type: "image/png".into(),
+                    }],
+                    &mut inputs,
+                    &cancel,
+                    &mut |_| assert!(!compact, "compaction failure started a turn"),
+                    &mut |event| {
+                        if let crate::AgentEvent::Notification(Notification::Committed(record)) = event
+                            && matches!(&record.event, Event::UserWithImages { input_id, .. } if *input_id == Some(run_id))
+                        {
+                            prepared_count += 1;
+                        }
+                    },
+                )),
+            )
+            .await;
+            if retry_succeeds {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Extension { ref message, .. })
+                    if message == "migration failed"),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(prepared_count, 1);
+            assert_eq!(
+                migration.attempts.load(Ordering::SeqCst),
+                if compact { 1 } else { 2 }
+            );
+            let initial_request_count = usize::from(retry_succeeds);
+            assert_eq!(requests.lock().unwrap().len(), initial_request_count);
+            drop(journal);
+
+            let mut reopened = Session::open(&path).unwrap();
+            assert_eq!(reopened.pending_before_agent_start_run(), None);
+            assert_eq!(
+                reopened.queued_custom_messages().len(),
+                usize::from(compact)
+            );
+            reopened.auto_compaction_control().set_enabled(false);
+            let registry = Registry::default();
+            let agent = Agent {
+                registry: &registry,
+                ..agent
+            };
+            Box::pin(agent.run(
+                &mut reopened,
+                Some("next request".into()),
+                &mut mpsc::channel::<String>(1).1,
+                &cancel,
+                &mut |_| {},
+            ))
+            .await
+            .unwrap();
+
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), initial_request_count + 1);
+            for request in requests.iter() {
+                let mut retained = request.iter().filter_map(|message| match message {
+                    Message::UserWithImages { content, images } => {
+                        assert_eq!(images.len(), 1);
+                        assert_eq!(images[0].data, "AQ==");
+                        Some(content.as_str())
+                    }
+                    Message::User { content }
+                        if matches!(
+                            content.as_str(),
+                            "queued supplement" | "startup supplement" | "next request"
+                        ) =>
+                    {
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                });
+                assert_eq!(retained.next(), Some("admitted image prepared"));
+                if compact {
+                    assert_eq!(
+                        retained.collect::<Vec<_>>(),
+                        ["next request", "queued supplement"]
+                    );
+                } else {
+                    assert_eq!(retained.next(), Some("queued supplement"));
+                    assert_eq!(retained.next(), Some("startup supplement"));
+                    assert!(retained.all(|text| text == "next request"));
+                }
+            }
         }
     }
 
