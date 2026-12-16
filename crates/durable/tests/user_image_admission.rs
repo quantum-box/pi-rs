@@ -2766,6 +2766,126 @@ fn task_fitted_images_replay_atomically_after_concurrent_conversation_write() {
 }
 
 #[test]
+fn cancelled_staged_image_is_not_replayed_after_conversation_conflict() {
+    use pi_rs_durable::task::{
+        Checkpoint, Task, TaskOwner, TaskState,
+        scheduler::{Handler, Registry, Step},
+    };
+    use pi_rs_durable::task_scheduler::TickReservation;
+    use std::sync::atomic::AtomicUsize;
+
+    struct SubmitImage {
+        fit: UserImageAdmission,
+        first_cancel: CancellationToken,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Handler for SubmitImage {
+        fn run(&self, _: &Task) -> Result<Step, String> {
+            unreachable!()
+        }
+
+        fn run_with_documents(
+            &self,
+            _: &Task,
+            docs: &mut pi_rs_durable::document::TaskDocuments<'_>,
+        ) -> Result<Step, String> {
+            let cancel = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.first_cancel.clone()
+            } else {
+                CancellationToken::new()
+            };
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(docs.submit_fitted_user_blocks(
+                    Some("image-request".into()),
+                    vec![image_block()],
+                    &self.fit,
+                    Default::default(),
+                    None,
+                    None,
+                    &cancel,
+                ))
+                .map_err(|error| error.to_string())?;
+            let address = tx_address();
+            docs.get(&address).unwrap();
+            docs.put(
+                &address,
+                json!({"staged":true}).as_object().unwrap().clone(),
+            )
+            .unwrap();
+            Ok(Step::Succeed(json!(null)))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let mut harness = Harness::open_paused(&path, options()).unwrap();
+    let adapter = Arc::new(Adapter::default());
+    harness.install_provider_adapter(adapter.clone()).unwrap();
+    let id = harness.create_conversation(config("first")).unwrap();
+    harness.select_provider_adapter(id, true).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cancel = CancellationToken::new();
+    let mut registry = Registry::default();
+    registry.register(
+        "image-race",
+        true,
+        SubmitImage {
+            fit: UserImageAdmission::new(Arc::new(Processor::default())),
+            first_cancel: cancel.clone(),
+            calls: calls.clone(),
+        },
+    );
+    let mut tasks = harness.attach_tasks(registry).unwrap();
+    let task = Task::new(
+        Uuid::new_v4(),
+        TaskOwner::Conversation(id),
+        Checkpoint {
+            phase: "start".into(),
+            data: json!(null),
+        },
+        3,
+    )
+    .unwrap()
+    .registered("image-race".into(), true);
+    tasks.submit(&task).unwrap();
+    let TickReservation::Invocation(job) = tasks.reserve_tick(0).unwrap() else {
+        panic!("missing image task invocation");
+    };
+    let completed = job.execute().unwrap();
+    harness
+        .submit_write(id, None, "app.concurrent".into(), None)
+        .unwrap();
+    cancel.cancel();
+    assert!(tasks.settle_invocation(completed).unwrap());
+    tasks.tick(0).unwrap();
+    assert!(matches!(
+        tasks.get(task.id()).unwrap().unwrap().state(),
+        TaskState::Failed(reason) if reason.contains("image admission interrupted")
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(harness.conversation(id).unwrap().submissions.is_empty());
+    let store = durable_store::Store::open(&path).unwrap();
+    assert!(store.list(b"runtime/task-input-wake/").unwrap().is_empty());
+    assert!(
+        pi_rs_durable::document::Documents::new(&store)
+            .get(&tx_address())
+            .unwrap()
+            .is_none()
+    );
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(harness.resume_conversation(id, &CancellationToken::new()))
+        .unwrap();
+    assert!(adapter.dispatched.lock().unwrap().is_empty());
+}
+
+#[test]
 fn task_fitted_images_require_same_session_authority_before_processing() {
     use durable_store::Store;
     use pi_rs_durable::session_membership::SessionMembership;
@@ -3959,6 +4079,7 @@ async fn transaction_fitted_duplicate_preserves_notes_and_skips_processing() {
 
 enum FinalImageAdmissionChange {
     Cancel(CancellationToken),
+    CancelAndShrink(CancellationToken),
     ShrinkProfile { reject: bool },
 }
 
@@ -3966,7 +4087,7 @@ struct MutableProfileAdapter {
     width: std::sync::atomic::AtomicU32,
     reads_until_change: std::sync::atomic::AtomicU32,
     image_admissions: std::sync::atomic::AtomicUsize,
-    final_admission_change: Option<FinalImageAdmissionChange>,
+    admission_change: Option<(usize, FinalImageAdmissionChange)>,
 }
 
 impl MutableProfileAdapter {
@@ -3975,7 +4096,7 @@ impl MutableProfileAdapter {
             width: width.into(),
             reads_until_change: 0.into(),
             image_admissions: 0.into(),
-            final_admission_change: None,
+            admission_change: None,
         }
     }
 }
@@ -3983,16 +4104,23 @@ impl MutableProfileAdapter {
 impl ProviderAdapter for MutableProfileAdapter {
     fn validate_image_admission(&self, _: &ProviderResultRequest) -> Result<(), Error> {
         use std::sync::atomic::Ordering::SeqCst;
-        if self.image_admissions.fetch_add(1, SeqCst) == 1 {
-            match &self.final_admission_change {
-                Some(FinalImageAdmissionChange::Cancel(cancel)) => cancel.cancel(),
-                Some(FinalImageAdmissionChange::ShrinkProfile { reject }) => {
+        let call = self.image_admissions.fetch_add(1, SeqCst);
+        if let Some((change_at, change)) = &self.admission_change
+            && call == *change_at
+        {
+            match change {
+                FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
+                FinalImageAdmissionChange::CancelAndShrink(cancel) => {
+                    self.width.store(6, SeqCst);
+                    cancel.cancel();
+                    return Err(Error::Config("image fitted to the old profile".into()));
+                }
+                FinalImageAdmissionChange::ShrinkProfile { reject } => {
                     self.width.store(6, SeqCst);
                     if *reject {
                         return Err(Error::Config("image fitted to the old profile".into()));
                     }
                 }
-                None => {}
             }
         }
         Ok(())
@@ -4080,13 +4208,32 @@ fn task_image_profile_changed_while_sqlite_writer_is_busy_follows_replay_policy(
 }
 
 #[test]
+fn task_image_cancellation_takes_precedence_over_profile_change_and_rejection() {
+    for timing in [
+        ImageSettlementTiming::InitialValidation,
+        ImageSettlementTiming::FinalValidation,
+    ] {
+        check_task_image_settlement(
+            FinalImageAdmissionChange::CancelAndShrink(CancellationToken::new()),
+            true,
+            timing,
+        );
+    }
+}
+
+#[test]
 fn task_image_rejected_after_profile_change_follows_replay_policy() {
     for replay_safe in [true, false] {
-        check_task_image_settlement(
-            FinalImageAdmissionChange::ShrinkProfile { reject: true },
-            replay_safe,
+        for timing in [
+            ImageSettlementTiming::InitialValidation,
             ImageSettlementTiming::FinalValidation,
-        );
+        ] {
+            check_task_image_settlement(
+                FinalImageAdmissionChange::ShrinkProfile { reject: true },
+                replay_safe,
+                timing,
+            );
+        }
     }
 }
 
@@ -4101,6 +4248,7 @@ fn task_image_cancelled_after_sqlite_acquires_writer_rolls_back_the_step() {
 }
 
 enum ImageSettlementTiming {
+    InitialValidation,
     FinalValidation,
     #[cfg(feature = "test-hooks")]
     WriterBusy,
@@ -4126,6 +4274,7 @@ fn check_task_image_settlement(
     struct SubmitImage {
         fit: UserImageAdmission,
         cancel: CancellationToken,
+        allow_initial_rejection: bool,
     }
 
     impl Handler for SubmitImage {
@@ -4138,7 +4287,7 @@ fn check_task_image_settlement(
             _: &Task,
             docs: &mut TaskDocuments<'_>,
         ) -> Result<Step, String> {
-            tokio::runtime::Builder::new_current_thread()
+            let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
@@ -4150,8 +4299,14 @@ fn check_task_image_settlement(
                     None,
                     None,
                     &self.cancel,
-                ))
-                .expect("initial image validation must succeed");
+                ));
+            if let Err(error) = result {
+                assert!(
+                    self.allow_initial_rejection,
+                    "initial image validation: {error}"
+                );
+                return Ok(Step::Fail(error.to_string()));
+            }
 
             let address = tx_address();
             docs.get(&address).unwrap();
@@ -4169,12 +4324,15 @@ fn check_task_image_settlement(
     let mut h = Harness::open_paused(&path, options()).unwrap();
     let mut adapter = MutableProfileAdapter::new(12);
     let cancel = match &change {
-        FinalImageAdmissionChange::Cancel(cancel) => cancel.clone(),
+        FinalImageAdmissionChange::Cancel(cancel)
+        | FinalImageAdmissionChange::CancelAndShrink(cancel) => cancel.clone(),
         FinalImageAdmissionChange::ShrinkProfile { .. } => CancellationToken::new(),
     };
+    let initial_validation = matches!(timing, ImageSettlementTiming::InitialValidation);
+    let expected_initial_validations = if initial_validation { 1 } else { 2 };
     let writer_change: Option<FinalImageAdmissionChange> = match timing {
-        ImageSettlementTiming::FinalValidation => {
-            adapter.final_admission_change = Some(change);
+        ImageSettlementTiming::InitialValidation | ImageSettlementTiming::FinalValidation => {
+            adapter.admission_change = Some((usize::from(!initial_validation), change));
             None
         }
         #[cfg(feature = "test-hooks")]
@@ -4194,6 +4352,7 @@ fn check_task_image_settlement(
         SubmitImage {
             fit: UserImageAdmission::new(processor.clone()),
             cancel: cancel.clone(),
+            allow_initial_rejection: initial_validation,
         },
     );
     let mut tasks = h.attach_tasks(registry).unwrap();
@@ -4253,6 +4412,9 @@ fn check_task_image_settlement(
                 let writer = writer.try_recv().unwrap();
                 match change {
                     FinalImageAdmissionChange::Cancel(cancel) => cancel.cancel(),
+                    FinalImageAdmissionChange::CancelAndShrink(_) => {
+                        unreachable!("combined changes are tested during admission")
+                    }
                     FinalImageAdmissionChange::ShrinkProfile { .. } => {
                         adapter.width.store(6, SeqCst)
                     }
@@ -4265,7 +4427,10 @@ fn check_task_image_settlement(
         Some(_) => unreachable!("writer contention requires test hooks"),
     }
 
-    assert_eq!(adapter.image_admissions.load(SeqCst), 2);
+    assert_eq!(
+        adapter.image_admissions.load(SeqCst),
+        expected_initial_validations,
+    );
     assert_eq!(processor.0.lock().unwrap().as_slice(), &[12]);
     let after = h.conversation(id).unwrap();
     assert!(after.submissions.is_empty());
@@ -4291,7 +4456,10 @@ fn check_task_image_settlement(
             tasks.get(task.id()).unwrap().unwrap().state(),
             TaskState::Succeeded(_)
         ));
-        assert_eq!(adapter.image_admissions.load(SeqCst), 4);
+        assert_eq!(
+            adapter.image_admissions.load(SeqCst),
+            expected_initial_validations + 2,
+        );
         assert_eq!(processor.0.lock().unwrap().as_slice(), &[12, 6]);
         let committed = h.conversation(id).unwrap();
         assert_eq!(committed.submissions.len(), 1);
