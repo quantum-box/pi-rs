@@ -3272,7 +3272,7 @@ async fn execute(
         let mut arguments = std::mem::take(&mut args.prompt);
         let mut first_message = true;
         arguments.retain(|argument| {
-            if argument.starts_with('@') && argument.len() > 1 {
+            if argument.starts_with('@') {
                 return true;
             }
             if std::mem::take(&mut first_message) {

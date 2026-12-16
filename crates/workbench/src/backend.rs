@@ -25,6 +25,13 @@ mod queue;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub(super) enum AutocompleteSuggestionFiles {
+    Attachment,
+    Path,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(super) enum TranscriptMarkdownKind {
     User,
     Assistant,
@@ -105,11 +112,15 @@ enum Request {
         providers: Vec<pi_rs::AutocompleteCallback>,
         call: pi_rs::AutocompleteCall,
         fallback: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        fallback_files: Option<AutocompleteSuggestionFiles>,
     },
     AutocompleteFallback {
         id: Uuid,
         query: Uuid,
         reply: Option<pi_rs::AutocompleteReply>,
+        #[serde(default)]
+        files: Option<AutocompleteSuggestionFiles>,
     },
     CancelAutocomplete {
         id: Uuid,
@@ -1408,6 +1419,17 @@ async fn run_worker(
         .await;
     }
     super::startup_ready(&mut ready);
+    if args.terminal_managed_worker {
+        // Slash catalogs can also offer literal paths. The worker owns the
+        // inventory of registered extension commands.
+        let names: Vec<_> = runtime
+            .registry
+            .registered_commands()
+            .into_iter()
+            .map(|command| command.invocation_name)
+            .collect();
+        output(json!({"type":"autocomplete_extension_commands","names":names}));
+    }
     notify_worker_start(
         &args,
         &runtime,
@@ -3032,7 +3054,10 @@ impl TranscriptRenderRecord {
     }
 }
 
-type AutocompleteFallback = (Uuid, oneshot::Sender<Option<pi_rs::AutocompleteReply>>);
+type AutocompleteFallback = (
+    Uuid,
+    oneshot::Sender<Option<(pi_rs::AutocompleteReply, Option<AutocompleteSuggestionFiles>)>>,
+);
 
 struct AutocompleteTask {
     id: Uuid,
@@ -3048,15 +3073,16 @@ impl AutocompleteTask {
     }
 }
 
-async fn resolve_terminal_autocomplete<F, Fut>(
+async fn resolve_terminal_autocomplete<F, Fut, P>(
     registry: &pi_rs::Registry,
     providers: &[pi_rs::AutocompleteCallback],
     call: &pi_rs::AutocompleteCall,
     fallback: F,
-) -> Option<pi_rs::AutocompleteResolution>
+) -> Option<(pi_rs::AutocompleteResolution, pi_rs::AutocompleteProvenance<P>)>
 where
     F: Fn(pi_rs::AutocompleteCall) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteReply>> + Send,
+    Fut: std::future::Future<Output = Option<pi_rs::AutocompleteFallback<P>>> + Send,
+    P: Send,
 {
     use std::time::Duration;
 
@@ -3072,7 +3098,7 @@ where
         };
         return tokio::time::timeout(
             Duration::from_secs(60),
-            registry.autocomplete_resolution_with_timeout(
+            registry.autocomplete_resolution_with_provenance(
                 providers,
                 call,
                 fallback,
@@ -3086,11 +3112,44 @@ where
 
     tokio::time::timeout(
         Duration::from_secs(1),
-        registry.autocomplete_resolution_with(providers, call, fallback),
+        registry.autocomplete_resolution_with_provenance(
+            providers,
+            call,
+            fallback,
+            Duration::from_millis(300),
+        ),
     )
     .await
     .ok()
     .flatten()
+}
+
+fn native_file_suggestions(
+    reply: &pi_rs::AutocompleteReply,
+    sources: &[pi_rs::AutocompleteSource<Option<pi_rs::AutocompleteReply>>],
+) -> Option<pi_rs::AutocompleteReply> {
+    use pi_rs::AutocompleteReply::Suggestions;
+
+    let Suggestions { prefix, items } = reply else {
+        return None;
+    };
+    let mut native = Vec::new();
+    for source in sources
+        .iter()
+        .filter(|source| source.from_original_draft)
+        .filter_map(|source| source.metadata.as_ref())
+    {
+        if let Suggestions { prefix: searched, items: rows } = source
+            && searched == prefix
+        {
+            for row in rows {
+                if items.iter().any(|item| item.value == row.value) && !native.contains(row) {
+                    native.push(row.clone());
+                }
+            }
+        }
+    }
+    (!native.is_empty()).then(|| Suggestions { prefix: prefix.clone(), items: native })
 }
 
 #[cfg(test)]
@@ -3367,6 +3426,7 @@ fn read_requests(
                     providers,
                     call,
                     fallback,
+                    fallback_files,
                 } => {
                     drop(autocomplete.take());
                     if !terminal_managed || providers.len() > 32 || !call.valid_input() {
@@ -3379,17 +3439,26 @@ fn read_requests(
                     let task = runtime.spawn(async move {
                         let fallback_for = |delegated: pi_rs::AutocompleteCall| {
                             let same = delegated == call;
-                            let fallback = same.then(|| fallback.clone()).flatten();
+                            let fallback = same
+                                .then(|| fallback.clone().map(|reply| (reply, fallback_files)))
+                                .flatten();
                             let replies = &replies;
                             async move {
-                                if same {
-                                    return fallback;
-                                }
-                                let query = Uuid::new_v4();
-                                let (send, receive) = oneshot::channel();
-                                *replies.lock().expect("autocomplete fallback") = Some((query, send));
-                                output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
-                                receive.await.ok().flatten()
+                                let response = if same {
+                                    fallback
+                                } else {
+                                    let query = Uuid::new_v4();
+                                    let (send, receive) = oneshot::channel();
+                                    *replies.lock().expect("autocomplete fallback") = Some((query, send));
+                                    output(json!({"type":"autocomplete_fallback","id":id,"query":query,"call":delegated}));
+                                    receive.await.ok().flatten()
+                                };
+                                response.map(|(reply, files)| pi_rs::AutocompleteFallback {
+                                    metadata: (files == Some(AutocompleteSuggestionFiles::Attachment))
+                                        .then(|| reply.clone()),
+                                    path_suggestions: files == Some(AutocompleteSuggestionFiles::Path),
+                                    reply,
+                                })
                             }
                         };
                         let reply = resolve_terminal_autocomplete(
@@ -3397,13 +3466,20 @@ fn read_requests(
                         ).await;
                         output(json!({
                             "type":"autocomplete_result", "id":id,
-                            "reply":reply.as_ref().map(|result| &result.reply),
-                            "native_fallback":reply.is_none_or(|result| result.used_original_fallback),
+                            "reply":reply.as_ref().map(|(result, _)| &result.reply),
+                            "native_fallback":reply.as_ref().is_none_or(|(result, _)| result.used_original_fallback),
+                            "native_file_suggestions":reply.as_ref().and_then(|(result, provenance)| native_file_suggestions(&result.reply, &provenance.sources)),
+                            "path_rows":reply.as_ref().map(|(_, provenance)| &provenance.path_rows),
                         }));
                     });
                     autocomplete = Some(AutocompleteTask { id, task, pending });
                 }
-                Request::AutocompleteFallback { id, query, reply } => {
+                Request::AutocompleteFallback {
+                    id,
+                    query,
+                    reply,
+                    files,
+                } => {
                     if let Some(task) = &autocomplete
                         && task.id == id
                     {
@@ -3413,7 +3489,7 @@ fn read_requests(
                             .is_some_and(|(current, _)| *current == query)
                             && let Some((_, send)) = pending.take()
                         {
-                            let _ = send.send(reply);
+                            let _ = send.send(reply.map(|reply| (reply, files)));
                         }
                     }
                 }
