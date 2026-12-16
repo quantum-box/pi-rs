@@ -2153,6 +2153,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         include_bytes!("../../workbench/tests/fixtures/gemini-decision-images/sample.png"),
     )
     .unwrap();
+    std::fs::write(workspace.join("block.txt"), "saved block output").unwrap();
     let start_output = workspace.join("start-output");
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
@@ -2160,7 +2161,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
-        for index in 0..7 {
+        for index in 0..9 {
             let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
             let mut names = request["tools"]
                 .as_array()
@@ -2168,7 +2169,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 .flatten()
                 .filter_map(|tool| tool["name"].as_str())
                 .collect::<Vec<_>>();
-            if (1..=5).contains(&index) {
+            if (1..=5).contains(&index) || index >= 7 {
                 names.sort_unstable();
                 assert_eq!(names, ["bash", "read"], "{request}");
             } else {
@@ -2202,12 +2203,22 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 5 => {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"child answer"}]})
                 }
-                _ => {
+                6 => {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"parent answer"}]})
+                }
+                7 => {
+                    json!({"type":"function_call","id":"fc_reopened_read","call_id":"call_reopened_read","name":"read","arguments":"{\"path\":\"block.txt\"}"})
+                }
+                _ => {
+                    assert!(
+                        request["input"].to_string().contains("saved block output"),
+                        "{request}"
+                    );
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"reopened child answer"}]})
                 }
             };
             let mut events = Vec::new();
-            if index < 5 {
+            if output["type"] == "function_call" {
                 let mut added = output.clone();
                 added["arguments"] = json!("");
                 events.push(
@@ -2215,11 +2226,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 );
                 events.push(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":output["id"],"delta":output["arguments"]}));
             } else {
-                let text = if index == 5 {
-                    "child answer"
-                } else {
-                    "parent answer"
-                };
+                let text = &output["content"][0]["text"];
                 events.push(
                     json!({"type":"response.output_text.delta","output_index":0,"delta":text}),
                 );
@@ -2232,28 +2239,30 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
-    let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-        .env("OPENAI_API_KEY", "fixture-key")
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "--endpoint",
-            &endpoint,
-            "--model",
-            "fixture",
-            "--rpc",
-            "--foreground-child-tool",
-            "bash",
-            "--foreground-child-tool",
-            "read",
-            "--coding-tools",
-        ])
-        .arg(&workspace)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let start_rpc = |session_args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .env("OPENAI_API_KEY", "fixture-key")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "--endpoint",
+                &endpoint,
+                "--rpc",
+                "--foreground-child-tool",
+                "bash",
+                "--foreground-child-tool",
+                "read",
+                "--coding-tools",
+            ])
+            .arg(&workspace)
+            .args(session_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut rpc = start_rpc(&["--model", "fixture"]);
     let mut stdin = rpc.stdin.take().unwrap();
     let stdout = BufReader::new(rpc.stdout.take().unwrap());
     let (send, receive) = mpsc::channel();
@@ -2395,7 +2404,6 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
         String::from_utf8_lossy(&output.stderr)
     );
     reader.join().unwrap();
-    provider.join().unwrap();
     let mismatch = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
         .env("OPENAI_API_KEY", "fixture-key")
         .arg("--db")
@@ -2415,27 +2423,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     assert!(!mismatch.status.success());
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("different provider route"));
     let read_saved = |session_args: &[&str]| {
-        let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
-            .env("OPENAI_API_KEY", "fixture-key")
-            .arg("--db")
-            .arg(&db)
-            .args([
-                "--endpoint",
-                &endpoint,
-                "--rpc",
-                "--foreground-child-tool",
-                "bash",
-                "--foreground-child-tool",
-                "read",
-                "--coding-tools",
-            ])
-            .arg(&workspace)
-            .args(session_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut rpc = start_rpc(session_args);
         {
             let mut stdin = rpc.stdin.take().unwrap();
             for request in [
@@ -2472,6 +2460,51 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     assert_eq!(listing["data"]["conversationIds"], json!([]));
     assert_eq!(denied["success"], false, "{denied}");
     assert!(denied.get("data").is_none());
+
+    // Opening the child directly selects the adapter which stores tool output
+    // in a separate transcript block binding.
+    let mut direct_child = start_rpc(&["--conversation", child.as_str().unwrap()]);
+    writeln!(
+        direct_child.stdin.take().unwrap(),
+        "{}",
+        json!({"type":"prompt","message":"read block.txt"})
+    )
+    .unwrap();
+    let direct_frames = frames(direct_child.wait_with_output().unwrap());
+    assert!(
+        direct_frames
+            .iter()
+            .any(|frame| { frame["type"] == "agent_end" && frame["success"] == true })
+    );
+    provider.join().unwrap();
+
+    let (_, _, reopened) = read_saved(&["--conversation", &root]);
+    assert_eq!(reopened["success"], true, "{reopened}");
+    let messages = reopened["data"]["messages"].as_array().unwrap();
+    assert!(messages.len() <= 32);
+    assert!(messages.iter().any(|message| {
+        message["role"] == "assistant"
+            && message["calls"].as_array().is_some_and(|calls| {
+                calls.iter().any(|call| {
+                    call["name"] == "read"
+                        && call["arguments"]
+                            .as_str()
+                            .is_some_and(|args| args.contains("block.txt"))
+                })
+            })
+    }));
+    let saved_blocks: Vec<_> = messages
+        .iter()
+        .filter(|message| {
+            message["contentBlocks"]
+                == json!([
+                    {"type":"text","text":"saved block output"}
+                ])
+        })
+        .collect();
+    assert_eq!(saved_blocks.len(), 1, "{messages:?}");
+    assert_eq!(saved_blocks[0]["role"], "tool");
+    assert_eq!(saved_blocks[0]["content"], "");
 }
 
 #[test]
