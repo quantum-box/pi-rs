@@ -1,6 +1,7 @@
 //! JSONL control over the same subprocess and journal as the terminal UI.
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,45 @@ const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
 struct PreparedTransition {
     next: Cli,
     resume_id: Option<uuid::Uuid>,
+}
+
+enum TransitionPreparation {
+    WaitingForCatalog(Option<PathBuf>),
+    Running(mpsc::Receiver<Result<PreparedTransition>>),
+}
+
+impl TransitionPreparation {
+    fn start(args: &Cli, path: Option<PathBuf>) -> Self {
+        let mut next = args.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = if let Some(path) = path {
+                switch_session(&mut next, &path).map(Some)
+            } else {
+                prepare_new_session_draft(&mut next).map(|()| None)
+            }
+            .map(|resume_id| PreparedTransition { next, resume_id });
+            let _ = sender.send(result);
+        });
+        Self::Running(receiver)
+    }
+
+    fn poll(&mut self, args: &Cli, listing_pending: bool) -> Option<Result<PreparedTransition>> {
+        match self {
+            Self::WaitingForCatalog(path) if !listing_pending => {
+                *self = Self::start(args, path.take());
+                None
+            }
+            Self::WaitingForCatalog(_) => None,
+            Self::Running(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
+                    "session transition worker stopped".into(),
+                ))),
+                Err(mpsc::TryRecvError::Empty) => None,
+            },
+        }
+    }
 }
 
 pub(super) fn run(
@@ -116,7 +156,7 @@ pub(super) fn run(
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
     let mut model_queries = Vec::<PendingModelListing>::new();
-    let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
+    let mut transition: Option<(Value, TransitionPreparation)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
     let mut startup_drain = None;
@@ -157,14 +197,8 @@ pub(super) fn run(
                 defer_transition_request(request, &mut deferred)?;
             }
         }
-        if let Some((_, receiver)) = &transition {
-            let result = match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
-                    "session transition worker stopped".into(),
-                ))),
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
+        if let Some((_, preparation)) = &mut transition {
+            let result = preparation.poll(&args, !model_queries.is_empty());
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
                 let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
@@ -512,7 +546,6 @@ pub(super) fn run(
             && (deferred_clear
                 || deferred.front().is_some_and(|request| {
                     !mode_blocks_dispatch(request, mode_application_pending)
-                        && (model_queries.is_empty() || !waits_for_model_catalog(&args, request))
                         && (pending_modes.is_empty() || !mode_waits_for_settings(request, &worker))
                 }));
         let request = if from_deferred {
@@ -598,8 +631,6 @@ pub(super) fn run(
         if pending_start.is_some() {
             cancel_startup_operations(&request, &mut deferred, response)?;
         }
-        let waiting_for_model_catalog =
-            !model_queries.is_empty() && waits_for_model_catalog(&args, &request);
         // Registered commands can bypass input hooks and outstanding queue
         // controls. Ordinary prompts, including slash text, still obey the FIFO.
         let startup_blocked = pending_start
@@ -647,7 +678,6 @@ pub(super) fn run(
         if transition.is_none()
             && active_command.is_none()
             && (startup_blocked
-                || waiting_for_model_catalog
                 || pending_thinking.is_some()
                 || clear_with_reads_pending
                 || mode_blocks_dispatch(&request, mode_application_pending)
@@ -656,9 +686,7 @@ pub(super) fn run(
             && !bypasses_deferred(&request)
         {
             let shutdown = request["type"] == "shutdown";
-            let limit_error = if waiting_for_model_catalog {
-                "too many commands waiting for model discovery"
-            } else if pending_start.is_some() {
+            let limit_error = if pending_start.is_some() {
                 "too many commands waiting for session startup"
             } else {
                 "too many commands waiting for mode application"
@@ -754,21 +782,18 @@ pub(super) fn run(
                 )? {
                     return Ok(None);
                 }
-                let mut next = args.clone();
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = if let Some(path) = path {
-                        switch_session(&mut next, &path).map(Some)
+                // Accept the transition while idle so abort and shutdown can
+                // cancel it even before its catalog is ready.
+                let preparation =
+                    if !model_queries.is_empty() && transition_uses_model_catalog(&args) {
+                        TransitionPreparation::WaitingForCatalog(path)
                     } else {
-                        prepare_new_session_draft(&mut next).map(|()| None)
-                    }
-                    .map(|resume_id| PreparedTransition { next, resume_id });
-                    let _ = sender.send(result);
-                });
-                Ok(Some(receiver))
+                        TransitionPreparation::start(&args, path)
+                    };
+                Ok(Some(preparation))
             })();
             match prepared {
-                Ok(Some(receiver)) => transition = Some((request, receiver)),
+                Ok(Some(preparation)) => transition = Some((request, preparation)),
                 Ok(None) => response(&request, Ok(Some(json!({"cancelled":true}))))?,
                 Err(error) => {
                     startup_drain = Some(fail_transition(
@@ -1246,15 +1271,12 @@ struct StartupDrain {
 }
 
 // A transition clones the catalogs before resolving its model scope and defaults.
-fn waits_for_model_catalog(args: &Cli, request: &Value) -> bool {
-    matches!(
-        request["type"].as_str(),
-        Some("new_session" | "switch_session")
-    ) && (args.ollama_catalog_scope().is_some()
+fn transition_uses_model_catalog(args: &Cli) -> bool {
+    args.ollama_catalog_scope().is_some()
         || args
             .model_profiles
             .providers()
-            .any(|provider| keeps_relay_catalog(args, &provider)))
+            .any(|provider| keeps_relay_catalog(args, &provider))
 }
 
 fn bypasses_deferred(request: &Value) -> bool {

@@ -8545,6 +8545,170 @@ fn rpc_model_discovery_does_not_block_other_commands() {
     assert!(status.success());
 }
 
+#[tokio::test]
+async fn rpc_model_listing_preserves_switch_rejection_and_shutdown() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const CHUNK: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture\"},\"finish_reason\":null}]}\n\n";
+    const FINISH: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target.jsonl");
+    Session::open(&target)
+        .unwrap()
+        .set_working_directory(root.path())
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (chat_socket, chat_ready) = tokio::sync::oneshot::channel();
+    let (list_socket, list_ready) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let mut chat_socket = Some(chat_socket);
+        let socket = handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            if first.starts_with("GET /v1/models ") {
+                return Some(socket);
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+            reader.read_exact(&mut vec![0; content_length]).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CHUNK}",
+                CHUNK.len() + FINISH.len()
+            )
+            .unwrap();
+            chat_socket.take().unwrap().send(socket).unwrap();
+            None
+        });
+        list_socket.send(socket).unwrap();
+    });
+
+    let mut child = tokio::process::Command::from(relay_fixture_cli(root.path(), false))
+        .args([
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "off",
+            "--endpoint",
+            &endpoint,
+            "--no-extensions",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next_event = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("RPC event timed out")
+            .unwrap()
+            .expect("RPC stdout closed");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    input
+        .write_all(b"{\"type\":\"prompt\",\"message\":\"start streaming\"}\n")
+        .await
+        .unwrap();
+    let mut chat = tokio::time::timeout(Duration::from_secs(10), chat_ready)
+        .await
+        .expect("chat request timed out")
+        .unwrap();
+    while next_event().await["assistantMessageEvent"]["type"] != "text_delta" {}
+
+    input
+        .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
+        .await
+        .unwrap();
+    let listing = tokio::time::timeout(Duration::from_secs(5), list_ready)
+        .await
+        .expect("model listing request timed out")
+        .unwrap();
+    let switch = json!({"type":"switch_session","id":"busy-switch","sessionPath":target});
+    input
+        .write_all(format!("{switch}\n").as_bytes())
+        .await
+        .unwrap();
+    let rejected = loop {
+        let event = next_event().await;
+        assert_ne!(event["id"], "list", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "busy-switch" {
+            break event;
+        }
+    };
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert_eq!(
+        rejected["error"], "wait for the current operation before switching sessions",
+        "{rejected}"
+    );
+
+    chat.write_all(FINISH.as_bytes()).unwrap();
+    drop(chat);
+    while next_event().await["type"] != "agent_settled" {}
+
+    let switch = json!({"type":"switch_session","id":"idle-switch","sessionPath":target});
+    input
+        .write_all(format!("{switch}\n{{\"type\":\"shutdown\",\"id\":\"stop\"}}\n").as_bytes())
+        .await
+        .unwrap();
+    for id in ["idle-switch", "stop"] {
+        let reply = loop {
+            let event = next_event().await;
+            if event["type"] == "response" {
+                break event;
+            }
+        };
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        if id == "idle-switch" {
+            assert_eq!(reply["data"]["cancelled"], true, "{reply}");
+        }
+    }
+    // Keep stdin and the unanswered HTTP request open until the child exits.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("explicit shutdown waited for the model listing")
+            .unwrap()
+            .success()
+    );
+    drop(input);
+    drop(listing);
+    server.join().unwrap();
+}
+
 #[test]
 fn rpc_workspace_switch_defers_thinking_levels_and_orders_session_commands() {
     let root = tempfile::tempdir().unwrap();
