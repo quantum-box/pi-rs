@@ -649,16 +649,20 @@ pub(crate) fn restart_park_subject_evidence(
         return Ok(None);
     }
 
-    // The park result must have committed with the task's transition out of
-    // the dispatch reservation. Rewriting either record breaks this join.
+    // The original park result must have committed with this task.
     let (Some(intent_commit), Some(result_commit)) = (
         store.commit_for_version(&intent_key, intent_entry.version)?,
-        store.commit_for_version(&result_key, result_entry.version)?,
+        crate::task_scheduler::replay_safe_subject_result_commit(
+            store,
+            task.id(),
+            &result_key,
+            result_entry.version,
+        )?,
     ) else {
         return Ok(None);
     };
-    if store.next_commit_for_key(&crate::task_store::key(task.id()), intent_commit)?
-        != Some(result_commit)
+    if intent_commit >= result_commit
+        || store.first_commit_for_key(&intent_key)? != Some(intent_commit)
     {
         return Ok(None);
     }

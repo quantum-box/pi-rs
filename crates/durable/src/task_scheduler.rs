@@ -1441,7 +1441,17 @@ impl CancelSubjectIntent {
         ) else {
             return Ok(None);
         };
-        if !dispatch.value.is_empty() || intent_commit >= dispatch_commit {
+        if !dispatch.value.is_empty()
+            || intent_commit >= dispatch_commit
+            || store
+                .first_commit_for_key(&key)
+                .map_err(task_store::Error::from)?
+                != Some(intent_commit)
+            || store
+                .first_commit_for_key(&dispatch_key)
+                .map_err(task_store::Error::from)?
+                != Some(dispatch_commit)
+        {
             return Ok(None);
         }
         Ok(Some(CancelSubjectDispatch {
@@ -1556,18 +1566,14 @@ fn parked_subject_checks(
 
     // The result and the task's transition to Waiting committed together,
     // after the park's dispatch and before any wake supplied arguments.
-    let Some(result_commit) = store
-        .commit_for_version(&result_key, result.version)
-        .map_err(task_store::Error::from)?
+    let Some(result_commit) =
+        replay_safe_subject_result_commit(store, task.id(), &result_key, result.version)
+            .map_err(task_store::Error::from)?
     else {
         return Ok(None);
     };
     if park.dispatch_commit >= result_commit
         || wake_intent_commit.is_some_and(|commit| commit <= result_commit)
-        || store
-            .next_commit_for_key(&task_store::key(task.id()), park.intent_commit)
-            .map_err(task_store::Error::from)?
-            != Some(result_commit)
     {
         return Ok(None);
     }
@@ -1577,6 +1583,30 @@ fn parked_subject_checks(
         expected: durable_store::Expected::Version(result.version),
     });
     Ok(Some(checks))
+}
+
+/// Bind the original result write to this task's transition. Immediate child
+/// admission may put the unchanged running task between intent and settlement.
+pub(crate) fn replay_safe_subject_result_commit(
+    store: &durable_store::Store,
+    task: Uuid,
+    result_key: &[u8],
+    result_version: u64,
+) -> Result<Option<u64>, durable_store::Error> {
+    let Some(commit) = store.commit_for_version(result_key, result_version)? else {
+        return Ok(None);
+    };
+    if store.first_commit_for_key(result_key)? != Some(commit)
+        || !store.runtime_snapshot_exact_at(
+            &task_store::key(task),
+            result_key,
+            result_key,
+            commit,
+        )?
+    {
+        return Ok(None);
+    }
+    Ok(Some(commit))
 }
 
 /// Bind an after checkpoint to the executed reservation before deriving metadata.
@@ -1621,19 +1651,15 @@ fn after_subject_arguments(
     let Some(result) = store.get(&result_key).map_err(task_store::Error::from)? else {
         return Ok(None);
     };
-    let Some(result_commit) = store
-        .commit_for_version(&result_key, result.version)
-        .map_err(task_store::Error::from)?
+    let Some(result_commit) =
+        replay_safe_subject_result_commit(store, task.id(), &result_key, result.version)
+            .map_err(task_store::Error::from)?
     else {
         return Ok(None);
     };
     if !execution.task.is_task_tool()
         || !replay_safe_after_result_matches(task, &result.value)
         || execution.dispatch_commit >= result_commit
-        || store
-            .next_commit_for_key(&task_store::key(task.id()), execution.intent_commit)
-            .map_err(task_store::Error::from)?
-            != Some(result_commit)
     {
         return Ok(None);
     }
@@ -11653,6 +11679,8 @@ pub struct Scheduler {
     failed_migrations: HashMap<Uuid, (Arc<()>, String)>,
     // Interrupted invocations held until pending fail-fast marks have landed.
     deferred_recovery: HashSet<Uuid>,
+    // In-process subject evaluations awaiting a woken claim's terminal write.
+    woken_cutoff_subject_retries: HashMap<Uuid, (u64, Box<CutoffSubjectAttempt>)>,
     unbound_cancel_roots: HashSet<Uuid>,
     // Synchronous tick cannot transfer a pending invocation in its return type.
     serial_pending: Option<PendingSettlement>,
@@ -15543,6 +15571,7 @@ impl Scheduler {
             reservation_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             failed_migrations: HashMap::new(),
             deferred_recovery: HashSet::new(),
+            woken_cutoff_subject_retries: HashMap::new(),
             unbound_cancel_roots: HashSet::new(),
             serial_pending: None,
             serial_pending_failed: false,
@@ -15693,14 +15722,6 @@ impl Scheduler {
         batch.checks.extend(subject.checks);
         batch.mutations.extend(subject.mutations);
         Ok(batch)
-    }
-
-    fn nested_cutoff_subject(
-        &self,
-        task: &Task,
-        woken_claim: Option<(&WokenConversationCancelClaim, u64)>,
-    ) -> Result<Option<NestedCutoffSubject>, Error> {
-        self.nested_cutoff_subject_with_retry(task, woken_claim, None)
     }
 
     fn nested_cutoff_subject_with_retry(
@@ -16603,6 +16624,12 @@ impl Scheduler {
                 .put_version()
                 .map_err(task_store::Error::from)?;
             let records = self.ts().list()?;
+            self.woken_cutoff_subject_retries
+                .retain(|id, (version, _)| {
+                    records
+                        .iter()
+                        .any(|record| record.task.id() == *id && record.version == *version)
+                });
             // The harness is bound only after attach. Defer interrupted work in
             // pending fail-fast ownership graphs, including conversation descendants,
             // until the normal graph-abort path has persisted the complete mark.
@@ -17003,13 +17030,17 @@ impl Scheduler {
                         let conversation_marker = store
                             .get(&conversation_key)
                             .map_err(task_store::Error::from)?;
-                        let selected_reg = self.registered(&item.task).ok().filter(|reg| {
+                        let registration = item
+                            .task
+                            .kind()
+                            .and_then(|kind| self.registry.entries.get(kind));
+                        let selected_reg = registration.filter(|reg| {
                             reg.conversation_checkpointable
                                 .as_ref()
                                 .is_some_and(|(_, _, selection)| selection.is_some())
                         });
                         let cleanup_reg = if nested_ancestry.is_some() {
-                            self.registered(&item.task).ok().filter(|reg| {
+                            registration.filter(|reg| {
                                 reg.conversation_checkpointable.is_some()
                                     && reg.handler.conversation_woken_cancel_enabled()
                             })
@@ -17128,13 +17159,19 @@ impl Scheduler {
                         if let Some(after) = &after {
                             next.task.set_nested_cancel_subject(after.subject.clone());
                         }
+                        let mut subject_retry = self
+                            .woken_cutoff_subject_retries
+                            .remove(&item.task.id())
+                            .filter(|(version, _)| *version == item.version)
+                            .map(|(_, subject)| subject);
                         let subject = if after.is_none()
                             && nested_ancestry.is_some()
                             && _identity.is_some()
                         {
-                            self.nested_cutoff_subject(
+                            self.nested_cutoff_subject_with_retry(
                                 &item.task,
                                 Some((&claim, recovery_graph_version)),
+                                Some(&mut subject_retry),
                             )?
                         } else {
                             None
@@ -17279,6 +17316,8 @@ impl Scheduler {
                                     .map_err(|e| Error::Handler(e.to_string()))?,
                             });
                         }
+                        #[cfg(test)]
+                        hook_fence_test_hook::run(item.task.id(), "woken-recovery-settlement");
                         match store.commit_with_prefix_put_fence(
                             &batch.checks,
                             &batch.mutations,
@@ -17299,6 +17338,12 @@ impl Scheduler {
                                 return Ok(());
                             }
                             Err(durable_store::Error::WriteLockBusy(_)) => {
+                                if let Some(subject) = subject_retry {
+                                    self.woken_cutoff_subject_retries
+                                        .insert(item.task.id(), (item.version, subject));
+                                }
+                                #[cfg(test)]
+                                hook_fence_test_hook::run(item.task.id(), "woken-recovery-busy");
                                 self.deferred_recovery.extend(deferred);
                                 self.deferred_recovery.insert(item.task.id());
                                 return Err(Error::Busy);

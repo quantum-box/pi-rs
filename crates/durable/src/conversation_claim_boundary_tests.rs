@@ -11602,6 +11602,15 @@ impl Tool for NestedWokenFixture {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.name == "child" && self.directory.join("contend-woken-recovery").exists() {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.directory.join("woken-subject-calls"))
+                .map_err(|e| e.to_string())?;
+            writeln!(file, "called").map_err(|e| e.to_string())?;
+        }
         if arguments["path"] == "nested/normalized" && self.name == "files__child" {
             return Err("namespace subject unavailable".into());
         }
@@ -11945,6 +11954,37 @@ async fn nested_woken_evidence_worker() {
             );
         }
         return;
+    }
+    if dir.join("contend-woken-recovery").exists()
+        && !dir.join("woken-recovery-busy-observed").exists()
+    {
+        use crate::task_scheduler::{hook_fence_test_hook, woken_conversation_claim_key};
+
+        let path = dir.join("db");
+        let store = durable_store::Store::open(&path).unwrap();
+        let child = crate::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                store
+                    .get(&woken_conversation_claim_key(record.task.id()))
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("missing interrupted woken claim");
+        drop(store);
+
+        let child_id = child.task.id();
+        let observed = dir.join("woken-recovery-busy-observed");
+        hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
+            let connection = rusqlite::Connection::open(path).unwrap();
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            hook_fence_test_hook::install(child_id, "woken-recovery-busy", move || {
+                connection.execute_batch("ROLLBACK").unwrap();
+                std::fs::write(observed, b"busy").unwrap();
+            });
+        });
     }
     let _driver = scheduler.start_tasks(registry).unwrap();
     if dir.join("pending-control").exists()
@@ -13096,22 +13136,35 @@ async fn nested_woken_owned_graph_mark_requires_ancestor_fence() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(false, false).await;
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::Live).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn selected_nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(true, false).await;
+    exercise_nested_woken_live_receipt(true, NestedWokenSettlement::Live).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_subject_survives_recovery_without_after() {
-    exercise_nested_woken_live_receipt(false, true).await;
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::Recover).await;
 }
 
-async fn exercise_nested_woken_live_receipt(selected: bool, reopen_before_settlement: bool) {
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_retries_busy_commit_without_recomputing_subject() {
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::RecoverWithBusyWriter).await;
+}
+
+enum NestedWokenSettlement {
+    Live,
+    Recover,
+    RecoverWithBusyWriter,
+}
+
+async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
+    let contend_recovery = matches!(settlement, NestedWokenSettlement::RecoverWithBusyWriter);
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
     if selected {
@@ -13160,7 +13213,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool, reopen_before_settle
         assert!(!child.task.abort_requested());
         assert_eq!(child.task.state(), &crate::task::TaskState::Running);
     }
-    if reopen_before_settlement {
+    if !matches!(settlement, NestedWokenSettlement::Live) {
         let mut stopped = launch(true, true);
         let saved = tokio::time::timeout(Duration::from_secs(10), async {
             while !dir.path().join("woken-receipt").exists() {
@@ -13173,8 +13226,13 @@ async fn exercise_nested_woken_live_receipt(selected: bool, reopen_before_settle
         stopped.wait().unwrap();
         saved.expect("nested woken receipt did not reach the recovery boundary");
     }
+    if contend_recovery {
+        std::fs::write(dir.path().join("contend-woken-recovery"), b"yes").unwrap();
+    }
     let mut resumed = launch(true, false);
-    let (child_id, interrupted) = tokio::time::timeout(Duration::from_secs(5), async {
+    // A contended write waits for SQLite's busy timeout before the retry.
+    let terminal_timeout = Duration::from_secs(if contend_recovery { 20 } else { 5 });
+    let (child_id, interrupted) = tokio::time::timeout(terminal_timeout, async {
         loop {
             assert!(resumed.try_wait().unwrap().is_none());
             let store = durable_store::Store::open(dir.path().join("db")).unwrap();
@@ -13309,6 +13367,13 @@ async fn exercise_nested_woken_live_receipt(selected: bool, reopen_before_settle
         std::fs::read_to_string(dir.path().join("nested-cancelled")).unwrap(),
         "called\n"
     );
+    if contend_recovery {
+        assert!(dir.path().join("woken-recovery-busy-observed").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("woken-subject-calls")).unwrap(),
+            "called\n"
+        );
+    }
 }
 
 #[cfg(unix)]

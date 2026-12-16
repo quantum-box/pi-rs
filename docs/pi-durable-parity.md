@@ -729,8 +729,11 @@ version 1 receipt and commits separate terminal evidence for a nested child.
 A confirmed woken callback records its completion and leaves the Tool outcome
 uncertain. When SQLite's writer is busy, the driver retains the finished
 callback's receipt and retries only the checked write. The retry requires the
-original claim, lease and graph evidence. With legacy graph tracking, changes
-under the fenced graph prefixes after receipt preparation require reconciliation.
+original claim, lease and graph evidence. During recovery of an interrupted
+nested woken claim, writer contention retains the subject evaluation in memory.
+A retry reuses it when the claim, tool registration, and evidence still match.
+With legacy graph tracking, changes under the fenced graph prefixes after
+receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 At the restart limit, pi-rs gives a replay-safe conversation child one
