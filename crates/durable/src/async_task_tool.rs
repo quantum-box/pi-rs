@@ -627,6 +627,7 @@ pub enum DurableTaskResult {
 }
 
 pub(crate) const LEADING_TOOL_OUTPUT_FIELD: &str = "leading_tool_output";
+pub(crate) const SCHEMA_REJECTED_OUTPUT_FIELD: &str = "schema_rejected_output";
 
 /// Read the finalized abort after-hook receipt after the task is cancelled.
 /// Absence means no usable abort hook result was committed.

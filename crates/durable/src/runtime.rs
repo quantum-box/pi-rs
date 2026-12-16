@@ -2156,7 +2156,11 @@ pub(crate) fn tool_output_schema_matches(
         && jsonschema::validator_for(schema).is_ok_and(|validator| validator.is_valid(value))
 }
 
-fn validate_tool_metadata(filters: &ToolFilters, metadata: &mut ToolResultMetadata) {
+fn validate_tool_metadata(
+    filters: &ToolFilters,
+    metadata: &mut ToolResultMetadata,
+    schema_rejected_output: bool,
+) {
     if metadata.schema_validated {
         return;
     }
@@ -2167,11 +2171,12 @@ fn validate_tool_metadata(filters: &ToolFilters, metadata: &mut ToolResultMetada
     let Some(schema) = filters.output_schemas.get(&metadata.tool) else {
         return;
     };
-    let broken = match &metadata.structured_output {
-        None if metadata.is_error => false,
-        None => true,
-        Some(value) => !tool_output_schema_matches(schema, value),
-    };
+    let broken = schema_rejected_output
+        || match &metadata.structured_output {
+            None if metadata.is_error => false,
+            None => true,
+            Some(value) => !tool_output_schema_matches(schema, value),
+        };
     if broken {
         metadata.structured_output = None;
         metadata.attachments.clear();
@@ -7391,7 +7396,12 @@ impl Harness {
             attachments,
             diagnostics: result.diagnostics,
         };
-        validate_tool_metadata(&c.tool_filters, &mut metadata);
+        let schema_rejected_output = matches!(
+            task.state(),
+            crate::task::TaskState::Succeeded(value)
+                if value[crate::async_task_tool::SCHEMA_REJECTED_OUTPUT_FIELD] == true
+        );
+        validate_tool_metadata(&c.tool_filters, &mut metadata, schema_rejected_output);
         // A structured Outcome is projected into text before the hook chain.
         // Unlike text authored by a hook, that projection is not an independent
         // output channel. Remove only the provable projection if the original
@@ -9151,7 +9161,7 @@ impl Harness {
                     .iter()
                     .any(|r| r.operation_id == metadata.operation_id)
                 {
-                    validate_tool_metadata(&state.tool_filters, metadata);
+                    validate_tool_metadata(&state.tool_filters, metadata, false);
                 }
             }
         }
@@ -28123,11 +28133,10 @@ impl Harness {
                             .unwrap_or_default(),
                         extra,
                     };
-                    let initial_leading_block = initial.output.first().cloned();
                     let mut result = fenced_poll(
                         selected.runtime_after_conversation_tool(
                             &hook_call,
-                            initial,
+                            initial.clone(),
                             &context,
                             c.tool_filters.output_schemas.get(&call.name),
                             &derived,
@@ -28162,35 +28171,65 @@ impl Harness {
                         )?;
                         return Err(Error::Invalid("block-aware after-tool hook failed".into()));
                     }
-                    result
-                        .validate_runtime_block_content_limits()
-                        .map_err(Error::Invalid)?;
+                    let finalize_metadata =
+                        |result: &crate::extension::OrderedToolResult| -> Result<_, Error> {
+                            let Some(mut metadata) = metadata.clone() else {
+                                return Ok(None);
+                            };
+                            let blocks = &result.result;
+                            if result.metadata_replaced {
+                                metadata.is_error = blocks.extra["isError"] == true;
+                                metadata.details = blocks.extra.get("details").cloned();
+                                metadata.structured_output =
+                                    blocks.extra.get("structuredOutput").cloned();
+                                metadata.attachments = blocks
+                                    .extra
+                                    .get("attachments")
+                                    .cloned()
+                                    .map(serde_json::from_value)
+                                    .transpose()?
+                                    .unwrap_or_default();
+                                metadata.redacted = false;
+                                metadata.metadata_truncated = false;
+                                metadata.schema_validated = false;
+                            }
+                            metadata.diagnostics.clone_from(&blocks.diagnostics);
+                            validate_tool_metadata(&c.tool_filters, &mut metadata, false);
+                            Ok(Some(metadata))
+                        };
+                    let mut final_metadata = finalize_metadata(&result)?;
+                    let oversized_metadata = if (result.blocks_changed || result.metadata_replaced)
+                        && let Some(metadata) = &final_metadata
+                    {
+                        serde_json::to_vec(&(
+                            &metadata.details,
+                            &metadata.structured_output,
+                            &metadata.attachments,
+                            &metadata.diagnostics,
+                        ))?
+                        .len()
+                            > 65_536
+                    } else {
+                        false
+                    };
+                    let fallback = oversized_metadata
+                        || result.validate_runtime_block_content_limits().is_err();
+                    let leading_block_unchanged =
+                        fallback || initial.output.first() == result.result.output.first();
+                    if fallback {
+                        // Settle the already completed tool with the pre-chain result.
+                        // Discard the rejected output and its provenance together.
+                        result = crate::extension::OrderedToolResult::retained(initial, &derived);
+                        final_metadata = finalize_metadata(&result)?;
+                    }
                     let mut block_result = result.result;
                     let leading_output = result.leading;
                     let retained_leading_block =
                         !output_replaced && leading_output == LeadingToolOutput::Retained;
-                    let leading_block_unchanged =
-                        initial_leading_block.as_ref() == block_result.output.first();
                     retained_output_unchanged &= !result.output_replaced;
                     derived = result.derived;
-                    if let Some(mut metadata) = metadata {
-                        if result.metadata_replaced {
-                            metadata.is_error = block_result.extra["isError"] == true;
-                            metadata.details = block_result.extra.remove("details");
-                            metadata.structured_output =
-                                block_result.extra.remove("structuredOutput");
-                            metadata.attachments = block_result
-                                .extra
-                                .remove("attachments")
-                                .map(serde_json::from_value)
-                                .transpose()?
-                                .unwrap_or_default();
-                            metadata.redacted = false;
-                            metadata.metadata_truncated = false;
-                            metadata.schema_validated = false;
-                        }
-                        metadata.diagnostics = std::mem::take(&mut block_result.diagnostics);
-                        explicit_diagnostics = metadata.diagnostics.clone();
+                    if let Some(metadata) = final_metadata {
+                        explicit_diagnostics.clone_from(&block_result.diagnostics);
                         for diagnostic in &derived {
                             if let Some(index) = explicit_diagnostics
                                 .iter()
@@ -28198,21 +28237,6 @@ impl Harness {
                             {
                                 explicit_diagnostics.remove(index);
                             }
-                        }
-                        validate_tool_metadata(&c.tool_filters, &mut metadata);
-                        if (result.blocks_changed || result.metadata_replaced)
-                            && serde_json::to_vec(&(
-                                &metadata.details,
-                                &metadata.structured_output,
-                                &metadata.attachments,
-                                &metadata.diagnostics,
-                            ))?
-                            .len()
-                                > 65_536
-                        {
-                            return Err(Error::Invalid(
-                                "tool result metadata exceeds limits".into(),
-                            ));
                         }
                         if is_pending {
                             c.tool_results.push(metadata);
@@ -45728,6 +45752,10 @@ mod scheduler_tests {
         };
         use crate::model::{DurableToolRequest, ProviderAdapter, ProviderAttempt};
         use serde_json::{Value, json};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
 
         struct ToolThenAnswer;
         #[async_trait::async_trait]
@@ -45812,6 +45840,7 @@ mod scheduler_tests {
         struct Reply {
             release: Arc<Semaphore>,
             outcome: Outcome,
+            calls: AtomicUsize,
         }
         #[async_trait::async_trait]
         impl Tool for Reply {
@@ -45824,6 +45853,7 @@ mod scheduler_tests {
             }
 
             async fn invoke(&self, _: Value, _: pi_rs_core::ToolContext) -> Outcome {
+                self.calls.fetch_add(1, Ordering::SeqCst);
                 self.outcome.clone()
             }
         }
@@ -45846,6 +45876,23 @@ mod scheduler_tests {
             }
         }
 
+        struct InterruptBeforePublication(Mutex<Option<CancellationToken>>);
+
+        #[async_trait::async_trait]
+        impl Hook for InterruptBeforePublication {
+            async fn after_tool_result(
+                &self,
+                _: &crate::extension::ToolCall,
+                _: &ToolResult,
+                _: &Context<'_>,
+            ) -> Result<Option<ToolResult>, String> {
+                if let Some(cancel) = self.0.lock().unwrap().take() {
+                    cancel.cancel();
+                }
+                Ok(None)
+            }
+        }
+
         const LARGE_INVALID_DATA_BYTES: usize = 59_000;
         const BLOCK_NOTE_BYTES: usize = 4096;
 
@@ -45861,7 +45908,7 @@ mod scheduler_tests {
             PublishBlockAttachments(u64),
             RepairBlockData,
             RepairLargeData,
-            PublishOversizedData,
+            PublishOversizedData { schema_valid: bool },
             AppendBlock,
             AppendDiagnostics(usize),
             RewritePlainText,
@@ -45952,11 +45999,20 @@ mod scheduler_tests {
                         result.structured_output = Some(data(2));
                         OutputProvenance::Replaced
                     }
-                    Self::PublishOversizedData => {
-                        let mut value = data(1);
-                        value["padding"] = json!("x".repeat(66_000));
+                    Self::PublishOversizedData { schema_valid } => {
+                        let padding = json!("x".repeat(66_000));
+                        let value = if schema_valid {
+                            result.is_error = true;
+                            let mut value = data(2);
+                            value["padding"] = padding;
+                            value
+                        } else {
+                            padding
+                        };
                         result.structured_output = Some(value);
-                        OutputProvenance::Retained
+                        result.attachments = attachments(2);
+                        result.output = "hook replacement".into();
+                        OutputProvenance::Replaced
                     }
                     Self::ProjectText(value) => {
                         result.output = projection(value);
@@ -46107,7 +46163,7 @@ mod scheduler_tests {
             final_error: bool,
             schema_rejects: bool,
             invalid_data_bytes: usize,
-            final_oversized: bool,
+            initial_structured_value: Option<u64>,
             block_backed: bool,
             projected_value: Option<u64>,
             attachment_value: Option<u64>,
@@ -46121,7 +46177,7 @@ mod scheduler_tests {
             final_error: false,
             schema_rejects: false,
             invalid_data_bytes: 0,
-            final_oversized: false,
+            initial_structured_value: None,
             block_backed: false,
             projected_value: Some(1),
             attachment_value: None,
@@ -46139,6 +46195,11 @@ mod scheduler_tests {
         };
         for case in [
             projected,
+            Case {
+                name: "provenance_replace_original_structured",
+                initial_structured_value: Some(0),
+                ..projected
+            },
             Case {
                 name: "provenance_equal_text",
                 edits: &[
@@ -46260,8 +46321,32 @@ mod scheduler_tests {
             },
             Case {
                 name: "provenance_oversized_final_metadata",
-                edits: &[Edit::PublishOversizedData],
-                final_oversized: true,
+                edits: &[Edit::PublishOversizedData { schema_valid: true }],
+                initial_structured_value: Some(1),
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_schema_invalid_final_metadata",
+                edits: &[Edit::PublishOversizedData {
+                    schema_valid: false,
+                }],
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
+                ..projected
+            },
+            Case {
+                name: "provenance_oversized_schema_invalid_failed_result",
+                edits: &[Edit::PublishOversizedData {
+                    schema_valid: false,
+                }],
+                initial_error: true,
+                final_error: true,
+                schema_rejects: true,
+                projected_value: None,
+                is_structured: false,
                 ..projected
             },
             Case {
@@ -46294,16 +46379,22 @@ mod scheduler_tests {
             },
         ] {
             let name = case.name;
-            for (checkpointable, reopen) in [(false, false), (true, false), (true, true)] {
-                // This unrepaired input fits the ordinary metadata budget but
-                // exceeds the checkpointable task's separate 60 KiB receipt limit.
-                if checkpointable && case.invalid_data_bytes >= 60 * 1024 {
-                    continue;
-                }
+            let oversized_hook = matches!(case.edits, [Edit::PublishOversizedData { .. }]);
+            let paths = [(false, false), (true, false), (true, true)];
+            for (checkpointable, reopen) in paths
+                .into_iter()
+                .chain(oversized_hook.then_some((false, true)))
+            {
+                let cancel = CancellationToken::new();
                 let dir = tempfile::tempdir().unwrap();
                 let path = dir.path().join("db");
                 let release = Arc::new(Semaphore::new(0));
-                let outcome = if case.invalid_data_bytes > 0 {
+                let outcome = if let Some(value) = case.initial_structured_value {
+                    Outcome::Structured {
+                        data: data(value),
+                        attachments: attachments(value),
+                    }
+                } else if case.invalid_data_bytes > 0 {
                     Outcome::Structured {
                         data: json!("x".repeat(case.invalid_data_bytes)),
                         attachments: vec![],
@@ -46316,13 +46407,22 @@ mod scheduler_tests {
                 let reply = Arc::new(Reply {
                     release: release.clone(),
                     outcome: outcome.clone(),
+                    calls: AtomicUsize::new(0),
                 });
+                let mut hooks: Vec<Arc<dyn Hook>> = case
+                    .edits
+                    .iter()
+                    .map(|&edit| Arc::new(edit) as Arc<dyn Hook>)
+                    .collect();
+                if reopen && !checkpointable {
+                    hooks.push(Arc::new(InterruptBeforePublication(Mutex::new(Some(
+                        cancel.clone(),
+                    )))));
+                }
                 let identity = ExtensionIdentity::new(
                     1,
                     name.into(),
-                    (0..case.edits.len())
-                        .map(|i| format!("{name}-{i}"))
-                        .collect(),
+                    (0..hooks.len()).map(|i| format!("{name}-{i}")).collect(),
                 )
                 .unwrap();
                 let mut extensions = crate::extension::Registry::default();
@@ -46330,11 +46430,7 @@ mod scheduler_tests {
                     .install_identified(
                         Extension {
                             name: name.into(),
-                            hooks: case
-                                .edits
-                                .iter()
-                                .map(|&edit| Arc::new(edit) as Arc<dyn Hook>)
-                                .collect(),
+                            hooks,
                             ..Default::default()
                         },
                         identity,
@@ -46346,7 +46442,7 @@ mod scheduler_tests {
                 let tool = if checkpointable {
                     register_conversation_replay_safe_durable_tool_with_selected_hooks(
                         &mut registry,
-                        reply,
+                        reply.clone(),
                         name,
                         1,
                         vec![],
@@ -46359,7 +46455,7 @@ mod scheduler_tests {
                     .register()
                 } else {
                     RegisteredTool {
-                        tool: reply,
+                        tool: reply.clone(),
                         replay: ReplayPolicy::Unsafe,
                     }
                 };
@@ -46406,25 +46502,22 @@ mod scheduler_tests {
                 )
                 .unwrap();
                 let driver = checkpointable.then(|| h.start_tasks(registry.clone()).unwrap());
-                let cancel = CancellationToken::new();
                 let run = h.submit_and_run(id, None, "go".into(), &cancel).await;
-                if !checkpointable && case.final_oversized {
-                    assert!(matches!(
-                        run,
-                        Err(Error::Invalid(message)) if message == "tool result metadata exceeds limits"
-                    ));
+                if reopen && !checkpointable {
+                    assert!(matches!(run, Err(Error::Interrupted)));
+                    assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
                     drop(h);
-                    let h = open();
-                    assert!(
-                        !h.conversation(id)
-                            .unwrap()
-                            .messages
-                            .iter()
-                            .any(|message| { matches!(message, Message::Tool { .. }) })
-                    );
-                    continue;
+                    h = open();
+                    assert!(matches!(
+                        h.conversation(id).unwrap().phase,
+                        Phase::ToolFinished { .. }
+                    ));
+                    h.resume_conversation(id, &CancellationToken::new())
+                        .await
+                        .unwrap();
+                } else {
+                    run.unwrap();
                 }
-                run.unwrap();
                 if let Some(driver) = driver {
                     let task = h
                         .conversation(id)
@@ -46440,17 +46533,20 @@ mod scheduler_tests {
                     .await
                     .unwrap()
                     .unwrap();
-                    if case.final_oversized {
-                        assert!(matches!(
-                            task.state(),
-                            crate::task::TaskState::Failed(reason)
-                                if reason.contains("rich result exceeds size limit")
-                        ));
-                        assert!(h.conversation(id).unwrap().tool_results.is_empty());
-                        driver.shutdown().unwrap();
-                        continue;
+                    let crate::task::TaskState::Succeeded(receipt) = task.state() else {
+                        panic!(
+                            "expected a settled rich result for {name}: {:?}",
+                            task.state()
+                        );
+                    };
+                    if oversized_hook {
+                        assert!(serde_json::to_vec(receipt).unwrap().len() <= 60 * 1024);
+                        assert_eq!(
+                            receipt[crate::async_task_tool::SCHEMA_REJECTED_OUTPUT_FIELD] == true,
+                            case.schema_rejects,
+                        );
                     }
-                    assert!(matches!(task.state(), crate::task::TaskState::Succeeded(_)));
+                    assert_eq!(reply.calls.load(Ordering::SeqCst), 1);
                     assert_eq!(task.checkpoint().phase, "replay-safe-async-after");
                     assert!(h.conversation(id).unwrap().tool_results.is_empty());
                     let driver = if reopen {
@@ -46482,6 +46578,7 @@ mod scheduler_tests {
                     })
                     .collect();
                 let context = format!("{name}, checkpointable={checkpointable}, reopen={reopen}");
+                assert_eq!(reply.calls.load(Ordering::SeqCst), 1, "{context}");
                 assert_eq!(results.len(), 1, "{context}");
                 let (index, text, is_structured) = results[0];
                 assert_eq!(is_structured, Some(case.is_structured), "{context}");
@@ -46490,7 +46587,12 @@ mod scheduler_tests {
                         "{}\r\nnote",
                         projection_with_attachments(value, case.attachment_value.unwrap_or(value)),
                     ),
-                    None if case.invalid_data_bytes > 0 => String::new(),
+                    None if oversized_hook && case.schema_rejects => "hook replacement".into(),
+                    None if case.invalid_data_bytes > 0
+                        || case.initial_structured_value.is_some() =>
+                    {
+                        String::new()
+                    }
                     None => outcome.tool_content(),
                 };
                 if case.block_backed {
@@ -46525,14 +46627,19 @@ mod scheduler_tests {
                 assert_eq!(conversation.tool_results.len(), 1, "{context}");
                 let result = &conversation.tool_results[0];
                 assert_eq!(result.is_error, case.final_error, "{context}");
+                if oversized_hook {
+                    assert!(!result.metadata_truncated, "{context}");
+                }
                 let expected_data = case
                     .projected_value
+                    .or(case.initial_structured_value)
                     .filter(|_| !case.schema_rejects)
                     .map(data);
                 assert_eq!(result.structured_output, expected_data, "{context}");
                 let expected_attachments = case
                     .attachment_value
                     .or(case.projected_value)
+                    .or(case.initial_structured_value)
                     .filter(|_| !case.schema_rejects)
                     .map(attachments)
                     .unwrap_or_default();
