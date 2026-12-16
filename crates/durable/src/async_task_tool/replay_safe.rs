@@ -3373,26 +3373,17 @@ impl Handler for Executor {
                             after_result,
                             nested_subject: None,
                         };
-                        if let Some(check) = check.as_ref() {
-                            admission
-                                .store_woken_conversation_cancel_receipt_and_after(
-                                    self,
-                                    &receipt,
-                                    &_identity_lease,
-                                    expected,
-                                    &marker,
-                                    check,
-                                )
-                                .map_err(|e| e.to_string())?;
-                        } else {
-                            admission.store_woken_conversation_cancel_receipt(
+                        admission
+                            .store_woken_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 &marker,
-                            )?;
-                        }
+                                check.as_ref(),
+                                false,
+                            )
+                            .map_err(|e| e.to_string())?;
                         std::fs::write(
                             std::path::Path::new(&dir).join("woken-receipt.tmp"),
                             b"saved",
@@ -3520,7 +3511,8 @@ impl Handler for Executor {
                             "woken cancellation outcome unknown; reconciliation required".into(),
                         );
                     }
-                    let after = if self.block_results && !task.is_final_abort_attempt() {
+                    let skip_after = self.block_results && task.is_final_abort_attempt();
+                    let after = if self.block_results && !skip_after {
                         (if nested {
                             admission.nested_conversation_cancel_hook_snapshot()
                         } else {
@@ -3568,27 +3560,21 @@ impl Handler for Executor {
                         },
                         after_result,
                     };
-                    let saved = match snapshot.as_ref() {
-                        Some(check) => admission.store_woken_conversation_cancel_receipt_and_after(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                            check,
-                        ),
-                        None => admission
-                            .store_woken_conversation_cancel_receipt(
-                                self,
-                                &receipt,
-                                &_identity_lease,
-                                expected,
-                                &marker,
-                            )
-                            .map_err(crate::task_scheduler::HookFenceError::Other),
-                    };
+                    let graph_start_boundary =
+                        admission.cancel_receipt_boundary(graph_start_boundary, skip_after)?;
+                    let receipt_admission =
+                        admission.with_graph_start_boundary(graph_start_boundary);
+                    let saved = receipt_admission.store_woken_conversation_cancel_completion(
+                        self,
+                        &receipt,
+                        &_identity_lease,
+                        expected,
+                        &marker,
+                        snapshot.as_ref(),
+                        skip_after,
+                    );
                     if let Err(error) = saved {
-                        if let Some(snapshot) = snapshot {
+                        if snapshot.is_some() || skip_after {
                             let state = match error {
                                 crate::task_scheduler::HookFenceError::WriteLockBusy => {
                                     crate::task_scheduler::KnownCancelCommitState::Busy
@@ -3746,26 +3732,28 @@ impl Handler for Executor {
                     };
                     if let Some(check) = snapshot_check.as_ref() {
                         if admission
-                            .store_nested_conversation_cancel_receipt_and_after(
+                            .store_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 b"wrong-marker",
-                                check,
+                                Some(check),
+                                true,
                             )
                             .is_ok()
                         {
                             return Err("substituted nested marker accepted".into());
                         }
                         admission
-                            .store_nested_conversation_cancel_receipt_and_after(
+                            .store_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 &marker,
-                                check,
+                                Some(check),
+                                true,
                             )
                             .map_err(|e| e.to_string())?;
                     } else {
@@ -4167,45 +4155,20 @@ impl Handler for Executor {
                     after_result,
                     abort_result,
                 };
-                let saved = match (nested, snapshot_check.as_ref()) {
-                    (true, Some(check)) => admission
-                        .store_nested_conversation_cancel_receipt_and_after(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                            check,
-                        ),
-                    (false, Some(check)) => admission.store_conversation_cancel_receipt_and_after(
-                        self,
-                        &receipt,
-                        &_identity_lease,
-                        expected,
-                        &marker,
-                        check,
-                    ),
-                    (true, None) => admission
-                        .store_nested_conversation_cancel_receipt_and_retire(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                        )
-                        .map_err(crate::task_scheduler::HookFenceError::Other),
-                    (false, None) => admission
-                        .store_conversation_cancel_receipt_and_retire(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                        )
-                        .map_err(crate::task_scheduler::HookFenceError::Other),
-                };
+                let graph_start_boundary =
+                    admission.cancel_receipt_boundary(graph_start_boundary, skip_after)?;
+                let receipt_admission = admission.with_graph_start_boundary(graph_start_boundary);
+                let saved = receipt_admission.store_conversation_cancel_completion(
+                    self,
+                    &receipt,
+                    &_identity_lease,
+                    expected,
+                    &marker,
+                    snapshot_check.as_ref(),
+                    nested,
+                );
                 if let Err(error) = saved {
-                    if let Some(check) = snapshot_check {
+                    if snapshot_check.is_some() || skip_after {
                         retained = Some(crate::task_scheduler::AbortRun::KnownConversationCancel(
                             crate::task_scheduler::KnownConversationCancel::from_receipt(
                                 receipt,
@@ -4244,8 +4207,7 @@ impl Handler for Executor {
                             &marker,
                         )
                     };
-                    let retry_failed = known.is_err();
-                    if retry_failed {
+                    if known.is_err() {
                         if nested {
                             admission.retire_nested_conversation_cancel_unknown(
                                 &receipt.claim,
@@ -4262,12 +4224,9 @@ impl Handler for Executor {
                             )?;
                         }
                     }
-                    // A saved final-abort receipt can now authorize normal settlement.
-                    if retry_failed || !skip_after {
-                        return Err(format!(
-                            "conversation cancel result requires reconciliation: {error}"
-                        ));
-                    }
+                    return Err(format!(
+                        "conversation cancel result requires reconciliation: {error}"
+                    ));
                 }
                 #[cfg(test)]
                 crate::task_scheduler::report_conversation_receipt_saved(task.id());

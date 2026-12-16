@@ -694,7 +694,11 @@ the subject callback is skipped, including when the restart limit is one.
 For opted-in at-most-once cancellation, the final attempt skips the selected
 after hook for both parked and interrupted woken calls. A confirmed parked
 callback records the host-generated abort result. A confirmed woken callback
-records its completion and leaves the Tool outcome uncertain.
+records its completion and leaves the Tool outcome uncertain. When SQLite's
+writer is busy, the driver retains the finished callback's receipt and retries
+only the checked write. The retry requires the original claim, lease and
+graph evidence. With legacy graph tracking, changes under the fenced graph
+prefixes after receipt preparation require reconciliation.
 Older executions without evidence of the final arguments have no subject
 on cancellation.
 A standalone nested tool also retains its subject at the restart limit
@@ -917,13 +921,13 @@ lease, even if the children themselves are replay-safe. Standalone
 checkpointable tools use the same lease check and require standalone
 registrations for both tools. An interrupted unsafe parent without a receipt
 remains subject to reconciliation. When an interrupted conversation parent
-fails, its failure cascade marks a replay-safe child still in the initial
-execution phase while the child's execution attempt is still recorded. The
-cancellation retains the subject from the verified execution arguments and
+fails, its failure cascade marks a replay-safe child while the child's
+execution attempt is still recorded, including during execution after a wake.
+Cancellation retains the subject only from verified execution arguments and
 records a `subject_dropped` warning if subject extraction fails. This also
 applies to an ordinary parent using the checkpointable adapter. Upstream
-likewise [abandons unfinished nested calls](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/durable/test/harness-nested-tools-restart.test.ts#L81-L154)
-and [uses recorded execution arguments during abort settlement](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/durable/src/harness/tool.ts#L311-L342).
+likewise [abandons unfinished nested calls](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/test/harness-nested-tools-restart.test.ts#L82-L156)
+and [uses recorded execution arguments during abort settlement](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L307-L338).
 
 Replay-safe conversation checkpointable tools can also call
 `start_foreground_subagent` and `wait_foreground_subagent`. The live parent lease
