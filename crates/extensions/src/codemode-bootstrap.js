@@ -52,6 +52,7 @@
     const tools = Object.create(null);
     const aliases = new Map();
     const registered = new Map();
+    const scopedAliases = new Map();
     // Keep exact bindings for names the script has seen, even if withdrawn.
     const publishedOwners = new Map();
     let livePublishedOwners = new Map();
@@ -129,6 +130,18 @@
         checkMemberPath("", name, "tools." + name, owner);
         return routedTool(name, owner, flat);
     };
+    const scopedAlias = (name, owner) => {
+        const candidates = scopedAliases.get(owner)?.get(name);
+        if (candidates === undefined) return undefined;
+        const matches = candidates.filter(candidate => !withdrawnMcpTools.has(candidate));
+        if (withdrawnMcpTools.has(name) || matches.length === 0) {
+            throw new TypeError("No callable tool named " + name);
+        }
+        if (matches.length > 1) {
+            throw new TypeError("Ambiguous tool " + name + ". Use an exact name from ALL_TOOLS.");
+        }
+        return tools[matches[0]];
+    };
     for (const tool of __catalog) {
         // Published attempts are listed at startup and still use their captured
         // pending routes for calls and namespace resolution.
@@ -140,6 +153,14 @@
         tools[tool.name] = (args = {}) => invoke(tool.name, args);
         const alias = tool.name.replace(/[^A-Za-z0-9_$]/g, "_");
         if (tool.namespace) registered.set(tool.name, tool.namespace);
+        const owner = tool.namespace;
+        const original = tool.preRegistrationName;
+        if (owner?.startsWith("mcp__") && original?.startsWith(owner + "__")) {
+            if (!scopedAliases.has(owner)) scopedAliases.set(owner, new Map());
+            const members = scopedAliases.get(owner);
+            if (!members.has(original)) members.set(original, []);
+            members.get(original).push(tool.name);
+        }
         if (aliases.has(alias) && aliases.get(alias) !== tool.name) aliases.set(alias, null);
         else aliases.set(alias, tool.name);
     }
@@ -226,6 +247,8 @@
                     const name = prefix + key;
                     const published = publishedTool(name, prefix === "", selectedOwner);
                     if (published) return published;
+                    const original = scopedAlias(name, selectedOwner);
+                    if (original) return original;
                     if (prefix === "") {
                         const owner = pendingOwner(name);
                         if (owner) return pendingTool(name, owner, true);
@@ -437,12 +460,25 @@
         }
     };
     rebuildAliasRules(true);
-    for (const name of pending) {
-        const server = name.startsWith("mcp__") ? name.slice(5) : name;
-        if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) continue;
-        const segments = name.split("__");
+    const addNamespacePath = segments => {
         for (let i = 1; i <= segments.length; i++) namespaces.add(segments.slice(0, i).join("__"));
         paths.push([...segments, null]);
+    };
+    for (const name of new Set([...pending, ...scopedAliases.keys()])) {
+        const server = name.startsWith("mcp__") ? name.slice(5) : name;
+        if (server.includes("__") || server.startsWith("_") || server.endsWith("_")) continue;
+        addNamespacePath(name.split("__"));
+    }
+    // An old nested member can outlive the path in its shortened published name.
+    // Index only its parent path so no alias becomes an exported member.
+    for (const [owner, members] of scopedAliases) {
+        if (!namespaces.has(owner)) continue;
+        for (const original of members.keys()) {
+            const path = original.slice(owner.length + 2).split("__");
+            if (path.length > 1) {
+                addNamespacePath([...owner.split("__"), ...path.slice(0, -1)]);
+            }
+        }
     }
     const groups = new Map();
     const embeddedGroups = new Map();
@@ -504,8 +540,8 @@
             const name = prefix + "__" + key;
             // A script may keep the namespace while discovery publishes an exact
             // tool over a generated alias. Look up its owner at member access.
-            const member = pending.size && generatedAliases.has(name)
-                ? { get: () => publishedTool(name, false, selectedOwner) ?? tools[name] }
+            const member = (pending.size || scopedAliases.has(selectedOwner)) && generatedAliases.has(name)
+                ? { get: () => publishedTool(name, false, selectedOwner) ?? scopedAlias(name, selectedOwner) ?? tools[name] }
                 : { value: publishedTool(name, false, selectedOwner) ?? tools[name] };
             Object.defineProperty(group, key, { ...member, enumerable: true });
         }

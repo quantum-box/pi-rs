@@ -83,6 +83,16 @@ fn codemode_pending_calls_update_aliases_after_a_name_collision() {
 }
 
 #[test]
+fn codemode_withdrawal_prevents_a_later_model_call_in_the_same_reply() {
+    run_fixture("codemode-withdraws-model-call");
+}
+
+#[test]
+fn codemode_registration_alias_keeps_its_owner_after_publication() {
+    run_fixture("codemode-registration-alias");
+}
+
+#[test]
 fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }

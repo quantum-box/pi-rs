@@ -2085,7 +2085,8 @@ When a server publishes an unshortened tool name shared by another server,
 that name stops selecting either owner. This also applies when the other
 server's tools were registered before the script started. Calls to withdrawn
 tools reject through saved functions and through fresh lookups of the exact
-published name. Discovery and loose alias matching omit withdrawn tools,
+published name. A later model call in the same reply also rejects a withdrawn
+name before dispatch. Discovery and loose alias matching omit withdrawn tools,
 while the current script's startup exports remain a snapshot. A call that
 publishes the competing server updates loose alias matching even if that call
 rejects. The next script starts with the updated selection. Tools selected by
@@ -2129,9 +2130,10 @@ When `docs__v2` is the only candidate,
 Selecting a server namespace explicitly keeps that server for nested members.
 An `api()` selector such as `mcp.search._lookup` waits only for the named
 server, even when the flattened name could also belong to `search_`. For a
-pending server captured by the script, discovery and dotted calls match an
-exact member name from before registration renaming ahead of a loose match to
-a published name.
+server selected explicitly, discovery and dotted calls match an exact member
+name from before registration renaming ahead of a loose match to a published
+name. This rule applies while discovering the server and in later scripts
+after its catalog is registered.
 Exact namespace names take precedence over aliases, including when the selected
 server's connection has already failed. Failed attempts participate in namespace
 lookup only when the server or one of its tools is configured for Code Mode or
