@@ -394,6 +394,14 @@ impl Builtin {
     pub fn is_official_endpoint(&self, endpoint: &str) -> bool {
         !endpoint.is_empty()
             && (self.is_default_endpoint(endpoint)
+                || (self.id == "openrouter"
+                    && matches!(
+                        endpoint,
+                        "https://us.openrouter.ai/api/v1/chat/completions"
+                            | "https://eu.openrouter.ai/api/v1/chat/completions"
+                            | "https://us.openrouter.ai/api/v1/messages"
+                            | "https://eu.openrouter.ai/api/v1/messages"
+                    ))
                 || [
                     Adapter::Anthropic,
                     Adapter::Google,

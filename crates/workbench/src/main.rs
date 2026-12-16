@@ -54,6 +54,7 @@ mod model_selection;
 mod model_thinking_levels;
 mod models_json;
 mod openrouter_auth;
+mod openrouter_catalog;
 mod operation_models;
 mod packages;
 mod pi_messages;
@@ -131,6 +132,8 @@ struct Cli {
     #[arg(skip)]
     model_profiles: model_profiles::Profiles,
     #[arg(skip)]
+    openrouter_session_catalog: Option<openrouter_catalog::SessionCatalog>,
+    #[arg(skip)]
     model_keys: model_auth::Keys,
     #[arg(skip)]
     copilot_listing_snapshot: model_auth::CopilotListingSnapshot,
@@ -162,6 +165,8 @@ struct Cli {
     theme_paths: Vec<PathBuf>,
     #[arg(skip)]
     model_scope: Vec<model_selection::ScopedChoice>,
+    #[arg(skip)]
+    model_scope_patterns: Vec<String>,
     #[arg(skip)]
     selection_events: Vec<pi_rs::LifecycleEvent>,
     #[arg(skip)]
@@ -1093,7 +1098,16 @@ impl Cli {
     }
 
     fn replace_model_keys(&mut self, keys: model_auth::Keys) -> Result<()> {
+        let previous = openrouter_catalog::account(self, &self.model_profiles);
+        if self.model_keys.openrouter_revision() != keys.openrouter_revision() {
+            self.openrouter_session_catalog = None;
+        }
         self.model_keys = keys;
+        if previous != openrouter_catalog::account(self, &self.model_profiles) {
+            self.model_profiles = self.model_profiles.without_openrouter_catalog();
+            self.openrouter_session_catalog = None;
+            self.thinking_profile = None;
+        }
         if self.model_profiles.cloudflare_gateway_route()
             != self.model_keys.cloudflare_gateway_route().as_ref()
             || self.model_profiles.cloudflare_saved_account()
@@ -1109,6 +1123,7 @@ impl Cli {
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
+        let profiles = openrouter_catalog::reuse(self, profiles);
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
             let message = format!(
                 "model provider {} is no longer configured",
@@ -1220,11 +1235,18 @@ impl Cli {
         let mut selected = self.clone();
         selected.activate_provider(provider, Some(&model))?;
         selected.model = model;
+        selected.model_is_literal = true;
+        openrouter_catalog::reconcile_route(
+            &mut selected,
+            openrouter_catalog::account(self, &self.model_profiles),
+        );
         selected.connect_provider(&selected.provider, Some(&selected.model))?;
         let cache = operation_models::LlamaCachePolicy::ReadWrite;
         match mode {
             ModelChangeMode::Idle => selected.refresh_selected_llama_chat_catalog(cache),
-            ModelChangeMode::IdleWithFreshCatalog => selected.load_selected_llama_chat_catalog(cache),
+            ModelChangeMode::IdleWithFreshCatalog => {
+                selected.load_selected_llama_chat_catalog(cache)
+            }
             ModelChangeMode::Live => {}
         }
         if thinking.is_some() {
@@ -1271,6 +1293,24 @@ impl Cli {
             Provider::Ollama => model.into(),
             provider => format!("{}/{model}", provider.id()),
         }
+    }
+
+    fn resolve_model_scope(
+        &mut self,
+        patterns: Vec<String>,
+        catalogs: &[model_selection::Catalog],
+    ) -> Vec<String> {
+        let (scope, warnings) =
+            model_selection::scoped_choices(patterns.iter().map(String::as_str), catalogs);
+        self.model_scope = scope;
+        self.model_scope_patterns = patterns;
+        self.model_scope_patterns
+            .retain(|pattern| !pattern.trim().is_empty());
+        warnings
+    }
+
+    fn has_model_scope(&self) -> bool {
+        !self.model_scope.is_empty() || !self.model_scope_patterns.is_empty()
     }
 
     fn apply_model_thinking_defaults(&mut self) {
@@ -1551,6 +1591,13 @@ impl Cli {
     }
 
     fn restore_session_model(&mut self, session: &Session) -> Result<()> {
+        let previous = openrouter_catalog::account(self, &self.model_profiles);
+        self.restore_session_model_inner(session)?;
+        openrouter_catalog::reconcile_route(self, previous);
+        Ok(())
+    }
+
+    fn restore_session_model_inner(&mut self, session: &Session) -> Result<()> {
         // Pi treats a journal with no projected messages as a new session,
         // even if it already contains model or thinking bookkeeping.
         if !rpc_entries::Entries::new(session).has_session_context()? {
@@ -1912,8 +1959,6 @@ impl Cli {
                     .map(|model| (catalog.provider.id().to_owned(), model.clone()))
             })
             .collect();
-        self.model_scope =
-            model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
 
         let missing_retired_default = !degraded
             && configured_model
@@ -1987,6 +2032,11 @@ impl Cli {
             || (fallback.provider.clone(), fallback.model.clone()),
             |model| (provider, model),
         );
+        let use_configured_model = unverified_default
+            || (degraded
+                && verified_model.is_some()
+                && self.explicit_endpoint_for(&provider).is_some());
+        self.resolve_model_scope(patterns, &catalogs);
         let mut choices = self
             .model_scope
             .iter()
@@ -1995,11 +2045,7 @@ impl Cli {
             choices
                 .clone()
                 .find(|choice| !self.connection_explicit || choice.provider == provider)
-        } else if unverified_default
-            || (degraded
-                && verified_model.is_some()
-                && self.explicit_endpoint_for(&provider).is_some())
-        {
+        } else if use_configured_model {
             None
         } else {
             choices
@@ -2434,13 +2480,15 @@ async fn run_cli(
         let decision = args.project_trust()?;
         args.trusted = decision.unwrap_or(false);
         args.trust_pending = decision.is_none();
+        let mut worker_catalog = None;
         args.settings = if matches!(args.command, Some(Command::Serve))
             && args.stdin_control
             && args.worker_settings_stdin
         {
-            let mut settings = process::read_settings_bootstrap()?;
-            settings.validate_worker_snapshot(&args.workspace, args.trusted)?;
-            settings
+            let mut frame = process::read_settings_bootstrap()?;
+            frame.settings.validate_worker_snapshot(&args.workspace, args.trusted)?;
+            worker_catalog = frame.openrouter_catalog;
+            frame.settings
         } else {
             config::Settings::load(&args.workspace, args.trusted)?
         };
@@ -2493,6 +2541,11 @@ async fn run_cli(
         } else {
             model_profiles::Profiles::load_for_cli(&args.model_keys)?
         };
+        let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
+        if args.worker_settings_stdin {
+            args.model_profiles =
+                args.model_profiles.with_openrouter_catalog(worker_catalog.as_ref())?;
+        }
         if args.worker_settings_stdin
             && std::env::var_os(process::MODEL_PROFILE_REVISION_ENV)
                 .is_some_and(|expected| expected != std::ffi::OsStr::new(args.model_profiles.revision()))
@@ -2505,6 +2558,18 @@ async fn run_cli(
             && let Some(warning) = args.model_profiles.warning()
         {
             eprintln!("{warning}");
+        }
+        if let Some(Command::Package(
+            command @ packages::PackageCommand::Update {
+                update_models: true,
+                ..
+            },
+        )) = args.command.as_ref()
+        {
+            return tokio::select! {
+                result = packages::command(&args, command.clone()) => result,
+                _ = &mut signal_rx => Err(Error::Cancelled),
+            };
         }
         let catalog_fallback = args.model_profiles.warning().is_some();
         let explicit_endpoint =
@@ -2521,7 +2586,7 @@ async fn run_cli(
                 args.settings.string("defaultModel"),
             )
         };
-        let provider_prefix = |model: &str| {
+        let provider_prefix = |args: &Cli, model: &str| {
             model
                 .split_once('/')
                 .and_then(|(prefix, _)| args.model_profiles.provider(prefix))
@@ -2530,9 +2595,8 @@ async fn run_cli(
             saved_provider.and_then(|name| args.model_profiles.provider(name));
         let configured_provider = explicit_default_provider
             .clone()
-            .or_else(|| configured_model.and_then(provider_prefix))
+            .or_else(|| configured_model.and_then(|model| provider_prefix(&args, model)))
             .unwrap_or_default();
-        let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         let managed_worker = matches!(args.command, Some(Command::Serve));
         if !args.model_profiles.google_ai_ultra_enabled()
             && (args.provider_argument.as_deref().is_some_and(|name| {
@@ -2560,12 +2624,15 @@ async fn run_cli(
             && !explicit_endpoint
             && !managed_worker
         {
+            if !inline {
+                args.model_profiles = openrouter_catalog::cached(&args, args.model_profiles.clone());
+            }
             model_selection::cli_catalog_model(&args, &args.model, inline)?
         } else {
             None
         };
         let explicit_model_provider = if args.model_explicit {
-            provider_prefix(&args.model)
+            provider_prefix(&args, &args.model)
         } else {
             None
         };
@@ -2679,6 +2746,12 @@ async fn run_cli(
             }
         }
         args.bind_initial_model_endpoint();
+        if !args.worker_settings_stdin {
+            args.model_profiles = openrouter_catalog::cached(
+                &args,
+                args.model_profiles.with_openrouter_catalog(None)?,
+            );
+        }
         if args.tui_mode.is_none() {
             args.tui_mode = Some(if args.settings.string("tuiMode") == Some("regular") {
                 TuiMode::Regular
@@ -2867,6 +2940,12 @@ async fn execute(
         )
     );
     let needs_default_model = starts_model_session && args.model.is_empty();
+    let interactive_terminal = !args.print
+        && matches!(args.mode, None | Some(OutputMode::Text))
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let mut openrouter_startup_checked =
+        openrouter_catalog::refresh_startup_catalog(&mut args, interactive_terminal).await;
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
         && !args.connection_explicit
@@ -3014,12 +3093,10 @@ async fn execute(
             args.thinking_explicit = true;
         }
     }
-    let (scope, warnings) =
-        model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs);
-    for warning in warnings {
+    for warning in args.resolve_model_scope(patterns, &catalogs) {
         eprintln!("Warning: {warning}");
     }
-    if has_patterns && scope.is_empty() && degraded {
+    if has_patterns && args.model_scope.is_empty() && degraded {
         let explicit_selection = args.model_explicit
             && (args.endpoint_explicit
                 || args
@@ -3031,7 +3108,6 @@ async fn execute(
             ));
         }
     }
-    args.model_scope = scope;
     if !args.model_explicit {
         let choices = args.model_scope.iter().filter(|choice| {
             choice.provider != args.provider
@@ -3059,11 +3135,14 @@ async fn execute(
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
-            model_selection::automatic_startup_model(
-                &args,
+            let (choice, checked) = model_selection::automatic_startup_model(
+                &mut args,
                 preferred_fallback.as_deref().or(custom_fallback.as_deref()),
+                interactive_terminal && !openrouter_startup_checked,
             )
-            .await
+            .await;
+            openrouter_startup_checked |= checked;
+            choice
         } else {
             selected
         };
@@ -3180,6 +3259,7 @@ async fn execute(
                 result = login => result?,
             }
             output(json!({"type":"logged_in","provider":provider}));
+            openrouter_catalog::after_login(&args, provider).await;
             return Ok(());
         }
         Some(Command::Logout { provider }) => {
@@ -3265,10 +3345,6 @@ async fn execute(
     let mut follow_up_prompts = Vec::new();
     let mut skip_initial_prompt = false;
     if args.command.is_none() {
-        let interactive = !args.print
-            && matches!(args.mode, None | Some(OutputMode::Text))
-            && std::io::stdin().is_terminal()
-            && std::io::stdout().is_terminal();
         let mut arguments = std::mem::take(&mut args.prompt);
         let mut first_message = true;
         arguments.retain(|argument| {
@@ -3297,7 +3373,7 @@ async fn execute(
                 prompt.insert_str(0, input);
             }
         }
-        if interactive {
+        if interactive_terminal {
             if !prompt.is_empty()
                 || !args.initial_images.is_empty()
                 || !follow_up_prompts.is_empty()
@@ -3319,7 +3395,14 @@ async fn execute(
     );
     let mut command = args.command.take().unwrap_or(Command::Interactive);
     if matches!(command, Command::Interactive) {
-        return interactive::run(args, follow_up_prompts, ready, resume_token).await;
+        return interactive::run(
+            args,
+            follow_up_prompts,
+            openrouter_startup_checked,
+            ready,
+            resume_token,
+        )
+        .await;
     }
     if !matches!(&command, Command::Share)
         && let Some(parent) = args
