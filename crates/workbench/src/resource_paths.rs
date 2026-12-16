@@ -457,7 +457,7 @@ pub(super) fn resolve_with_package_selection(
                 .filter(|entry| entry.starts_with(['+', '-', '!']))
                 .cloned(),
         );
-        for (root, scope) in roots {
+        for (root, filter_base) in roots {
             let mut discovered = match kind {
                 Kind::Prompt | Kind::Theme => auto_resources(&root, kind, warnings)?,
                 _ => collect(&root, kind, false, warnings)?,
@@ -475,7 +475,7 @@ pub(super) fn resolve_with_package_selection(
                     }
                 }
                 (kind != Kind::Theme || seen_themes.insert(path_key(path)))
-                    && packages::selected(path, &scope, &overrides)
+                    && packages::selected(path, &filter_base, &overrides)
             });
             top_level_extensions.record(
                 &discovered,
