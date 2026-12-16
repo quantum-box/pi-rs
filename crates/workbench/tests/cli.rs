@@ -8815,7 +8815,9 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
         let switch = json!({"type":"switch_session","id":"switch","sessionPath":target});
         // The abort_bash reply acknowledges that RPC has routed the earlier switch.
         input
-            .write_all(format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n").as_bytes())
+            .write_all(
+                format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n").as_bytes(),
+            )
             .await
             .unwrap();
         let barrier = next_reply().await;
