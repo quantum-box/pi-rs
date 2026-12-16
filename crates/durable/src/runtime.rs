@@ -2494,7 +2494,10 @@ fn append_diagnostic_text(content: &mut String, diagnostic: &str) {
     content.push_str(diagnostic);
 }
 
-fn leading_tool_projection_matches(blocks: &[serde_json::Value], projection: &str) -> bool {
+pub(crate) fn leading_tool_projection_matches(
+    blocks: &[serde_json::Value],
+    projection: &str,
+) -> bool {
     blocks
         .first()
         .filter(|block| block["type"] == "text")
@@ -45987,6 +45990,7 @@ mod scheduler_tests {
             PublishInvalidDataWithOversizedDetails,
             PublishInvalidSchema,
             PublishInvalidBlockMetadata,
+            ProjectInvalidImage,
             DropStructuredOutput { is_error: bool },
             AppendBlock,
             AppendDiagnostics(usize),
@@ -45996,6 +46000,7 @@ mod scheduler_tests {
             ReplaceWithSameBlocks,
             MarkFailed,
             AppendNote,
+            CheckProjectionAndAppendNote,
             Keep,
         }
 
@@ -46106,6 +46111,19 @@ mod scheduler_tests {
                         result.output = "rejected hook output".into();
                         OutputProvenance::Replaced
                     }
+                    Self::ProjectInvalidImage => {
+                        let data = json!({
+                            "content": [{"type":"image", "mimeType":"image/png", "data":"!"}],
+                        });
+                        result.output = Outcome::Structured {
+                            data: data.clone(),
+                            attachments: vec![],
+                        }
+                        .tool_content();
+                        result.structured_output = Some(data);
+                        result.attachments.clear();
+                        OutputProvenance::Replaced
+                    }
                     Self::DropStructuredOutput { is_error } => {
                         result.structured_output = None;
                         result.attachments = attachments(2);
@@ -46140,7 +46158,13 @@ mod scheduler_tests {
                         result.is_error = true;
                         OutputProvenance::Retained
                     }
-                    Self::AppendNote => {
+                    Self::AppendNote | Self::CheckProjectionAndAppendNote => {
+                        if matches!(self, Self::CheckProjectionAndAppendNote) {
+                            assert_eq!(result.output, projection(1));
+                            assert_eq!(result.structured_output, Some(data(1)));
+                            assert_eq!(result.attachments, attachments(1));
+                            assert!(!result.is_error);
+                        }
                         result.output.push_str("\r\nnote");
                         OutputProvenance::Infer
                     }
@@ -46472,6 +46496,15 @@ mod scheduler_tests {
                 ..projected
             },
             Case {
+                name: "provenance_keep_mask_on_invalid_projected_image",
+                edits: &[
+                    Edit::Project(1),
+                    Edit::ProjectInvalidImage,
+                    Edit::CheckProjectionAndAppendNote,
+                ],
+                ..projected
+            },
+            Case {
                 name: "provenance_oversized_final_metadata",
                 edits: &[Edit::PublishOversizedData { schema_valid: true }],
                 initial_structured_value: Some(1),
@@ -46564,10 +46597,14 @@ mod scheduler_tests {
                     | Edit::PublishInvalidDataWithOversizedDetails
                     | Edit::DropStructuredOutput { is_error: false }]
             );
+            let invalid_image = case
+                .edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::ProjectInvalidImage));
             let paths = [(false, false), (true, false), (true, true)];
             for (checkpointable, reopen) in paths
                 .into_iter()
-                .chain(oversized_hook.then_some((false, true)))
+                .chain((oversized_hook || invalid_image).then_some((false, true)))
             {
                 let cancel = CancellationToken::new();
                 let dir = tempfile::tempdir().unwrap();
@@ -46675,12 +46712,18 @@ mod scheduler_tests {
                     (false, Some(2)) => json!({"const": 2}),
                     _ => json!({"type": "integer"}),
                 };
+                // In the image case both replacements pass the schema.
+                let required = if invalid_image {
+                    json!(["content"])
+                } else {
+                    json!(["value", "content"])
+                };
                 h.set_tool_output_schema(
                     id,
                     "provenance_job".into(),
                     Some(json!({
                         "type": "object",
-                        "required": ["value", "content"],
+                        "required": required,
                         "properties": {"value": value_schema},
                     })),
                 )

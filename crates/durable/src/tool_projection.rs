@@ -86,7 +86,7 @@ pub enum Block {
 }
 // Native read stores its text and image inside the Outcome envelope. Only
 // unwrap when the blocks carry the entire payload, including any line note.
-pub(crate) fn ordered_image_blocks(outcome: &Value, note: &str) -> Option<Vec<Value>> {
+fn ordered_image_payload(outcome: &Value) -> Option<&[Value]> {
     if !outcome["attachments"].as_array()?.is_empty() || outcome["data"].as_object()?.len() != 1 {
         return None;
     }
@@ -114,11 +114,44 @@ pub(crate) fn ordered_image_blocks(outcome: &Value, note: &str) -> Option<Vec<Va
     {
         return None;
     }
-    let mut blocks = blocks.clone();
+    Some(blocks)
+}
+
+pub(crate) fn ordered_image_blocks(outcome: &Value, note: &str) -> Option<Vec<Value>> {
+    let blocks = ordered_image_payload(outcome)?;
+    // A historical envelope that cannot be decoded can still be kept as text.
+    validate_image_blocks(blocks).ok()?;
+    let mut blocks = blocks.to_vec();
     if !note.is_empty() {
         blocks.push(json!({"type":"text", "text":note}));
     }
     Some(blocks)
+}
+
+fn leading_plain_text(blocks: &[Value]) -> Option<&str> {
+    let first = blocks.first()?;
+    if first.as_object()?.len() != 2 || first["type"] != "text" {
+        return None;
+    }
+    first["text"].as_str()
+}
+
+pub(crate) fn validate_structured_replacement_images(
+    output: &[Value],
+    data: &Value,
+    attachments: &[Value],
+) -> Result<()> {
+    if attachments.is_empty()
+        && let Some((outcome, _)) =
+            leading_plain_text(output).and_then(pi_rs_core::tool_output_envelope)
+        && let Some(images_and_text) = ordered_image_payload(&outcome)
+    {
+        let projection = json!({"data": data, "attachments": attachments}).to_string();
+        if crate::runtime::leading_tool_projection_matches(output, &projection) {
+            validate_image_blocks(images_and_text)?;
+        }
+    }
+    Ok(())
 }
 
 fn leading_structured_image_blocks(
@@ -128,11 +161,7 @@ fn leading_structured_image_blocks(
     if is_structured != Some(true) {
         return None;
     }
-    let first = blocks.first()?;
-    if first.as_object()?.len() != 2 || first["type"] != "text" {
-        return None;
-    }
-    let (outcome, note) = pi_rs_core::tool_output_envelope(first["text"].as_str()?)?;
+    let (outcome, note) = pi_rs_core::tool_output_envelope(leading_plain_text(blocks)?)?;
     ordered_image_blocks(&outcome, note)
 }
 
@@ -191,6 +220,28 @@ pub fn blocks(
     Ok(result)
 }
 
+fn validate_image_blocks(blocks: &[Value]) -> Result<()> {
+    for block in blocks.iter().filter(|block| block["type"] == "image") {
+        decode_image(block)?;
+    }
+    Ok(())
+}
+
+fn decode_image(value: &Value) -> Result<ImageContent> {
+    let image = ImageContent {
+        data: value["data"]
+            .as_str()
+            .ok_or_else(|| Error::Config("invalid image".into()))?
+            .into(),
+        mime_type: value["mimeType"]
+            .as_str()
+            .ok_or_else(|| Error::Config("invalid image".into()))?
+            .into(),
+    };
+    image.validate()?;
+    Ok(image)
+}
+
 fn decode_blocks<'a>(
     values: impl IntoIterator<Item = &'a Value>,
     allow_detail: bool,
@@ -213,17 +264,7 @@ fn decode_blocks<'a>(
                         || (allow_detail && k == "detail")
                 }) =>
             {
-                let image = ImageContent {
-                    data: value["data"]
-                        .as_str()
-                        .ok_or_else(|| Error::Config("invalid image".into()))?
-                        .into(),
-                    mime_type: value["mimeType"]
-                        .as_str()
-                        .ok_or_else(|| Error::Config("invalid image".into()))?
-                        .into(),
-                };
-                image.validate()?;
+                let image = decode_image(value)?;
                 let detail = match obj.get("detail") {
                     None => None,
                     Some(d) if matches!(d.as_str(), Some("low" | "high" | "auto")) => {
