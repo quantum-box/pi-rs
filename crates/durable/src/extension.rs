@@ -503,6 +503,18 @@ pub trait Hook: Send + Sync {
             .map(|decision| decision.map(BranchSummaryDecision::from))
     }
 
+    /// Evaluate tree navigation whether or not the user requested a summary.
+    /// The default delegates to the existing branch summary hook.
+    async fn before_session_navigation(
+        &self,
+        request: &BranchSummaryRequest<'_>,
+        _user_wants_summary: bool,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<Option<BranchSummaryDecision>, String> {
+        self.before_branch_summary_with_accounting(request, cancel)
+            .await
+    }
+
     /// Opt in only when `before_compact` handles ordered block bindings and
     /// never treats the associated empty message placeholder as its content.
     fn supports_compaction_blocks(&self) -> bool {
@@ -1583,6 +1595,7 @@ impl Resolved {
     pub(crate) async fn before_branch_summary(
         &self,
         request: &BranchSummaryRequest<'_>,
+        user_wants_summary: bool,
         cancel: &pi_rs_core::CancellationToken,
         mut report: impl FnMut(Report) -> Result<(), String> + Send,
     ) -> Result<BranchSummaryDecision, String> {
@@ -1595,7 +1608,7 @@ impl Resolved {
                     _ = cancel.cancelled() => return Err("Branch summary cancelled".into()),
                     result = tokio::time::timeout_at(
                         deadline, protect(async {
-                            hook.before_branch_summary_with_accounting(request, cancel).await
+                            hook.before_session_navigation(request, user_wants_summary, cancel).await
                         })
                     ) => result,
                 };
@@ -1610,7 +1623,13 @@ impl Resolved {
                         if next.decision.cancel {
                             return Err("Branch summary cancelled".into());
                         }
-                        decision = depth.map(|_| next).map_err(str::to_owned);
+                        decision = if user_wants_summary {
+                            depth.map(|_| next).map_err(str::to_owned)
+                        } else {
+                            next.decision.summary = None;
+                            next.usage_metadata = None;
+                            Ok(next)
+                        };
                     }
                     Ok(Ok(None)) => (),
                     Ok(Err(error)) => {

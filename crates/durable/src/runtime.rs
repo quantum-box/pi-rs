@@ -3591,7 +3591,11 @@ pub struct SessionBranchSummary {
     pub summary: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_extension: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "SessionBranchSummary::deserialize_details",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub details: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<pi_rs_core::Usage>,
@@ -3601,6 +3605,12 @@ pub struct SessionBranchSummary {
 }
 
 impl SessionBranchSummary {
+    fn deserialize_details<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<serde_json::Value>, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(Some)
+    }
+
     const PREFIX: &str =
         "The user navigated away from the following branch. Summary of the abandoned branch:\n\n";
 
@@ -3627,6 +3637,7 @@ pub struct SessionBranchSummaryPlan {
     common_ancestor: Option<Uuid>,
     config: Config,
     messages: Vec<SessionMessageEntry>,
+    user_wants_summary: bool,
     // A selection that stays at the current entry needs no extension decision.
     extensions: Option<crate::extension::Resolved>,
     report_owner: std::sync::Weak<OwnedStore>,
@@ -3684,6 +3695,7 @@ impl SessionBranchSummaryPlan {
                     instructions,
                     replace_instructions,
                 },
+                self.user_wants_summary,
                 cancel,
                 |report| {
                     let owner = self
@@ -7068,6 +7080,14 @@ impl Harness {
         }
     }
     fn selected_extensions(&self, c: &Conversation) -> Result<crate::extension::Resolved, Error> {
+        self.resolve_session_extensions(c, true)
+    }
+
+    fn resolve_session_extensions(
+        &self,
+        c: &Conversation,
+        require_all: bool,
+    ) -> Result<crate::extension::Resolved, Error> {
         if c.extensions.iter().any(|name| {
             (name.starts_with(crate::subagent_management::EXTENSION_PREFIX)
                 && name != &crate::subagent_management::extension_name(c.id))
@@ -7083,6 +7103,10 @@ impl Harness {
             .read()
             .map_err(|_| Error::Failed)?
             .snapshot();
+        if !require_all {
+            // Plain navigation also works when reopening without the selected extensions.
+            return Ok(snapshot.resolve(Some(&c.extensions)));
+        }
         let available = snapshot.names();
         if let Some(missing) = c
             .extensions
@@ -12402,6 +12426,16 @@ impl Harness {
         id: Uuid,
         entry_id: Uuid,
     ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.plan_session_navigation(id, entry_id, true)
+    }
+
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
         use crate::fork::Error::InvalidCursor;
 
         let (state, version) = self.load(id)?;
@@ -12417,7 +12451,7 @@ impl Harness {
         let extensions = if tree.leaf_id == Some(entry_id) && new_leaf == tree.leaf_id {
             None
         } else {
-            Some(self.selected_extensions(&state)?)
+            Some(self.resolve_session_extensions(&state, user_wants_summary)?)
         };
         let mut current = new_leaf;
         let mut retained_path = HashSet::new();
@@ -12443,6 +12477,7 @@ impl Harness {
             version,
             leaf: tree.leaf_id,
             common_ancestor: current,
+            user_wants_summary,
             extensions,
             config: state.config,
             messages,
@@ -12534,21 +12569,25 @@ impl Harness {
             return Ok(None);
         };
         if extensions.registration_evidence()
-            != self.selected_extensions(&state)?.registration_evidence()
+            != self
+                .resolve_session_extensions(&state, plan.user_wants_summary)?
+                .registration_evidence()
         {
             return Err(Error::Invalid(
                 "Extensions changed during branch summarization".into(),
             ));
         }
 
-        let from_extension = decision.summary.is_some();
-        let needs_model = !plan.messages.is_empty();
-        if !from_extension && generated.is_some() != needs_model {
-            return Err(Error::Invalid("Invalid branch summary".into()));
-        }
-        let (summary, metadata) = if let Some(summary) = decision.summary {
+        let from_extension = plan.user_wants_summary && decision.summary.is_some();
+        let (summary, metadata) = if !plan.user_wants_summary {
+            (None, Default::default())
+        } else if let Some(summary) = decision.summary {
             (Some(summary), usage_metadata.unwrap_or_default())
         } else {
+            let needs_model = !plan.messages.is_empty();
+            if generated.is_some() != needs_model {
+                return Err(Error::Invalid("Invalid branch summary".into()));
+            }
             generated
                 .map(|generation| (Some(generation.summary), generation.model_metadata))
                 .unwrap_or_default()
@@ -29769,6 +29808,17 @@ impl Scheduler {
         entry_id: Uuid,
     ) -> Result<SessionBranchSummaryPlan, Error> {
         self.harness.plan_session_branch_summary(id, entry_id)
+    }
+
+    /// Capture the navigation and its available hooks, including when skipping a summary.
+    pub fn plan_session_navigation(
+        &self,
+        id: Uuid,
+        entry_id: Uuid,
+        user_wants_summary: bool,
+    ) -> Result<SessionBranchSummaryPlan, Error> {
+        self.harness
+            .plan_session_navigation(id, entry_id, user_wants_summary)
     }
 
     pub fn finish_session_branch_summary(

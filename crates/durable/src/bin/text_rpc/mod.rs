@@ -567,7 +567,14 @@ pub(super) async fn run(
                         None
                     }
                     Some(Ok(request)) if matches!(request["type"].as_str(), Some("fork_at_entry" | "checkout_entry" | "navigate_entry")) => {
-                        let result = switch_session_entry(scheduler, model, id, watching, &request);
+                        // Finish the ordinary navigation before reading the next RPC request.
+                        let result = tokio::select! {
+                            result = &mut interrupt => {
+                                result?;
+                                return Err("interrupted".into());
+                            }
+                            result = switch_session_entry(scheduler, model, id, watching, &request) => result,
+                        };
                         Some((request, result))
                     }
                     Some(request) => {
@@ -745,7 +752,7 @@ fn requested_entry(request: &Value) -> Result<Uuid, String> {
         .ok_or_else(|| "Invalid session entry ID".into())
 }
 
-fn switch_session_entry(
+async fn switch_session_entry(
     scheduler: &mut Scheduler,
     model: &RoutedModel,
     source: Uuid,
@@ -761,8 +768,20 @@ fn switch_session_entry(
     let entry = requested_entry(request)?;
     let (id, draft) = match request["type"].as_str() {
         Some("navigate_entry") => {
+            let plan = scheduler
+                .plan_session_navigation(source, entry, false)
+                .map_err(|error| error.to_string())?;
+            let cancel = CancellationToken::new();
+            let _cancel_on_exit = cancel.clone().drop_guard();
+            let decision = plan
+                .before_summary_with_accounting(
+                    request["instructions"].as_str(),
+                    request["replaceInstructions"] == true,
+                    &cancel,
+                )
+                .await?;
             let draft = scheduler
-                .navigate_session_entry(source, entry)
+                .finish_session_branch_summary_with_accounting(plan, None, decision)
                 .map_err(|error| error.to_string())?
                 .as_ref()
                 .map(session_history::editor_draft);
@@ -2633,6 +2652,132 @@ mod occurrence_tests {
         (harness, id, tree)
     }
 
+    fn branch_summary_fixture_route() -> RoutedModel {
+        RoutedModel {
+            client: Arc::new(BranchSummaryFixtureModel),
+            suffix: String::new(),
+            has_coding_tools: false,
+            has_image_adapter: false,
+            #[cfg(feature = "experimental-compaction-deferred")]
+            resume_deferred_compaction_inputs: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_navigation_applies_selected_hooks_and_preserves_the_editor_draft() {
+        use pi_rs_core::TreeDecision;
+        use pi_rs_durable::extension::{BranchSummaryRequest, Extension, Hook};
+        use std::sync::atomic::AtomicBool;
+
+        struct Guard {
+            target: Uuid,
+            cancel: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl Hook for Guard {
+            async fn before_branch_summary(
+                &self,
+                request: &BranchSummaryRequest<'_>,
+                _: &CancellationToken,
+            ) -> Result<Option<TreeDecision>, String> {
+                assert_eq!(request.target, self.target);
+                assert_eq!(request.messages.len(), 2);
+                Ok(Some(TreeDecision {
+                    cancel: self.cancel.load(Ordering::Relaxed),
+                    label: Some("Reopened prompt".into()),
+                    summary: Some(TreeSummary {
+                        summary: "The user skipped this summary".into(),
+                        details: None,
+                        usage: None,
+                    }),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (harness, id, original) = recorded_branch(&db).await;
+        drop(harness);
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let model = branch_summary_fixture_route();
+        let prompt = original.entries[0].entry.id();
+        let leaf = original.leaf_id.unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        scheduler
+            .install_extension(Extension {
+                name: "navigation-guard".into(),
+                hooks: vec![Arc::new(Guard {
+                    target: prompt,
+                    cancel: cancel.clone(),
+                })],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let request = json!({
+            "type":"navigate_entry", "id":"navigate", "entryId":prompt, "summarize":false
+        });
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.state.id, id);
+        assert!(switched.history.is_empty());
+        let draft = switched.draft.unwrap();
+        assert_eq!(draft["content"][0]["text"], "Recorded prompt");
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        scheduler
+            .select_extensions(id, vec!["navigation-guard".into()])
+            .unwrap();
+
+        let same_leaf = json!({"type":"navigate_entry", "entryId":leaf, "summarize":false});
+        let unchanged = switch_session_entry(&mut scheduler, &model, id, false, &same_leaf)
+            .await
+            .unwrap();
+        assert!(unchanged.draft.is_none());
+        let before_cancel = scheduler.session_entries_start(id).unwrap();
+        let error = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .err()
+            .expect("the selected hook should cancel plain navigation");
+        assert_eq!(
+            response(&request, Err(error)),
+            json!({
+                "type":"response", "command":"navigate_entry", "id":"navigate",
+                "success":false, "error":"Branch summary cancelled"
+            })
+        );
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
+        assert_eq!(scheduler.session_tree(&before_cancel).unwrap(), original);
+
+        cancel.store(false, Ordering::Relaxed);
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.draft, Some(draft.clone()));
+        assert!(switched.history.is_empty());
+        let history = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let entries = history["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), original.entries.len() + 1);
+        assert_eq!(entries.last().unwrap()["type"], "label");
+        assert_eq!(entries.last().unwrap()["targetId"], json!(prompt));
+        assert_eq!(entries.last().unwrap()["label"], "Reopened prompt");
+
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        scheduler.uninstall_extension("navigation-guard").unwrap();
+        let request = json!({"type":"navigate_entry", "entryId":prompt});
+        let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
+            .await
+            .unwrap();
+        assert_eq!(switched.draft, Some(draft));
+        assert!(switched.history.is_empty());
+        scheduler.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn extension_summary_from_empty_root_reopens_in_rpc_history_and_messages() {
         use pi_rs_core::TreeDecision;
@@ -2665,7 +2810,7 @@ mod occurrence_tests {
                     decision: TreeDecision {
                         summary: Some(TreeSummary {
                             summary: "Summary from the empty root".into(),
-                            details: None,
+                            details: Some(Value::Null),
                             usage: Some(Usage {
                                 input_tokens: 80,
                                 output_tokens: 20,
@@ -2726,14 +2871,7 @@ mod occurrence_tests {
         scheduler
             .select_extensions(id, vec!["failing-hook".into(), "root-summarizer".into()])
             .unwrap();
-        let model = RoutedModel {
-            client: Arc::new(BranchSummaryFixtureModel),
-            suffix: String::new(),
-            has_coding_tools: false,
-            has_image_adapter: false,
-            #[cfg(feature = "experimental-compaction-deferred")]
-            resume_deferred_compaction_inputs: false,
-        };
+        let model = branch_summary_fixture_route();
         let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
         let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();
         let (plan, result) = (&mut pending.task).await.unwrap();
@@ -2773,6 +2911,7 @@ mod occurrence_tests {
         assert_eq!(summary["type"], "branch_summary");
         assert_eq!(summary["fromId"], "root");
         assert_eq!(summary["fromHook"], true);
+        assert_eq!(summary.get("details"), Some(&Value::Null));
         assert_eq!(
             summary["usage"],
             json!({
@@ -2849,6 +2988,7 @@ mod occurrence_tests {
         {
             assert_eq!(summary["fromId"], json!(source));
             assert!(summary.get("fromHook").is_none());
+            assert!(summary.get("details").is_none());
             let cost = &summary["usage"]["cost"];
             assert_eq!(cost["input"], 0.002);
             assert_eq!(cost["output"], 0.008);
