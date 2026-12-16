@@ -91,7 +91,11 @@ pub fn blocks(
     index: usize,
     allow_detail: bool,
 ) -> Result<Vec<Block>> {
-    let Message::Tool { content, .. } = request
+    let Message::Tool {
+        content,
+        is_structured,
+        ..
+    } = request
         .request
         .request
         .messages
@@ -143,6 +147,8 @@ pub fn blocks(
             }
         }
         Ok(result)
+    } else if *is_structured == Some(false) {
+        Ok(vec![Block::Text(content.clone())])
     } else {
         let (text, images) = pi_rs_core::extract_tool_images(content.clone());
         let mut result = vec![Block::Text(text)];
