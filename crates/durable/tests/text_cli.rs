@@ -2148,23 +2148,30 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
-    std::fs::write(workspace.join("secret.txt"), "SECRET_NOT_ALLOWED").unwrap();
+    let plain_json = r#"{"data":{"content":[{"type":"image","mimeType":"image/png","data":"AA=="}]},"status":"pending"}"#;
+    std::fs::write(workspace.join("plain.json"), plain_json).unwrap();
+    std::fs::write(
+        workspace.join("sample.png"),
+        include_bytes!("../../workbench/tests/fixtures/gemini-decision-images/sample.png"),
+    )
+    .unwrap();
     let gate = workspace.join("release");
     let db = dir.path().join("child-tools.sqlite");
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
     let provider = thread::spawn(move || {
-        for index in 0..5 {
+        for index in 0..7 {
             let (mut socket, request) = read_fixture_request(&listener, Duration::from_secs(30));
-            let names = request["tools"]
+            let mut names = request["tools"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|tool| tool["name"].as_str())
                 .collect::<Vec<_>>();
-            if (1..=3).contains(&index) {
-                assert_eq!(names, ["bash"], "{request}");
+            if (1..=5).contains(&index) {
+                names.sort_unstable();
+                assert_eq!(names, ["bash", "read"], "{request}");
             } else {
                 assert!(names.contains(&"subagent"), "{request}");
             }
@@ -2173,15 +2180,20 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                     json!({"type":"function_call","id":"fc_parent","call_id":"call_parent","name":"subagent","arguments":"{\"task\":\"run child\"}"})
                 }
                 1 => {
-                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"read","arguments":"{\"path\":\"secret.txt\"}"})
+                    json!({"type":"function_call","id":"fc_forbidden","call_id":"call_forbidden","name":"write","arguments":"{\"path\":\"forbidden.txt\",\"content\":\"unavailable\"}"})
                 }
                 2 => {
                     let input = request["input"].to_string();
-                    assert!(input.contains("unavailable"), "{request}");
-                    assert!(!input.contains("SECRET_NOT_ALLOWED"), "{request}");
+                    assert!(input.contains("tool unavailable"), "{request}");
                     json!({"type":"function_call","id":"fc_child","call_id":"call_child","name":"bash","arguments":"{\"command\":\"printf CHILD_RUNNING; n=0; while [ ! -f release ] && [ $n -lt 600 ]; do n=$((n+1)); sleep 0.05; done; test -f release && printf CHILD_FINISHED\"}"})
                 }
                 3 => {
+                    json!({"type":"function_call","id":"fc_plain","call_id":"call_plain","name":"read","arguments":"{\"path\":\"plain.json\"}"})
+                }
+                4 => {
+                    json!({"type":"function_call","id":"fc_image","call_id":"call_image","name":"read","arguments":"{\"path\":\"sample.png\"}"})
+                }
+                5 => {
                     json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"child answer"}]})
                 }
                 _ => {
@@ -2189,7 +2201,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 }
             };
             let mut events = Vec::new();
-            if index < 3 {
+            if index < 5 {
                 let mut added = output.clone();
                 added["arguments"] = json!("");
                 events.push(
@@ -2197,7 +2209,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
                 );
                 events.push(json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":output["id"],"delta":output["arguments"]}));
             } else {
-                let text = if index == 3 {
+                let text = if index == 5 {
                     "child answer"
                 } else {
                     "parent answer"
@@ -2226,6 +2238,8 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             "--rpc",
             "--foreground-child-tool",
             "bash",
+            "--foreground-child-tool",
+            "read",
             "--coding-tools",
         ])
         .arg(&workspace)
@@ -2330,6 +2344,35 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             .contains("child answer"),
         "{frame}"
     );
+    let messages = frame["data"]["messages"].as_array().unwrap();
+    let plain = messages
+        .iter()
+        .find(|message| message["role"] == "tool" && message["content"] == plain_json)
+        .expect("child read JSON as literal file text");
+    assert_eq!(plain["is_structured"], false);
+    let image = messages
+        .iter()
+        .find(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text != plain_json && text.contains("image/png"))
+        })
+        .expect("child read PNG as image data");
+    assert_eq!(image["is_structured"], true);
+    let outcome: Value = serde_json::from_str(image["content"].as_str().unwrap()).unwrap();
+    assert!(
+        outcome["data"]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| {
+                block["type"] == "image"
+                    && block["mimeType"] == "image/png"
+                    && block["data"].as_str().is_some_and(|data| !data.is_empty())
+            })
+    );
+    assert!(!workspace.join("forbidden.txt").exists());
     drop(stdin);
     let output = rpc.wait_with_output().unwrap();
     assert!(
@@ -2369,6 +2412,8 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
             "--rpc",
             "--foreground-child-tool",
             "bash",
+            "--foreground-child-tool",
+            "read",
             "--coding-tools",
         ])
         .arg(&workspace)

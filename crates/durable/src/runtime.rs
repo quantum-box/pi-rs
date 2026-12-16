@@ -2008,6 +2008,9 @@ pub struct Conversation {
 struct PendingDiagnosticProvenance {
     operation_id: Uuid,
     derived_indices: Vec<usize>,
+    // The original output can outlive the metadata limit and a runtime restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_is_structured: Option<bool>,
 }
 
 /// A diagnostic associated with a finalized tool result. Diagnostics are also
@@ -2139,6 +2142,7 @@ fn record_tool_result(
     c.pending_diagnostic_provenance = Some(PendingDiagnosticProvenance {
         operation_id,
         derived_indices,
+        output_is_structured: Some(outcome.is_structured()),
     });
     c.tool_results.push(ToolResultMetadata {
         operation_id,
@@ -2629,6 +2633,13 @@ mod structured_projection_tests {
         assert_eq!(blocks[1]["data"], "unchanged");
         assert_eq!(blocks[2]["text"], " after");
     }
+}
+
+fn pending_tool_output_is_structured(c: &Conversation, operation_id: Uuid) -> Option<bool> {
+    c.pending_diagnostic_provenance
+        .as_ref()
+        .filter(|provenance| provenance.operation_id == operation_id)
+        .and_then(|provenance| provenance.output_is_structured)
 }
 
 fn diagnostic_origins(
@@ -7217,16 +7228,25 @@ impl Harness {
         operation_id: Uuid,
         mut content: String,
     ) -> Result<(), Error> {
+        let mut is_structured = if content.is_empty() {
+            Some(false)
+        } else {
+            pending_tool_output_is_structured(c, operation_id)
+        };
         if let Some(metadata) = c
             .tool_results
             .iter()
             .find(|m| m.operation_id == operation_id)
-            && let Some(diagnostic) = render_metadata_diagnostics(metadata, &[])
         {
-            append_diagnostic_text(&mut content, &diagnostic);
+            if metadata.redacted {
+                is_structured = Some(false);
+            }
+            if let Some(diagnostic) = render_metadata_diagnostics(metadata, &[]) {
+                append_diagnostic_text(&mut content, &diagnostic);
+            }
         }
         if !self.status_aware(c) {
-            return append_tool(c, calls, index, content);
+            return append_tool(c, calls, index, content, is_structured);
         }
         let metadata = c
             .tool_results
@@ -7236,7 +7256,7 @@ impl Harness {
         let message_id = Uuid::new_v4();
         metadata.content_block_id = Some(message_id);
         let position = c.messages.len();
-        append_tool(c, calls, index, String::new())?;
+        append_tool(c, calls, index, String::new(), None)?;
         c.content_blocks.insert(
             position,
             crate::transcript::MessageContentBlocks {
@@ -7307,26 +7327,40 @@ impl Harness {
         // Unlike text authored by a hook, that projection is not an independent
         // output channel. Remove only the provable projection if the original
         // structured value violates the currently configured schema.
-        if let Some(schema) = c.tool_filters.output_schemas.get(&call.name)
-            && !host_generated
-        {
-            if task.checkpoint().phase != "replay-safe-async-after" {
+        let schema = c.tool_filters.output_schemas.get(&call.name);
+        let mut structured_projection = None;
+        if !host_generated {
+            let checkpoint = task.checkpoint();
+            let evidence = if checkpoint.phase == "replay-safe-async-after" {
+                match crate::async_task_tool::after_checkpoint_evidence(&checkpoint.data) {
+                    Ok(evidence) => Some(evidence),
+                    Err(error) if schema.is_some() => {
+                        return Err(Error::Invalid(format!(
+                            "invalid checkpointable raw result: {error}"
+                        )));
+                    }
+                    Err(_) => None,
+                }
+            } else if schema.is_some() {
                 return Err(Error::Invalid("missing checkpointable raw result".into()));
-            }
-            let evidence =
-                crate::async_task_tool::after_checkpoint_evidence(&task.checkpoint().data)
-                    .map_err(|error| {
-                        Error::Invalid(format!("invalid checkpointable raw result: {error}"))
-                    })?;
-            if let crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome) = evidence
-                && let Outcome::Structured { ref data, .. }
-                | Outcome::StructuredWithDetails { ref data, .. } = outcome
-                && (!local_schema_references(schema)
-                    || jsonschema::validator_for(schema)
-                        .map_or(true, |validator| !validator.is_valid(data)))
+            } else {
+                None
+            };
+            if let Some(crate::async_task_tool::ReplaySafeAfterEvidence::ToolOutcome(outcome)) =
+                evidence
+                && let Outcome::Structured { data, .. }
+                | Outcome::StructuredWithDetails { data, .. } = &outcome
             {
                 let projection = outcome.tool_content();
-                strip_structured_projection(&mut result.output, &projection);
+                if schema.is_some_and(|schema| {
+                    !local_schema_references(schema)
+                        || jsonschema::validator_for(schema)
+                            .map_or(true, |validator| !validator.is_valid(data))
+                }) {
+                    strip_structured_projection(&mut result.output, &projection);
+                } else {
+                    structured_projection = Some(projection);
+                }
             }
         }
         // The saved result does not retain diagnostic provenance. Conservatively
@@ -7393,10 +7427,14 @@ impl Harness {
                 .as_str()
                 .ok_or_else(|| Error::Invalid("invalid result text".into()))?
                 .to_owned();
-            append_tool(c, calls, index, text)?;
+            let is_structured = structured_projection.as_ref().is_some_and(|projection| {
+                text.strip_prefix(projection.as_str())
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('\n'))
+            });
+            append_tool(c, calls, index, text, Some(is_structured))?;
         } else {
             let position = c.messages.len();
-            append_tool(c, calls, index, String::new())?;
+            append_tool(c, calls, index, String::new(), None)?;
             let message_id = Uuid::new_v4();
             metadata.content_block_id = Some(message_id);
             c.content_blocks.insert(
@@ -7429,7 +7467,7 @@ impl Harness {
             if let Some(diagnostic) = render_tool_diagnostics(&diagnostics) {
                 append_diagnostic_text(&mut content, &diagnostic);
             }
-            return append_tool(c, calls, index, content);
+            return append_tool(c, calls, index, content, Some(false));
         }
         let operation_id = Uuid::new_v4();
         record_tool_result(c, calls, index, operation_id, &outcome, Vec::new())?;
@@ -24048,7 +24086,14 @@ impl Harness {
                             );
                             append_harness_diagnostic(&mut metadata, diagnostic);
                         }
-                        content = blocks[0]["text"].as_str().unwrap_or_default().to_owned();
+                        let bounded_content = blocks[0]["text"].as_str().unwrap_or_default();
+                        if bounded_content != content
+                            && let Some(provenance) = c.pending_diagnostic_provenance.as_mut()
+                            && provenance.operation_id == operation_id
+                        {
+                            provenance.output_is_structured = Some(false);
+                        }
+                        content = bounded_content.to_owned();
                     }
                     c.tool_results.push(metadata);
                 } else if !c.extensions.is_empty() {
@@ -24067,10 +24112,10 @@ impl Harness {
                         );
                     }
                 }
-                c.pending_diagnostic_provenance = None;
                 // The effect already committed; retain its result even if an
                 // after-tool hook was interrupted by the abort.
                 self.append_tool_with_status(&mut c, &calls, index, operation_id, content)?;
+                c.pending_diagnostic_provenance = None;
                 for i in index + 1..calls.len() {
                     self.append_skipped_with_status(&mut c, &calls, i, "aborted before dispatch")?;
                 }
@@ -27691,6 +27736,11 @@ impl Harness {
                     self.record_extension_reports(c.id, operation_id, "after_tool", reports)?;
                     let replaced = result.as_str().is_some_and(|value| value != content);
                     let mut retained_output_unchanged = !output_replaced;
+                    let is_structured = if content.is_empty() {
+                        Some(false)
+                    } else {
+                        pending_tool_output_is_structured(&c, operation_id)
+                    };
                     let mut content = result.as_str().unwrap_or(&content).to_owned();
                     let pending = c.pending_tool_result.take();
                     let is_pending = pending.is_some();
@@ -27923,6 +27973,11 @@ impl Harness {
                             },
                         )
                     });
+                    let is_structured = if retained_output_unchanged && bounded.is_none() {
+                        is_structured
+                    } else {
+                        Some(false)
+                    };
                     if let Some(metadata) = c
                         .tool_results
                         .iter_mut()
@@ -27979,10 +28034,10 @@ impl Harness {
                     let needs_occurrence = self.status_aware(&c);
                     if simple && !needs_occurrence {
                         content = block_result.output[0]["text"].as_str().unwrap().to_owned();
-                        append_tool(&mut c, &calls, index, content)?;
+                        append_tool(&mut c, &calls, index, content, is_structured)?;
                     } else {
                         let position = c.messages.len();
-                        append_tool(&mut c, &calls, index, String::new())?;
+                        append_tool(&mut c, &calls, index, String::new(), None)?;
                         let message_id = Uuid::new_v4();
                         if let Some(metadata) = c
                             .tool_results
@@ -34469,6 +34524,7 @@ fn append_tool(
     calls: &[ToolCall],
     index: usize,
     content: String,
+    is_structured: Option<bool>,
 ) -> Result<(), Error> {
     let call = calls
         .get(index)
@@ -34478,7 +34534,7 @@ fn append_tool(
         content,
         // Durable result status and blocks are bound to transcript occurrences.
         is_error: false,
-        is_structured: None,
+        is_structured,
     });
     c.auto_compaction_attempted = false;
     Ok(())
