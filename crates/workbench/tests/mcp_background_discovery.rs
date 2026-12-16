@@ -231,3 +231,9 @@ fn mcp_manager_waits_for_stdio_exit_before_reenabling() {
 fn mcp_configuration_failure_closes_pending_http_startup() {
     run_fixture("configuration-failure-cleanup");
 }
+
+#[cfg(unix)]
+#[test]
+fn mcp_resource_reload_failure_closes_pending_http_startup() {
+    run_fixture("resource-reload-failure-cleanup");
+}
