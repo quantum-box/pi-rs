@@ -1353,6 +1353,73 @@ printf '%s\n' '{{"version":1,"response":{{"Ok":{{"id":"fixture","dependencies":[
     assert_eq!(registry.registered_commands()[0].extension_id, "fixture");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_and_package_grants_describe_the_same_executable_once_per_load() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use pi_rs::ExtensionFlagValue;
+    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
+
+    let temp = tempfile::tempdir().unwrap();
+    let executable = write(
+        temp.path(),
+        "extensions/fixture",
+        r#"#!/bin/sh
+IFS= read -r request
+printf '%s\n' described >> "$0.describes"
+printf '%s\n' '{"version":1,"response":{"Ok":{"id":"fixture","dependencies":[],"commands":["check"],"tools":[]}}}'
+"#,
+    );
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let descriptions = executable.with_extension("describes");
+    let snapshot = ResourceFactory::default()
+        .load_with_packages(
+            &ResourceReadGrants::default(),
+            &[],
+            &[temp.path().to_path_buf()],
+        )
+        .unwrap();
+    assert_eq!(snapshot.extension_candidates, [executable.clone()]);
+    assert!(!descriptions.exists());
+
+    let mut loader = NativeExtensionLoader {
+        sources: vec![
+            NativeExtensionSource::Executable {
+                path: executable.clone(),
+                flags: Default::default(),
+            },
+            NativeExtensionSource::Executable {
+                path: snapshot.extension_candidates[0].clone(),
+                flags: Default::default(),
+            },
+        ],
+        ..Default::default()
+    };
+    for count in 1..=2 {
+        let commands = loader.load().await.unwrap().registered_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].extension_id, "fixture");
+        assert_eq!(
+            fs::read_to_string(&descriptions).unwrap().lines().count(),
+            count
+        );
+    }
+
+    loader.sources[1] = NativeExtensionSource::Executable {
+        path: executable,
+        flags: [("custom".into(), ExtensionFlagValue::Boolean(true))].into(),
+    };
+    assert!(matches!(
+        loader.load().await,
+        Err(pi_rs::Error::Config(message)) if message.contains("conflicting flags")
+    ));
+    assert_eq!(
+        fs::read_to_string(&descriptions).unwrap(),
+        "described\ndescribed\n"
+    );
+}
+
 #[test]
 fn granted_package_themes_accept_integral_json_palette_numbers() {
     let package = tempfile::tempdir().unwrap();

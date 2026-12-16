@@ -476,6 +476,8 @@ async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
         let loader = NativeExtensionLoader {
             sources: vec![
                 source(path_only.clone()),
+                // The same grant can also arrive through the host's manual list.
+                source(snapshot.snapshot.extension_candidates[0].clone()),
                 source(snapshot.snapshot.extension_candidates[0].clone()),
             ],
             ..Default::default()

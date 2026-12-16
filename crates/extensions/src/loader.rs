@@ -35,7 +35,9 @@ impl NativeExtensionLoader {
     /// executable path must be absolute without parent components. An error
     /// leaves earlier registries and sessions unchanged. Describing an executable
     /// can have external effects even if its discovered ID is later disabled.
-    /// Omit the executable source to prevent discovery.
+    /// Omit the executable source to prevent discovery. Repeated grants for
+    /// the same path and flags are loaded once per call, in their first position.
+    /// Conflicting flags for one path are rejected before discovery.
     pub async fn load(&self) -> Result<Registry> {
         self.load_with_package_origins(&BTreeMap::new()).await
     }
@@ -46,19 +48,32 @@ impl NativeExtensionLoader {
         &self,
         origins: &BTreeMap<PathBuf, ExtensionPackageOrigin>,
     ) -> Result<Registry> {
+        let mut sources = Vec::with_capacity(self.sources.len());
+        let mut executable_flags = BTreeMap::new();
         for source in &self.sources {
-            if let NativeExtensionSource::Executable { path, .. } = source
-                && (!path.is_absolute()
-                    || path.components().any(|part| part == Component::ParentDir))
-            {
-                return Err(Error::Config(format!(
-                    "extension executable grant must be absolute without parent components: {}",
-                    path.display()
-                )));
+            if let NativeExtensionSource::Executable { path, flags } = source {
+                if !path.is_absolute()
+                    || path.components().any(|part| part == Component::ParentDir)
+                {
+                    return Err(Error::Config(format!(
+                        "extension executable grant must be absolute without parent components: {}",
+                        path.display()
+                    )));
+                }
+                if let Some(previous) = executable_flags.insert(path.as_path(), flags) {
+                    if previous != flags {
+                        return Err(Error::Config(format!(
+                            "conflicting flags for extension executable grant: {}",
+                            path.display()
+                        )));
+                    }
+                    continue;
+                }
             }
+            sources.push(source);
         }
-        let mut extensions = Vec::with_capacity(self.sources.len());
-        for source in &self.sources {
+        let mut extensions = Vec::with_capacity(sources.len());
+        for source in sources {
             match source {
                 NativeExtensionSource::Inline(extension) => {
                     extensions.push((extension.clone(), false))

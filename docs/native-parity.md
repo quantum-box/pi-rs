@@ -208,7 +208,7 @@ or custom models through the native fallback.
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
-| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native package installation and extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
+| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, exact-identity model catalog and recovery, client factories with granted `models.json` routes and `auth.json` API keys, offline model availability and host-driven catalog rebuilds, local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package snapshots, host-approved local/Git/Cargo package preparation and idle registry/resource reload with provenance, extension composition, controls, bounded subscriptions for run settlement, streaming content, tool calls and progress, compaction and retry events, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown. [Embedding guide](sdk-embedding.md) | Hosts supply settings and initiate package discovery, installation, and reload. OAuth acquisition and refresh stay with the host. npm sources are unsupported. Full Pi SDK API and event coverage remains open. |
 | Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
@@ -10746,6 +10746,14 @@ extension claims a tool, command or flag of the same kind and name. The SDK
 host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
+
+The same executable path can appear in both manual and package grants.
+With identical flags it is described once per load at its first position.
+Conflicting flags are rejected before any executable discovery.
+Pi also deduplicates explicit and configured paths before loading extensions.
+It compares canonicalized paths. The native SDK compares the paths the host
+granted, keeping separate symlink paths distinct for source attribution.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/src/core/resource-loader.ts#L623-L632)
 
 ### Native SDK extension resource discovery
 
