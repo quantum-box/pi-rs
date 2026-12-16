@@ -37091,7 +37091,11 @@ mod scheduler_tests {
         let mut scheduler = Scheduler::open(&path, options(placement_model())).unwrap();
         let target = scheduler.create_conversation(config()).unwrap();
         scheduler.abort(target).unwrap();
-        std::fs::write(path.with_extension("ready"), target.to_string()).unwrap();
+        // The parent kills this process as soon as it sees the marker.
+        // Publish only the complete UUID, including on a slow filesystem.
+        let staging = path.with_extension("pending");
+        std::fs::write(&staging, target.to_string()).unwrap();
+        std::fs::rename(staging, path.with_extension("ready")).unwrap();
         loop {
             std::thread::park();
         }
@@ -42688,7 +42692,9 @@ mod scheduler_tests {
         };
         let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
         let (id, operation) = prepare_manual_placement(&mut h);
-        std::fs::write(format!("{path}.ready"), format!("{id} {operation}")).unwrap();
+        let staging = format!("{path}.ready.tmp");
+        std::fs::write(&staging, format!("{id} {operation}")).unwrap();
+        std::fs::rename(staging, format!("{path}.ready")).unwrap();
         loop {
             std::thread::park();
         }
