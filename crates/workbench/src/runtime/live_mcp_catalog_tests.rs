@@ -547,14 +547,14 @@ async fn manager_reconnect_publishes_the_updated_registration() {
 
         let config = register(&mut registry, "new");
         // The manager sees the new declaration before the next model refresh.
-        assert!(catalog.publish_startups(&registry).await.unwrap().is_none());
+        assert!(catalog.publish_startups(&registry, false).await.unwrap().is_none());
         catalog.queue_manager_reconnect(
             &catalog.args,
             &name,
             &config,
             &registry.registered_mcp_servers(),
         );
-        let update = match catalog.publish_startups(&registry).await.unwrap() {
+        let update = match catalog.publish_startups(&registry, false).await.unwrap() {
             Some(update) => update,
             None => {
                 assert_eq!(
@@ -562,14 +562,14 @@ async fn manager_reconnect_publishes_the_updated_registration() {
                     Some("connecting")
                 );
                 catalog.next_startup().await;
-                catalog.publish_startups(&registry).await.unwrap().unwrap()
+                catalog.publish_startups(&registry, false).await.unwrap().unwrap()
             }
         };
         assert!(!update.registry.has_tool(&old_tool));
         assert!(update.registry.has_tool(&format!("mcp__{name}__new")));
         assert!(
             catalog
-                .publish_startups(&update.registry)
+                .publish_startups(&update.registry, false)
                 .await
                 .unwrap()
                 .is_none()
@@ -3044,6 +3044,7 @@ async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names
             let name = server.server_name.clone();
             let server = server.as_ref().clone();
             let attempt = mcp_config::BackgroundDiscovery::spawn(
+                name.clone(),
                 serde_json::from_value(json!({"url":url,"oauth":false})).unwrap(),
                 false,
                 |_| async move { Ok(server) },
@@ -3058,7 +3059,7 @@ async fn startup_mcp_short_names_outrank_hashes_and_live_owners_keep_their_names
         }
         futures_util::future::join_all(ready).await;
         let registry = catalog
-            .publish_startups(&Registry::default())
+            .publish_startups(&Registry::default(), false)
             .await
             .unwrap()
             .unwrap()
