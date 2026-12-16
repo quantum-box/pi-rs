@@ -2672,6 +2672,7 @@ mod occurrence_tests {
         struct Guard {
             target: Uuid,
             cancel: Arc<AtomicBool>,
+            calls: Arc<AtomicU64>,
         }
 
         #[async_trait::async_trait]
@@ -2679,10 +2680,14 @@ mod occurrence_tests {
             async fn before_branch_summary(
                 &self,
                 request: &BranchSummaryRequest<'_>,
-                _: &CancellationToken,
+                cancel: &CancellationToken,
             ) -> Result<Option<TreeDecision>, String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(request.target, self.target);
                 assert_eq!(request.messages.len(), 2);
+                if request.instructions == Some("cancel token") {
+                    cancel.cancel();
+                }
                 Ok(Some(TreeDecision {
                     cancel: self.cancel.load(Ordering::Relaxed),
                     label: Some("Reopened prompt".into()),
@@ -2705,12 +2710,14 @@ mod occurrence_tests {
         let prompt = original.entries[0].entry.id();
         let leaf = original.leaf_id.unwrap();
         let cancel = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicU64::new(0));
         scheduler
             .install_extension(Extension {
                 name: "navigation-guard".into(),
                 hooks: vec![Arc::new(Guard {
                     target: prompt,
                     cancel: cancel.clone(),
+                    calls: calls.clone(),
                 })],
                 ..Default::default()
             })
@@ -2731,12 +2738,31 @@ mod occurrence_tests {
             .select_extensions(id, vec!["navigation-guard".into()])
             .unwrap();
 
+        let before_cancel = scheduler.session_entries_start(id).unwrap();
+        assert!(
+            scheduler
+                .navigate_session_entry(id, leaf)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            scheduler.navigate_session_entry(id, prompt),
+            Err(Error::Invalid(reason)) if reason.contains("plan_session_navigation")
+        ));
+
+        let plan = scheduler.plan_session_branch_summary(id, prompt).unwrap();
+        assert!(matches!(
+            scheduler.finish_session_branch_summary(plan, Some("Supplied summary".into())),
+            Err(Error::Invalid(reason)) if reason.contains("before_summary_with_accounting")
+        ));
+
         let same_leaf = json!({"type":"navigate_entry", "entryId":leaf, "summarize":false});
         let unchanged = switch_session_entry(&mut scheduler, &model, id, false, &same_leaf)
             .await
             .unwrap();
         assert!(unchanged.draft.is_none());
-        let before_cancel = scheduler.session_entries_start(id).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
         let error = switch_session_entry(&mut scheduler, &model, id, false, &request)
             .await
             .err()
@@ -2752,6 +2778,13 @@ mod occurrence_tests {
         assert_eq!(scheduler.session_tree(&before_cancel).unwrap(), original);
 
         cancel.store(false, Ordering::Relaxed);
+        let mut cancel_in_hook = request.clone();
+        cancel_in_hook["instructions"] = json!("cancel token");
+        let cancelled =
+            switch_session_entry(&mut scheduler, &model, id, false, &cancel_in_hook).await;
+        assert_eq!(cancelled.err().as_deref(), Some("Branch summary cancelled"));
+        assert_eq!(scheduler.session_entries_start(id).unwrap(), before_cancel);
+
         let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
             .await
             .unwrap();
@@ -2768,13 +2801,44 @@ mod occurrence_tests {
         assert_eq!(entries.last().unwrap()["label"], "Reopened prompt");
 
         scheduler.checkout_session_entry(id, leaf).unwrap();
-        scheduler.uninstall_extension("navigation-guard").unwrap();
+        scheduler.shutdown().await.unwrap();
+
+        let mut scheduler = Scheduler::open_paused(&db, branch_summary_options()).unwrap();
+        let sdk_draft = scheduler
+            .navigate_session_entry(id, prompt)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_history::editor_draft(&sdk_draft), draft);
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+
         let request = json!({"type":"navigate_entry", "entryId":prompt});
         let switched = switch_session_entry(&mut scheduler, &model, id, false, &request)
             .await
             .unwrap();
-        assert_eq!(switched.draft, Some(draft));
+        assert_eq!(switched.draft, Some(draft.clone()));
         assert!(switched.history.is_empty());
+
+        scheduler.checkout_session_entry(id, leaf).unwrap();
+        let request = json!({"type":"navigate_entry", "entryId":prompt, "summarize":true});
+        let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();
+        let (plan, result) = (&mut pending.task).await.unwrap();
+        let (decision, generated) = result.unwrap();
+        assert!(decision.decision.summary.is_none());
+        assert!(generated.is_some());
+        let returned_draft = scheduler
+            .finish_session_branch_summary_with_accounting(plan, generated, decision)
+            .unwrap()
+            .unwrap();
+        assert_eq!(session_history::editor_draft(&returned_draft), draft);
+        let history = session_history::snapshot(&scheduler, id)
+            .unwrap()
+            .entries_after(None)
+            .unwrap();
+        let summary = history["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(summary["id"], history["leafId"]);
+        assert_eq!(summary["type"], "branch_summary");
+        assert_eq!(summary["summary"], "Recorded answer");
+        assert!(summary.get("fromHook").is_none());
         scheduler.shutdown().await.unwrap();
     }
 
@@ -2807,17 +2871,14 @@ mod occurrence_tests {
                 assert_eq!(request.common_ancestor, None);
                 assert!(request.messages.is_empty());
                 Ok(Some(BranchSummaryDecision {
-                    decision: TreeDecision {
-                        summary: Some(TreeSummary {
-                            summary: "Summary from the empty root".into(),
-                            details: Some(Value::Null),
-                            usage: Some(Usage {
-                                input_tokens: 80,
-                                output_tokens: 20,
-                            }),
-                        }),
-                        ..Default::default()
-                    },
+                    decision: serde_json::from_value(json!({
+                        "summary": {
+                            "summary": "Summary from the empty root",
+                            "details": null,
+                            "usage": {"input_tokens": 80, "output_tokens": 20}
+                        }
+                    }))
+                    .map_err(|error| error.to_string())?,
                     usage_metadata: Some(ModelMetadata {
                         cached_input_tokens: Some(30),
                         cache_creation_input_tokens: Some(40),
@@ -2869,8 +2930,22 @@ mod occurrence_tests {
             })
             .unwrap();
         scheduler
-            .select_extensions(id, vec!["failing-hook".into(), "root-summarizer".into()])
+            .install_extension(Extension {
+                name: "unavailable".into(),
+                ..Default::default()
+            })
             .unwrap();
+        scheduler
+            .select_extensions(
+                id,
+                vec![
+                    "failing-hook".into(),
+                    "unavailable".into(),
+                    "root-summarizer".into(),
+                ],
+            )
+            .unwrap();
+        scheduler.uninstall_extension("unavailable").unwrap();
         let model = branch_summary_fixture_route();
         let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
         let mut pending = start_summary(&scheduler, &model, id, false, &request).unwrap();

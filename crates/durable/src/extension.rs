@@ -1592,6 +1592,12 @@ impl Resolved {
                 .unwrap_or(false)
             })
     }
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|extension| !extension.hooks.is_empty())
+    }
+
     pub(crate) async fn before_branch_summary(
         &self,
         request: &BranchSummaryRequest<'_>,
@@ -1640,6 +1646,9 @@ impl Resolved {
                     }
                 }
             }
+        }
+        if cancel.is_cancelled() {
+            return Err("Branch summary cancelled".into());
         }
         decision
     }

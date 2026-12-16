@@ -7104,7 +7104,8 @@ impl Harness {
             .map_err(|_| Error::Failed)?
             .snapshot();
         if !require_all {
-            // Plain navigation also works when reopening without the selected extensions.
+            // History navigation can reopen with a partial registry. Execution
+            // still requires every selected extension.
             return Ok(snapshot.resolve(Some(&c.extensions)));
         }
         let available = snapshot.names();
@@ -12413,12 +12414,20 @@ impl Harness {
 
     /// Move to a recorded entry, or to the parent of a user input and return
     /// that input as a draft. Selecting a root user input starts an empty path.
+    ///
+    /// If a selected, registered extension has hooks, use
+    /// [Self::plan_session_navigation] with `false`, await
+    /// [SessionBranchSummaryPlan::before_summary_with_accounting], then pass its
+    /// decision to [Self::finish_session_branch_summary_with_accounting] with
+    /// no generated summary. Propagate a hook error or cancellation before
+    /// calling finish.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
         entry_id: Uuid,
     ) -> Result<Option<SessionMessageEntry>, Error> {
-        self.move_session_entry(id, entry_id, true, None)
+        let plan = self.plan_session_navigation(id, entry_id, false)?;
+        self.finish_session_branch_summary(plan, None)
     }
 
     pub fn plan_session_branch_summary(
@@ -12451,7 +12460,7 @@ impl Harness {
         let extensions = if tree.leaf_id == Some(entry_id) && new_leaf == tree.leaf_id {
             None
         } else {
-            Some(self.resolve_session_extensions(&state, user_wants_summary)?)
+            Some(self.resolve_session_extensions(&state, false)?)
         };
         let mut current = new_leaf;
         let mut retained_path = HashSet::new();
@@ -12486,11 +12495,23 @@ impl Harness {
         })
     }
 
+    /// Commit a navigation plan without a hook decision when it has no available hooks.
     pub fn finish_session_branch_summary(
         &mut self,
         plan: SessionBranchSummaryPlan,
         summary: Option<String>,
     ) -> Result<Option<SessionMessageEntry>, Error> {
+        if plan
+            .extensions
+            .as_ref()
+            .is_some_and(crate::extension::Resolved::has_hooks)
+        {
+            return Err(Error::Invalid(
+                "Selected hooks require async navigation. Use plan_session_navigation, \
+                 before_summary_with_accounting, and finish_session_branch_summary_with_accounting"
+                    .into(),
+            ));
+        }
         self.finish_session_branch_summary_with_decision(plan, summary, Default::default())
     }
 
@@ -12570,7 +12591,7 @@ impl Harness {
         };
         if extensions.registration_evidence()
             != self
-                .resolve_session_extensions(&state, plan.user_wants_summary)?
+                .resolve_session_extensions(&state, false)?
                 .registration_evidence()
         {
             return Err(Error::Invalid(
@@ -29794,6 +29815,7 @@ impl Scheduler {
     pub fn checkout_session_entry(&mut self, id: Uuid, entry_id: Uuid) -> Result<(), Error> {
         self.harness.checkout_session_entry(id, entry_id)
     }
+    /// See [Harness::navigate_session_entry] for the asynchronous hook flow.
     pub fn navigate_session_entry(
         &mut self,
         id: Uuid,
