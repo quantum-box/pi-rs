@@ -14737,7 +14737,6 @@ impl Harness {
             return None;
         }
         pi_rs_core::project_tool_output_images(text, Some(true))
-            .filter(|projection| projection.retained_envelope)
     }
 
     fn committed_view_record(&self, id: Uuid, position: u64) -> Result<serde_json::Value, Error> {
@@ -36454,6 +36453,12 @@ mod scheduler_tests {
 
     #[test]
     fn foreground_restores_truncated_legacy_tool_images_only_with_the_original_output() {
+        for has_attachments in [true, false] {
+            check_truncated_legacy_tool_image_restoration(has_attachments);
+        }
+    }
+
+    fn check_truncated_legacy_tool_image_restoration(has_attachments: bool) {
         use serde_json::json;
 
         let dir = tempfile::tempdir().unwrap();
@@ -36461,22 +36466,25 @@ mod scheduler_tests {
         let mut h = Harness::open_paused(&path, options(placement_model())).unwrap();
         let image = json!({"type":"image","mimeType":"image/png","data":"aGk="});
         let appended = json!({"type":"image","mimeType":"image/png","data":"AA=="});
-        let mut rich = json!({
-            "attachments":[{"id":"asset","media_type":"image/png"}],
-            "data":{"content":[image]}
-        });
+        let attachments = if has_attachments {
+            json!([{"id":"asset","media_type":"image/png"}])
+        } else {
+            json!([])
+        };
+        let original = Outcome::StructuredWithDetails {
+            data: json!({"content":[image]}),
+            attachments: serde_json::from_value(attachments).unwrap(),
+            details: json!("x".repeat(70_000)),
+        };
+        // Use the same byte order as the tool's original serialized output.
+        let envelope = original.tool_content();
         let note = "[warn] saved result";
-        let text = json!({"type":"text","text":format!("{rich}\r\n{note}")});
+        let text = json!({"type":"text","text":format!("{envelope}\r\n{note}")});
         let warning =
             json!({"type":"text","text":"[warn] tool result metadata exceeded 65536 bytes"});
         let saved = vec![text.clone(), appended.clone(), warning.clone()];
-        let original = Outcome::StructuredWithDetails {
-            data: rich["data"].clone(),
-            attachments: serde_json::from_value(rich["attachments"].clone()).unwrap(),
-            details: json!("x".repeat(70_000)),
-        };
-        // Old content-only results were expanded on write. After truncation,
-        // a caption containing the rich envelope can yield the same saved blocks.
+        // Expanding the content-only quote on write can yield the same saved
+        // blocks as an unexpanded envelope after the structured metadata is lost.
         let quote = Outcome::StructuredWithDetails {
             data: json!({"content":[text, appended]}),
             attachments: vec![],
@@ -36489,7 +36497,7 @@ mod scheduler_tests {
         }];
         let mut cases = Vec::new();
         for (case, outcome, structured, redacted, has_predecessor, restores) in [
-            ("legacy rich envelope", &original, true, false, true, true),
+            ("legacy envelope", &original, true, false, true, true),
             ("native caption", &quote, true, false, true, false),
             ("plain text", &original, false, false, true, false),
             ("redacted", &original, true, true, true, false),
@@ -36549,19 +36557,27 @@ mod scheduler_tests {
         drop(h);
 
         let h = Harness::open_paused(&path, options(placement_model())).unwrap();
-        rich["data"]["content"][0]["data"] = json!("[image attached]");
-        let restored = vec![
-            json!({"type":"text","text":rich.to_string()}),
+        let mut restored = Vec::new();
+        if has_attachments {
+            let mut envelope: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+            envelope["data"]["content"][0]["data"] = json!("[image attached]");
+            restored.push(json!({"type":"text","text":envelope.to_string()}));
+        }
+        restored.extend([
             image,
             json!({"type":"text","text":note}),
             appended,
             warning,
-        ];
+        ]);
         let limit = std::num::NonZeroUsize::MIN;
         for (case, id, restores) in cases {
             let display = h.view_messages(id, limit, true).unwrap();
             let expected = if restores { &restored } else { &saved };
-            assert_eq!(&display.entry_blocks[&0].blocks, expected, "{case}");
+            assert_eq!(
+                &display.entry_blocks[&0].blocks,
+                expected,
+                "{case}, has_attachments={has_attachments}"
+            );
             assert_eq!(h.view(id, limit).unwrap().entry_blocks[&0].blocks, saved);
         }
     }
