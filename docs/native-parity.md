@@ -4809,9 +4809,12 @@ its tree and generate a branch summary. With deferred inputs enabled, the TUI
 restores the ordinary queue on Esc only if the companion advertises
 `durableAbortRestorePreservesActivated: 1`. Earlier companions without parked
 recovery leave activated inputs in the conversation.
-The TUI and companion reject a mixed withdrawal if its combined draft would
-exceed the 4 MiB RPC request limit, preserving the queue and editor draft. When
-an older client omits the draft size, the companion checks the inputs it would save.
+The TUI and companion reject a mixed withdrawal if the queued inputs and
+the draft present when the shortcut was pressed would exceed the 4 MiB RPC
+request limit. This preserves the queue and editor draft. Esc still stops the
+run. When a client omits the draft size, the companion measures the queued
+inputs against an empty draft. Use `/recover-withdrawn next` to restore one
+parked input when a whole batch cannot fit, with other inputs staying queued.
 `/recover-deferred` is a TUI command when launched with
 `--resume-deferred-compaction-inputs`.
 When both sides support withdrawal recovery, the opted-in TUI requests that the
