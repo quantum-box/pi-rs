@@ -299,7 +299,8 @@ pub(super) fn run(
                     startup_drain.as_ref(),
                 )
             },
-            received,
+            // Worker queries such as get_commands can pause stdin dispatch.
+            pending_queries.is_empty().then_some(received),
             &shutdown_state,
             &deferred,
             response,
@@ -3506,7 +3507,7 @@ fn poll_model_listings(
     model_queries: &mut Vec<PendingModelListing>,
     args: &mut Cli,
     startup_boundary: impl Fn() -> usize,
-    received: usize,
+    input_received: Option<usize>,
     shutdown_state: &ShutdownState,
     deferred: &VecDeque<Value>,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
@@ -3527,7 +3528,7 @@ fn poll_model_listings(
             args,
             &configuration,
             &startup_boundary,
-            received,
+            input_received,
             hold_reply,
             start_model_listing,
         ) {
@@ -3553,7 +3554,7 @@ impl PendingModelListing {
         args: &mut Cli,
         current: &ModelListingConfiguration,
         startup_boundary: impl FnOnce() -> usize,
-        received: usize,
+        input_received: Option<usize>,
         hold_reply: bool,
         restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
     ) -> Option<Result<Value>> {
@@ -3579,7 +3580,8 @@ impl PendingModelListing {
             return None;
         }
         let (boundary, result) = self.completed.as_mut()?;
-        if received < *boundary {
+        // A worker query can prevent further reads even after we captured the boundary.
+        if input_received.is_some_and(|received| received < *boundary) {
             return None;
         }
         if hold_reply {
@@ -6553,7 +6555,7 @@ mod tests {
 
     #[test]
     fn completed_rpc_model_listing_waits_for_accepted_startup_shutdown() {
-        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--provider", "ollama"]).unwrap();
         let current = ModelListingConfiguration::capture(&args);
         let accepted = AtomicUsize::new(4);
         let (sender, receiver) = mpsc::channel();
@@ -6583,7 +6585,7 @@ mod tests {
                     &mut args,
                     &current,
                     || model_listing_startup_boundary(&accepted, Some(&start), None),
-                    3,
+                    Some(3),
                     false,
                     |_| panic!("listing should use its completed result"),
                 )
@@ -6603,6 +6605,91 @@ mod tests {
         );
         assert_eq!(shutdown_state, ShutdownState::QueuedAtStartup);
         assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+
+        // Paused reads do not release a listing needed to cancel a queued switch.
+        let mut listings = vec![listing];
+        poll_model_listings(
+            &mut listings,
+            &mut args,
+            || panic!("listing already captured its boundary"),
+            None,
+            &shutdown_state,
+            &deferred,
+            |request, _| panic!("unexpected response to {request} before cancellation"),
+        )
+        .unwrap();
+        assert_eq!(listings.len(), 1);
+    }
+
+    #[test]
+    fn completed_rpc_model_listing_replies_when_worker_query_blocks_input() {
+        for boundary_already_captured in [false, true] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            let request = json!({"type":"get_available_models","id":"list"});
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"fixture-model"})],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let mut queries = vec![PendingModelListing {
+                request: request.clone(),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver,
+                completed: None,
+            }];
+            let accepted = AtomicUsize::new(4);
+            let start = PendingStart::Current;
+            let startup_boundary = || model_listing_startup_boundary(&accepted, Some(&start), None);
+            let shutdown = ShutdownState::None;
+            let deferred = VecDeque::new();
+
+            if boundary_already_captured {
+                // get_commands and get_state are accepted but both are still unread.
+                poll_model_listings(
+                    &mut queries,
+                    &mut args,
+                    startup_boundary,
+                    Some(2),
+                    &shutdown,
+                    &deferred,
+                    |request, _| panic!("unexpected response to {request} before the boundary"),
+                )
+                .unwrap();
+                assert_eq!(
+                    queries[0].completed.as_ref().map(|(boundary, _)| *boundary),
+                    Some(4)
+                );
+            }
+
+            // Dispatching get_commands pauses reads with get_state still unread.
+            let mut replies = Vec::new();
+            poll_model_listings(
+                &mut queries,
+                &mut args,
+                startup_boundary,
+                None,
+                &shutdown,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(
+                queries.is_empty(),
+                "boundary already captured: {boundary_already_captured}"
+            );
+            assert_eq!(
+                replies,
+                [response_value(
+                    &request,
+                    Ok(Some(json!({"models":[{"id":"fixture-model"}]}))),
+                )],
+            );
+        }
     }
 
     #[test]
@@ -6648,7 +6735,7 @@ mod tests {
                 &mut queries,
                 &mut args,
                 || 0,
-                0,
+                Some(0),
                 &shutdown_state,
                 &deferred,
                 |request, result| {
@@ -6760,7 +6847,7 @@ mod tests {
                 &mut queries,
                 &mut args,
                 || model_listing_startup_boundary(&accepted, None, startup_drain.as_ref()),
-                received,
+                Some(received),
                 &shutdown_state,
                 &deferred,
                 |request, result| {
@@ -6849,9 +6936,14 @@ mod tests {
                 let initial = ModelListingConfiguration::capture(&args);
                 assert!(
                     pending
-                        .poll(&mut args, &initial, startup_boundary, 0, false, |_| {
-                            panic!("completed lookup is waiting for input")
-                        })
+                        .poll(
+                            &mut args,
+                            &initial,
+                            startup_boundary,
+                            Some(0),
+                            false,
+                            |_| { panic!("completed lookup is waiting for input") }
+                        )
                         .is_none()
                 );
                 None
@@ -6862,9 +6954,14 @@ mod tests {
                 let current = ModelListingConfiguration::capture(&args);
                 assert!(
                     pending
-                        .poll(&mut args, &current, startup_boundary, 0, false, |_| {
-                            panic!("lookup still in flight")
-                        })
+                        .poll(
+                            &mut args,
+                            &current,
+                            startup_boundary,
+                            Some(0),
+                            false,
+                            |_| { panic!("lookup still in flight") }
+                        )
                         .is_none()
                 );
                 args.settings = settings("http://127.0.0.1:1");
@@ -6879,7 +6976,7 @@ mod tests {
                         &mut args,
                         &current,
                         startup_boundary,
-                        1,
+                        Some(1),
                         hold_reply,
                         |args| {
                             assert!(ModelListingConfiguration::capture(args) == current);
@@ -6891,9 +6988,14 @@ mod tests {
             );
             assert!(
                 pending
-                    .poll(&mut args, &current, startup_boundary, 0, false, |_| {
-                        panic!("current lookup already started")
-                    })
+                    .poll(
+                        &mut args,
+                        &current,
+                        startup_boundary,
+                        Some(0),
+                        false,
+                        |_| { panic!("current lookup already started") }
+                    )
                     .is_none()
             );
             assert!(args.advertised_models(&provider).is_none());
@@ -6901,9 +7003,14 @@ mod tests {
             // A later command cannot extend the replacement lookup's boundary.
             accepted.store(2, Ordering::Release);
             let models = pending
-                .poll(&mut args, &current, startup_boundary, 1, false, |_| {
-                    panic!("current lookup already started")
-                })
+                .poll(
+                    &mut args,
+                    &current,
+                    startup_boundary,
+                    Some(1),
+                    false,
+                    |_| panic!("current lookup already started"),
+                )
                 .unwrap()
                 .unwrap();
             let response = response_value(&pending.request, Ok(Some(models)));

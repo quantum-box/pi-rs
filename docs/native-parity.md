@@ -7229,8 +7229,10 @@ wait. This includes a shutdown queued behind the transition during startup,
 even when other requests are queued ahead of or between them. During startup,
 RPC can hold the reply until it has routed the input accepted when it observed
 the listing's completion, within the startup drain boundary once that boundary
-is set. Later input does not extend the wait. A shutdown queued at startup
-behind a switch can hold the listing reply beyond that drain. A preceding
+is set. Later input does not extend the wait. If a worker query such as
+`get_commands` pauses input dispatch, the listing can reply before that
+boundary is reached. A shutdown already queued at startup behind a switch
+can still hold the listing reply beyond the drain. A preceding
 `cycle_model` can already use the completed catalog. After startup, RPC
 applies and answers completed listings without waiting for unread input,
 including while a normal shutdown is in progress.

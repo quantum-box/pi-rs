@@ -5991,9 +5991,10 @@ def append_usage(note):
 
 if request['type'] == 'describe':
     result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[],
-              'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True,
-              'lifecycle_host_calls':True, 'session_transition_hook':True,
-              'transition_hook_host_calls':mixed_entries}
+              'session_transition_hook':True, 'transition_hook_host_calls':mixed_entries}
+    if not transition_gate:
+        result.update(lifecycle_hook=True, session_lifecycle_hook=True,
+                      model_selection_hook=True, lifecycle_host_calls=True)
 elif request['type'] == 'before_session_transition':
     if transition_gate:
         open(os.path.join(transition_gate, 'hook-entered'), 'w').close()
@@ -8723,7 +8724,6 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     const RPC_TIMEOUT: Duration = Duration::from_secs(5);
-    const WORKER_TIMEOUT: Duration = Duration::from_secs(20);
 
     for shutdown_while_listing in [false, true] {
         let case = if shutdown_while_listing {
@@ -8740,6 +8740,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
         let hook_entered = root.path().join("hook-entered");
         let release_hook = root.path().join("release-hook");
         let stderr_path = root.path().join("stderr");
+        // The gate fixture registers only the transition hook for this test.
         let extension = write_selection_usage_extension(root.path());
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -8830,9 +8831,9 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
         let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
         let mut last_event = String::new();
         let exchange = async {
-            let mut next_reply = async |id: &str, phase: &str, budget: Duration| {
+            let mut next_reply = async |id: &str, phase: &str| {
                 let context = format!("RPC {id} ({phase})");
-                let reply = tokio::time::timeout(budget, async {
+                let reply = tokio::time::timeout(RPC_TIMEOUT, async {
                     loop {
                         last_event = lines
                             .next_line()
@@ -8847,7 +8848,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                     }
                 })
                 .await
-                .map_err(|_| format!("{context}: response timed out after {budget:?}"))??;
+                .map_err(|_| format!("{context}: response timed out after {RPC_TIMEOUT:?}"))??;
                 if reply["id"] != id || reply["success"] != true {
                     return Err(format!("{context}: unexpected response: {reply}"));
                 }
@@ -8858,7 +8859,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                 .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
                 .await
                 .map_err(|error| format!("RPC ready (initial worker startup): stdin: {error}"))?;
-            next_reply("ready", "initial worker startup", WORKER_TIMEOUT).await?;
+            next_reply("ready", "initial worker startup").await?;
 
             input
                 .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
@@ -8879,12 +8880,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                 .map_err(|error| {
                     format!("RPC switch and barrier (listing pending): stdin: {error}")
                 })?;
-            next_reply(
-                "barrier",
-                "switch routed while listing is pending",
-                RPC_TIMEOUT,
-            )
-            .await?;
+            next_reply("barrier", "switch routed while listing is pending").await?;
             if hook_entered.exists() {
                 return Err("RPC barrier: switch hook entered while listing was pending".to_owned());
             }
@@ -8895,12 +8891,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                     .write_all(shutdown)
                     .await
                     .map_err(|error| format!("RPC stop (cancel pending switch): stdin: {error}"))?;
-                next_reply(
-                    "switch",
-                    "cancel switch while listing is pending",
-                    RPC_TIMEOUT,
-                )
-                .await?
+                next_reply("switch", "cancel switch while listing is pending").await?
             } else {
                 let body = r#"{"data":[]}"#;
                 let reply = format!(
@@ -8911,7 +8902,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                     .write_all(reply.as_bytes())
                     .await
                     .map_err(|error| format!("RPC list (finish discovery): HTTP reply: {error}"))?;
-                next_reply("list", "catalog returned before switch", RPC_TIMEOUT).await?;
+                next_reply("list", "catalog returned before switch").await?;
                 tokio::time::timeout(RPC_TIMEOUT, async {
                     while !hook_entered.exists() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -8923,7 +8914,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                 })?;
                 std::fs::write(&release_hook, "")
                     .map_err(|error| format!("RPC switch (release hook): {error}"))?;
-                next_reply("switch", "replacement worker startup", WORKER_TIMEOUT).await?
+                next_reply("switch", "replacement worker startup").await?
             };
             if switched["data"]["cancelled"] != shutdown_while_listing {
                 return Err(format!(
@@ -8943,7 +8934,7 @@ async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
                     .map_err(|error| format!("RPC stop (after switch): stdin: {error}"))?;
                 "shutdown after completed switch"
             };
-            next_reply("stop", stop_phase, RPC_TIMEOUT).await?;
+            next_reply("stop", stop_phase).await?;
             // Keep stdin and the listing socket open through explicit shutdown.
             let status = tokio::time::timeout(RPC_TIMEOUT, child.wait())
                 .await
