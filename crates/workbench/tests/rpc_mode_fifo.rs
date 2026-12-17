@@ -7411,6 +7411,19 @@ else:
 #[cfg(unix)]
 #[test]
 fn rpc_shutdown_queued_at_startup_cancels_switch_waiting_for_models() {
+    check_rpc_shutdown_queued_at_startup("switch_session", false);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_shutdown_queued_at_startup_cancels_new_session_when_models_finish() {
+    check_rpc_shutdown_queued_at_startup("new_session", true);
+}
+
+#[cfg(unix)]
+fn check_rpc_shutdown_queued_at_startup(command: &str, finish_listing: bool) {
+    const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let source = root.join("source.jsonl");
@@ -7431,9 +7444,7 @@ fn rpc_shutdown_queued_at_startup_cancels_switch_waiting_for_models() {
     let server = std::thread::spawn(move || {
         loop {
             let (socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            socket.set_read_timeout(Some(RPC_TIMEOUT)).unwrap();
             let mut reader = BufReader::new(socket);
             let mut request = String::new();
             reader.read_line(&mut request).unwrap();
@@ -7472,36 +7483,79 @@ fn rpc_shutdown_queued_at_startup_cancels_switch_waiting_for_models() {
     );
     wait_for_callback_file(root, "startup", "waiting", Duration::from_secs(20));
     rpc.send(json!({"type":"get_available_models","id":"list"}));
-    let listing = listing_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut listing = listing_ready.recv_timeout(RPC_TIMEOUT).unwrap();
+    server.join().unwrap();
 
-    rpc.send(json!({"type":"switch_session","id":"switch","sessionPath":target}));
-    rpc.send(json!({"type":"abort_bash","id":"switch-barrier"}));
-    assert_eq!(rpc.response("switch-barrier")["success"], true);
+    let deadline = Instant::now() + RPC_TIMEOUT;
+    rpc.send(json!({"type":"get_messages","id":"before"}));
+    let mut transition = json!({"type":command,"id":"switch"});
+    if command == "switch_session" {
+        transition["sessionPath"] = json!(target);
+    }
+    rpc.send(transition);
+    rpc.send(json!({"type":"get_entries","id":"between"}));
     rpc.send(json!({"type":"shutdown","id":"stop"}));
     rpc.send(json!({"type":"abort_bash","id":"shutdown-barrier"}));
-    assert_eq!(rpc.response("shutdown-barrier")["success"], true);
-    std::fs::write(root.join("release"), "").unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    for id in ["switch", "stop"] {
-        let reply = loop {
+    let next_reply = |id: &str| {
+        loop {
             let event = rpc
                 .events
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("shutdown waited for model discovery");
+                .unwrap_or_else(|error| panic!("{command}: waiting for {id}: {error}"));
             if event["type"] == "response" {
-                break event;
+                assert_eq!(event["id"], id, "{command}: {event}");
+                return event;
             }
-        };
-        assert_eq!(reply["id"], id, "{reply}");
-        assert_eq!(reply["success"], true, "{reply}");
-        if id == "switch" {
-            assert_eq!(reply["data"]["cancelled"], true, "{reply}");
+        }
+    };
+    assert_eq!(next_reply("shutdown-barrier")["success"], true);
+    if finish_listing {
+        let body = r#"{"data":[]}"#;
+        listing
+            .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            .unwrap();
+        write!(
+            listing,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        listing.shutdown(std::net::Shutdown::Write).unwrap();
+        // Let the listing finish while all three requests still await startup.
+        let quiet_until = deadline.min(Instant::now() + Duration::from_millis(250));
+        while let Ok(event) = rpc
+            .events
+            .recv_timeout(quiet_until.saturating_duration_since(Instant::now()))
+        {
+            assert_ne!(event["type"], "response", "{command}: {event}");
         }
     }
-    assert!(rpc.child.wait().unwrap().success());
+    std::fs::write(root.join("release"), "").unwrap();
+
+    assert_eq!(next_reply("before")["success"], true);
+    let switched = next_reply("switch");
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["cancelled"], true, "{switched}");
+    let between = next_reply("between");
+    assert_eq!(between["success"], false, "{between}");
+    assert_eq!(
+        between["error"], "session transition cancelled",
+        "{between}"
+    );
+    assert_eq!(next_reply("stop")["success"], true);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "{command}: RPC did not exit within 5s"
+        );
+        if let Some(status) = rpc.child.try_wait().unwrap() {
+            assert!(status.success(), "{command}: {status}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(listing);
-    server.join().unwrap();
 }
 
 #[cfg(unix)]

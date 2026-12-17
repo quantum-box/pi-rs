@@ -287,13 +287,7 @@ pub(super) fn run(
         }
         // A listing may finish while startup still holds the switch. Keep it
         // pending so the queued shutdown can cancel the switch before its hook.
-        let shutdown_behind_switch = shutdown_waiting
-            && deferred.front().is_some_and(|request| {
-                matches!(
-                    request["type"].as_str(),
-                    Some("switch_session" | "new_session")
-                )
-            });
+        let shutdown_behind_switch = shutdown_waiting && queued_switch_precedes_shutdown(&deferred);
         if !model_queries.is_empty()
             && pending_shutdown.is_none()
             && !(shutdown_behind_switch && transition_uses_model_catalog(&args))
@@ -1316,6 +1310,21 @@ fn transition_uses_model_catalog(args: &Cli) -> bool {
             .model_profiles
             .providers()
             .any(|provider| keeps_relay_catalog(args, &provider))
+}
+
+fn queued_switch_precedes_shutdown(deferred: &VecDeque<Value>) -> bool {
+    let Some(shutdown) = deferred
+        .iter()
+        .position(|request| request["type"] == "shutdown")
+    else {
+        return false;
+    };
+    deferred.iter().take(shutdown).any(|request| {
+        matches!(
+            request["type"].as_str(),
+            Some("switch_session" | "new_session")
+        )
+    })
 }
 
 fn bypasses_deferred(request: &Value) -> bool {
@@ -4223,6 +4232,26 @@ mod tests {
         let result = snapshot_response(&request, &session, path, None, state).unwrap();
         assert_eq!(result["steeringMode"], "one-at-a-time");
         assert_eq!(result["followUpMode"], "one-at-a-time");
+    }
+
+    #[test]
+    fn queued_shutdown_only_cancels_earlier_switches() {
+        for command in ["switch_session", "new_session"] {
+            let mut deferred = VecDeque::from([
+                json!({"type":"get_messages"}),
+                json!({"type":command}),
+                json!({"type":"get_entries"}),
+                json!({"type":"shutdown"}),
+            ]);
+            assert!(queued_switch_precedes_shutdown(&deferred));
+
+            let shutdown = deferred.pop_back().unwrap();
+            assert!(!queued_switch_precedes_shutdown(&deferred));
+
+            deferred.push_front(shutdown);
+            deferred.push_back(json!({"type":"shutdown"}));
+            assert!(!queued_switch_precedes_shutdown(&deferred));
+        }
     }
 
     #[test]
