@@ -7210,12 +7210,15 @@ wait. This includes a shutdown queued behind the transition during startup,
 even when other requests are queued ahead of or between them. During startup,
 RPC can hold the reply until it has routed the input accepted when it observed
 the listing's completion, within the startup drain boundary once that boundary
-is set. Later input does not extend the wait. A queued shutdown can hold the
-listing reply beyond that drain, while a preceding `cycle_model` can already
-use the completed catalog. Outside startup, a completed listing is normally
-applied and answered without waiting for unread input.
-Explicit shutdown can exit with an unanswered model listing. Stdin EOF drains
-accepted listings. RPC rejects session switches during active operations even
+is set. Later input does not extend the wait. A shutdown queued at startup
+behind a switch can hold the listing reply beyond that drain. A preceding
+`cycle_model` can already use the completed catalog. After startup, RPC
+applies and answers completed listings without waiting for unread input,
+including while a normal shutdown is in progress.
+Explicit shutdown can exit before unfinished listings complete. When a
+shutdown queued at startup cancels a switch that is waiting for the catalog,
+the listing reply can remain pending until exit. Stdin EOF drains accepted
+listings. RPC rejects session switches during active operations even
 while a listing is pending.
 Account-backed routes use configured and cached catalog data and retain
 models discovered at startup. GitHub Copilot listings reread

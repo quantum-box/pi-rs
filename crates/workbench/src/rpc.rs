@@ -147,10 +147,9 @@ pub(super) fn run(
     let mut pending_start = None;
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
-    let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
     let mut eof_clear_timed_out = false;
-    let mut shutdown_waiting = false;
+    let mut shutdown_state = ShutdownState::None;
     let mut worker_pid = None;
     let mut model_queries = Vec::<PendingModelListing>::new();
     let mut transition: Option<(Value, TransitionPreparation)> = None;
@@ -174,15 +173,14 @@ pub(super) fn run(
             if matches!(
                 &transition,
                 Some((_, TransitionPreparation::WaitingForCatalog))
-            ) && let Some(index) = deferred
-                .iter()
-                .position(|request| request["type"] == "shutdown")
+            ) && let Some(index) = shutdown_state.startup_shutdown_index(&deferred)
             {
                 queued_shutdown = deferred.remove(index);
             }
 
             let boundary = accepted.load(Ordering::Acquire);
             while queued_shutdown.is_some() || received < boundary {
+                let from_startup_queue = queued_shutdown.is_some();
                 let request = if let Some(request) = queued_shutdown.take() {
                     request
                 } else {
@@ -198,11 +196,14 @@ pub(super) fn run(
                 };
                 if matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
                     let (pending, _) = transition.take().expect("pending transition");
-                    cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+                    cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
                     shutdown_deadline = None;
                     if request["type"] == "shutdown" {
-                        shutdown_waiting = true;
-                        pending_shutdown = Some(request);
+                        shutdown_state = if from_startup_queue {
+                            ShutdownState::CancellingStartupSwitch(request)
+                        } else {
+                            ShutdownState::Pending(request)
+                        };
                         continue 'run;
                     }
                     response(&request, Ok(None))?;
@@ -279,43 +280,27 @@ pub(super) fn run(
                             error,
                             &accepted,
                             &mut deferred,
-                            &mut pending_shutdown,
+                            &mut shutdown_state,
                         )?);
                     }
                 }
             }
         }
-        if !model_queries.is_empty() && pending_shutdown.is_none() {
-            // Keep the listing reply pending so a queued shutdown can cancel
-            // the switch. Earlier commands can still use the completed catalog.
-            let hold_reply = shutdown_waiting
-                && queued_switch_precedes_shutdown(&deferred)
-                && transition_uses_model_catalog(&args);
-            let startup_boundary = || {
+        poll_model_listings(
+            &mut model_queries,
+            &mut args,
+            || {
                 model_listing_startup_boundary(
                     &accepted,
                     pending_start.as_ref(),
                     startup_drain.as_ref(),
                 )
-            };
-            let configuration = ModelListingConfiguration::capture(&args);
-            let mut index = 0;
-            while index < model_queries.len() {
-                if let Some(result) = model_queries[index].poll(
-                    &mut args,
-                    &configuration,
-                    startup_boundary,
-                    received,
-                    hold_reply,
-                    start_model_listing,
-                ) {
-                    let listing = model_queries.swap_remove(index);
-                    response(&listing.request, result.map(Some))?;
-                } else {
-                    index += 1;
-                }
-            }
-        }
+            },
+            received,
+            &shutdown_state,
+            &deferred,
+            response,
+        )?;
         if startup_drain
             .as_ref()
             .is_some_and(|drain| !drain.contains(received))
@@ -433,7 +418,7 @@ pub(super) fn run(
                         &mut args,
                         boundary,
                         &mut deferred,
-                        &mut pending_shutdown,
+                        &mut shutdown_state,
                         response,
                     )?);
                 }
@@ -527,7 +512,7 @@ pub(super) fn run(
             && received == accepted.load(Ordering::Acquire);
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
-                let shutting_down = pending_shutdown.is_some();
+                let shutting_down = shutdown_state.is_pending();
                 if shutting_down || eof_waiting_for_clear {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
@@ -543,8 +528,11 @@ pub(super) fn run(
                     active.stop();
                     continue;
                 }
-            } else if pending_shutdown.is_some() {
-                break pending_shutdown.take();
+            } else if let ShutdownState::Pending(request)
+            | ShutdownState::CancellingStartupSwitch(request)
+            | ShutdownState::PendingAfterFailedStartup(request) = shutdown_state
+            {
+                break Some(request);
             }
         }
         // Keep a following session change from replacing the discovery worker.
@@ -614,7 +602,7 @@ pub(super) fn run(
                         && pending_modes.is_empty()
                         && pending_thinking.is_none()
                         && pending_aborts.is_empty()
-                        && pending_shutdown.is_none() =>
+                        && !shutdown_state.is_pending() =>
                 {
                     if let Some(active) = &mut worker {
                         // Even an idle worker can commit usage in session_shutdown.
@@ -649,7 +637,7 @@ pub(super) fn run(
                 }
             }
         };
-        if shutdown_waiting
+        if shutdown_state.rejects_new_requests()
             && !from_deferred
             && !bypasses_deferred(&request)
             && !draining.is_some_and(|drain| drain.failed)
@@ -661,13 +649,8 @@ pub(super) fn run(
             continue;
         }
         let request = if let Some(drain) = draining {
-            let Some(request) = drain.route(
-                request,
-                &mut deferred,
-                &mut pending_shutdown,
-                &mut shutdown_waiting,
-                response,
-            )?
+            let Some(request) =
+                drain.route(request, &mut deferred, &mut shutdown_state, response)?
             else {
                 continue;
             };
@@ -739,7 +722,11 @@ pub(super) fn run(
                 "too many commands waiting for mode application"
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
-                shutdown_waiting = true;
+                shutdown_state = if pending_start.is_some() {
+                    ShutdownState::QueuedAtStartup
+                } else {
+                    ShutdownState::Queued
+                };
                 if input_pending_before_mode {
                     // An input hook can hold the mode and the deferred shutdown.
                     shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
@@ -758,11 +745,10 @@ pub(super) fn run(
         }
         if transition.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
             let (pending, _) = transition.take().expect("pending transition");
-            cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+            cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
             shutdown_deadline = None;
             if request["type"] == "shutdown" {
-                shutdown_waiting = true;
-                pending_shutdown = Some(request);
+                shutdown_state = ShutdownState::Pending(request);
                 continue;
             }
             response(&request, Ok(None))?;
@@ -846,7 +832,7 @@ pub(super) fn run(
                         error,
                         &accepted,
                         &mut deferred,
-                        &mut pending_shutdown,
+                        &mut shutdown_state,
                     )?);
                 }
             }
@@ -1138,11 +1124,10 @@ pub(super) fn run(
             }
         }
         if request["type"] == "shutdown" {
-            shutdown_waiting = true;
             if let Some(active) = &mut worker {
                 let _ = active.send(json!({"type":"stop_prompt_preparation"}));
             }
-            pending_shutdown = Some(request);
+            shutdown_state = ShutdownState::Pending(request);
             shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
             continue;
         }
@@ -1243,7 +1228,7 @@ pub(super) fn run(
                     error,
                     &accepted,
                     &mut deferred,
-                    &mut pending_shutdown,
+                    &mut shutdown_state,
                 )?);
             }
             (Some(previous), Ok(data)) if replaced => {
@@ -1336,19 +1321,49 @@ fn transition_uses_model_catalog(args: &Cli) -> bool {
             .any(|provider| keeps_relay_catalog(args, &provider))
 }
 
-fn queued_switch_precedes_shutdown(deferred: &VecDeque<Value>) -> bool {
-    let Some(shutdown) = deferred
-        .iter()
-        .position(|request| request["type"] == "shutdown")
-    else {
-        return false;
-    };
-    deferred.iter().take(shutdown).any(|request| {
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownState {
+    None,
+    Queued,
+    QueuedAtStartup,
+    Pending(Value),
+    CancellingStartupSwitch(Value),
+    PendingAfterFailedStartup(Value),
+}
+
+impl ShutdownState {
+    fn is_pending(&self) -> bool {
         matches!(
-            request["type"].as_str(),
-            Some("switch_session" | "new_session")
+            self,
+            Self::Pending(_)
+                | Self::CancellingStartupSwitch(_)
+                | Self::PendingAfterFailedStartup(_)
         )
-    })
+    }
+
+    fn rejects_new_requests(&self) -> bool {
+        !matches!(self, Self::None | Self::PendingAfterFailedStartup(_))
+    }
+
+    fn startup_shutdown_index(&self, deferred: &VecDeque<Value>) -> Option<usize> {
+        if *self != Self::QueuedAtStartup {
+            return None;
+        }
+        deferred
+            .iter()
+            .position(|request| request["type"] == "shutdown")
+    }
+
+    fn startup_switch_precedes_shutdown(&self, deferred: &VecDeque<Value>) -> bool {
+        self.startup_shutdown_index(deferred).is_some_and(|index| {
+            deferred.iter().take(index).any(|request| {
+                matches!(
+                    request["type"].as_str(),
+                    Some("switch_session" | "new_session")
+                )
+            })
+        })
+    }
 }
 
 fn bypasses_deferred(request: &Value) -> bool {
@@ -1369,8 +1384,7 @@ impl StartupDrain {
         &self,
         request: Value,
         deferred: &mut VecDeque<Value>,
-        pending_shutdown: &mut Option<Value>,
-        shutdown_waiting: &mut bool,
+        shutdown_state: &mut ShutdownState,
         mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
     ) -> Result<Option<Value>> {
         if self.failed {
@@ -1382,7 +1396,7 @@ impl StartupDrain {
             ) {
                 return Ok(Some(request));
             }
-            reject_failed_startup_request(request, pending_shutdown, respond)?;
+            reject_failed_startup_request(request, shutdown_state, respond)?;
             return Ok(None);
         }
         let shutdown = request["type"] == "shutdown";
@@ -1397,7 +1411,7 @@ impl StartupDrain {
             respond,
         )? && shutdown
         {
-            *shutdown_waiting = true;
+            *shutdown_state = ShutdownState::QueuedAtStartup;
         }
         Ok(None)
     }
@@ -1437,7 +1451,7 @@ fn fail_startup(
     args: &mut Cli,
     boundary: usize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<StartupDrain> {
     if let PendingStart::Replacement {
@@ -1452,7 +1466,7 @@ fn fail_startup(
             )),
         )?;
     }
-    reject_failed_startup(boundary, deferred, pending_shutdown, respond)
+    reject_failed_startup(boundary, deferred, shutdown_state, respond)
 }
 
 fn fail_transition(
@@ -1460,21 +1474,21 @@ fn fail_transition(
     error: Error,
     accepted: &AtomicUsize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
 ) -> Result<StartupDrain> {
     let boundary = accepted.load(Ordering::Acquire);
     response(request, Err(error))?;
-    reject_failed_startup(boundary, deferred, pending_shutdown, response)
+    reject_failed_startup(boundary, deferred, shutdown_state, response)
 }
 
 fn reject_failed_startup(
     boundary: usize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<StartupDrain> {
     for queued in deferred.drain(..) {
-        reject_failed_startup_request(queued, pending_shutdown, &mut respond)?;
+        reject_failed_startup_request(queued, shutdown_state, &mut respond)?;
     }
     Ok(StartupDrain {
         boundary,
@@ -1484,12 +1498,17 @@ fn reject_failed_startup(
 
 fn reject_failed_startup_request(
     request: Value,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<()> {
     match request["type"].as_str() {
-        Some("shutdown") if pending_shutdown.is_none() => {
-            *pending_shutdown = Some(request);
+        Some("shutdown") if !shutdown_state.is_pending() => {
+            // Preserve input admission when shutdown first arrives in a failed drain.
+            *shutdown_state = if shutdown_state.rejects_new_requests() {
+                ShutdownState::Pending(request)
+            } else {
+                ShutdownState::PendingAfterFailedStartup(request)
+            };
             Ok(())
         }
         Some("extension_ui_response") => Ok(()),
@@ -1656,7 +1675,7 @@ struct PendingMode {
 fn cancel_transition(
     pending: &Value,
     deferred: &mut std::collections::VecDeque<Value>,
-    shutdown_waiting: &mut bool,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<()> {
     respond(pending, Ok(Some(json!({"cancelled":true}))))?;
@@ -1666,7 +1685,7 @@ fn cancel_transition(
             Err(Error::Config("session transition cancelled".into())),
         )?;
     }
-    *shutdown_waiting = false;
+    *shutdown_state = ShutdownState::None;
     Ok(())
 }
 
@@ -3435,6 +3454,44 @@ impl ModelListingConfiguration {
     }
 }
 
+fn poll_model_listings(
+    model_queries: &mut Vec<PendingModelListing>,
+    args: &mut Cli,
+    startup_boundary: impl Fn() -> usize,
+    received: usize,
+    shutdown_state: &ShutdownState,
+    deferred: &VecDeque<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<()> {
+    if model_queries.is_empty()
+        || matches!(shutdown_state, ShutdownState::CancellingStartupSwitch(_))
+    {
+        return Ok(());
+    }
+    // Publish the catalog for earlier commands while the startup switch still
+    // needs its queued shutdown to cancel it.
+    let hold_reply = shutdown_state.startup_switch_precedes_shutdown(deferred)
+        && transition_uses_model_catalog(args);
+    let configuration = ModelListingConfiguration::capture(args);
+    let mut index = 0;
+    while index < model_queries.len() {
+        if let Some(result) = model_queries[index].poll(
+            args,
+            &configuration,
+            &startup_boundary,
+            received,
+            hold_reply,
+            start_model_listing,
+        ) {
+            let listing = model_queries.swap_remove(index);
+            respond(&listing.request, result.map(Some))?;
+        } else {
+            index += 1;
+        }
+    }
+    Ok(())
+}
+
 struct PendingModelListing {
     request: Value,
     configuration: Option<ModelListingConfiguration>,
@@ -3468,11 +3525,9 @@ impl PendingModelListing {
             self.completed = Some((startup_boundary(), result));
         }
         if self.configuration.is_none() {
-            if !hold_reply {
-                self.receiver = restart(args);
-                self.configuration = Some(current.clone());
-                self.completed = None;
-            }
+            self.receiver = restart(args);
+            self.configuration = Some(current.clone());
+            self.completed = None;
             return None;
         }
         let (boundary, result) = self.completed.as_mut()?;
@@ -4288,6 +4343,7 @@ mod tests {
 
     #[test]
     fn queued_shutdown_only_cancels_earlier_switches() {
+        let shutdown_state = ShutdownState::QueuedAtStartup;
         for command in ["switch_session", "new_session"] {
             let mut deferred = VecDeque::from([
                 json!({"type":"get_messages"}),
@@ -4295,14 +4351,18 @@ mod tests {
                 json!({"type":"get_entries"}),
                 json!({"type":"shutdown"}),
             ]);
-            assert!(queued_switch_precedes_shutdown(&deferred));
+            assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+            assert_eq!(
+                ShutdownState::Queued.startup_shutdown_index(&deferred),
+                None
+            );
 
             let shutdown = deferred.pop_back().unwrap();
-            assert!(!queued_switch_precedes_shutdown(&deferred));
+            assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
 
             deferred.push_front(shutdown);
             deferred.push_back(json!({"type":"shutdown"}));
-            assert!(!queued_switch_precedes_shutdown(&deferred));
+            assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
         }
     }
 
@@ -4314,12 +4374,12 @@ mod tests {
             json!({"type":"shutdown", "id":"stop"}),
             json!({"type":"prompt", "id":"prompt"}),
         ]);
-        let mut shutdown_waiting = true;
+        let mut shutdown_state = ShutdownState::Queued;
         let mut responses = Vec::new();
         cancel_transition(
             &pending,
             &mut deferred,
-            &mut shutdown_waiting,
+            &mut shutdown_state,
             |request, result| {
                 responses.push(response_value(request, result));
                 Ok(())
@@ -4336,7 +4396,7 @@ mod tests {
             ]
         );
         assert!(deferred.is_empty());
-        assert!(!shutdown_waiting);
+        assert_eq!(shutdown_state, ShutdownState::None);
     }
 
     #[test]
@@ -4380,8 +4440,7 @@ mod tests {
         let mut received = 0;
         let mut sent = Vec::new();
         let mut responses = Vec::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         while drain.contains(received) {
             let request = recv.try_recv().unwrap();
             received += 1;
@@ -4389,8 +4448,7 @@ mod tests {
                 .route(
                     request,
                     &mut deferred,
-                    &mut pending_shutdown,
-                    &mut shutdown_waiting,
+                    &mut shutdown_state,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4447,14 +4505,12 @@ mod tests {
         .unwrap();
 
         assert!(drain.contains(received));
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         let routed = drain
             .route(
                 abort.clone(),
                 &mut deferred,
-                &mut pending_shutdown,
-                &mut shutdown_waiting,
+                &mut shutdown_state,
                 &mut respond,
             )
             .unwrap();
@@ -4488,8 +4544,7 @@ mod tests {
             failed: true,
         };
         let mut deferred = VecDeque::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         for (received, (command, cancel)) in commands.into_iter().enumerate() {
             let request = json!({"type":command,"id":received});
             let mut responses = Vec::new();
@@ -4498,8 +4553,7 @@ mod tests {
                 .route(
                     request.clone(),
                     &mut deferred,
-                    &mut pending_shutdown,
-                    &mut shutdown_waiting,
+                    &mut shutdown_state,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4512,7 +4566,10 @@ mod tests {
             } else if command == "shutdown" {
                 assert!(routed.is_none());
                 assert!(responses.is_empty());
-                assert_eq!(pending_shutdown.as_ref(), Some(&request));
+                assert_eq!(
+                    shutdown_state,
+                    ShutdownState::PendingAfterFailedStartup(request)
+                );
             } else {
                 assert!(routed.is_none());
                 assert_eq!(
@@ -4545,8 +4602,7 @@ mod tests {
             send.send(request).unwrap();
         }
         let mut deferred = VecDeque::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         let mut responses = Vec::new();
         let mut respond = |request: &Value, result| {
             responses.push(response_value(request, result));
@@ -4562,7 +4618,7 @@ mod tests {
                 &mut args,
                 accepted.load(Ordering::Acquire),
                 &mut deferred,
-                &mut pending_shutdown,
+                &mut shutdown_state,
                 &mut respond,
             )
             .unwrap(),
@@ -4594,20 +4650,17 @@ mod tests {
             received += 1;
             assert!(
                 drain
-                    .route(
-                        request,
-                        &mut deferred,
-                        &mut pending_shutdown,
-                        &mut shutdown_waiting,
-                        &mut respond,
-                    )
+                    .route(request, &mut deferred, &mut shutdown_state, &mut respond)
                     .unwrap()
                     .is_none()
             );
         }
         assert!(deferred.is_empty());
         assert_eq!(recv.try_recv().unwrap(), later);
-        assert_eq!(pending_shutdown.unwrap()["id"], "stop");
+        assert_eq!(
+            shutdown_state,
+            ShutdownState::PendingAfterFailedStartup(json!({"type":"shutdown","id":"stop"}))
+        );
         assert_eq!(responses.len(), 3, "{responses:?}");
         for (event, id) in responses.iter().zip(["switch", "prompt", "name"]) {
             assert_eq!(event["id"], id);
@@ -6472,11 +6525,10 @@ mod tests {
             json!({"type":"get_messages","id":"before"}),
             json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
         ]);
-        let mut shutdown_waiting = false;
-        let mut pending_shutdown = None;
+        let mut shutdown_state = ShutdownState::None;
 
         // List, read, and switch have been routed. Shutdown is accepted but unread.
-        assert!(!queued_switch_precedes_shutdown(&deferred));
+        assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
         assert!(
             listing
                 .poll(
@@ -6495,14 +6547,78 @@ mod tests {
                 .route(
                     json!({"type":"shutdown","id":"stop"}),
                     &mut deferred,
-                    &mut pending_shutdown,
-                    &mut shutdown_waiting,
+                    &mut shutdown_state,
                     |request, _| panic!("unexpected response to {request}"),
                 )
                 .unwrap()
                 .is_none()
         );
-        assert!(shutdown_waiting && queued_switch_precedes_shutdown(&deferred));
+        assert_eq!(shutdown_state, ShutdownState::QueuedAtStartup);
+        assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+    }
+
+    #[test]
+    fn completed_rpc_model_listings_reply_during_ordinary_shutdown() {
+        let shutdown = json!({"type":"shutdown","id":"stop"});
+        let switch = json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"});
+        for (case, shutdown_state, deferred) in [
+            (
+                "switch and shutdown queued after startup",
+                ShutdownState::Queued,
+                VecDeque::from([switch, shutdown.clone()]),
+            ),
+            (
+                "shutdown in progress",
+                ShutdownState::Pending(shutdown.clone()),
+                VecDeque::new(),
+            ),
+            (
+                "shutdown queued at startup without a switch",
+                ShutdownState::QueuedAtStartup,
+                VecDeque::from([shutdown]),
+            ),
+        ] {
+            let mut args =
+                Cli::try_parse_from(["pi", "--offline", "--provider", "ollama"]).unwrap();
+            assert!(transition_uses_model_catalog(&args), "{case}");
+            let request = json!({"type":"get_available_models","id":"list"});
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"fixture-model"})],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let mut queries = vec![PendingModelListing {
+                request: request.clone(),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver,
+                completed: None,
+            }];
+            let mut replies = Vec::new();
+            poll_model_listings(
+                &mut queries,
+                &mut args,
+                || 0,
+                0,
+                &shutdown_state,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(queries.is_empty(), "{case}");
+            assert_eq!(
+                replies,
+                [response_value(
+                    &request,
+                    Ok(Some(json!({"models":[{"id":"fixture-model"}]}))),
+                )],
+                "{case}",
+            );
+        }
     }
 
     #[test]
@@ -6547,9 +6663,8 @@ mod tests {
                 boundary: 4,
                 failed: false,
             });
+            let mut shutdown_state = ShutdownState::None;
             if let Some(drain) = &startup_drain {
-                let mut pending_shutdown = None;
-                let mut shutdown_waiting = false;
                 for request in [
                     cycle.clone(),
                     json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
@@ -6560,15 +6675,14 @@ mod tests {
                             .route(
                                 request,
                                 &mut deferred,
-                                &mut pending_shutdown,
-                                &mut shutdown_waiting,
+                                &mut shutdown_state,
                                 |request, _| panic!("unexpected response to {request}"),
                             )
                             .unwrap()
                             .is_none()
                     );
                 }
-                assert!(shutdown_waiting && pending_shutdown.is_none());
+                assert_eq!(shutdown_state, ShutdownState::QueuedAtStartup);
             }
 
             catalog.advertised_models = Some(["alpha", "next"].map(str::to_owned).to_vec());
@@ -6582,31 +6696,37 @@ mod tests {
                     ..Default::default()
                 }))
                 .unwrap();
-            let current = ModelListingConfiguration::capture(&args);
-            let mut listing = PendingModelListing {
+            let mut queries = vec![PendingModelListing {
                 request: json!({"type":"get_available_models","id":"list"}),
-                configuration: Some(current.clone()),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
                 receiver,
                 completed: None,
-            };
+            }];
 
             // On a ready worker, cycle is accepted but unread. In the startup
             // case it is already buffered ahead of the switch and shutdown.
             let (accepted, received) = if shutdown_queued { (5, 4) } else { (2, 1) };
             let accepted = AtomicUsize::new(accepted);
-            let reply = listing.poll(
+            let mut replies = Vec::new();
+            poll_model_listings(
+                &mut queries,
                 &mut args,
-                &current,
                 || model_listing_startup_boundary(&accepted, None, startup_drain.as_ref()),
                 received,
-                queued_switch_precedes_shutdown(&deferred),
-                |_| panic!("listing should use its completed result"),
-            );
+                &shutdown_state,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
             let cycle = if shutdown_queued {
-                assert!(reply.is_none());
+                assert!(replies.is_empty());
                 deferred.pop_front().unwrap()
             } else {
-                assert_eq!(reply.unwrap().unwrap()["models"][1]["id"], "next");
+                assert_eq!(replies.len(), 1);
+                assert_eq!(replies[0]["data"]["models"][1]["id"], "next");
                 cycle
             };
             let cycled = command(&cycle, &mut args, &mut None).unwrap().unwrap();
@@ -6620,8 +6740,8 @@ mod tests {
                 "next"
             );
             if shutdown_queued {
-                assert!(queued_switch_precedes_shutdown(&deferred));
-                assert!(listing.completed.is_some());
+                assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+                assert!(queries[0].completed.is_some());
             }
         }
     }
@@ -6637,7 +6757,7 @@ mod tests {
                 .unwrap()
         };
 
-        for restore_original_proxy in [false, true] {
+        for (restore_original_proxy, hold_reply) in [(false, false), (true, false), (false, true)] {
             let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
             args.workspace = directory.path().to_owned();
             args.settings = settings("http://127.0.0.1:1");
@@ -6707,11 +6827,18 @@ mod tests {
             let (new_sender, new_receiver) = mpsc::channel();
             assert!(
                 pending
-                    .poll(&mut args, &current, startup_boundary, 1, false, |args| {
-                        assert!(ModelListingConfiguration::capture(args) == current);
-                        assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
-                        new_receiver
-                    })
+                    .poll(
+                        &mut args,
+                        &current,
+                        startup_boundary,
+                        1,
+                        hold_reply,
+                        |args| {
+                            assert!(ModelListingConfiguration::capture(args) == current);
+                            assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
+                            new_receiver
+                        }
+                    )
                     .is_none()
             );
             assert!(
