@@ -35,7 +35,10 @@ impl NativeExtensionLoader {
     /// executable path must be absolute without parent components. An error
     /// leaves earlier registries and sessions unchanged. Describing an executable
     /// can have external effects even if its discovered ID is later disabled.
-    /// Omit the executable source to prevent discovery.
+    /// Omit the executable source to prevent discovery. Repeated grants for
+    /// the same OS path string and flags are loaded once per call, in their
+    /// first position. Conflicting flags for the same OS path string are
+    /// rejected before discovery.
     pub async fn load(&self) -> Result<Registry> {
         self.load_with_package_origins(&BTreeMap::new()).await
     }
@@ -46,19 +49,32 @@ impl NativeExtensionLoader {
         &self,
         origins: &BTreeMap<PathBuf, ExtensionPackageOrigin>,
     ) -> Result<Registry> {
+        let mut sources = Vec::with_capacity(self.sources.len());
+        let mut executable_flags = BTreeMap::new();
         for source in &self.sources {
-            if let NativeExtensionSource::Executable { path, .. } = source
-                && (!path.is_absolute()
-                    || path.components().any(|part| part == Component::ParentDir))
-            {
-                return Err(Error::Config(format!(
-                    "extension executable grant must be absolute without parent components: {}",
-                    path.display()
-                )));
+            if let NativeExtensionSource::Executable { path, flags } = source {
+                if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir)
+                {
+                    return Err(Error::Config(format!(
+                        "extension executable grant must be absolute without parent components: {}",
+                        path.display()
+                    )));
+                }
+                // Path comparison can equate a file with the invalid path "file/.".
+                if let Some(previous) = executable_flags.insert(path.as_os_str(), flags) {
+                    if previous != flags {
+                        return Err(Error::Config(format!(
+                            "conflicting flags for extension executable grant: {}",
+                            path.display()
+                        )));
+                    }
+                    continue;
+                }
             }
+            sources.push(source);
         }
-        let mut extensions = Vec::with_capacity(self.sources.len());
-        for source in &self.sources {
+        let mut extensions = Vec::with_capacity(sources.len());
+        for source in sources {
             match source {
                 NativeExtensionSource::Inline(extension) => {
                     extensions.push((extension.clone(), false))
@@ -67,6 +83,8 @@ impl NativeExtensionLoader {
                     extensions.push((extension.clone(), true))
                 }
                 NativeExtensionSource::Executable { path, flags } => {
+                    // macOS realpath can discard a trailing "/." on a regular file.
+                    path.metadata()?;
                     let mut extension = ExecutableExtension::load_async(path).await?;
                     if let Some(origin) = origins.get(path) {
                         extension.set_package_origin(origin.clone());
@@ -233,5 +251,45 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"fixture","dependencies":[],"
             Err(error) => error,
         };
         assert!(error.to_string().contains("grant must be absolute"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_executable_path_is_rejected_in_either_grant_order() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("fixture");
+        std::fs::write(
+            &valid,
+            r#"#!/bin/sh
+IFS= read -r request
+printf '%s\n' '{"version":1,"response":{"Ok":{"id":"fixture","dependencies":[],"commands":["check"],"tools":[]}}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut invalid = valid.as_os_str().to_os_string();
+        invalid.push("/.");
+        let invalid = PathBuf::from(invalid);
+
+        for paths in [[valid.clone(), invalid.clone()], [invalid, valid]] {
+            let loader = NativeExtensionLoader {
+                sources: paths
+                    .into_iter()
+                    .map(|path| NativeExtensionSource::Executable {
+                        path,
+                        flags: BTreeMap::new(),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                loader.load().await,
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory
+            ));
+        }
     }
 }

@@ -9,7 +9,8 @@ use super::{
     PackageReadGrant, PackageSettingsScope, validate_directory_path,
 };
 use crate::package_install::{
-    InstalledPackage, PackageInstallPermissions, PackageSource, install_or_reuse, validate_source,
+    InstalledPackage, PackageInstallPermissions, PackageSource,
+    cli::refresh_local_extension_candidates, install_or_reuse_with_generation, validate_source,
 };
 
 /// One prepared declaration in the configured package plan's precedence order.
@@ -21,7 +22,7 @@ pub struct PreparedPackageSlot {
     pub grant: PackageReadGrant,
     /// Comparison-only spelling for absolute filters. Reads use the grant directory.
     pub filter_root: Option<PathBuf>,
-    /// Installed packages supply the installer's candidates, including an
+    /// Installed packages supply the prepared candidates, including an
     /// empty list. A direct local root uses the existing discovery scanner.
     pub extension_candidates: Option<Vec<PathBuf>>,
 }
@@ -39,6 +40,7 @@ pub struct PreparedConfiguredPackages {
 /// installed root, including targets reached by following symlinks during
 /// resource discovery. That approval applies to all slots reusing the target
 /// in this call. The plan already approves reads for direct local roots.
+/// Without a supplied home, tilde overrides match package-relative paths.
 /// Executable candidates still require separate host authorization to run.
 ///
 /// Slot counts, filters, grant paths and install sources are checked before staging.
@@ -48,8 +50,30 @@ pub async fn prepare_configured_packages(
     plan: &ConfiguredPackagePlan,
     cache: &Path,
     permissions: &PackageInstallPermissions,
+    approve_resource_reads: impl FnMut(&InstalledPackage) -> bool,
+) -> Result<PreparedConfiguredPackages> {
+    prepare_configured_packages_with_home(plan, cache, permissions, None, approve_resource_reads)
+        .await
+}
+
+/// Prepare configured packages with an optional absolute home supplied by the host.
+///
+/// After installed-resource read approval, reapply the current manifest to
+/// local candidates. The supplied home resolves tilde overrides. Explicitly
+/// declared executables inside the installed root can be restored when an
+/// override applies. The approval callback receives the original receipt
+/// candidates. Discovery uses the prepared candidates, and execution still
+/// requires separate host authorization.
+pub async fn prepare_configured_packages_with_home(
+    plan: &ConfiguredPackagePlan,
+    cache: &Path,
+    permissions: &PackageInstallPermissions,
+    home: Option<&Path>,
     mut approve_resource_reads: impl FnMut(&InstalledPackage) -> bool,
 ) -> Result<PreparedConfiguredPackages> {
+    if let Some(home) = home {
+        validate_directory_path(home, "package filter home")?;
+    }
     if plan.slots.len() > MAX_PATHS {
         return Err(Error::Config("too many package directories".into()));
     }
@@ -92,7 +116,7 @@ pub async fn prepare_configured_packages(
         targets.push(target);
     }
 
-    let mut installed_sources: Vec<(&PackageSource, InstalledPackage)> = Vec::new();
+    let mut installed_sources: Vec<(InstalledPackage, PathBuf)> = Vec::new();
     let mut slots = Vec::with_capacity(plan.slots.len());
     for (slot, target) in plan.slots.iter().zip(&targets) {
         let filter_root = match &slot.target {
@@ -104,18 +128,19 @@ pub async fn prepare_configured_packages(
             ConfiguredPackageTarget::Install(source) => {
                 let install_index = if let Some(index) = installed_sources
                     .iter()
-                    .position(|(prepared_source, _)| *prepared_source == source)
+                    .position(|(installed, _)| &installed.source == source)
                 {
                     index
                 } else {
-                    let installed = install_or_reuse(source.clone(), cache, permissions)
-                        .await
-                        .map_err(|error| {
-                            Error::Config(format!(
-                                "{:?} package {} install failed: {error}",
-                                slot.scope, slot.index
-                            ))
-                        })?;
+                    let (installed, generation) =
+                        install_or_reuse_with_generation(source.clone(), cache, permissions)
+                            .await
+                            .map_err(|error| {
+                                Error::Config(format!(
+                                    "{:?} package {} install failed: {error}",
+                                    slot.scope, slot.index
+                                ))
+                            })?;
                     if !approve_resource_reads(&installed) {
                         return Err(Error::Config(format!(
                             "{:?} package {} installed resource read approval denied",
@@ -123,14 +148,27 @@ pub async fn prepare_configured_packages(
                         )));
                     }
                     let index = installed_sources.len();
-                    installed_sources.push((source, installed));
+                    installed_sources.push((installed, generation));
                     index
                 };
-                let (_, installed) = &installed_sources[install_index];
-                (
-                    installed.root.clone(),
-                    Some(installed.executable_candidates.clone()),
-                )
+                let (installed, generation) = &installed_sources[install_index];
+                let mut candidates = installed.executable_candidates.clone();
+                if let Some(filter_root) = filter_root.as_deref() {
+                    refresh_local_extension_candidates(
+                        &installed.root,
+                        generation,
+                        filter_root,
+                        home,
+                        &mut candidates,
+                    )
+                    .map_err(|error| {
+                        Error::Config(format!(
+                            "{:?} package {} extension preparation failed: {error}",
+                            slot.scope, slot.index
+                        ))
+                    })?;
+                }
+                (installed.root.clone(), Some(candidates))
             }
         };
         slots.push(PreparedPackageSlot {

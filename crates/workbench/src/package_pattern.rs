@@ -90,6 +90,32 @@ pub(crate) fn relative_path<'a>(
     })
 }
 
+/// Order only already selected candidates. A Windows network authority and
+/// share can differ in case, while individual directories can be case-sensitive.
+/// Both operands have already passed through comparable_path.
+pub(crate) fn extension_url_contains(path: &Path, source: &Path) -> bool {
+    if path.starts_with(source) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+
+        let mut path = path.components();
+        let mut source = source.components();
+        if let (Some(Component::Prefix(a)), Some(Component::Prefix(b))) =
+            (path.next(), source.next())
+            && let (Prefix::UNC(host, share), Prefix::UNC(other_host, other_share)) =
+                (a.kind(), b.kind())
+        {
+            return windows_path_component_eq(host, other_host)
+                && windows_path_component_eq(share, other_share)
+                && path.as_path().starts_with(source.as_path());
+        }
+    }
+    false
+}
+
 /// Strip a theme path prefix lexically, using Windows ordinal case comparison
 /// on Windows. Preserve the spelling of the remaining path components.
 #[doc(hidden)]
@@ -324,9 +350,26 @@ impl<'a> ResourceMatcher<'a> {
     }
 
     fn matches_translated_extglob(&self, candidate: &str) -> Option<bool> {
-        // The extglob translators cover ASCII paths without hidden components.
-        if !candidate.is_ascii() || candidate.split('/').any(|part| part.starts_with('.')) {
+        if !candidate.is_ascii() {
             return None;
+        }
+        if candidate.split('/').any(|part| part.starts_with('.')) {
+            if self.positive_extglob.is_none()
+                || candidate.split('/').any(|part| matches!(part, "." | ".."))
+            {
+                return None;
+            }
+            let regex = hidden_extglob_regex(self.pattern)?;
+            let mut marked = String::with_capacity(candidate.len());
+            for part in candidate.split_inclusive('/') {
+                if let Some(tail) = part.strip_prefix('.') {
+                    marked.push('\0');
+                    marked.push_str(tail);
+                } else {
+                    marked.push_str(part);
+                }
+            }
+            return regex.is_match(&marked).ok();
         }
         if let Some(regex) = &self.negative_extglob {
             regex.is_match(candidate).ok()
@@ -561,13 +604,8 @@ impl SegmentMatcher {
     fn new(pattern: &str, external: bool) -> Option<Self> {
         if external && has_extglob(pattern) {
             if let Some(visible) = extglob_regex(pattern).flatten() {
-                // Mark only the initial dot when matching a hidden name.
-                // A literal dot can consume it; a wildcard cannot even skip
-                // it with a zero-length match. For "." and "..", wildcards
-                // are disallowed at every position.
-                let hidden =
-                    extglob_expression(pattern, [r"(?!\x00)[^/\x00]*", r"[^/\x00]", r"[.\x00]"])
-                        .and_then(|expression| bounded_segment_regex(&expression));
+                let hidden = hidden_extglob_regex(pattern);
+                // For "." and "..", wildcards are disallowed at every position.
                 let dots = extglob_expression(pattern, [r"\x00", r"\x00", r"\."])
                     .and_then(|expression| regex::Regex::new(&expression).ok());
                 return Some(Self::PositiveExtglob {
@@ -620,6 +658,13 @@ impl SegmentMatcher {
             }
         }
     }
+}
+
+// A marked leading dot requires a literal dot in the matching branch.
+// A wildcard cannot consume it or skip it with a zero-length match.
+fn hidden_extglob_regex(pattern: &str) -> Option<fancy_regex::Regex> {
+    let expression = extglob_expression(pattern, [r"(?!\x00)[^/\x00]*", r"[^/\x00]", r"[.\x00]"])?;
+    bounded_segment_regex(&expression)
 }
 
 fn bounded_segment_regex(expression: &str) -> Option<fancy_regex::Regex> {
@@ -957,6 +1002,32 @@ fn package_local_theme_keeps_the_existing_filter_rules() {
     let pattern = "themes/*/[t]heme.json";
     assert!(ResourceMatcher::new(pattern, false, true).matches_package_theme(&theme, root));
     assert!(!ResourceMatcher::new(pattern, false, false).matches_package_theme(&theme, root));
+}
+
+#[cfg(test)]
+#[test]
+fn positive_extglob_filters_require_an_explicit_dot_per_hidden_component() {
+    let root = Path::new("package");
+    for (pattern, candidate, expected) in [
+        ("bin/.@(restored|other)", "bin/.restored", true),
+        ("bin/.@(restored|other)", "bin/.other", true),
+        ("bin/.@(restored|other)", "bin/.hidden", false),
+        ("bin/@(.restored|*)", "bin/.restored", true),
+        ("bin/@(.other|*)", "bin/.restored", false),
+        ("bin/@(*.restored|other)", "bin/.restored", false),
+        ("bin/@(*|other)", "bin/visible", true),
+        (".bin/.@(restored|other)", ".bin/.restored", true),
+        ("*/.@(restored|other)", ".bin/.restored", false),
+    ] {
+        for directory_roots in [false, true] {
+            let matcher = ResourceMatcher::new(pattern, false, directory_roots);
+            assert_eq!(
+                matcher.matches(&root.join(candidate), root),
+                expected,
+                "{pattern} against {candidate} with directory_roots={directory_roots}"
+            );
+        }
+    }
 }
 
 // One top-level negation with literal alternatives and a simple component
