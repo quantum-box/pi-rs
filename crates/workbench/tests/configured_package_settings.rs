@@ -731,18 +731,37 @@ async fn native_file_url_orders_selected_extensions_as_literal_paths() {
     let z = root.join("extensions/z");
     let nested = root.join("nested/child");
     let sibling = root.join("nested-backup/child");
-    for path in [&literal, &raw_bracket, &similar, &z, &nested, &sibling] {
+    // A file URL can order native candidates, but cannot grant access to
+    // executables outside the discovered set, even with a matching glob.
+    let unlisted = root.join("outside[1]");
+    let unlisted_similar = root.join("outside1");
+    for path in [
+        &literal,
+        &raw_bracket,
+        &similar,
+        &z,
+        &nested,
+        &sibling,
+        &unlisted,
+        &unlisted_similar,
+    ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         executable(path, "fixture");
     }
     let extensions_url = reqwest::Url::from_directory_path(root.join("extensions")).unwrap();
     let file_url = extensions_url.join("a%5B1%5D").unwrap();
+    let unlisted_url = reqwest::Url::from_directory_path(&root)
+        .unwrap()
+        .join("outside%5B1%5D")
+        .unwrap();
     let raw_bracket_url = format!("{extensions_url}b[");
     let directory_url = reqwest::Url::from_directory_path(root.join("nested")).unwrap();
     fs::write(
         root.join("pi-package.json"),
         serde_json::json!({
             "pi": {"extensions": [
+                unlisted_url.as_str(),
+                "outside*",
                 file_url.as_str(),
                 "extensions/z",
                 directory_url.as_str(),
@@ -1676,7 +1695,11 @@ async fn approved_home_overrides_preserve_literal_tilde_extension_sources() {
         let receipt = install_or_reuse(source.clone(), &cache, &permissions)
             .await
             .unwrap();
-        assert_eq!(receipt.executable_candidates, [expanded.clone()], "{id}");
+        assert_eq!(
+            receipt.executable_candidates.as_slice(),
+            std::slice::from_ref(&expanded),
+            "{id}"
+        );
 
         let prepared = prepare_configured_packages_with_home(
             &plan,
