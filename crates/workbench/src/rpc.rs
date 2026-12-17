@@ -295,9 +295,13 @@ pub(super) fn run(
             let configuration = ModelListingConfiguration::capture(&args);
             let mut index = 0;
             while index < model_queries.len() {
-                if let Some(result) =
-                    model_queries[index].poll(&mut args, &configuration, start_model_listing)
-                {
+                if let Some(result) = model_queries[index].poll(
+                    &mut args,
+                    &configuration,
+                    &accepted,
+                    received,
+                    start_model_listing,
+                ) {
                     let listing = model_queries.swap_remove(index);
                     response(&listing.request, result.map(Some))?;
                 } else {
@@ -772,6 +776,7 @@ pub(super) fn run(
                     request,
                     configuration: Some(ModelListingConfiguration::capture(&args)),
                     receiver: start_model_listing(&args),
+                    completed: None,
                 });
             }
             continue;
@@ -3415,6 +3420,7 @@ struct PendingModelListing {
     request: Value,
     configuration: Option<ModelListingConfiguration>,
     receiver: mpsc::Receiver<Result<AvailableModels>>,
+    completed: Option<(usize, Result<AvailableModels>)>,
 }
 
 impl PendingModelListing {
@@ -3422,24 +3428,39 @@ impl PendingModelListing {
         &mut self,
         args: &mut Cli,
         current: &ModelListingConfiguration,
+        accepted: &AtomicUsize,
+        received: usize,
         restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
     ) -> Option<Result<Value>> {
         if self.configuration.as_ref() != Some(current) {
             // Remember the change even if the settings revert before the lookup finishes.
             self.configuration = None;
         }
-        match self.receiver.try_recv() {
-            Err(mpsc::TryRecvError::Empty) => None,
-            _ if self.configuration.is_none() => {
-                self.receiver = restart(args);
-                self.configuration = Some(current.clone());
-                None
-            }
-            Ok(result) => Some(result.map(|models| models.list_response(args))),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Some(Err(Error::Config("model discovery worker stopped".into())))
-            }
+        if self.completed.is_none() {
+            let result = match self.receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(Error::Config("model discovery worker stopped".into()))
+                }
+            };
+            // Route the input already accepted when we observe completion.
+            // During startup it can still contain shutdown behind a switch.
+            self.completed = Some((accepted.load(Ordering::Acquire), result));
         }
+        if self.configuration.is_none() {
+            self.receiver = restart(args);
+            self.configuration = Some(current.clone());
+            self.completed = None;
+            return None;
+        }
+        let (boundary, _) = self.completed.as_ref()?;
+        if received < *boundary {
+            return None;
+        }
+        self.completed
+            .take()
+            .map(|(_, result)| result.map(|models| models.list_response(args)))
     }
 }
 
@@ -6399,6 +6420,55 @@ mod tests {
     }
 
     #[test]
+    fn completed_rpc_model_listing_waits_for_accepted_startup_shutdown() {
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let current = ModelListingConfiguration::capture(&args);
+        let accepted = AtomicUsize::new(4);
+        let (sender, receiver) = mpsc::channel();
+        assert!(sender.send(Ok(AvailableModels::default())).is_ok());
+        let mut listing = PendingModelListing {
+            request: json!({"type":"get_available_models","id":"list"}),
+            configuration: Some(current.clone()),
+            receiver,
+            completed: None,
+        };
+        let startup = StartupDrain {
+            boundary: accepted.load(Ordering::Acquire),
+            failed: false,
+        };
+        let mut deferred = VecDeque::from([
+            json!({"type":"get_messages","id":"before"}),
+            json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
+        ]);
+        let mut shutdown_waiting = false;
+        let mut pending_shutdown = None;
+
+        // List, read, and switch have been routed. Shutdown is accepted but unread.
+        assert!(!queued_switch_precedes_shutdown(&deferred));
+        assert!(
+            listing
+                .poll(&mut args, &current, &accepted, 3, |_| {
+                    panic!("listing should use its completed result")
+                })
+                .is_none()
+        );
+
+        assert!(
+            startup
+                .route(
+                    json!({"type":"shutdown","id":"stop"}),
+                    &mut deferred,
+                    &mut pending_shutdown,
+                    &mut shutdown_waiting,
+                    |request, _| panic!("unexpected response to {request}"),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(shutdown_waiting && queued_switch_precedes_shutdown(&deferred));
+    }
+
+    #[test]
     fn pending_rpc_model_listing_retries_with_current_proxy_settings() {
         const PROVIDER: &str = "qwen-token-plan-individual";
         let directory = tempfile::tempdir().unwrap();
@@ -6435,41 +6505,68 @@ mod tests {
             };
 
             let request = json!({"id": "list", "type": "get_available_models"});
+            let accepted = AtomicUsize::new(1);
             let (old_sender, old_receiver) = mpsc::channel();
             let mut pending = PendingModelListing {
                 request,
                 configuration: Some(ModelListingConfiguration::capture(&args)),
                 receiver: old_receiver,
+                completed: None,
             };
             let old = listing(&args, "relay-before");
+            let old = if restore_original_proxy {
+                Some(old)
+            } else {
+                assert!(old_sender.send(Ok(old)).is_ok());
+                let initial = ModelListingConfiguration::capture(&args);
+                assert!(
+                    pending
+                        .poll(&mut args, &initial, &accepted, 0, |_| {
+                            panic!("completed lookup is waiting for input")
+                        })
+                        .is_none()
+                );
+                None
+            };
 
             args.settings = settings("http://127.0.0.1:3");
-            let current = ModelListingConfiguration::capture(&args);
-            assert!(
-                pending
-                    .poll(&mut args, &current, |_| panic!("lookup still in flight"))
-                    .is_none()
-            );
-            if restore_original_proxy {
+            if let Some(old) = old {
+                let current = ModelListingConfiguration::capture(&args);
+                assert!(
+                    pending
+                        .poll(&mut args, &current, &accepted, 0, |_| {
+                            panic!("lookup still in flight")
+                        })
+                        .is_none()
+                );
                 args.settings = settings("http://127.0.0.1:1");
+                assert!(old_sender.send(Ok(old)).is_ok());
             }
             let current = ModelListingConfiguration::capture(&args);
-            assert!(old_sender.send(Ok(old)).is_ok());
 
             let (new_sender, new_receiver) = mpsc::channel();
             assert!(
                 pending
-                    .poll(&mut args, &current, |args| {
+                    .poll(&mut args, &current, &accepted, 1, |args| {
                         assert!(ModelListingConfiguration::capture(args) == current);
                         assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
                         new_receiver
                     })
                     .is_none()
             );
+            assert!(
+                pending
+                    .poll(&mut args, &current, &accepted, 0, |_| {
+                        panic!("current lookup already started")
+                    })
+                    .is_none()
+            );
             assert!(args.advertised_models(&provider).is_none());
 
+            // A later command cannot extend the replacement lookup's boundary.
+            accepted.store(2, Ordering::Release);
             let models = pending
-                .poll(&mut args, &current, |_| {
+                .poll(&mut args, &current, &accepted, 1, |_| {
                     panic!("current lookup already started")
                 })
                 .unwrap()

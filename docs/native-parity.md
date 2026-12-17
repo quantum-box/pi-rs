@@ -7207,7 +7207,9 @@ same request ID. An idle session transition can wait for a pending listing
 before running its `session_before_switch` hook and resolving its model
 selection. RPC `abort` and `shutdown` can cancel the transition during that
 wait. This includes a shutdown queued behind the transition during startup,
-even when other requests are queued ahead of or between them.
+even when other requests are queued ahead of or between them. Before replying,
+RPC routes the input already accepted when it observes the listing's
+completion. Later input does not extend that boundary.
 Explicit shutdown can exit with an unanswered model listing. Stdin EOF drains
 accepted listings. RPC rejects session switches during active operations even
 while a listing is pending.
