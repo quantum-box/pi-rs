@@ -2032,7 +2032,8 @@ the previous connection. Completed connections for unchanged servers remain
 available for publication. Current attempts share the original deadline,
 including time spent waiting for cleanup.
 If worker prompt preparation starts a declared connection that fails, its
-automatic retry is deferred to a later prompt.
+automatic retry is deferred to a later prompt, even if another server's
+declaration changes during the current wait.
 Once a server publishes tools, model requests and tool dispatch use the last successful
 catalog while automatic `tools/list` rechecks run in the background. Each server
 has at most one outstanding recheck, bounded by its request timeout and ten
