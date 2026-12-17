@@ -285,21 +285,28 @@ pub(super) fn run(
                 }
             }
         }
-        // A listing may finish while startup still holds the switch. Keep it
-        // pending so the queued shutdown can cancel the switch before its hook.
-        let shutdown_behind_switch = shutdown_waiting && queued_switch_precedes_shutdown(&deferred);
-        if !model_queries.is_empty()
-            && pending_shutdown.is_none()
-            && !(shutdown_behind_switch && transition_uses_model_catalog(&args))
-        {
+        if !model_queries.is_empty() && pending_shutdown.is_none() {
+            // Keep the listing reply pending so a queued shutdown can cancel
+            // the switch. Earlier commands can still use the completed catalog.
+            let hold_reply = shutdown_waiting
+                && queued_switch_precedes_shutdown(&deferred)
+                && transition_uses_model_catalog(&args);
+            let startup_boundary = || {
+                model_listing_startup_boundary(
+                    &accepted,
+                    pending_start.as_ref(),
+                    startup_drain.as_ref(),
+                )
+            };
             let configuration = ModelListingConfiguration::capture(&args);
             let mut index = 0;
             while index < model_queries.len() {
                 if let Some(result) = model_queries[index].poll(
                     &mut args,
                     &configuration,
-                    &accepted,
+                    startup_boundary,
                     received,
+                    hold_reply,
                     start_model_listing,
                 ) {
                     let listing = model_queries.swap_remove(index);
@@ -1306,6 +1313,18 @@ impl PendingStart {
 struct StartupDrain {
     boundary: usize,
     failed: bool,
+}
+
+fn model_listing_startup_boundary(
+    accepted: &AtomicUsize,
+    pending_start: Option<&PendingStart>,
+    startup_drain: Option<&StartupDrain>,
+) -> usize {
+    if pending_start.is_some() {
+        accepted.load(Ordering::Acquire)
+    } else {
+        startup_drain.map_or(0, |drain| drain.boundary)
+    }
 }
 
 // A transition clones the catalogs before resolving its model scope and defaults.
@@ -3428,8 +3447,9 @@ impl PendingModelListing {
         &mut self,
         args: &mut Cli,
         current: &ModelListingConfiguration,
-        accepted: &AtomicUsize,
+        startup_boundary: impl FnOnce() -> usize,
         received: usize,
+        hold_reply: bool,
         restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
     ) -> Option<Result<Value>> {
         if self.configuration.as_ref() != Some(current) {
@@ -3444,18 +3464,25 @@ impl PendingModelListing {
                     Err(Error::Config("model discovery worker stopped".into()))
                 }
             };
-            // Route the input already accepted when we observe completion.
-            // During startup it can still contain shutdown behind a switch.
-            self.completed = Some((accepted.load(Ordering::Acquire), result));
+            // Unread startup input can still contain shutdown behind a switch.
+            self.completed = Some((startup_boundary(), result));
         }
         if self.configuration.is_none() {
-            self.receiver = restart(args);
-            self.configuration = Some(current.clone());
-            self.completed = None;
+            if !hold_reply {
+                self.receiver = restart(args);
+                self.configuration = Some(current.clone());
+                self.completed = None;
+            }
             return None;
         }
-        let (boundary, _) = self.completed.as_ref()?;
+        let (boundary, result) = self.completed.as_mut()?;
         if received < *boundary {
+            return None;
+        }
+        if hold_reply {
+            if let Ok(models) = result {
+                models.publish_catalogs(args);
+            }
             return None;
         }
         self.completed
@@ -3483,10 +3510,14 @@ struct AvailableModels {
 }
 
 impl AvailableModels {
-    fn list_response(self, args: &mut Cli) -> Value {
-        for catalog in self.restore_catalogs {
+    fn publish_catalogs(&mut self, args: &mut Cli) {
+        for catalog in self.restore_catalogs.drain(..) {
             args.remember_advertised_models(catalog);
         }
+    }
+
+    fn list_response(mut self, args: &mut Cli) -> Value {
+        self.publish_catalogs(args);
         json!({"models":self.rows})
     }
 }
@@ -6432,6 +6463,7 @@ mod tests {
             receiver,
             completed: None,
         };
+        let start = PendingStart::Current;
         let startup = StartupDrain {
             boundary: accepted.load(Ordering::Acquire),
             failed: false,
@@ -6447,9 +6479,14 @@ mod tests {
         assert!(!queued_switch_precedes_shutdown(&deferred));
         assert!(
             listing
-                .poll(&mut args, &current, &accepted, 3, |_| {
-                    panic!("listing should use its completed result")
-                })
+                .poll(
+                    &mut args,
+                    &current,
+                    || model_listing_startup_boundary(&accepted, Some(&start), None),
+                    3,
+                    false,
+                    |_| panic!("listing should use its completed result"),
+                )
                 .is_none()
         );
 
@@ -6466,6 +6503,127 @@ mod tests {
                 .is_none()
         );
         assert!(shutdown_waiting && queued_switch_precedes_shutdown(&deferred));
+    }
+
+    #[test]
+    fn completed_rpc_model_listing_updates_catalog_before_scoped_cycle() {
+        use crate::model_selection::Catalog;
+
+        for shutdown_queued in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut args = Cli::try_parse_from(["pi", "--offline", "--no-extensions"]).unwrap();
+            args.workspace = root.path().into();
+            args.session = root.path().join("current.jsonl");
+            args.provider = Provider::Ollama;
+            args.model = "alpha".into();
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {"ollama": {"baseUrl": "http://ollama.example.invalid/v1"}}
+            }))
+            .unwrap();
+            args.endpoint = args.model_profiles.endpoint(&Provider::Ollama).into();
+            let initial = ["alpha", "removed", "next"].map(str::to_owned).to_vec();
+            let mut catalog = Catalog::static_models(&args, Provider::Ollama, initial.clone());
+            catalog.advertised_models = Some(initial);
+            args.resolve_model_scope(
+                ["ollama/alpha", "ollama/removed", "ollama/next"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                std::slice::from_ref(&catalog),
+            );
+            let old = restorable_catalog(&args, &catalog, next_model_generation(&args)).unwrap();
+            args.remember_advertised_models(old);
+            // Establish which model the old catalog would choose.
+            assert_eq!(
+                CycleCandidates::for_scope(&args)
+                    .next(&args, false)
+                    .unwrap()
+                    .model,
+                "removed"
+            );
+
+            let cycle = json!({"type":"cycle_model","id":"cycle"});
+            let mut deferred = VecDeque::new();
+            let startup_drain = shutdown_queued.then_some(StartupDrain {
+                boundary: 4,
+                failed: false,
+            });
+            if let Some(drain) = &startup_drain {
+                let mut pending_shutdown = None;
+                let mut shutdown_waiting = false;
+                for request in [
+                    cycle.clone(),
+                    json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
+                    json!({"type":"shutdown","id":"stop"}),
+                ] {
+                    assert!(
+                        drain
+                            .route(
+                                request,
+                                &mut deferred,
+                                &mut pending_shutdown,
+                                &mut shutdown_waiting,
+                                |request, _| panic!("unexpected response to {request}"),
+                            )
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert!(shutdown_waiting && pending_shutdown.is_none());
+            }
+
+            catalog.advertised_models = Some(["alpha", "next"].map(str::to_owned).to_vec());
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"alpha"}), json!({"id":"next"})],
+                    restore_catalogs: vec![
+                        restorable_catalog(&args, &catalog, next_model_generation(&args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let current = ModelListingConfiguration::capture(&args);
+            let mut listing = PendingModelListing {
+                request: json!({"type":"get_available_models","id":"list"}),
+                configuration: Some(current.clone()),
+                receiver,
+                completed: None,
+            };
+
+            // On a ready worker, cycle is accepted but unread. In the startup
+            // case it is already buffered ahead of the switch and shutdown.
+            let (accepted, received) = if shutdown_queued { (5, 4) } else { (2, 1) };
+            let accepted = AtomicUsize::new(accepted);
+            let reply = listing.poll(
+                &mut args,
+                &current,
+                || model_listing_startup_boundary(&accepted, None, startup_drain.as_ref()),
+                received,
+                queued_switch_precedes_shutdown(&deferred),
+                |_| panic!("listing should use its completed result"),
+            );
+            let cycle = if shutdown_queued {
+                assert!(reply.is_none());
+                deferred.pop_front().unwrap()
+            } else {
+                assert_eq!(reply.unwrap().unwrap()["models"][1]["id"], "next");
+                cycle
+            };
+            let cycled = command(&cycle, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["id"], "next");
+            assert_eq!(
+                Session::snapshot(&args.session)
+                    .unwrap()
+                    .model_selection()
+                    .unwrap()
+                    .0,
+                "next"
+            );
+            if shutdown_queued {
+                assert!(queued_switch_precedes_shutdown(&deferred));
+                assert!(listing.completed.is_some());
+            }
+        }
     }
 
     #[test]
@@ -6506,6 +6664,8 @@ mod tests {
 
             let request = json!({"id": "list", "type": "get_available_models"});
             let accepted = AtomicUsize::new(1);
+            let start = PendingStart::Current;
+            let startup_boundary = || model_listing_startup_boundary(&accepted, Some(&start), None);
             let (old_sender, old_receiver) = mpsc::channel();
             let mut pending = PendingModelListing {
                 request,
@@ -6521,7 +6681,7 @@ mod tests {
                 let initial = ModelListingConfiguration::capture(&args);
                 assert!(
                     pending
-                        .poll(&mut args, &initial, &accepted, 0, |_| {
+                        .poll(&mut args, &initial, startup_boundary, 0, false, |_| {
                             panic!("completed lookup is waiting for input")
                         })
                         .is_none()
@@ -6534,7 +6694,7 @@ mod tests {
                 let current = ModelListingConfiguration::capture(&args);
                 assert!(
                     pending
-                        .poll(&mut args, &current, &accepted, 0, |_| {
+                        .poll(&mut args, &current, startup_boundary, 0, false, |_| {
                             panic!("lookup still in flight")
                         })
                         .is_none()
@@ -6547,7 +6707,7 @@ mod tests {
             let (new_sender, new_receiver) = mpsc::channel();
             assert!(
                 pending
-                    .poll(&mut args, &current, &accepted, 1, |args| {
+                    .poll(&mut args, &current, startup_boundary, 1, false, |args| {
                         assert!(ModelListingConfiguration::capture(args) == current);
                         assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
                         new_receiver
@@ -6556,7 +6716,7 @@ mod tests {
             );
             assert!(
                 pending
-                    .poll(&mut args, &current, &accepted, 0, |_| {
+                    .poll(&mut args, &current, startup_boundary, 0, false, |_| {
                         panic!("current lookup already started")
                     })
                     .is_none()
@@ -6566,7 +6726,7 @@ mod tests {
             // A later command cannot extend the replacement lookup's boundary.
             accepted.store(2, Ordering::Release);
             let models = pending
-                .poll(&mut args, &current, &accepted, 1, |_| {
+                .poll(&mut args, &current, startup_boundary, 1, false, |_| {
                     panic!("current lookup already started")
                 })
                 .unwrap()

@@ -7207,9 +7207,13 @@ same request ID. An idle session transition can wait for a pending listing
 before running its `session_before_switch` hook and resolving its model
 selection. RPC `abort` and `shutdown` can cancel the transition during that
 wait. This includes a shutdown queued behind the transition during startup,
-even when other requests are queued ahead of or between them. Before replying,
-RPC routes the input already accepted when it observes the listing's
-completion. Later input does not extend that boundary.
+even when other requests are queued ahead of or between them. During startup,
+RPC can hold the reply until it has routed the input accepted when it observed
+the listing's completion, within the startup drain boundary once that boundary
+is set. Later input does not extend the wait. A queued shutdown can hold the
+listing reply beyond that drain, while a preceding `cycle_model` can already
+use the completed catalog. Outside startup, a completed listing is normally
+applied and answered without waiting for unread input.
 Explicit shutdown can exit with an unanswered model listing. Stdin EOF drains
 accepted listings. RPC rejects session switches during active operations even
 while a listing is pending.
