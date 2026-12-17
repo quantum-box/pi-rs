@@ -114,6 +114,63 @@ async fn owned_session_exposes_command_collisions_and_provenance() {
     session.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn command_picker_round_trips_package_origins_without_changing_legacy_fields() {
+    use pi_rs_core::{
+        ExtensionPackageOrigin, ExtensionPackageScope, SdkRegisteredCommandWithSourceInfo,
+    };
+
+    struct Package(ExtensionPackageOrigin);
+    impl Extension for Package {
+        fn id(&self) -> &str {
+            "package"
+        }
+        fn command_names(&self) -> Vec<&str> {
+            vec!["inspect"]
+        }
+        fn command_source(&self) -> Option<&Path> {
+            Some(Path::new("/fixture/package/extension"))
+        }
+        fn command_package_origin(&self) -> Option<&ExtensionPackageOrigin> {
+            Some(&self.0)
+        }
+    }
+
+    let mut session = SessionBuilder::new(Arc::new(UnusedModel), "fixture")
+        .extension(Arc::new(CommandExtension {
+            id: "inline",
+            source: None,
+            builtin: false,
+            observed: Arc::default(),
+        }))
+        .unwrap()
+        .extension(Arc::new(Package(ExtensionPackageOrigin {
+            source: "./package".into(),
+            scope: ExtensionPackageScope::Project,
+        })))
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let mut expected = serde_json::to_value(session.registered_commands()).unwrap();
+    let old: Vec<SdkRegisteredCommandWithSourceInfo> =
+        serde_json::from_value(expected.clone()).unwrap();
+    assert!(old.iter().all(|row| row.source_info.is_none()));
+    assert_eq!(expected[0]["invocation_name"], "inspect:1");
+    assert_eq!(expected[1]["invocation_name"], "inspect:2");
+    expected[1]["sourceInfo"] = serde_json::json!({
+        "origin": "package", "path": "/fixture/package/extension",
+        "scope": "project", "source": "./package",
+    });
+    let bytes = serde_json::to_vec(&session.registered_commands_with_source_info()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+        expected
+    );
+    let decoded: Vec<SdkRegisteredCommandWithSourceInfo> = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+    session.close().await.unwrap();
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn non_utf8_source_paths_are_serializable_display_text() {

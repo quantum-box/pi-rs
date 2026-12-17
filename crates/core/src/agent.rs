@@ -3534,6 +3534,17 @@ impl<'agent> Agent<'agent> {
                     ),
                 }
             }
+            crate::LifecycleEvent::TurnEnd {
+                run_id, turn_index, ..
+            } => crate::lifecycle::ActiveHost::TurnEnd {
+                host: callback_root_host(
+                    self.registry.classifier.clone(),
+                    sender,
+                    *run_id,
+                    callback_turn_phase("turn_end", *turn_index),
+                ),
+                cancellation: cancel.clone(),
+            },
             _ => crate::lifecycle::ActiveHost::Shared(match &event {
                 crate::LifecycleEvent::TurnStart {
                     run_id, turn_index, ..
@@ -3542,14 +3553,6 @@ impl<'agent> Agent<'agent> {
                     sender,
                     *run_id,
                     callback_turn_phase("turn_start", *turn_index),
-                ),
-                crate::LifecycleEvent::TurnEnd {
-                    run_id, turn_index, ..
-                } => callback_root_host(
-                    self.registry.classifier.clone(),
-                    sender,
-                    *run_id,
-                    callback_turn_phase("turn_end", *turn_index),
                 ),
                 _ => Arc::new(LifecycleMessageHost {
                     usage_scope: None,
@@ -11452,6 +11455,10 @@ fn tool_parent_call_id(session: &Session, operation_id: Uuid) -> Option<String> 
 }
 pub(crate) enum CallbackWrite {
     Message(crate::QueuedCustomMessage),
+    CustomEntry {
+        entry: crate::CustomEntry,
+        scope: TurnEndEntryScope,
+    },
     Usage {
         record: Box<crate::UsageRecord>,
         scope: Option<CancellationToken>,
@@ -11476,15 +11483,15 @@ impl CallbackWrite {
         idle: bool,
         reply: oneshot::Sender<crate::ExtensionResult<()>>,
     ) -> Result<()> {
-        let usage = matches!(self, Self::Usage { .. });
-        if usage && reply.is_closed() {
+        let scoped = matches!(self, Self::Usage { .. } | Self::CustomEntry { .. });
+        if scoped && reply.is_closed() {
             return Ok(());
         }
         let result = self.persist(session, observer, idle);
         crate::extension::acknowledge_write(
             result,
             reply,
-            usage && session.ensure_writable().is_ok(),
+            scoped && session.ensure_writable().is_ok(),
         )
     }
 
@@ -11495,6 +11502,15 @@ impl CallbackWrite {
         idle: bool,
     ) -> Result<()> {
         match self {
+            Self::CustomEntry { entry, scope } => {
+                if !scope.is_active() {
+                    return Err(Error::Cancelled);
+                }
+                let before = session.records().len();
+                session.append_custom_entry(entry)?;
+                notify_commits_since(session, before, observer);
+                Ok(())
+            }
             Self::Usage { record, scope } => {
                 if scope.as_ref().is_some_and(CancellationToken::is_cancelled) {
                     return Err(Error::Cancelled);
@@ -11631,7 +11647,7 @@ fn callback_root_host(
     sender: CallbackMessageSender,
     run_id: Uuid,
     phase: impl Into<String>,
-) -> Arc<dyn ToolHost> {
+) -> Arc<CallbackRootHost> {
     Arc::new(CallbackRootHost {
         classifier,
         sender,
@@ -11640,12 +11656,45 @@ fn callback_root_host(
     })
 }
 
-struct CallbackRootHost {
+pub(crate) struct CallbackRootHost {
     classifier: Option<Arc<dyn crate::Classifier>>,
     sender: CallbackMessageSender,
     run_id: Uuid,
     phase: String,
 }
+
+impl CallbackRootHost {
+    fn scoped(&self, extension_id: &str) -> ScopedCallbackHost {
+        ScopedCallbackHost {
+            classifier: self.classifier.clone(),
+            lane: CallbackMessageLane::Shared(self.sender.clone()),
+            usage_scope: None,
+            entry_scope: None,
+            run_id: self.run_id,
+            phase: self.phase.clone(),
+            extension_id: extension_id.to_owned(),
+        }
+    }
+
+    pub(crate) fn for_turn_end(
+        &self,
+        extension_id: &str,
+        lifetime: CancellationToken,
+        cancellation: CancellationToken,
+        deadline: platform_time::Instant,
+    ) -> Arc<dyn ToolHost> {
+        Arc::new(ScopedCallbackHost {
+            usage_scope: Some(lifetime.clone()),
+            entry_scope: Some(TurnEndEntryScope {
+                lifetime,
+                cancellation,
+                deadline,
+            }),
+            ..self.scoped(extension_id)
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl ToolHost for CallbackRootHost {
     async fn classify(
@@ -11664,14 +11713,7 @@ impl ToolHost for CallbackRootHost {
         Vec::new()
     }
     fn for_extension(&self, extension_id: &str) -> Option<Arc<dyn ToolHost>> {
-        Some(Arc::new(ScopedCallbackHost {
-            classifier: self.classifier.clone(),
-            lane: CallbackMessageLane::Shared(self.sender.clone()),
-            usage_scope: None,
-            run_id: self.run_id,
-            phase: self.phase.clone(),
-            extension_id: extension_id.to_owned(),
-        }))
+        Some(Arc::new(self.scoped(extension_id)))
     }
     async fn call(&self, _: &str, _: serde_json::Value) -> Outcome {
         Outcome::Skipped("tool calls unavailable in callbacks".into())
@@ -11706,6 +11748,7 @@ impl AgentStartHost {
                 },
             },
             usage_scope: None,
+            entry_scope: None,
             run_id: self.run_id,
             phase: self.phase.clone(),
             extension_id: extension_id.to_owned(),
@@ -11742,8 +11785,24 @@ enum CallbackMessageLane {
 }
 
 #[derive(Clone)]
+pub(crate) struct TurnEndEntryScope {
+    lifetime: CancellationToken,
+    cancellation: CancellationToken,
+    deadline: platform_time::Instant,
+}
+
+impl TurnEndEntryScope {
+    fn is_active(&self) -> bool {
+        !self.lifetime.is_cancelled()
+            && !self.cancellation.is_cancelled()
+            && platform_time::Instant::now() < self.deadline
+    }
+}
+
+#[derive(Clone)]
 struct ScopedCallbackHost {
     usage_scope: Option<CancellationToken>,
+    entry_scope: Option<TurnEndEntryScope>,
     classifier: Option<Arc<dyn crate::Classifier>>,
     lane: CallbackMessageLane,
     run_id: Uuid,
@@ -11831,6 +11890,26 @@ impl ToolHost for ScopedCallbackHost {
             usage_scope: Some(lifetime),
             ..self.clone()
         }))
+    }
+
+    fn supports_custom_entries(&self) -> bool {
+        self.entry_scope
+            .as_ref()
+            .is_some_and(TurnEndEntryScope::is_active)
+            && matches!(&self.lane, CallbackMessageLane::Shared(sender) if !sender.is_closed())
+    }
+
+    async fn append_entry(&self, entry: crate::CustomEntry) -> crate::ExtensionResult<()> {
+        let scope = self
+            .entry_scope
+            .as_ref()
+            .filter(|scope| scope.is_active())
+            .ok_or_else(|| "custom entry persistence is unavailable".to_owned())?;
+        self.write(CallbackWrite::CustomEntry {
+            entry,
+            scope: scope.clone(),
+        })
+        .await
     }
 
     fn supports_usage_records(&self) -> bool {
@@ -23373,6 +23452,88 @@ mod queue_tests {
                 crate::ContextContent::Text("second".into())
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turn_end_entry_writes_require_a_live_callback_and_a_writable_journal() {
+        struct RejectEntry(crate::MemoryStore);
+        impl crate::SessionStore for RejectEntry {
+            fn load(&mut self) -> Result<Vec<Record>> {
+                self.0.load()
+            }
+
+            fn append(&mut self, record: &Record) -> Result<()> {
+                if matches!(record.event, Event::CustomEntry { .. }) {
+                    return Err(Error::Session("fixture append failure".into()));
+                }
+                self.0.append(record)
+            }
+        }
+
+        for (cancel_run, end_callback, expire) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let mut session =
+                Session::with_store(RejectEntry(crate::MemoryStore::default())).unwrap();
+            let before = session.head();
+            let (sender, mut incoming) = mpsc::channel(1);
+            let root = callback_root_host(None, sender, Uuid::new_v4(), "turn_end:0");
+            let lifetime = CancellationToken::new();
+            let run = CancellationToken::new();
+            let budget = Duration::from_secs(5);
+            let host = root.for_turn_end(
+                "fixture",
+                lifetime.clone(),
+                run.clone(),
+                platform_time::Instant::now() + budget,
+            );
+            let mut write = Box::pin(host.append_entry(crate::CustomEntry {
+                custom_type: "plan-mode".into(),
+                data: None,
+            }));
+            assert!(futures_util::poll!(&mut write).is_pending());
+            let (request, reply) = incoming.try_recv().unwrap();
+            if cancel_run {
+                run.cancel();
+            }
+            if end_callback {
+                lifetime.cancel();
+            }
+            if expire {
+                // The queued write reached the owner at the deadline with
+                // both cancellation tokens still live.
+                tokio::time::advance(budget).await;
+            }
+            let revoked = cancel_run || end_callback || expire;
+            assert_eq!(host.supports_custom_entries(), !revoked);
+            let result = request.acknowledge(
+                &mut session,
+                &mut |_| panic!("failed write emitted a commit"),
+                false,
+                reply,
+            );
+            let error = write.await.unwrap_err();
+            if revoked {
+                assert!(result.is_ok());
+                assert_eq!(error, Error::Cancelled.to_string());
+                assert!(session.ensure_writable().is_ok());
+            } else {
+                assert!(result.is_err());
+                assert!(error.contains("fixture append failure"));
+            }
+            assert_eq!(session.head(), before);
+            lifetime.cancel();
+            assert!(!host.supports_custom_entries());
+            assert!(
+                !root
+                    .for_extension("fixture")
+                    .unwrap()
+                    .supports_custom_entries()
+            );
+        }
     }
 
     #[tokio::test]

@@ -261,3 +261,527 @@ async fn approved_local_install_uses_the_configured_spelling_for_absolute_filter
     );
     assert_eq!(provenance.prompts[0].path, actual.join("prompts/kept.md"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_package_command_origins_follow_sdk_reload_and_match_rpc() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use pi_rs_extensions::{NativeExtensionLoader, NativeExtensionSource};
+    use pi_rs_workbench::package_install::{PackageInstallPermissions, PackageSource};
+    use pi_rs_workbench::package_resources::{
+        ConfiguredPackageApproval, PackageSettingsLayer, plan_configured_packages,
+        prepare_configured_packages,
+    };
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+    use tokio::process::{Child, ChildStdout, Command};
+    use tokio::time::timeout;
+
+    struct UnusedModel;
+
+    #[async_trait::async_trait]
+    impl pi_rs::Model for UnusedModel {
+        async fn stream(&self, _: pi_rs::ModelRequest) -> pi_rs::Result<pi_rs::ModelStream> {
+            unreachable!("command inventory does not use a model")
+        }
+    }
+
+    fn executable(path: &Path, id: &str) {
+        let description = json!({
+            "version": 1,
+            "response": {"Ok": {
+                "id": id, "dependencies": [], "commands": ["inspect-package-origin"], "tools": []
+            }}
+        });
+        fs::write(
+            path,
+            format!("#!/bin/sh\nIFS= read -r request\nprintf '%s\\n' '{description}'\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+    struct Rpc {
+        child: Child,
+        output: Lines<BufReader<ChildStdout>>,
+    }
+
+    impl Rpc {
+        fn start(workspace: &Path, agent: &Path, extensions: &[&Path]) -> Self {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+            command
+                .current_dir(workspace)
+                .env("PI_RS_HOME", agent)
+                .args([
+                    "--trust",
+                    "--offline",
+                    "--no-mcp",
+                    "--no-session",
+                    "--mode",
+                    "rpc",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+            for path in extensions {
+                command.arg("-e").arg(path);
+            }
+            let mut child = command.spawn().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap()).lines();
+            Self { child, output }
+        }
+
+        async fn request(&mut self, kind: &str, id: &str) -> Value {
+            let request = format!("{}\n", json!({"id":id, "type":kind}));
+            timeout(RPC_TIMEOUT, async {
+                self.child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(request.as_bytes())
+                    .await
+                    .unwrap();
+                loop {
+                    let Some(line) = self.output.next_line().await.unwrap() else {
+                        panic!("RPC closed stdout before responding to {id}");
+                    };
+                    let event: Value = serde_json::from_str(&line).unwrap();
+                    if event["id"] == id {
+                        assert_eq!(event["success"], true, "{event}");
+                        return event["data"].clone();
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("RPC did not respond to {id} within {RPC_TIMEOUT:?}"))
+        }
+
+        async fn finish(mut self) {
+            drop(self.child.stdin.take());
+            let status = timeout(RPC_TIMEOUT, async {
+                while self.output.next_line().await.unwrap().is_some() {}
+                self.child.wait().await.unwrap()
+            })
+            .await
+            .expect("RPC did not exit after stdin closed");
+            assert!(status.success(), "RPC exited with {status}");
+        }
+    }
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let project = workspace.join(".pi");
+    let agent = root.join("agent");
+    fs::create_dir_all(&project).unwrap();
+    fs::create_dir(&agent).unwrap();
+    let make_generation = |name| {
+        let directory = root.join(name);
+        fs::create_dir_all(directory.join("extensions")).unwrap();
+        fs::write(
+            directory.join("pi-package.json"),
+            r#"{"pi":{"extensions":["extensions/native-addon"]}}"#,
+        )
+        .unwrap();
+        executable(&directory.join("extensions/native-addon"), "package-addon");
+        directory
+    };
+    let first = make_generation("first");
+    let second = make_generation("second");
+    let alias = workspace.join("current");
+    symlink(&first, &alias).unwrap();
+    let path_only = workspace.join("path-only");
+    executable(&path_only, "path-only");
+
+    let user_source = alias.to_str().unwrap();
+    let project_source = "../current";
+    let user_packages = [
+        json!(user_source),
+        json!({"source": user_source, "extensions": []}),
+    ];
+    let project_packages = [
+        json!(user_source),
+        json!({
+            "source": project_source,
+            "autoload": false,
+            "extensions": [format!("+{}", first.join("extensions/native-addon").display())]
+        }),
+    ];
+    fs::write(
+        agent.join("settings.json"),
+        json!({"packages": user_packages}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        project.join("settings.json"),
+        json!({"packages": project_packages}).to_string(),
+    )
+    .unwrap();
+    let user_settings = PackageSettingsLayer {
+        base: &agent,
+        packages: &user_packages,
+    };
+    let project_settings = PackageSettingsLayer {
+        base: &project,
+        packages: &project_packages,
+    };
+    let plan = plan_configured_packages(
+        user_settings,
+        Some(project_settings),
+        None,
+        &[],
+        &[ConfiguredPackageApproval {
+            scope: PackageSettingsScope::User,
+            configured_source: user_source.into(),
+            source: PackageSource::Local(alias.clone()),
+        }],
+    )
+    .unwrap();
+    assert_eq!(plan.slots.len(), 3);
+    assert_eq!(plan.slots[0].index, 1);
+    assert!(plan.excluded.is_empty());
+
+    let stage = async |cache: &Path| {
+        fs::create_dir(cache).unwrap();
+        let prepared = prepare_configured_packages(
+            &plan,
+            cache,
+            &PackageInstallPermissions::default(),
+            |_| true,
+        )
+        .await
+        .unwrap();
+        let snapshot = ResourceFactory::default()
+            .load_with_prepared_package_command_origins(
+                &ResourceReadGrants::default(),
+                &[],
+                &[],
+                &prepared,
+                None,
+                (user_settings, Some(project_settings)),
+            )
+            .unwrap();
+        assert_eq!(snapshot.snapshot.extension_candidates.len(), 1);
+        let source = |path| NativeExtensionSource::Executable {
+            path,
+            flags: Default::default(),
+        };
+        let loader = NativeExtensionLoader {
+            sources: vec![
+                source(path_only.clone()),
+                source(snapshot.snapshot.extension_candidates[0].clone()),
+            ],
+            ..Default::default()
+        };
+        let registry = loader
+            .load_with_package_origins(&snapshot.extension_command_origins)
+            .await
+            .unwrap();
+        (snapshot, registry)
+    };
+
+    let (mut current, registry) = stage(&root.join("cache-first")).await;
+    let mut session = pi_rs::SessionBuilder::new(Arc::new(UnusedModel), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let assert_sdk_commands = |session: &pi_rs::AgentSession, root: &Path, source: &str, scope| {
+        let commands = session.registered_commands_with_source_info();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[0].command.invocation_name,
+            "inspect-package-origin:1"
+        );
+        assert!(commands[0].source_info.is_none());
+        assert_eq!(
+            commands[1].command.invocation_name,
+            "inspect-package-origin:2"
+        );
+        let path = root.join("extensions/native-addon");
+        assert_eq!(commands[1].command.source_path.as_deref(), path.to_str());
+        let info = serde_json::to_value(&commands[1]).unwrap()["sourceInfo"].clone();
+        assert_eq!(
+            info,
+            json!({"path":path, "source":source, "scope":scope, "origin":"package"})
+        );
+        info
+    };
+    let path_only_info =
+        json!({"path":path_only, "source":"local", "scope":"project", "origin":"top-level"});
+    let assert_rpc_commands = |data: Value, expected: [&Value; 2]| {
+        let mut commands = data["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|command| {
+                command["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("inspect-package-origin"))
+            });
+        for (index, source_info) in expected.into_iter().enumerate() {
+            let command = commands.next().expect("missing fixture command");
+            assert_eq!(
+                command["name"],
+                format!("inspect-package-origin:{}", index + 1)
+            );
+            assert_eq!(&command["sourceInfo"], source_info);
+        }
+        assert!(commands.next().is_none(), "duplicate fixture command");
+    };
+
+    let first_info = assert_sdk_commands(&session, &first, project_source, "project");
+    let mut separate = Rpc::start(&workspace, &agent, &[&path_only]);
+    assert_rpc_commands(
+        separate.request("get_commands", "separate").await,
+        [&path_only_info, &first_info],
+    );
+    separate.finish().await;
+
+    // The first CLI entry resolves to the same file as the configured package.
+    let cli_package_executable = alias.join("extensions/native-addon");
+    let mut same_file = Rpc::start(&workspace, &agent, &[&cli_package_executable, &path_only]);
+    assert_rpc_commands(
+        same_file.request("get_commands", "same-file").await,
+        [&first_info, &path_only_info],
+    );
+
+    fs::remove_file(&alias).unwrap();
+    symlink(&second, &alias).unwrap();
+    let (mut replacement, registry) = stage(&root.join("cache-second")).await;
+    let update = replacement
+        .snapshot
+        .resources
+        .reload_update(registry, "fixture", &workspace, None)
+        .unwrap();
+    session
+        .reload_with_host_state(&update, &mut current, &mut replacement)
+        .await
+        .unwrap();
+    let second_info = assert_sdk_commands(&session, &second, user_source, "user");
+
+    // A new RPC session rebuilds the worker and resolves the same CLI spelling again.
+    let transition = same_file.request("new_session", "new-session").await;
+    assert_eq!(transition["cancelled"], false, "{transition}");
+    assert_rpc_commands(
+        same_file.request("get_commands", "reloaded").await,
+        [&second_info, &path_only_info],
+    );
+    same_file.finish().await;
+
+    // The project symlink targets the package executable outside the workspace.
+    let second_executable = second.join("extensions/native-addon");
+    let project_addon = workspace.join("project-addon");
+    symlink(&second_executable, &project_addon).unwrap();
+    let configure_top_level = |addon: &str| {
+        fs::write(
+            project.join("settings.json"),
+            json!({
+                "packages": project_packages,
+                "extensions": [addon, "../path-only"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let project_info = json!({
+        "path": second_executable,
+        "source": "local",
+        "scope": "project",
+        "origin": "top-level",
+    });
+    let cli_info = json!({
+        "path": second_executable,
+        "source": "cli",
+        "scope": "temporary",
+        "origin": "top-level",
+    });
+    let cli_package = [path_only.as_path(), cli_package_executable.as_path()];
+    let cli_project = [path_only.as_path(), Path::new("./project-addon")];
+    for (id, configured_path, cli, expected) in [
+        (
+            "same-spelling",
+            "../current/extensions/native-addon",
+            &[][..],
+            [&second_info, &path_only_info],
+        ),
+        (
+            "same-spelling-cli",
+            "../current/extensions/native-addon",
+            &cli_package[..],
+            [&path_only_info, &second_info],
+        ),
+        (
+            "distinct-symlinks",
+            "../project-addon",
+            &[][..],
+            [&project_info, &path_only_info],
+        ),
+        (
+            "project-symlink-cli",
+            "../project-addon",
+            &cli_project[..],
+            [&path_only_info, &project_info],
+        ),
+        (
+            "package-symlink-cli",
+            "../project-addon",
+            &cli_package[..],
+            [&path_only_info, &cli_info],
+        ),
+    ] {
+        configure_top_level(configured_path);
+        let mut rpc = Rpc::start(&workspace, &agent, cli);
+        assert_rpc_commands(rpc.request("get_commands", id).await, expected);
+        rpc.finish().await;
+    }
+
+    // Using the symlink as the settings directory must preserve the spelling
+    // shared by relative package and extension entries.
+    let real_agent = workspace.join("agent-real");
+    let linked_agent = root.join("agent-link");
+    let linked_workspace = root.join("linked-agent-workspace");
+    fs::create_dir_all(real_agent.join("extensions")).unwrap();
+    fs::create_dir(&linked_workspace).unwrap();
+    symlink(&real_agent, &linked_agent).unwrap();
+    let addon = real_agent.join("extensions/addon");
+    let linked_addon = linked_agent.join("extensions/addon");
+    let other = linked_workspace.join("path-only");
+    executable(&addon, "linked-agent-addon");
+    executable(&other, "linked-agent-path-only");
+    let package_source = "./extensions/addon";
+    let package_info = json!({
+        "path": addon, "source": package_source, "scope": "user", "origin": "package",
+    });
+    let other_info = json!({
+        "path": other, "source": "local", "scope": "project", "origin": "top-level",
+    });
+    let real_path_info = json!({
+        "path": addon, "source": "local", "scope": "user", "origin": "top-level",
+    });
+    let real_cli_info = json!({
+        "path": addon, "source": "cli", "scope": "temporary", "origin": "top-level",
+    });
+    fs::create_dir_all(linked_workspace.join(".pi")).unwrap();
+    fs::write(
+        linked_workspace.join(".pi/settings.json"),
+        json!({"extensions": ["../path-only"]}).to_string(),
+    )
+    .unwrap();
+    let linked_cli = [other.as_path(), linked_addon.as_path()];
+    let real_cli = [other.as_path(), addon.as_path()];
+    for (id, entry, cli, expected) in [
+        (
+            "linked-agent-settings",
+            Some(package_source),
+            &[][..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-cli",
+            Some(package_source),
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-glob",
+            Some("./extensions/add*"),
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-discovery",
+            None,
+            &linked_cli[..],
+            [&other_info, &package_info],
+        ),
+        (
+            "linked-agent-absolute-setting",
+            Some(addon.to_str().unwrap()),
+            &[][..],
+            [&other_info, &real_path_info],
+        ),
+        (
+            "linked-agent-real-path-cli",
+            Some(package_source),
+            &real_cli[..],
+            [&other_info, &real_cli_info],
+        ),
+    ] {
+        let entries: Vec<_> = entry.into_iter().collect();
+        fs::write(
+            linked_agent.join("settings.json"),
+            json!({"packages": [package_source], "extensions": entries}).to_string(),
+        )
+        .unwrap();
+        let mut rpc = Rpc::start(&linked_workspace, &linked_agent, cli);
+        assert_rpc_commands(rpc.request("get_commands", id).await, expected);
+        rpc.finish().await;
+    }
+
+    // Normalizing ".." from the two settings bases selects different parents.
+    // The loaded spelling uses workspace/current, which is also the SDK package.
+    // Isolate this settings root from the auto-discovered addon above.
+    let parent_agent = workspace.join("parent-agent");
+    let parent_link = root.join("parent-link");
+    fs::create_dir(&parent_agent).unwrap();
+    symlink(&parent_agent, &parent_link).unwrap();
+    let alternate = root.join("current");
+    let alternate_info = json!({
+        "path": second_executable, "source": "local", "scope": "user", "origin": "top-level",
+    });
+    for (id, entry, target, expected) in [
+        (
+            "linked-parent-missing",
+            "../current/extensions/native-addon",
+            None,
+            &second_info,
+        ),
+        (
+            "linked-parent-different-target",
+            "../current/extensions/native-*",
+            Some(&first),
+            &second_info,
+        ),
+        (
+            "linked-parent-same-target",
+            "../current/extensions/native-addon",
+            Some(&second),
+            &alternate_info,
+        ),
+    ] {
+        if let Some(target) = target {
+            if alternate.is_symlink() {
+                fs::remove_file(&alternate).unwrap();
+            }
+            symlink(target, &alternate).unwrap();
+        }
+        fs::write(
+            parent_link.join("settings.json"),
+            json!({"packages": [user_source], "extensions": [entry]}).to_string(),
+        )
+        .unwrap();
+        let mut rpc = Rpc::start(&linked_workspace, &parent_link, &[]);
+        assert_rpc_commands(
+            rpc.request("get_commands", id).await,
+            [&other_info, expected],
+        );
+        rpc.finish().await;
+    }
+
+    assert_eq!(
+        current.snapshot.extension_candidates,
+        [second.join("extensions/native-addon")]
+    );
+    assert_eq!(
+        replacement.snapshot.extension_candidates,
+        [first.join("extensions/native-addon")]
+    );
+    session.close().await.unwrap();
+}

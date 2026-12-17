@@ -181,7 +181,7 @@ fn approved_root_lookup(roots: &[PathBuf]) -> Result<BTreeMap<PackageIdentity, &
     Ok(approved)
 }
 
-fn declaration_source(
+pub(crate) fn declaration_source(
     scope: PackageSettingsScope,
     index: usize,
     declaration: &Value,

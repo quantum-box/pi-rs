@@ -148,6 +148,7 @@ pub(super) fn run(
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
     let mut shutdown_deadline = None;
+    let mut input_grace_mode_order = None;
     let mut eof_clear_timed_out = false;
     let mut shutdown_state = ShutdownState::None;
     let mut worker_pid = None;
@@ -155,6 +156,7 @@ pub(super) fn run(
     let mut transition: Option<(Value, TransitionPreparation)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
+    let mut dispatch_order = 0u64;
     let mut startup_drain = None;
     let mut stream = super::rpc_events::Stream::default();
     let shutdown = 'run: loop {
@@ -198,6 +200,7 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
                     shutdown_deadline = None;
+                    input_grace_mode_order = None;
                     if request["type"] == "shutdown" {
                         shutdown_state = if from_startup_queue {
                             ShutdownState::CancellingStartupSwitch(request)
@@ -499,8 +502,24 @@ pub(super) fn run(
         let draining = startup_drain
             .as_ref()
             .filter(|drain| drain.contains(received));
-        let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
-        let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let last_unapplied_mode = pending_modes.iter().rfind(|pending| !pending.applied);
+        let mode_application_pending = last_unapplied_mode.is_some();
+        let first_queue_input = pending_inputs.iter().find(|input| {
+            matches!(
+                input.request["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up" | "clear_queue")
+            )
+        });
+        // Start mode input grace after worker readiness, for queue work
+        // dispatched before the unapplied mode.
+        let blocked_mode_order = last_unapplied_mode
+            .filter(|mode| {
+                pending_start.is_none()
+                    && first_queue_input
+                        .is_some_and(|input| input.dispatch_order < mode.dispatch_order)
+            })
+            .map(|mode| mode.dispatch_order);
+        let input_pending_before_mode = blocked_mode_order.is_some();
         let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
@@ -510,17 +529,38 @@ pub(super) fn run(
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
             && received == accepted.load(Ordering::Acquire);
+        let shutting_down = shutdown_state.is_pending();
+        if let Some(order) = blocked_mode_order {
+            input_grace_mode_order = input_grace_mode_order.max(Some(order));
+        } else if !shutting_down
+            && !eof_waiting_for_clear
+            && first_queue_input.is_none_or(|input| {
+                input_grace_mode_order.is_some_and(|order| input.dispatch_order >= order)
+            })
+        {
+            // Settings writes can outlast the input wait on either exit path.
+            shutdown_deadline = None;
+            input_grace_mode_order = None;
+        }
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
-                let shutting_down = shutdown_state.is_pending();
-                if shutting_down || eof_waiting_for_clear {
+                // Shutdown may have been queued during startup, before the input
+                // and mode were dispatched. Arm grace once the input holds the
+                // mode, even if shutdown itself is still behind that mode.
+                let blocked_shutdown = shutdown_state.rejects_new_requests() && input_pending_before_mode;
+                if shutting_down || eof_waiting_for_clear || blocked_shutdown {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
                         Instant::now() + SHUTDOWN_INPUT_GRACE
                     });
                 }
+                // A prior mode may have applied while its settings write is
+                // still pending. Keep draining that write before stopping for
+                // a later input timeout. Its response can arrive independently.
+                let stop_for_input =
+                    input_pending_before_mode && !pending_modes.iter().any(|mode| mode.applied);
                 if (shutting_down && pending_inputs.is_empty())
-                    || ((shutting_down || eof_waiting_for_clear || input_pending_before_mode)
+                    || ((shutting_down || eof_waiting_for_clear || stop_for_input)
                         && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     // Use the exit drain for replies and committed shutdown entries.
@@ -747,6 +787,7 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
             shutdown_deadline = None;
+            input_grace_mode_order = None;
             if request["type"] == "shutdown" {
                 shutdown_state = ShutdownState::Pending(request);
                 continue;
@@ -758,6 +799,9 @@ pub(super) fn run(
             defer_transition_request(request, &mut deferred)?;
             continue;
         }
+        // Deferred commands can share the same received count, and a clear
+        // can carry several reads. Record the order in which work is dispatched.
+        dispatch_order += 1;
         if request["type"] == "get_available_models" {
             if model_queries.len() >= 16 {
                 response(
@@ -842,7 +886,7 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             match submit_prompt(&pending, &args, &mut worker, active_command) {
                 Ok(()) => pending_inputs.push(pending),
                 Err(error) => response(&pending.request, Err(error))?,
@@ -855,14 +899,14 @@ pub(super) fn run(
                 response(&request, Err(Error::Config(CLEAR_STOPPED.into())))?;
                 continue;
             }
-            let mut pending = PendingInput::new(request);
+            let mut pending = PendingInput::new(request, dispatch_order);
             let mut control = json!({"type":"clear_queue","id":pending.worker_id});
             let reads: Vec<_> = if clear_after_reads {
                 deferred
                     .iter()
                     .take(read_prefix)
                     .cloned()
-                    .map(PendingInput::new)
+                    .map(|request| PendingInput::new(request, dispatch_order))
                     .collect()
             } else {
                 Vec::new()
@@ -910,7 +954,7 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "set_session_name" && busy(&worker) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             let result = session_name(&pending.request).and_then(|name| {
                 Worker::control(
                     &mut worker,
@@ -973,6 +1017,7 @@ pub(super) fn run(
                 pending_modes.push(PendingMode {
                     token,
                     request: request.clone(),
+                    dispatch_order,
                     applied: false,
                 });
                 Ok::<_, Error>(())
@@ -1669,6 +1714,7 @@ fn live_thinking_event(
 struct PendingMode {
     token: String,
     request: Value,
+    dispatch_order: u64,
     applied: bool,
 }
 
@@ -1777,14 +1823,16 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 struct PendingInput {
     request: Value,
     worker_id: Value,
+    dispatch_order: u64,
     clears_after_read: bool,
 }
 
 impl PendingInput {
-    fn new(request: Value) -> Self {
+    fn new(request: Value, dispatch_order: u64) -> Self {
         Self {
             request,
             worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+            dispatch_order,
             clears_after_read: false,
         }
     }

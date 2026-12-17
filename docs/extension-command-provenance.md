@@ -2,13 +2,36 @@
 
 `Registry::registered_commands` reports whether each command's owner is an
 in-process built-in, an inline extension, or a file-backed extension. In-process
-extensions default to inline; host-supplied built-ins opt in through
+extensions default to inline. Host-supplied built-ins opt in through
 `Extension::source_is_builtin`. A declared `command_source` path takes
 precedence and produces file-backed provenance.
 
-The RPC `get_commands` catalog uses Pi-style `builtin:<id>` and `<inline:<id>>`
-synthetic paths for the first two cases. Inline sources use temporary scope;
-built-in scope retains the host's existing user default. File-backed commands
-continue to use their declared source path and the host's existing scope and
-package heuristics. This does not yet provide full package source metadata for
-file-backed extensions.
+For native SDK hosts, pass the same settings layers used to plan the packages
+to `ResourceFactory::load_with_prepared_package_command_origins`. It records
+the declaration that selected each executable, including a project delta that
+selects an executable from its user base. After approving candidates, compose
+the registry with `NativeExtensionLoader::load_with_package_origins` using the
+snapshot's `extension_command_origins`. Stage both from the same settings
+revision when reloading.
+
+`AgentSession::registered_commands_with_source_info` reports the same commands
+and collision-resolved names as `registered_commands`. For configured package
+commands, its `sourceInfo` has the same fields as RPC `get_commands`.
+The `source` identifies the winning settings declaration, `scope` is `user` or
+`project`, `origin` is `package`, and `path` is the executable path. Git URL userinfo is redacted for
+display. The SDK catalog follows the registry installed at reload acceptance.
+When an enabled package and a top-level entry use the same resolved path spelling,
+RPC retains the package declaration's source and scope. For relative entries
+and auto-discovered extensions, RPC preserves a symlinked settings directory's
+spelling when the normalized path resolves to the loaded executable. It falls
+back to the load path's spelling if that path is missing or resolves elsewhere.
+A top-level entry using a different symlink to the executable can win through
+settings or discovery and keep its own source and scope. An explicit `-e` for
+that executable keeps its CLI load position and inherits the winning
+declaration's source and scope when the path spelling matches. A different
+spelling reports `cli` with `temporary` scope. Each executable is loaded once.
+
+The RPC catalog uses Pi-style `builtin:<id>` and `<inline:<id>>` synthetic paths
+for built-in and inline extensions. Inline sources use temporary scope and
+built-ins use the host's existing user default. File-backed commands loaded
+with only a path retain the host's scope and package heuristics in RPC.

@@ -3719,6 +3719,16 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                             view.editor.take();
                             worker.send(conversation.choose_foreground(&mut view))?;
                         }
+                        "tui.input.submit" | "app.message.followUp"
+                            if matches!(
+                                autocomplete::slash_submission(&view.editor.text),
+                                Some(("/mcp", _))
+                            ) =>
+                        {
+                            view.append(
+                                "MCP management is unavailable in Durable mode. Use /mcp in the coding agent TUI.",
+                            );
+                        }
                         "tui.input.submit" | "app.message.followUp" => {
                             if action == "tui.input.submit"
                                 && deferred_compaction_opt_in
