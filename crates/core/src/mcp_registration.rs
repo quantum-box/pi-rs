@@ -10,6 +10,7 @@ use std::{
 use fluent_uri::Iri;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{Error, Result};
 
@@ -355,6 +356,7 @@ pub trait McpRegistryHost: Send + Sync {
 #[derive(Default)]
 pub(crate) struct McpRuntime {
     state: Mutex<McpRuntimeState>,
+    registration_changes: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -380,6 +382,10 @@ impl McpChange {
 }
 
 impl McpRuntime {
+    pub(crate) fn subscribe_registration_changes(&self) -> watch::Receiver<()> {
+        self.registration_changes.subscribe()
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<RegisteredMcpServer> {
         self.state
             .lock()
@@ -416,6 +422,7 @@ impl McpRuntime {
         }
         Self {
             state: Mutex::new(copy),
+            registration_changes: Default::default(),
         }
     }
 
@@ -432,8 +439,11 @@ impl McpRuntime {
         if publish {
             state.check_capacity()?;
         }
-        if state.registrations.put(registration)? && publish {
-            state.record_change();
+        if state.registrations.put(registration)? {
+            if publish {
+                state.record_change();
+            }
+            self.registration_changes.send_replace(());
         }
         Ok(())
     }
@@ -455,6 +465,7 @@ impl McpRuntime {
         if publish {
             state.record_change();
         }
+        self.registration_changes.send_replace(());
         Ok(true)
     }
 
@@ -635,6 +646,33 @@ mod tests {
             name: name.into(),
             config: serde_json::json!({"command":command}),
         }
+    }
+
+    #[test]
+    fn mcp_registration_subscription_keeps_changes_after_a_cancelled_wait() {
+        use futures_util::FutureExt as _;
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(Declares("owner", vec![])))
+            .unwrap();
+        let mut changes = registry.subscribe_mcp_registration_changes();
+
+        let server = declaration("sample", "first");
+        registry
+            .register_live_mcp_server("owner", server.clone())
+            .unwrap();
+        assert_eq!(changes.changed().now_or_never(), Some(true));
+        assert_eq!(changes.changed().now_or_never(), None);
+
+        registry.register_live_mcp_server("owner", server).unwrap();
+        assert_eq!(changes.changed().now_or_never(), None);
+        assert!(
+            registry
+                .unregister_live_mcp_server("owner", "sample")
+                .unwrap()
+        );
+        assert_eq!(changes.changed().now_or_never(), Some(true));
     }
 
     #[test]

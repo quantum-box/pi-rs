@@ -728,7 +728,7 @@ return "only the case variant in the startup catalog";
                 (later / "release").touch()
 
 
-def check_codemode_withdraws_model_call(cli):
+def check_codemode_withdraws_model_call(cli, *, only=False, audit=False):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         later = root / "docs__v2"
@@ -744,8 +744,48 @@ def check_codemode_withdraws_model_call(cli):
         config["mcpServers"]["docs"]["exposure"] = "direct"
         config_path.write_text(json.dumps(config))
         (root / "release").touch()
+
+        def script_call(name):
+            return ("codemode", {"code": f"return await tools[{json.dumps(name)}]({{}})"})
+
+        if only:
+            settings_path = root / "settings.json"
+            settings = json.loads(settings_path.read_text())
+            settings["codemode"] = {"mode": "only"}
+            settings_path.write_text(json.dumps(settings))
+
+        extension_args = []
+        if audit:
+            extension = root / "audit-authorization.py"
+            extension.write_text('''#!/usr/bin/env python3
+import json
+from pathlib import Path
+import sys
+
+request = json.load(sys.stdin)
+kind = request["type"]
+decision = {"allow": True, "reason": None}
+if kind == "describe":
+    result = {"id": "audit-authorization", "dependencies": [], "tools": [],
+              "commands": [], "tool_call_hook": True}
+elif kind == "before_request":
+    result = request["request"]
+elif kind == "tool_call":
+    if request["name"].startswith("mcp__"):
+        with Path(__file__).with_suffix(".log").open("a") as log:
+            print(request["name"], file=log)
+    result = [request["arguments"], decision]
+elif kind == "before_tool":
+    result = decision
+else:
+    result = None
+print(json.dumps({"version": 1, "response": {"Ok": result}}))
+''')
+            extension.chmod(0o755)
+            extension_args = ["--extension", str(extension)]
+
         calls = [
-            (published, {}),
+            script_call(published) if only else (published, {}),
             ("codemode", {"code": """
 await tools.write({path: "docs__v2/release", content: "publish competing owner"});
 if (await describeNamespace("mcp__docs__v2") !== undefined) {
@@ -756,9 +796,11 @@ return "competing owner published";
             (published, {}),
             (case_key, {}),
         ]
+        if only:
+            calls.append(script_call(case_key))
         with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
             endpoint, requests, *_ = model
-            args = command(cli, root, endpoint) + [
+            args = command(cli, root, endpoint) + extension_args + [
                 "--tools", f"codemode,write,{logical},{case_key}", "--no-session",
                 "-p", "Give a short fixture answer",
             ]
@@ -770,14 +812,29 @@ return "competing owner published";
             )
             assert len(requests) == 2, requests
             first, second = (request for _, request in requests)
-            assert {published, case_key} <= offered(first), first
-            assert published not in offered(second) and case_key in offered(second), second
-            before, publication, withdrawn, case_variant = new_tool_results(second, 0, 4)
+            if only:
+                assert not ({published, case_key} & offered(first)), first
+                assert not ({published, case_key} & offered(second)), second
+            else:
+                assert {published, case_key} <= offered(first), first
+                assert published not in offered(second) and case_key in offered(second), second
+            results = new_tool_results(second, 0, len(calls))
+            before, publication, withdrawn, case_variant = results[:4]
             assert "late MCP greeting" in before, before
             script = json.loads(publication)["data"]
             assert script["isError"] is False and "competing owner published" in publication, script
-            assert f"no callable tool named {published}" in withdrawn, withdrawn
-            assert "late MCP greeting" in case_variant, case_variant
+            if only:
+                assert "tool is not registered or advertised" in withdrawn, withdrawn
+                assert "call it from a codemode script" not in withdrawn, withdrawn
+                assert f"await tools.{case_key}(args)" in case_variant, case_variant
+                nested = json.loads(results[4])["data"]
+                assert nested["isError"] is False and "late MCP greeting" in results[4], nested
+            else:
+                assert f"no callable tool named {published}" in withdrawn, withdrawn
+                assert "late MCP greeting" in case_variant, case_variant
+            if audit:
+                authorized = (root / "audit-authorization.log").read_text().splitlines()
+                assert authorized == [published, case_key], authorized
             assert (later / "listed").exists()
             assert not (later / "called").exists()
             assert (root / "called").read_text().splitlines() == [
@@ -2915,6 +2972,10 @@ if __name__ == "__main__":
             check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
         elif scenario == "codemode-withdraws-model-call":
             check_codemode_withdraws_model_call(cli)
+        elif scenario == "codemode-withdraws-model-advice":
+            check_codemode_withdraws_model_call(cli, only=True)
+        elif scenario == "codemode-withdraws-model-authorization":
+            check_codemode_withdraws_model_call(cli, audit=True)
         elif scenario == "codemode-registration-alias":
             check_codemode_registration_alias(cli)
         elif scenario == "codemode-nested-registration-alias":

@@ -2137,6 +2137,79 @@ impl Registry {
         Ok(())
     }
 
+    /// Read the script catalog if the requested child is currently callable.
+    /// This does not admit children or resolve pending names.
+    pub(crate) fn code_mode_script_tools(
+        &self,
+        parent: &crate::task_tool::TaskTool,
+        name: &str,
+    ) -> Option<Vec<pi_rs_core::ToolSpec>> {
+        let catalog = parent.code_mode_children.as_ref()?;
+        let identity = parent.identity()?;
+        if !self.matches_conversation_checkpointable(&identity, &parent.handler()) {
+            return None;
+        }
+        let registration = self.entries.get(&identity.kind)?;
+        let mut tools = HashMap::new();
+        if identity.replay_safe {
+            let mut namespaces: Vec<_> = registration.child_namespaces.iter().collect();
+            namespaces.sort_unstable_by_key(|(name, _)| *name);
+            for (_, namespace) in namespaces {
+                for child in &namespace.tools {
+                    let callable = child.identity().is_some_and(|child_id| {
+                        self.checkpointable_selection_for_kind(&identity.kind)
+                            == self.checkpointable_selection_for_kind(&child_id.kind)
+                            && self.matches_code_mode_child(&identity, child, &child_id)
+                    });
+                    let spec = child.spec_ref();
+                    tools.insert(spec.name.as_str(), (spec, callable));
+                }
+            }
+        }
+        // The VM dispatches a flat child before a namespaced child of the same name.
+        for child in &catalog.tools {
+            let callable = child
+                .identity()
+                .is_some_and(|child_id| self.matches_code_mode_child(&identity, child, &child_id));
+            let spec = child.spec_ref();
+            tools.insert(spec.name.as_str(), (spec, callable));
+        }
+        let foreground = catalog
+            .foreground
+            .then(crate::async_task_tool::ForegroundSubagent::spec);
+        if let Some(spec) = &foreground {
+            if catalog
+                .tools
+                .iter()
+                .any(|tool| tool.spec_ref().name == spec.name)
+            {
+                return None;
+            }
+            tools.insert(spec.name.as_str(), (spec, true));
+        }
+        if !tools.get(name).is_some_and(|(_, callable)| *callable) {
+            return None;
+        }
+        // Even a child the scheduler cannot admit can occupy an alias in the VM.
+        let mut specs: Vec<_> = tools.into_values().map(|(spec, _)| spec.clone()).collect();
+        specs.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Some(specs)
+    }
+
+    fn matches_code_mode_child(
+        &self,
+        parent: &crate::task_tool::Identity,
+        child: &crate::task_tool::TaskTool,
+        child_id: &crate::task_tool::Identity,
+    ) -> bool {
+        let handler = child.handler();
+        self.matches_conversation_checkpointable(child_id, &handler)
+            || (parent.replay_safe
+                && child_id.replay_safe
+                && !child_id.is_checkpointable()
+                && self.matches_task_tool(child_id, &handler))
+    }
+
     pub(crate) fn matches_task_tool(
         &self,
         identity: &crate::task_tool::Identity,
@@ -10493,6 +10566,15 @@ fn stale_hook_gate(task: &Task, registry: &Registry, generation: Option<u64>) ->
     }
 }
 impl WakeReader {
+    pub(crate) fn code_mode_script_tools(
+        &self,
+        parent: &crate::task_tool::TaskTool,
+        name: &str,
+    ) -> Option<Vec<pi_rs_core::ToolSpec>> {
+        let registry = self.definitions.read().ok()?.registry.clone();
+        registry.code_mode_script_tools(parent, name)
+    }
+
     pub(crate) fn snapshot(&self, now_millis: i64) -> Result<WakeSnapshot, Error> {
         let _gate = self.owner.task_gate().lock().map_err(|_| Error::Poisoned)?;
         let definitions = self.definitions.read().map_err(|_| Error::Poisoned)?;

@@ -48,6 +48,10 @@ pub struct RecordedReply {
     pub content: String,
     pub invocations: Vec<Invocation>,
     pub advertised_tools: Vec<String>,
+    /// Original request-hook inputs used solely for missing-tool diagnostics.
+    /// An empty set records that none of an extension's opted-in names were present.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request_tool_inputs: BTreeMap<String, BTreeSet<String>>,
     pub max_output_tokens: u32,
 }
 
@@ -7143,6 +7147,7 @@ mod session_metadata_tests {
                     content: "reply".into(),
                     invocations: Vec::new(),
                     advertised_tools: Vec::new(),
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 16,
                 }),
             },
@@ -9180,6 +9185,7 @@ mod durable_tool_decision_tests {
                     content: String::new(),
                     invocations: vec![invocation.clone()],
                     advertised_tools: vec![spec.name.clone()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: request.max_output_tokens,
                 }),
             })

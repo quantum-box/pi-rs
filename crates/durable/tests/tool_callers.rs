@@ -17,7 +17,10 @@ use std::sync::{
 
 struct TestModel {
     first: &'static str,
+    arguments: &'static str,
+    follow_hint: bool,
     requests: Mutex<Vec<Vec<String>>>,
+    latest_messages: Mutex<Vec<Message>>,
     attempts: AtomicUsize,
 }
 #[async_trait::async_trait]
@@ -27,15 +30,27 @@ impl Model for TestModel {
             .lock()
             .unwrap()
             .push(request.tools.iter().map(|s| s.name.clone()).collect());
-        let calls = if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            vec![ToolCall {
+        let calls = match self.attempts.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![ToolCall {
                 id: "one".into(),
                 name: self.first.into(),
-                arguments: "{}".into(),
-            }]
-        } else {
-            vec![]
+                arguments: self.arguments.into(),
+            }],
+            1 if self.follow_hint => {
+                let hint = tool_message(&request.messages, "one");
+                let (_, example) = hint.split_once("script, as `").expect(hint);
+                let (expression, _) = example.split_once('`').expect(hint);
+                let callee = expression.strip_suffix("(args)").expect(hint);
+                vec![ToolCall {
+                    id: "script".into(),
+                    name: "codemode".into(),
+                    arguments: serde_json::json!({ "code": format!("return {callee}({{}});") })
+                        .to_string(),
+                }]
+            }
+            _ => vec![],
         };
+        *self.latest_messages.lock().unwrap() = request.messages;
         Ok(stream::iter(vec![
             Ok(ModelEvent::Text("answer".into())),
             Ok(ModelEvent::Complete { calls, usage: None }),
@@ -165,9 +180,20 @@ fn config() -> Config {
     }
 }
 fn model(first: &'static str) -> Arc<TestModel> {
+    model_with_arguments(first, "{}")
+}
+
+fn model_with_arguments(first: &'static str, arguments: &'static str) -> Arc<TestModel> {
+    test_model(first, arguments, false)
+}
+
+fn test_model(first: &'static str, arguments: &'static str, follow_hint: bool) -> Arc<TestModel> {
     Arc::new(TestModel {
         first,
+        arguments,
+        follow_hint,
         requests: Mutex::new(vec![]),
+        latest_messages: Mutex::new(vec![]),
         attempts: AtomicUsize::new(0),
     })
 }
@@ -325,19 +351,23 @@ async fn denied_nested_call_never_executes_and_requires_reconciliation() {
     let m = model("parent");
     let seen = Arc::new(Mutex::new(vec![]));
     let effects = Arc::new(AtomicUsize::new(0));
-    let mut h = Harness::open_paused(
-        dir.path().join("db"),
-        options(m, "modelonly", seen.clone(), effects.clone()),
-    )
-    .unwrap();
+    let mut options = options(m, "modelonly", seen.clone(), effects.clone());
+    options.tools.push(RegisteredTool {
+        tool: script_tool(),
+        replay: ReplayPolicy::Safe,
+    });
+    let mut h = Harness::open_paused(dir.path().join("db"), options).unwrap();
     let id = h.create_conversation(config()).unwrap();
     configure(&mut h, id);
+    h.set_tool_callers(id, "codemode".into(), Some(ToolCallers::ModelOnly))
+        .unwrap();
     h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
         .await
         .unwrap();
     assert_eq!(*seen.lock().unwrap(), vec!["hidden"]);
     assert_eq!(effects.load(Ordering::SeqCst), 0);
     assert!(h.blocked(id).unwrap().is_some());
+    assert!(h.conversation(id).unwrap().tool_results.is_empty());
 }
 
 #[test]
@@ -415,4 +445,483 @@ async fn scheduler_enforces_persisted_caller_policy_after_reopen() {
     );
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     scheduler.shutdown().await.unwrap();
+}
+
+fn script_tool() -> Arc<dyn Tool> {
+    use pi_rs_core::Extension as _;
+
+    pi_rs_extensions::codemode::Codemode::default()
+        .tools()
+        .pop()
+        .unwrap()
+}
+
+struct UnrelatedToolNamedCodemode;
+
+#[async_trait::async_trait]
+impl Tool for UnrelatedToolNamedCodemode {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "codemode".into(),
+            description: String::new(),
+            parameters: serde_json::json!({"type":"object"}),
+        }
+    }
+
+    fn reaches_tools(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+        Outcome::Succeeded("unrelated nested-tool runner".into())
+    }
+}
+
+fn script_options(model: Arc<TestModel>, effects: Arc<AtomicUsize>) -> Options {
+    let mut options = options(
+        model,
+        "modelonly",
+        Arc::new(Mutex::new(vec![])),
+        effects.clone(),
+    );
+    options.tools.push(RegisteredTool {
+        tool: script_tool(),
+        replay: ReplayPolicy::Safe,
+    });
+    for name in [
+        "mcp__files__look-up",
+        "mcp__files__look_up",
+        "report-status",
+    ] {
+        options.tools.push(RegisteredTool {
+            tool: Arc::new(Child(name, effects.clone())),
+            replay: ReplayPolicy::Safe,
+        });
+    }
+    options
+}
+
+fn tool_message<'a>(messages: &'a [Message], id: &str) -> &'a str {
+    messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id, content, ..
+            } if call_id == id => Some(content.as_str()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn assert_hint(messages: &[Message], hint: &str) {
+    let content = tool_message(messages, "one");
+    assert_eq!(content.matches(hint).count(), 1, "{content}");
+    assert!(content.contains(&format!("<harness>\n[error] {hint}\n</harness>")));
+}
+
+#[tokio::test]
+async fn script_only_diagnostic_is_saved_and_replayed_once() {
+    for (name, callee, with_extension) in [
+        ("report-status", "tools.report_status", false),
+        (
+            "mcp__files__look-up",
+            "tools[\"mcp__files__look-up\"]",
+            true,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        // Tool availability is checked before validating a model's arguments.
+        let m = test_model(name, if with_extension { "{" } else { "{}" }, true);
+        let effects = Arc::new(AtomicUsize::new(0));
+        let options = script_options(m.clone(), effects.clone());
+        let hint = format!(
+            "Tool {name} is not available as a direct tool call: call it from a codemode script, as `await {callee}(args)`"
+        );
+        let (id, history_head, results) = {
+            let mut h = Harness::open_paused(&path, options.clone()).unwrap();
+            let id = h.create_conversation(config()).unwrap();
+            if with_extension {
+                h.install_extension(Extension {
+                    name: "observe".into(),
+                    hooks: vec![Arc::new(SnapshotHook(Arc::new(Mutex::new(vec![]))))],
+                    ..Default::default()
+                })
+                .unwrap();
+                h.select_extensions(id, vec!["observe".into()]).unwrap();
+                h.set_tool_callers(id, name.into(), Some(ToolCallers::ToolsOnly))
+                    .unwrap();
+            } else {
+                h.set_deferred_tools(id, vec![name.into()]).unwrap();
+            }
+            h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
+                .await
+                .unwrap();
+            let request = &m.requests.lock().unwrap()[0];
+            assert!(request.iter().any(|tool| tool == "codemode"));
+            assert!(!request.iter().any(|tool| tool == name));
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            let messages = m.latest_messages.lock().unwrap();
+            assert_hint(&messages, &hint);
+            assert!(tool_message(&messages, "script").contains("child ran"));
+            let results = h.conversation(id).unwrap().tool_results;
+            assert_eq!(results.len(), 2);
+            assert!(!results[1].is_error);
+            assert!(results[0].is_error);
+            assert_eq!(results[0].diagnostics.len(), 1);
+            assert_eq!(
+                results[0].diagnostics[0].code.as_deref(),
+                Some("tool_unavailable")
+            );
+            assert_eq!(results[0].diagnostics[0].message, hint);
+            (id, h.history_head(id).unwrap(), results)
+        };
+
+        let reopened = Harness::open_paused(&path, options).unwrap();
+        let conversation = reopened.conversation(id).unwrap();
+        assert_eq!(conversation.tool_results, results);
+        assert_hint(&conversation.messages, &hint);
+        let history = reopened
+            .history_through(
+                id,
+                pi_rs_durable::observer::Cursor(0),
+                history_head,
+                std::num::NonZeroUsize::new(100).unwrap(),
+            )
+            .unwrap();
+        assert!(!history.has_more);
+        assert_eq!(
+            history.records.last().unwrap().value["tool_results"],
+            serde_json::to_value(&results).unwrap(),
+        );
+    }
+}
+
+struct PanickingCodemodeAdvisor(Arc<AtomicUsize>);
+
+#[async_trait::async_trait]
+impl Tool for PanickingCodemodeAdvisor {
+    fn spec(&self) -> ToolSpec {
+        UnrelatedToolNamedCodemode.spec()
+    }
+
+    fn direct_call_error(&self, _: &str, _: &pi_rs_core::ToolLoadout<'_>) -> Option<String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        panic!("codemode advisor failed");
+    }
+
+    async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+        panic!("the advisor tool should not be dispatched");
+    }
+}
+
+struct InterruptAfterToolResult {
+    model: Arc<TestModel>,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Model for InterruptAfterToolResult {
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        if request
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::Tool { call_id, .. } if call_id == "one"))
+        {
+            self.cancel.cancel();
+            return Err(pi_rs_core::Error::Cancelled);
+        }
+        self.model.stream(request).await
+    }
+}
+
+#[tokio::test]
+async fn panicking_codemode_advisor_saves_fallback_once_across_resume() {
+    for with_extension in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let model = model("report-status");
+        let effects = Arc::new(AtomicUsize::new(0));
+        let advice_attempts = Arc::new(AtomicUsize::new(0));
+        let mut options = script_options(model.clone(), effects.clone());
+        options
+            .tools
+            .iter_mut()
+            .find(|entry| entry.tool.spec().name == "codemode")
+            .unwrap()
+            .tool = Arc::new(PanickingCodemodeAdvisor(advice_attempts.clone()));
+
+        let install_observer = |h: &mut Harness| {
+            if with_extension {
+                h.install_extension(Extension {
+                    name: "observe".into(),
+                    hooks: vec![Arc::new(SnapshotHook(Arc::new(Mutex::new(vec![]))))],
+                    ..Default::default()
+                })
+                .unwrap();
+            }
+        };
+        let id = {
+            let cancel = CancellationToken::new();
+            let mut interrupting = options.clone();
+            interrupting.model = Arc::new(InterruptAfterToolResult {
+                model: model.clone(),
+                cancel: cancel.clone(),
+            });
+            let mut h = Harness::open_paused(&path, interrupting).unwrap();
+            let id = h.create_conversation(config()).unwrap();
+            install_observer(&mut h);
+            if with_extension {
+                h.select_extensions(id, vec!["observe".into()]).unwrap();
+            }
+            h.set_deferred_tools(id, vec!["report-status".into()])
+                .unwrap();
+            assert!(matches!(
+                h.submit_and_run(id, None, "go".into(), &cancel).await,
+                Err(pi_rs_durable::runtime::Error::Interrupted)
+            ));
+            assert_eq!(advice_attempts.load(Ordering::SeqCst), 1);
+            id
+        };
+
+        let mut reopened = Harness::open_paused(&path, options).unwrap();
+        install_observer(&mut reopened);
+        let recorded = reopened.conversation(id).unwrap().tool_results;
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].is_error);
+        assert_eq!(recorded[0].diagnostics.len(), 1);
+        let diagnostic = &recorded[0].diagnostics[0];
+        assert_eq!(diagnostic.code.as_deref(), Some("tool_skipped"));
+        assert_eq!(diagnostic.message, "tool unavailable");
+
+        reopened
+            .resume_conversation(id, &CancellationToken::new())
+            .await
+            .unwrap();
+        let conversation = reopened.conversation(id).unwrap();
+        assert_eq!(conversation.tool_results, recorded);
+        let messages = model.latest_messages.lock().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::Tool { call_id, .. } if call_id == "one")
+                })
+                .count(),
+            1
+        );
+        assert!(tool_message(&messages, "one").contains("tool unavailable"));
+        assert_eq!(model.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(advice_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(effects.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn unrelated_denials_and_declared_tool_validation_keep_their_diagnostics() {
+    for (target, scenario) in [
+        ("report-status", "no codemode"),
+        ("report-status", "unrelated tool named codemode"),
+        ("report-status", "codemode not declared"),
+        ("report-status", "globally excluded"),
+        ("report-status", "neither caller"),
+        ("report-status", "direct only"),
+        ("report-status", "declared with malformed arguments"),
+        ("pi_model_operation", "internal"),
+        ("unregistered", "unregistered"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let validation = scenario == "declared with malformed arguments";
+        let m = model_with_arguments(target, if validation { "{" } else { "{}" });
+        let effects = Arc::new(AtomicUsize::new(0));
+        let mut options = script_options(m.clone(), effects.clone());
+        if scenario == "internal" {
+            options.tools.push(RegisteredTool {
+                tool: Arc::new(Child(target, effects.clone())),
+                replay: ReplayPolicy::Safe,
+            });
+        } else if scenario == "no codemode" {
+            options
+                .tools
+                .retain(|entry| entry.tool.spec().name != "codemode");
+        } else if scenario == "unrelated tool named codemode" {
+            options
+                .tools
+                .iter_mut()
+                .find(|entry| entry.tool.spec().name == "codemode")
+                .unwrap()
+                .tool = Arc::new(UnrelatedToolNamedCodemode);
+        }
+        let mut h = Harness::open_paused(dir.path().join("db"), options).unwrap();
+        let id = h.create_conversation(config()).unwrap();
+        if !validation {
+            h.set_deferred_tools(id, vec![target.into()]).unwrap();
+        }
+        match scenario {
+            "codemode not declared" => h.select_model_tools(id, Some(vec![])).unwrap(),
+            "globally excluded" => h.select_tools_except(id, vec![target.into()]).unwrap(),
+            "neither caller" => h
+                .set_tool_callers(id, target.into(), Some(ToolCallers::Neither))
+                .unwrap(),
+            "direct only" => h
+                .set_tool_callers(id, target.into(), Some(ToolCallers::ModelOnly))
+                .unwrap(),
+            _ => {}
+        }
+        h.submit_and_run(id, None, "go".into(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(effects.load(Ordering::SeqCst), 0, "{scenario}");
+        let c = h.conversation(id).unwrap();
+        assert_eq!(c.tool_results.len(), 1, "{scenario}");
+        let result = &c.tool_results[0];
+        assert!(result.is_error, "{scenario}");
+        assert_eq!(result.diagnostics.len(), 1, "{scenario}");
+        let diagnostic = &result.diagnostics[0];
+        assert_eq!(
+            diagnostic.code.as_deref(),
+            Some("tool_skipped"),
+            "{scenario}"
+        );
+        if validation {
+            assert!(
+                m.requests.lock().unwrap()[0]
+                    .iter()
+                    .any(|name| name == target)
+            );
+            assert!(
+                diagnostic.message.starts_with("invalid tool arguments:"),
+                "{}",
+                diagnostic.message
+            );
+        } else {
+            assert_eq!(diagnostic.message, "tool unavailable", "{scenario}");
+        }
+        if scenario == "codemode not declared" {
+            let head = h.history_head(id).unwrap();
+            h.select_model_tools(id, None).unwrap();
+            let history = h
+                .history_through(
+                    id,
+                    pi_rs_durable::observer::Cursor(0),
+                    head,
+                    std::num::NonZeroUsize::new(100).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                history.records.last().unwrap().value["tool_results"],
+                serde_json::to_value(&c.tool_results).unwrap(),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn checkpointable_codemode_uses_its_authorized_namespace_catalog() {
+    use pi_rs_durable::{
+        async_task_tool::{
+            ReplaySafeAuthorization, checkpointable_tool,
+            register_conversation_replay_safe_durable_tool,
+        },
+        runtime::Scheduler,
+        task::Task,
+        task_scheduler::{Handler, Registry, Step},
+        task_tool::TaskTool,
+    };
+    use std::time::Duration;
+
+    for (name, real_codemode, use_allowlist, expect_hint) in [
+        ("files__lookup", true, true, true),
+        ("files__lookup", true, false, true),
+        ("files__absent", true, true, false),
+        ("files__lookup", false, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::default();
+        let effects = Arc::new(AtomicUsize::new(0));
+        let calls = effects.clone();
+        let handler: Arc<dyn Handler> = Arc::new(move |_: &Task| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Step::Succeed(serde_json::json!("namespace child ran")))
+        });
+        assert!(registry.register_shared("files-lookup", true, handler.clone()));
+        let leaf = Arc::new(TaskTool::new(
+            Child("files__lookup", effects.clone()).spec(),
+            "files-lookup",
+            true,
+            1,
+            handler,
+        ));
+        let tool = if real_codemode {
+            script_tool()
+        } else {
+            Arc::new(UnrelatedToolNamedCodemode)
+        };
+        let root = register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            checkpointable_tool(tool, Duration::from_secs(5)),
+            "script-root",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+        .unwrap();
+        registry
+            .set_child_namespace(&root, "files", true, vec![leaf])
+            .unwrap();
+        let m = test_model(name, "{}", expect_hint);
+        let options = Options {
+            model: m.clone(),
+            tools: vec![root.register()],
+            restart_limit: 3,
+            max_turns: 4,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        };
+        let mut scheduler = Scheduler::open(dir.path().join("db"), options).unwrap();
+        let driver = scheduler.start_tasks(registry).unwrap();
+        let id = scheduler.create_conversation(config()).unwrap();
+        if use_allowlist {
+            scheduler
+                .select_tools(id, Some(vec!["codemode".into()]))
+                .unwrap();
+        } else {
+            scheduler
+                .select_tools_except(id, vec![name.into()])
+                .unwrap();
+        }
+        scheduler.submit(id, None, "go".into()).unwrap();
+        tokio::time::timeout(Duration::from_secs(15), scheduler.wait(id))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let requests = m.requests.lock().unwrap();
+        assert_eq!(requests.len(), if expect_hint { 3 } else { 2 });
+        assert!(
+            requests
+                .iter()
+                .all(|tools| tools.len() == 1 && tools[0] == "codemode")
+        );
+        let conversation = scheduler.conversation(id).unwrap();
+        let result = &conversation.tool_results[0];
+        assert!(result.is_error);
+        if expect_hint {
+            assert_eq!(effects.load(Ordering::SeqCst), 1);
+            assert_eq!(conversation.tool_results.len(), 2);
+            assert!(!conversation.tool_results[1].is_error);
+            assert_eq!(
+                result.diagnostics[0].code.as_deref(),
+                Some("tool_unavailable")
+            );
+            let hint = "Tool files__lookup is not available as a direct tool call: call it from a codemode script, as `await tools.files__lookup(args)`";
+            assert_hint(&m.latest_messages.lock().unwrap(), hint);
+            assert!(tool_message(&conversation.messages, "script").contains("namespace child ran"));
+        } else {
+            assert_eq!(effects.load(Ordering::SeqCst), 0);
+            assert_eq!(conversation.tool_results.len(), 1);
+            assert_eq!(result.diagnostics[0].code.as_deref(), Some("tool_skipped"));
+            assert_eq!(result.diagnostics[0].message, "tool unavailable");
+        }
+        assert!(driver.shutdown_with_pending().unwrap().failure().is_none());
+    }
 }

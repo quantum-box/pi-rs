@@ -65,6 +65,14 @@ impl Drop for RegistryLease {
 }
 
 impl Shared {
+    pub(crate) fn code_mode_script_tools(
+        &self,
+        parent: &crate::task_tool::TaskTool,
+        name: &str,
+    ) -> Option<Vec<pi_rs_core::ToolSpec>> {
+        self.wake_reader.code_mode_script_tools(parent, name)
+    }
+
     pub(crate) fn lease_cleanup_registry(
         &self,
     ) -> Result<(task_scheduler::Registry, RegistryLease), crate::runtime::Error> {
