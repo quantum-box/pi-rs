@@ -3291,6 +3291,18 @@ pub trait AuthorizedToolPreview: Send + Sync {
     }
 }
 
+/// Notifications for live MCP declaration changes.
+#[doc(hidden)]
+pub struct McpRegistrationChanges(tokio::sync::watch::Receiver<()>);
+
+impl McpRegistrationChanges {
+    /// Wait for a change, returning false if the registry runtime closed.
+    /// Cancelling this wait leaves any unseen change available to the next wait.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Registry {
     pub(crate) extensions: Vec<Arc<dyn Extension>>,
@@ -3391,9 +3403,15 @@ impl Registry {
     }
 
     /// Watch changes to the live MCP server declarations on this registry.
+    ///
+    /// ```compile_fail
+    /// let registry = pi_rs_core::Registry::default();
+    /// let changes = registry.subscribe_mcp_registration_changes();
+    /// let _guard = changes.borrow();
+    /// ```
     #[doc(hidden)]
-    pub fn subscribe_mcp_registration_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.mcp_servers.subscribe_registration_changes()
+    pub fn subscribe_mcp_registration_changes(&self) -> McpRegistrationChanges {
+        McpRegistrationChanges(self.mcp_servers.subscribe_registration_changes())
     }
 
     pub(crate) fn isolate_mcp_runtime(&mut self) {

@@ -114,7 +114,8 @@ impl Runtime {
         reason: pi_rs::ResourceDiscoveryReason,
         observer: &mut pi_rs::Observer<'_>,
     ) -> Result<pi_rs::DiscoveredResources> {
-        self.discover_resources_checked(args, session, reason, false, Some(observer)).await
+        self.discover_resources_checked(args, session, reason, false, Some(observer))
+            .await
     }
 
     async fn discover_resources_checked(
@@ -828,7 +829,9 @@ impl Runtime {
             .await;
         let mut tool_name_owners = catalog.tool_name_owners();
         let replacement = match result {
-            Ok(server) => assign_mcp_tool_names(&self.registry, &tool_name_owners, Arc::new(server)),
+            Ok(server) => {
+                assign_mcp_tool_names(&self.registry, &tool_name_owners, Arc::new(server))
+            }
             Err(pi_rs::Error::Cancelled) => return Err(pi_rs::Error::Cancelled),
             Err(error) => {
                 check_config()?;
@@ -896,7 +899,8 @@ impl Runtime {
                 .catalog
                 .first_model_wait_deadline(effective_limits(args).model_timeout);
             if tokio::time::Instant::now() < deadline {
-                self.refresh_mcp(McpRefresh::FirstPrompt(&mut started)).await?;
+                self.refresh_mcp(McpRefresh::FirstPrompt(&mut started))
+                    .await?;
             }
         }
         self.authorize_pending_mcp(args, ui, cancel).await?;
@@ -993,13 +997,9 @@ impl Runtime {
             .iter()
             .find(|server| server.server_name == name)
             .and_then(|server| server.oauth_generation());
-        let (url, generation) = config
-            .url
-            .as_deref()
-            .zip(generation)
-            .ok_or_else(|| {
-                pi_rs::Error::Config("MCP server has no active OAuth connection".into())
-            })?;
+        let (url, generation) = config.url.as_deref().zip(generation).ok_or_else(|| {
+            pi_rs::Error::Config("MCP server has no active OAuth connection".into())
+        })?;
         if cancel.is_cancelled() {
             return Err(pi_rs::Error::Cancelled);
         }
@@ -1864,11 +1864,7 @@ impl LiveMcpCatalog {
         }
     }
 
-    fn close_startup_in_background(
-        &self,
-        name: String,
-        attempt: mcp_config::BackgroundDiscovery,
-    ) {
+    fn close_startup_in_background(&self, name: String, attempt: mcp_config::BackgroundDiscovery) {
         self.spawn_close_task(name, attempt.close());
     }
 
@@ -2637,6 +2633,7 @@ impl LiveMcpCatalog {
         let previous = self.snapshot();
         // Subscribe before reading the declarations so discovery cannot miss a change.
         let mut registration_changes = current.subscribe_mcp_registration_changes();
+        let mut started_here = BTreeMap::new();
         loop {
             let registrations = current.registered_mcp_servers();
             let declarations = mcp_config::effective_registered_configs(
@@ -2662,30 +2659,40 @@ impl LiveMcpCatalog {
                 servers.push(self.poll_server(server));
             }
 
-            let connecting = {
+            let changed = {
                 let startups = self.startups.lock().expect("MCP startups");
-                startups
+                let connecting = startups
                     .pending
                     .keys()
                     .map(|name| mcp_namespace_key(name))
-                    .collect::<std::collections::BTreeSet<_>>()
-            };
-            let changed = registrations
-                .into_iter()
-                .filter(|entry| {
-                    let name = &entry.server.name;
-                    !connecting.contains(&mcp_namespace_key(name))
-                        && declarations.get(name).is_some_and(|config| {
-                            previous.declarations.get(name) != Some(config)
+                    .collect::<std::collections::BTreeSet<_>>();
+                registrations
+                    .into_iter()
+                    .filter(|entry| {
+                        let name = &entry.server.name;
+                        let Some(config) = declarations.get(name) else {
+                            return false;
+                        };
+                        let started_in_preflight = matches!(&mode, McpRefresh::RetryMissing(started)
+                            if started.get(name) == Some(config));
+                        // Publication still describes the old declaration on an interrupted pass.
+                        let failed_this_prompt = (started_in_preflight
+                            || started_here.get(name) == Some(config))
+                            && startups.failed.get(name).is_some_and(|failure| {
+                                failure.declaration.as_ref() == Some(config)
+                            });
+                        !failed_this_prompt
+                            && !connecting.contains(&mcp_namespace_key(name))
+                            && (previous.declarations.get(name) != Some(config)
                                 || previous.servers.iter().any(|server| {
                                     server.server_name == *name && server.is_retired()
                                 })
-                                || (matches!(&mode, McpRefresh::RetryMissing(started)
-                                    if started.get(name) != Some(config))
-                                    && !servers.iter().any(|server| server.server_name == *name))
-                        })
-                })
-                .collect::<Vec<_>>();
+                                || (matches!(&mode, McpRefresh::RetryMissing(_))
+                                    && !started_in_preflight
+                                    && !servers.iter().any(|server| server.server_name == *name)))
+                    })
+                    .collect::<Vec<_>>()
+            };
             let added = mcp_config::discover_registered(
                 &self.args,
                 &changed,
@@ -2712,7 +2719,7 @@ impl LiveMcpCatalog {
             };
             let retry_registrations = if let Some((deadline, ready)) = readiness {
                 let changed = async {
-                    while registration_changes.changed().await.is_ok() {
+                    while registration_changes.changed().await {
                         if self.declared_configs(current) != declarations {
                             break;
                         }
@@ -2732,12 +2739,11 @@ impl LiveMcpCatalog {
             {
                 let mut startups = self.startups.lock().expect("MCP startups");
                 for (name, attempt) in std::mem::take(&mut pending.startups) {
-                    // Retry earlier attempts as before. This preparation already
-                    // gave any connection it just started a chance to complete.
-                    if let McpRefresh::FirstPrompt(started) = &mut mode
-                        && let Some(declaration) = &attempt.declaration
-                    {
-                        started.insert(name.clone(), declaration.clone());
+                    if let Some(declaration) = &attempt.declaration {
+                        started_here.insert(name.clone(), declaration.clone());
+                        if let McpRefresh::FirstPrompt(started) = &mut mode {
+                            started.insert(name.clone(), declaration.clone());
+                        }
                     }
                     startups.failed.remove(&name);
                     startups.pending.insert(name, attempt);
@@ -3385,9 +3391,12 @@ impl pi_rs::AuthorizedToolPreview for EditPreview {
                 true,
                 None,
             ),
-            PreviewResult::Omitted(reason) => {
-                (format!("Edit preview omitted: {reason}."), false, true, None)
-            }
+            PreviewResult::Omitted(reason) => (
+                format!("Edit preview omitted: {reason}."),
+                false,
+                true,
+                None,
+            ),
             PreviewResult::Cancelled => return,
         };
         self.frames.remember_arguments(context.operation_id, args);
@@ -3807,7 +3816,9 @@ async fn configure_after(
         tokio::join!(
             futures_util::future::join_all(pending),
             futures_util::future::join_all(
-                mcp_connections.iter().map(|connection| connection.close_unpublished()),
+                mcp_connections
+                    .iter()
+                    .map(|connection| connection.close_unpublished()),
             ),
         );
     }
@@ -4924,8 +4935,7 @@ mod resource_origin_tests {
         );
         if let Some(home) = super::super::packages::filter_home_dir() {
             let home = pi_rs_workbench::package_filter::normalize_filter_home(&home, "example");
-            let expected =
-                pi_rs_workbench::package_filter::normalize_filter_path(&cwd.join(home));
+            let expected = pi_rs_workbench::package_filter::normalize_filter_path(&cwd.join(home));
             assert_eq!(
                 resolve_discovered_path(std::path::Path::new("~/example"), cwd).unwrap(),
                 expected

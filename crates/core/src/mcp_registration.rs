@@ -649,6 +649,33 @@ mod tests {
     }
 
     #[test]
+    fn mcp_registration_subscription_keeps_changes_after_a_cancelled_wait() {
+        use futures_util::FutureExt as _;
+
+        let mut registry = Registry::default();
+        registry
+            .register(Arc::new(Declares("owner", vec![])))
+            .unwrap();
+        let mut changes = registry.subscribe_mcp_registration_changes();
+
+        let server = declaration("sample", "first");
+        registry
+            .register_live_mcp_server("owner", server.clone())
+            .unwrap();
+        assert_eq!(changes.changed().now_or_never(), Some(true));
+        assert_eq!(changes.changed().now_or_never(), None);
+
+        registry.register_live_mcp_server("owner", server).unwrap();
+        assert_eq!(changes.changed().now_or_never(), None);
+        assert!(
+            registry
+                .unregister_live_mcp_server("owner", "sample")
+                .unwrap()
+        );
+        assert_eq!(changes.changed().now_or_never(), Some(true));
+    }
+
+    #[test]
     fn native_mcp_registration_owns_namespace_and_updates_in_place() {
         let mut registry = Registry::default();
         registry
