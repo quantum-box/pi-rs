@@ -2574,6 +2574,14 @@ fn spawn_pty_child(command: &mut Command, rows: u16, columns: u16) -> (File, Fil
     );
     let master = unsafe { File::from_raw_fd(master_fd) };
     let slave = unsafe { File::from_raw_fd(slave_fd) };
+    // Only the stdio duplicates should survive exec. A child retaining the
+    // master would keep a blocked terminal write alive after test cleanup.
+    for fd in [master_fd, slave_fd] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
     assert_eq!(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
@@ -7167,6 +7175,7 @@ fn spawn_image_terminal(
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("PI_IMAGE_PROTOCOL", "iterm2")
+            .env("VISUAL", "./image-editor")
             .args([
                 "--offline",
                 "--no-trust",
@@ -7359,6 +7368,63 @@ exit 1
     )
     .unwrap();
     master.write_all(b"/reload\r").unwrap();
+}
+
+fn external_editor_replays_saved_images_once_on_the_main_screen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const KITTY_PLACEMENT: &str = "\x1b_Ga=p,";
+    for (protocol, image, other) in [
+        ("iterm2", ITERM_IMAGE, KITTY_IMAGE),
+        ("kitty", KITTY_IMAGE, ITERM_IMAGE),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root.path().join("image-editor");
+        std::fs::write(&editor, "#!/bin/sh\nprintf 'IMAGE_EDITOR_RUNNING\\n'\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut master, _slave, _process, _) =
+            spawn_image_terminal(root.path(), "fullscreen", protocol, true);
+        output_until(&mut master, |text| {
+            text.contains(image)
+                && text.contains(IMAGE_TRANSCRIPT)
+                && text.contains("Enter to send")
+        });
+        master.write_all(b"draft-before-image-editor").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("draft-before-image-editor")
+        });
+        for _ in 0..2 {
+            master.write_all(&[7]).unwrap();
+            output_until(&mut master, |text| {
+                let Some((_, main)) = text.split_once("\x1b[?1049l") else {
+                    return false;
+                };
+                let Some((history, editor)) = main.split_once("IMAGE_EDITOR_RUNNING") else {
+                    return false;
+                };
+                assert_eq!(history.matches("\x1b[3J").count(), 1, "{protocol}");
+                assert_eq!(history.matches(IMAGE_TRANSCRIPT).count(), 1, "{protocol}");
+                assert_eq!(history.matches(image).count(), 1, "{protocol}");
+                if protocol == "kitty" {
+                    assert_eq!(history.matches(KITTY_PLACEMENT).count(), 1, "{protocol}");
+                    let (_, placement) = history.split_once(image).unwrap();
+                    assert!(placement.contains(KITTY_PLACEMENT), "{protocol}");
+                } else {
+                    assert!(!history.contains(KITTY_PLACEMENT), "{protocol}");
+                }
+                assert!(!history.contains(other), "{protocol}");
+                assert!(!history.contains("draft-before-image-editor"), "{protocol}");
+                editor
+                    .split_once("\x1b[?1049h")
+                    .is_some_and(|(_, restored)| {
+                        restored.contains(image)
+                            && restored.contains(IMAGE_TRANSCRIPT)
+                            && restored.contains("draft-before-image-editor")
+                            && (protocol != "kitty" || restored.contains(KITTY_PLACEMENT))
+                    })
+            });
+        }
+    }
 }
 
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
@@ -16529,6 +16595,303 @@ fn vertex_login_saves_service_account_configuration() {
     );
 }
 
+fn external_editor_replays_the_fullscreen_transcript_once_per_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history_marker = regex::Regex::new(r"history-\d{2}").unwrap();
+    for mode in ["fullscreen", "regular"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let editor = root.path().join("editor");
+        let release = root.path().join("release-editor");
+        let session = root.path().join("session.jsonl");
+        let messages: Vec<_> = (0..24).map(|index| format!("history-{index:02}")).collect();
+        // Leave more replay output than the PTY can buffer so the test can
+        // stop draining after the purge, before the editor can start.
+        let replay_filler = "\n\nOutput from replay fixture.".repeat(32);
+        let events = std::iter::once(pi_rs::Event::Created {
+            session_id: uuid::Uuid::new_v4(),
+        })
+        .chain(messages.iter().enumerate().map(|(index, message)| {
+            let filler = if mode == "fullscreen" && index + 1 < messages.len() {
+                replay_filler.as_str()
+            } else {
+                ""
+            };
+            if index % 2 == 0 {
+                pi_rs::Event::User {
+                    content: format!("{message}{filler}"),
+                    input_id: None,
+                }
+            } else {
+                pi_rs::Event::Assistant {
+                    content: format!("**{message}**{filler}"),
+                    invocations: vec![],
+                    request_id: None,
+                    usage: None,
+                }
+            }
+        }));
+        let records = events.zip(1..).map(|(event, id)| pi_rs::Record {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            run_id: None,
+            version: 3,
+            timestamp: None,
+            event,
+        });
+        pi_rs::Session::from_records(records.collect())
+            .unwrap()
+            .export_jsonl(&session)
+            .unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"theme":"dark","quietStartup":true,"terminal":{"trueColor":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &editor,
+            r#"#!/bin/sh
+printf 'EDITOR_READY\n'
+attempt=0
+while [ "$attempt" -lt 200 ]; do
+    if [ -f release-editor ]; then
+        action=$(cat release-editor)
+        rm release-editor
+        if [ "$action" = cancel ]; then
+            printf 'DISCARDED_DRAFT\n' > "$1"
+            exit 130
+        fi
+        if [ "$action" = read ]; then
+            IFS= read -r input || exit 1
+            printf '%s\n' "$input" > editor-input
+        fi
+        printf 'EDITED_DRAFT\n' > "$1"
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    sleep .05
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("VISUAL", &editor)
+            .env_remove("NO_COLOR")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--offline",
+                "--model",
+                "fixture",
+                "--tui-mode",
+                mode,
+                "--session",
+            ])
+            .arg(session);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        set_fixture_intro_seen(&command).unwrap();
+        let (master, terminal, child) = spawn_pty_child(&mut command, 12, 76);
+        drop(command);
+        // Release both PTY ends before waiting for the session leader. macOS
+        // can wait for pending terminal output during process teardown.
+        let mut process = BoundedProcess {
+            child,
+            master: Some(master),
+        };
+        let slave = terminal;
+        let master = process.master.as_mut().unwrap();
+        let tty_modes = || {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), modes.as_mut_ptr()) },
+                0
+            );
+            unsafe { modes.assume_init() }
+        };
+        let assert_full_history = |text: &str| {
+            let plain = strip_sgr(text);
+            assert!(
+                history_marker
+                    .find_iter(&plain)
+                    .map(|matched| matched.as_str())
+                    .eq(messages.iter().map(String::as_str)),
+                "unexpected transcript markers: {:?}",
+                history_marker.find_iter(&plain).collect::<Vec<_>>()
+            );
+        };
+        let assert_regular_update = |text: &str| {
+            if let Some((_, restored)) = text.rsplit_once("\x1b[3J") {
+                assert_full_history(restored);
+            } else {
+                // Without a purge the existing transcript is still in scrollback.
+                assert!(!history_marker.is_match(&strip_sgr(text)), "{text:?}");
+            }
+        };
+
+        output_until(master, |text| {
+            if !text.contains("history-23") {
+                return false;
+            }
+            if mode == "regular" {
+                let initial = text.rsplit("\x1b[3J").next().unwrap();
+                assert_full_history(initial);
+            }
+            true
+        });
+        master.write_all(b"ORIGINAL_DRAFT").unwrap();
+        output_until(master, |text| text.contains("ORIGINAL_DRAFT"));
+
+        let mut expected_draft = String::from("EDITED_DRAFT");
+        for action in ["save", "cancel", "missing"] {
+            if action == "missing" {
+                std::fs::remove_file(&editor).unwrap();
+            }
+            let fullscreen_save = mode == "fullscreen" && action == "save";
+            let open_editor: &[u8] = if fullscreen_save {
+                // Queue Ctrl+G and Enter together so the reader can decode
+                // both before the full-screen handoff.
+                b"\x07\r"
+            } else {
+                b"\x07"
+            };
+            master.write_all(open_editor).unwrap();
+            let mut output = Vec::new();
+
+            if mode == "fullscreen" && action != "missing" {
+                read_terminal_output_until(
+                    master,
+                    Duration::from_secs(10),
+                    "main-screen scrollback purge",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("\x1b[3J"),
+                    String::new,
+                );
+                let modes = tty_modes();
+                assert_eq!(modes.c_lflag & (libc::ECHO | libc::ICANON), 0);
+                assert_eq!(modes.c_oflag & libc::OPOST, 0);
+                master.write_all(b"PRIVATE_TYPEAHEAD\r").unwrap();
+            }
+
+            if action != "missing" {
+                read_terminal_output_until(
+                    master,
+                    Duration::from_secs(10),
+                    "external editor ready",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("EDITOR_READY"),
+                    String::new,
+                );
+                let output = String::from_utf8_lossy(&output);
+                let (handoff, _) = output.split_once("EDITOR_READY").unwrap();
+                if mode == "fullscreen" {
+                    let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                    assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                    assert!(main_screen.contains("\x1b[48;2;"));
+                    assert!(main_screen.contains("\r\n"));
+                    assert!(!main_screen.contains("\r\r\n"));
+                    assert!(!main_screen.contains("_DRAFT"));
+                    assert!(!main_screen.contains("PRIVATE_TYPEAHEAD"));
+                    assert_full_history(main_screen);
+                } else {
+                    assert!(!handoff.contains("\x1b[?1049l"));
+                    assert!(!handoff.contains("\x1b[3J"));
+                    assert_regular_update(handoff);
+                }
+
+                let modes = tty_modes();
+                assert_eq!(
+                    modes.c_lflag & (libc::ECHO | libc::ICANON),
+                    libc::ECHO | libc::ICANON
+                );
+                assert_ne!(modes.c_oflag & libc::OPOST, 0);
+                let editor_action = if fullscreen_save {
+                    // This line must reach the editor after the replay probe was discarded.
+                    master.write_all(b"EDITOR_INPUT\n").unwrap();
+                    "read"
+                } else {
+                    action
+                };
+                // Publish the release atomically so the editor cannot read an empty file.
+                let ready = root.path().join("ready");
+                std::fs::write(&ready, editor_action).unwrap();
+                std::fs::rename(ready, &release).unwrap();
+            }
+
+            output_until(master, |text| {
+                let resumed = if mode == "fullscreen" {
+                    let Some((handoff, resumed)) = text.split_once("\x1b[?1049h") else {
+                        return false;
+                    };
+                    if action == "missing" {
+                        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                        assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                        assert_full_history(main_screen);
+                    }
+                    resumed
+                } else {
+                    text
+                };
+                assert!(!resumed.contains("PRIVATE_TYPEAHEAD"), "{resumed:?}");
+                completed_frame(resumed, |frame| {
+                    if !frame.contains(expected_draft.as_str())
+                        || (action == "missing" && !frame.contains("Failed to launch"))
+                    {
+                        return false;
+                    }
+                    assert!(!frame.contains("DISCARDED_DRAFT"), "{frame:?}");
+                    if mode == "regular" {
+                        assert_regular_update(frame);
+                    }
+                    true
+                })
+            });
+            if fullscreen_save {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("editor-input")).unwrap(),
+                    "EDITOR_INPUT\n"
+                );
+                // The buffered Enter must not submit the edited draft. Fresh
+                // input after resume must still append to that draft.
+                master.write_all(b"-AFTER-SAVE").unwrap();
+                expected_draft.push_str("-AFTER-SAVE");
+                output_until(master, |text| {
+                    completed_frame(text, |frame| frame.contains(expected_draft.as_str()))
+                });
+            }
+            if mode == "fullscreen" && action == "cancel" {
+                // The cancelled editor did not read stdin. A fresh key must reach
+                // the existing draft without any of the replay probe.
+                master.write_all(b"-AFTER-CANCEL").unwrap();
+                expected_draft.push_str("-AFTER-CANCEL");
+                output_until(master, |text| {
+                    assert!(!text.contains("PRIVATE_TYPEAHEAD"), "{text:?}");
+                    text.contains(expected_draft.as_str())
+                });
+            }
+        }
+        assert_eq!(tty_modes().c_lflag & (libc::ECHO | libc::ICANON), 0);
+        master.write_all(b"-AFTER-FAILURE").unwrap();
+        expected_draft.push_str("-AFTER-FAILURE");
+        output_until(master, |text| text.contains(expected_draft.as_str()));
+    }
+}
+
 fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -16659,7 +17022,7 @@ else:
     frame = json.loads(sys.stdin.readline())
     assert frame['request']['type'] == 'invoke'
     print(json.dumps({'type':'ui','request':{
-        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'original','timeout':6000
+        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'PRIVATE_FORM_VALUE','timeout':6000
     }}), flush=True)
     response = json.loads(sys.stdin.readline())
     pathlib.Path('ui-reply').write_text(json.dumps(response))
@@ -16814,6 +17177,8 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
             "--no-trust",
             "--no-mcp",
             "--offline",
+            "--tui-mode",
+            "fullscreen",
             "--model",
             "fixture",
             "--endpoint",
@@ -16845,7 +17210,18 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
     master.write_all(b"exercise editor fixture\r").unwrap();
     output_until(master, |text| text.contains("EDIT EXTENSION DRAFT"));
     master.write_all(&[7]).unwrap();
-    output_until(master, |text| text.contains("EDITOR READY 110x32"));
+    output_until(master, |text| {
+        let Some((handoff, _)) = text.split_once("EDITOR READY 110x32") else {
+            return false;
+        };
+        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+        let (_, transcript) = main_screen.split_once("\x1b[3J").unwrap();
+        let plain = strip_sgr(transcript);
+        assert!(plain.contains("exercise editor fixture"), "{plain:?}");
+        assert!(!plain.contains("PRIVATE_FORM_VALUE"), "{plain:?}");
+        assert!(!plain.contains("EDIT EXTENSION DRAFT"), "{plain:?}");
+        true
+    });
     size.ws_row = 34;
     size.ws_col = 112;
     assert_eq!(
@@ -18237,6 +18613,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes,
         terminal_image_protocol_switch_preserves_regular_scrollback_without_images,
         terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload,
+        external_editor_replays_saved_images_once_on_the_main_screen,
         terminal_image_exit_replay_uses_settings_from_an_interrupted_reload,
         terminal_image_interrupt_during_reload_keeps_regular_transcript,
         initial_appearance_report_keeps_late_color_replies,
@@ -18335,6 +18712,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         bedrock_login_selects_profile_chain_and_logout,
         tree_navigation_during_streaming_restores_the_queue_before_checkout,
         vertex_login_saves_service_account_configuration,
+        external_editor_replays_the_fullscreen_transcript_once_per_launch,
         external_editor_ctrl_c_does_not_cancel_active_backend_shell,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         extension_editor_timeout_disconnects_reparented_terminal_reader,
