@@ -6046,6 +6046,78 @@ mod graph_mutation_revision_tests {
     }
 
     #[test]
+    fn experimental_scope_counts_current_rows_and_history_together() {
+        use serde_json::json;
+        use uuid::Uuid;
+
+        // Seed a legacy database before installing history triggers. The small
+        // conversation records keep even 100,001 rows well below the byte cap.
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE durable_store_meta (
+                id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version>=0));
+            INSERT INTO durable_store_meta VALUES(1, 99997);
+            CREATE TABLE durable_store_entries (
+                key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL,
+                version INTEGER NOT NULL CHECK(version>0)) WITHOUT ROWID;
+            WITH RECURSIVE numbers(n) AS (
+                VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<99998
+            ), conversations(id, version) AS (
+                SELECT printf('00000000-0000-0000-0000-%012x',n), n-1 FROM numbers
+            )
+            INSERT INTO durable_store_entries
+            SELECT CAST('runtime/conversation/' || id AS BLOB),
+                   CAST('{"id":"' || id || '"}' AS BLOB), version FROM conversations;"#,
+        )
+        .unwrap();
+        let store = Store::initialize(db, false, true).unwrap();
+        let root = Uuid::from_u128(1);
+        let key = [b"durable/task/".as_slice(), root.as_bytes()].concat();
+        let task = json!({"id":root,"owner":{"Conversation":Uuid::from_u128(2)}});
+        let put = |key, value| Mutation::Put { key, value };
+        store
+            .commit(&[], &[put(key.clone(), serde_json::to_vec(&task).unwrap())])
+            .unwrap();
+
+        let probe = |revision, marker: &[u8], allowed| {
+            let check = Check {
+                key: key.clone(),
+                expected: Expected::GraphUnchangedSince { root, revision },
+            };
+            let result = store.commit(&[check], &[put(marker.to_vec(), vec![1])]);
+            if allowed {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Error::Conflict { key: k }) if k == key));
+            }
+            assert_eq!(store.get(marker).unwrap().is_some(), allowed);
+        };
+
+        // Every insertion adds one unrelated conversation and one history row.
+        // Probe both sides of the limit with and without that history row.
+        for n in 99_999..=100_001 {
+            let before = store.graph_history_v2_revision().unwrap();
+            let id = Uuid::from_u128(n);
+            let name = format!("runtime/conversation/{id}").into_bytes();
+            let value = serde_json::to_vec(&json!({"id":id})).unwrap();
+            store.commit(&[], &[put(name, value)]).unwrap();
+            let after = store.graph_history_v2_revision().unwrap();
+            assert_eq!(after, before + 1);
+            if n < 100_001 {
+                probe(before, format!("history/{n}").as_bytes(), n == 99_999);
+            }
+            if n > 99_999 {
+                probe(after, format!("current/{n}").as_bytes(), n == 100_000);
+            }
+        }
+
+        store
+            .commit(&[], &[put(b"plain".to_vec(), vec![2])])
+            .unwrap();
+        assert_eq!(store.get(b"plain").unwrap().unwrap().value, [2]);
+    }
+
+    #[test]
     fn experimental_history_pruning_rejects_old_boundaries() {
         use serde_json::json;
         let store = Store::memory().unwrap();

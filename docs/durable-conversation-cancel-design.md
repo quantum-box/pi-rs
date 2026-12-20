@@ -558,6 +558,35 @@ the original boundary and the recorded receipt. Reconcile external effects
 before retrying. A fresh boundary can miss intervening changes. If a rollback
 is necessary, account for writes since the backup before switching stores.
 
+### Image and row limits
+
+On `6437dae40`, a Code Mode image result made the scan budget relevant
+even with two conversations. The drill used a 3,339,667-byte PNG, a
+loopback adapter and a process restart after the image was persisted.
+Each conversation had four tasks. The second conversation used the same
+image bytes. The copies were migrated to v4. There was no graph history
+after the boundary. On each copy, one connection alternated 24 ordinary
+800-byte writes with 24 writes checked by `GraphUnchangedSince`.
+
+| Layout | Current graph rows | Key and value bytes | Ordinary writes accepted | Checked writes accepted |
+| --- | ---: | ---: | ---: | ---: |
+| First conversation only | 5 | 8,913,392 | 24 / 24 | 24 / 24 |
+| Both conversations together | 10 | 17,827,005 | 24 / 24 | 0 / 24 |
+| Second workload started in a separate database | 5 | 8,913,619 | 24 / 24 | 24 / 24 |
+
+All 24 rejected writes returned a conflict and left their target keys
+absent. The result depends on the serialized graph size across the entire
+database. It does not imply a fixed limit on the number of images. Keep
+related tasks and conversations in the same store when they share ownership
+or must commit atomically. The separate-store trial started from an empty
+database and did not split existing state.
+
+An independent test with minimal task and conversation records kept the
+scan below 11 MiB. The check accepted 100,000 rows and refused 100,001,
+both for current rows alone and when one row came from history. Ordinary
+writes still succeeded. Run the regression test with
+`cargo test -p durable-store --all-features --lib experimental_scope_counts_current_rows_and_history_together`.
+
 ### Migration and restore drill
 
 On Unix, `durable-graph-rehearsal` takes a standard Durable database or a
