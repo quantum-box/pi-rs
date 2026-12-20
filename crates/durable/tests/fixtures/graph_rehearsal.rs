@@ -41,23 +41,19 @@ pub fn selected(directory: &Path) -> PathBuf {
     let mode =
         std::env::var("PI_GRAPH_REHEARSAL_VARIANT").expect("migrated or restored variant required");
     let (name, protocol) = match mode.as_str() {
-        "migrated" => {
-            assert!(
-                cfg!(all(
-                    feature = "experimental-graph-scope",
-                    feature = "experimental-graph-revision"
-                )),
-                "migrated proof requires both graph features"
-            );
-            ("migrated-v4.sqlite", Some(4))
+        "migrated"
+            if !cfg!(all(
+                feature = "experimental-graph-scope",
+                feature = "experimental-graph-revision"
+            )) =>
+        {
+            panic!("migrated proof requires both graph features")
         }
-        "restored" => {
-            assert!(
-                !cfg!(feature = "experimental-graph-revision"),
-                "restored proof requires the standard build"
-            );
-            ("restored-default.sqlite", None)
+        "migrated" => ("migrated-v4.sqlite", Some(4)),
+        "restored" if cfg!(feature = "experimental-graph-revision") => {
+            panic!("restored proof requires the standard build")
         }
+        "restored" => ("restored-default.sqlite", None),
         _ => panic!("variant must be migrated or restored"),
     };
     check_protocol(&directory.join("backup-default.sqlite"), None);

@@ -816,6 +816,233 @@ async fn unrelated_denials_and_declared_tool_validation_keep_their_diagnostics()
     }
 }
 
+struct ImageOperation(Arc<AtomicUsize>);
+
+impl ImageOperation {
+    fn image() -> serde_json::Value {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        // A one-pixel GIF with a comment extension large enough to cross 64 KiB.
+        let mut gif = STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==")
+            .unwrap();
+        assert_eq!(gif.pop(), Some(0x3b));
+        gif.extend([0x21, 0xfe]);
+        for _ in 0..200 {
+            gif.push(255);
+            gif.extend([b'x'; 255]);
+        }
+        gif.extend([0, 0x3b]);
+        serde_json::json!({"type":"image","mimeType":"image/gif","data":STANDARD.encode(gif)})
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for ImageOperation {
+    fn spec(&self) -> ToolSpec {
+        Child(pi_rs_core::CODE_MODE_MODEL_OPERATION, self.0.clone()).spec()
+    }
+
+    async fn invoke(&self, input: serde_json::Value, _: ToolContext) -> Outcome {
+        let data = match input["action"].as_str() {
+            Some("resolve") => serde_json::json!(true),
+            Some("generateImages") => {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                serde_json::json!({"provider":"local","model":"test","stopReason":"stop",
+                    "timestamp":0,"output":[Self::image()]})
+            }
+            _ => panic!("unexpected model operation"),
+        };
+        Outcome::Structured {
+            data,
+            attachments: vec![],
+        }
+    }
+}
+
+// Even with a valid startup snapshot, an ordinary nested call must not
+// inherit the allowance for a journalled Code Mode generation.
+struct OrdinaryImageCall;
+
+#[async_trait::async_trait]
+impl Tool for OrdinaryImageCall {
+    fn spec(&self) -> ToolSpec {
+        UnrelatedToolNamedCodemode.spec()
+    }
+    fn reaches_tools(&self) -> bool {
+        true
+    }
+    async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+        unreachable!()
+    }
+    async fn invoke_with_host(
+        &self,
+        _: serde_json::Value,
+        _: ToolContext,
+        _: Option<&pi_rs_core::ExtensionState>,
+        host: Arc<dyn pi_rs_core::ToolHost>,
+    ) -> Outcome {
+        host.code_mode_start(pi_rs_core::CodeModeStart {
+            fingerprint: "ordinary".into(),
+            registered_discovery: false,
+            mcp_search_names: None,
+            script_tool_namespaces: None,
+            started_at_millis: 1,
+            random_seed: 0,
+            timeout_millis: None,
+            max_output_tokens: 64,
+            tools: host.tools(),
+            namespaces: vec![],
+            output_schemas: Default::default(),
+            store: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+        host.call(
+            pi_rs_core::CODE_MODE_MODEL_OPERATION,
+            serde_json::json!({"action":"generateImages"}),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn ordinary_nested_model_call_keeps_the_durable_result_limit() {
+    check_generated_image(Arc::new(OrdinaryImageCall), true, false).await;
+}
+
+#[tokio::test]
+async fn checkpointable_codemode_preserves_large_generated_image_and_unsafe_receipt() {
+    for replay_safe in [true, false] {
+        check_generated_image(script_tool(), replay_safe, true).await;
+    }
+}
+
+async fn check_generated_image(parent: Arc<dyn Tool>, replay_safe: bool, journalled: bool) {
+    use pi_rs_durable::{
+        async_task_tool::{
+            ReplaySafeAuthorization, UnsafeDurableAuthorization, checkpointable_leaf,
+            checkpointable_tool, read_unsafe_durable_receipts,
+            register_conversation_replay_safe_durable_tool,
+            register_conversation_unsafe_durable_tool,
+        },
+        runtime::Scheduler,
+        task_scheduler::Registry,
+        task_store::TaskStore,
+    };
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("db");
+    let m = model_with_arguments(
+        "codemode",
+        r#"{"code":"const r = await models.generateImages({provider:'local',id:'test'}, {input:[{type:'text',text:'draw'}]}); image(r.output[0]);"}"#,
+    );
+    let mut registry = Registry::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let tool = checkpointable_leaf(Arc::new(ImageOperation(calls.clone())));
+    let operation = if replay_safe {
+        register_conversation_replay_safe_durable_tool(
+            &mut registry,
+            tool,
+            "fixture-image",
+            1,
+            vec![],
+            ReplaySafeAuthorization::host_attests_replay_safe(),
+        )
+    } else {
+        register_conversation_unsafe_durable_tool(
+            &mut registry,
+            tool,
+            "fixture-image",
+            1,
+            vec![],
+            UnsafeDurableAuthorization::interruption_requires_reconciliation(),
+        )
+    }
+    .unwrap();
+    let root = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        checkpointable_tool(parent, Duration::from_secs(30)),
+        "image-script",
+        1,
+        vec![operation.clone()],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut scheduler = Scheduler::open_paused(
+        &path,
+        Options {
+            model: m,
+            tools: vec![root.register(), operation.register()],
+            restart_limit: 3,
+            max_turns: 2,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+    )
+    .unwrap();
+    let _driver = scheduler.start_tasks(registry).unwrap();
+    let id = scheduler.create_conversation(config()).unwrap();
+    scheduler
+        .select_model_tools(id, Some(vec!["codemode".into()]))
+        .unwrap();
+    scheduler.submit(id, None, "go".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), scheduler.wait(id))
+        .await
+        .unwrap()
+        .unwrap();
+    let conversation = scheduler.conversation(id).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let store = durable_store::Store::open(path).unwrap();
+    let child = TaskStore::new(&store)
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.task.input()["action"] == "generateImages")
+        .unwrap();
+    if !journalled {
+        assert!(
+            matches!(child.task.state(), pi_rs_durable::task::TaskState::Failed(reason) if reason == "durable result too large")
+        );
+        return;
+    }
+    let [result] = conversation.tool_results.as_slice() else {
+        panic!("expected one tool result")
+    };
+    let message = tool_message(&conversation.messages, "one");
+    assert!(
+        !result.is_error,
+        "{}",
+        message.chars().take(560).collect::<String>()
+    );
+    assert!(result.metadata_truncated && result.structured_output.is_none());
+    let output = pi_rs_core::project_tool_output_images(message, Some(true)).unwrap();
+    let (envelope, _) = pi_rs_core::tool_output_envelope(message).unwrap();
+    let saved = envelope["data"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .flat_map(str::lines)
+        .find_map(|line| line.strip_prefix("Image saved to "))
+        .unwrap();
+    std::fs::remove_file(saved).unwrap();
+    let image = ImageOperation::image();
+    assert!(output.blocks.contains(&image));
+    let receipts = read_unsafe_durable_receipts(&store, child.task.id()).unwrap();
+    if replay_safe {
+        assert!(receipts.is_empty());
+        return;
+    }
+    let [receipt] = receipts.as_slice() else {
+        panic!("expected one generation receipt")
+    };
+    let Outcome::Structured { data, .. } = &receipt.outcome else {
+        panic!("missing image receipt")
+    };
+    assert!(data["output"][0] == image);
+}
+
 #[tokio::test]
 async fn checkpointable_codemode_uses_its_authorized_namespace_catalog() {
     use pi_rs_durable::{

@@ -879,8 +879,26 @@ settlement and requests cancellation through the Tool context. A tool that
 ignores cancellation or spawns detached work can delay shutdown or continue work;
 the host is responsible for ensuring replay safety and joining its own work.
 Tool results and the combined normalized-arguments/checkpoint record are each
-limited to 64 KiB, and waits to 256
-distinct direct children. A durable tool cannot itself complete with `Pending`
+limited to 64 KiB. Waits support up to 256 distinct direct children.
+
+In a conversation, an unhooked Code Mode script can return inline images via
+`image(block)`. Its `content` array and the nested `pi_model_operation` result's
+`output` array for `generateImages` each have a separate allowance of 4,718,592
+base64 bytes per result, shared by all images in that array. Only the `data`
+strings of validated image blocks count towards this allowance. Text, image
+headers, attachments and other fields still share the 64 KiB limit. The
+optional result metadata can be truncated independently. In that case, read
+the images from the stored tool message with `pi_rs_core::project_tool_output_images`.
+The allowance requires the script's startup snapshot. A generation must also
+match a journalled call and its keyed child. A direct call to a tool with
+the same name gets the ordinary limit. If an unsafe generation stops after
+the receipt commits but before task settlement, check
+`read_unsafe_durable_receipts` before retrying. For image payloads exceeding
+64 KiB the error provides the child ID in place of the image data. If generation
+exceeds the aggregate limit, a receipt may be absent. Check the provider
+before issuing another request.
+
+A durable tool cannot itself complete with `Pending`
 or `Unknown`; those values returned by a child are exposed as uncertain child
 results. A failed unsafe child is conservatively reported as `Uncertain`,
 including its captured outcome when available; a cancelled unsafe child with
@@ -968,7 +986,9 @@ parent's unsafe-descendant reconciliation fence still applies. A returned Park p
 and can be read using `read_unsafe_durable_park_evidence`, including when abort
 prevents settlement. It may contain external job identifiers, but is evidence
 only: it does not mean the child or park committed and cannot authorize wake.
-Receipts and Park proposals are bounded to 64 KiB. A process loss before
+Receipts and Park proposals are bounded to 64 KiB. The receipt of an unhooked
+conversation image-generation child has the same separate allowance for inline
+images as its result. Park proposals keep their original limit. A process loss before
 the result has been returned and durably captured cannot retain that result;
 effects require destination-side reconciliation. A Tool may ignore cancellation
 or detach work, and this API has no parked cancellation callback, so hosts must

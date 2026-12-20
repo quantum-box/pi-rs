@@ -7,6 +7,8 @@ use crate::task::Task;
 use pi_rs_core::{Outcome, Tool, ToolSpec};
 use std::{collections::BTreeMap, sync::Arc};
 
+mod image_result;
+pub(crate) use image_result::ResultBudget;
 mod replay_safe;
 pub(crate) use replay_safe::invalid_raw_checkpoint;
 pub(crate) use replay_safe::validate_content_hook_result;
@@ -18143,6 +18145,7 @@ mod tests {
             &intent,
             &intent_key,
             &Outcome::Succeeded("known external outcome".into()),
+            Default::default(),
         )
         .unwrap();
         store.commit(&checks, &mutations).unwrap();
@@ -18343,6 +18346,7 @@ mod tests {
             &intent,
             &key,
             &Outcome::Succeeded("late evidence".into()),
+            Default::default(),
         )
         .unwrap();
         store.commit(&checks, &mutations).unwrap();
@@ -18511,8 +18515,14 @@ mod tests {
             let entry = store.get(&key).unwrap().unwrap();
             let intent: Task = serde_json::from_slice(&entry.value).unwrap();
             let expected = Outcome::Succeeded("joined late Tool outcome".into());
-            let (checks, mutations) =
-                unsafe_park_proof::prepare_receipt(store, &intent, &key, &expected).unwrap();
+            let (checks, mutations) = unsafe_park_proof::prepare_receipt(
+                store,
+                &intent,
+                &key,
+                &expected,
+                Default::default(),
+            )
+            .unwrap();
             store.commit(&checks, &mutations).unwrap();
             let receipt = read_unsafe_durable_receipts(store, id).unwrap();
             assert_eq!(receipt.len(), 1);
@@ -18576,6 +18586,7 @@ mod tests {
             &intent,
             &key,
             &Outcome::Succeeded("late known result".into()),
+            Default::default(),
         )
         .unwrap();
         store.commit(&checks, &mutations).unwrap();
@@ -19056,6 +19067,7 @@ mod tests {
             &intent,
             &key,
             &Outcome::Succeeded("external evidence".into()),
+            Default::default(),
         )
         .unwrap();
         store.commit(&checks, &mutations).unwrap();
@@ -19117,6 +19129,7 @@ mod tests {
             &intent,
             &key,
             &Outcome::Succeeded("external result".into()),
+            Default::default(),
         )
         .unwrap();
         store.commit(&checks, &mutations).unwrap();
