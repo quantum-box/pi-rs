@@ -12986,6 +12986,7 @@ fn patterns_for_scope_rows(
     patterns: &[String],
     catalogs: &[super::model_selection::Catalog],
     mut remaining: &[(String, String)],
+    fallback: impl Fn(&str, &str) -> String,
 ) -> Vec<String> {
     use super::model_selection::scoped_choices;
 
@@ -13027,8 +13028,8 @@ fn patterns_for_scope_rows(
             edited.push(patterns[index].clone());
             matches[index] = None;
             count
-        } else if let Some((_, pattern)) = remaining.first() {
-            edited.push(pattern.clone());
+        } else if let Some((id, pattern)) = remaining.first() {
+            edited.push(fallback(id, pattern));
             1
         } else {
             break;
@@ -13065,12 +13066,22 @@ fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
                         .model_scope
                         .iter()
                         .find(|choice| choice.qualified() == *id)
-                        .filter(|choice| !scope_has_literal_tag(choice, catalog))
                         .map_or_else(|| id.clone(), ScopedChoice::pattern);
                     (id.clone(), pattern)
                 })
                 .collect();
-            patterns = patterns_for_scope_rows(&patterns, &catalogs, &rows);
+            // A glob can still supply a level when the equivalent literal
+            // would name another model. Only disambiguate fallback rows.
+            patterns = patterns_for_scope_rows(&patterns, &catalogs, &rows, |id, pattern| {
+                if catalog
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(pattern))
+                {
+                    id.to_owned()
+                } else {
+                    pattern.to_owned()
+                }
+            });
             let mut seen = BTreeSet::new();
             patterns.retain(|pattern| seen.insert(pattern.clone()));
         }
@@ -13137,7 +13148,9 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         }
     }
 
-    let mut edited = patterns_for_scope_rows(&patterns, &catalogs, &remaining);
+    let mut edited = patterns_for_scope_rows(&patterns, &catalogs, &remaining, |_, pattern| {
+        pattern.to_owned()
+    });
     // An earlier pattern can shadow the thinking level of every current
     // match. Resolve each retained pattern on its own before clearing the scope.
     if picker.model_scope_enabled_all_by_edit()
@@ -24174,7 +24187,8 @@ exit {exit}
         const REMOVED: &str = "qwen-token-plan-individual/qwen3.6-flas1";
         const LITERAL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
         const OPENROUTER: &str = "openrouter/openai/gpt-5.6-sol";
-        const OPENROUTER_SCOPE: &str = "openrouter/openai/gpt-5.6-*:low";
+        const OPENROUTER_SCOPE: &str = "openrouter/openai/gpt-5.6-so?:low";
+        const OPENROUTER_TAG: &str = "openrouter/openai/gpt-5.6-sol:low";
         const OPENAI: &str = "openai/gpt-6.2-sol";
 
         let directory = tempfile::tempdir().unwrap();
@@ -24182,7 +24196,7 @@ exit {exit}
         let mut args = Cli::parse_from(["pi", "--offline"]);
         args.settings =
             crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
-        let models = [BASE, REMOVED, LITERAL, OPENROUTER, OPENAI]
+        let models = [BASE, REMOVED, LITERAL, OPENROUTER, OPENROUTER_TAG, OPENAI]
             .map(str::to_owned)
             .to_vec();
         let catalogs = catalogs_from_references(&args, &models);
@@ -24216,6 +24230,7 @@ exit {exit}
             .strings("enabledModels");
         assert!(saved.iter().any(|pattern| pattern == OPENROUTER_SCOPE));
         args.resolve_model_scope(saved, &catalogs);
+        assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
         assert_eq!(
             args.model_scope
                 .iter()
