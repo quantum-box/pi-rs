@@ -69,7 +69,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # A cold macOS job can take 103 minutes before adding MCP discovery.
     # Allow for the serial MCP suite, terminal checks and SDK examples.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || matrix.os == 'macos-latest' && 165 || 90 }}
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 60 || matrix.os == 'macos-latest' && 165 || 90 }}
     strategy:
       fail-fast: false
       matrix:

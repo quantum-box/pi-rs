@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 
 
 def wait_for(path, timeout):
@@ -1533,6 +1534,63 @@ def check_live_thinking_during_input(cli, via_command):
                     worker.reader.join()
 
 
+def check_terminal_live_model_during_discovery(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="list")
+        shell = {"command": "printf '%s/%s/%s' \"$PI_PROVIDER\" \"$PI_MODEL\" \"$PI_REASONING_LEVEL\""}
+        with model_fixture(root, calls=[("bash", shell)]) as (endpoint, requests, first_request, _, _):
+            (root / "models.json").write_text(json.dumps({"providers": {"fixture": {
+                "api": "openai-completions", "baseUrl": endpoint, "apiKey": "loopback-fixture",
+                "models": [
+                    {"id": model, "reasoning": True,
+                     "thinkingLevelMap": {"low": "low", "high": "high"}}
+                    for model in ("original", "selected")
+                ],
+            }}}))
+            args = command(cli, root, endpoint, provider="fixture", model="original") + [
+                "--terminal-managed-worker", "--thinking", "low", "--no-approve",
+                "--session", str(root / "session.jsonl"), "serve",
+            ]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+            ) as process:
+                worker = Worker(process)
+                try:
+                    worker.expect("backend_ready")
+                    wait_for(root / "gated", 8)
+                    worker.send(type="prompt", content="Run the shell probe")
+                    worker.expect("agent_started")
+                    selection = str(uuid.uuid4())
+                    worker.send(type="select_live_model", id=selection, provider="fixture",
+                                model="selected", thinking="high", reported_thinking=True)
+                    reply = worker.expect("response", lambda event: event.get("id") == selection)
+                    assert reply["success"], reply
+                    assert not first_request.is_set(), requests
+
+                    (root / "release").touch()
+                    settled = worker.expect("agent_settled")
+                    assert settled["success"], settled
+                    process.stdin.close()
+                    assert process.wait(timeout=5) == 0
+
+                    assert len(requests) == 2, requests
+                    for released, request in requests:
+                        assert released and "mcp__slow__hello" in offered(request), request
+                        assert request["model"] == "selected", request
+                        assert request["reasoning_effort"] == "high", request
+                    tool_result = next(message for message in requests[1][1]["messages"]
+                                       if message["role"] == "tool")
+                    assert "fixture/selected/high" in json.dumps(tool_result["content"]), tool_result
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+                    worker.reader.join()
+
+
 def assert_failure_detail(detail, after_reconnect=False):
     screen = json.dumps(detail, ensure_ascii=False)
     assert "Status · failed" in screen, detail
@@ -3015,5 +3073,7 @@ if __name__ == "__main__":
             check_handled_input(cli, scenario)
         elif scenario in ("live-thinking-prompt", "live-thinking-extension"):
             check_live_thinking_during_input(cli, via_command=scenario == "live-thinking-extension")
+        elif scenario == "terminal-live-model":
+            check_terminal_live_model_during_discovery(cli)
         else:
             check(cli, scenario)

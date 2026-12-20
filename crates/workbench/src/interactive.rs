@@ -922,6 +922,7 @@ struct DiscoveredModelNames {
     models: Vec<String>,
     provider_count: Option<usize>,
     llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
+    restore_catalogs: Vec<super::CompleteCatalog>,
 }
 
 struct ModelDiscovery {
@@ -2244,12 +2245,22 @@ impl View {
     fn refresh_catalog_picker(&mut self, args: &mut Cli, updated_provider: Option<&str>) {
         let models = self.cached_model_picker_rows(args);
         if !args.model_scope_patterns.is_empty() {
-            let catalogs = super::model_selection::catalogs_from_references(args, &models);
-            args.model_scope = super::model_selection::scoped_choices(
-                args.model_scope_patterns.iter().map(String::as_str),
-                &catalogs,
-            )
-            .0;
+            let mut catalogs = super::model_selection::catalogs_from_references(args, &models);
+            // An unconfirmed Qwen default belongs to its scope even when it has no picker row.
+            for choice in &args.model_scope {
+                if args.is_retired_qwen_relay_model(&choice.provider, &choice.model) {
+                    args.include_unconfirmed_qwen_default_in_scope(
+                        &choice.provider,
+                        &choice.model,
+                        &mut catalogs,
+                    );
+                }
+            }
+            if updated_provider == Some("openrouter") {
+                openrouter_catalog::refresh_model_scope(args, &mut catalogs);
+            } else {
+                args.resolve_model_scope(args.model_scope_patterns.clone(), &catalogs);
+            }
         }
         let Some(picker) = &self.picker else {
             return;
@@ -4617,9 +4628,17 @@ impl View {
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
         selected
+            .model_scope_matches
+            .clone_from(&args.model_scope_matches);
+        selected
+            .complete_catalogs
+            .clone_from(&args.complete_catalogs);
+        selected
             .model_scope_patterns
             .clone_from(&args.model_scope_patterns);
+        let relay_model_override = selected.model_profiles.relay_model_override.take();
         selected.model_profiles.clone_from(&args.model_profiles);
+        selected.model_profiles.relay_model_override = relay_model_override;
         selected
             .openrouter_session_catalog
             .clone_from(&args.openrouter_session_catalog);
@@ -4709,9 +4728,12 @@ impl View {
                     .splice(0..0, previous.selection_events);
             }
             let saved = match choice.persist {
-                Some(SelectionDefault::Model) => {
-                    save_default_model(args, &choice.selected.provider, &choice.selected.model)
-                }
+                Some(SelectionDefault::Model) => save_default_model(
+                    args,
+                    &choice.selected.provider,
+                    &choice.selected.model,
+                    choice.selected.recorded_model(),
+                ),
                 Some(SelectionDefault::Thinking(level)) => {
                     args.settings.set_user("defaultThinkingLevel", json!(level))
                 }
@@ -4739,6 +4761,7 @@ impl View {
         args.endpoint = selected.endpoint;
         args.thinking = selected.thinking;
         args.thinking_profile = selected.thinking_profile;
+        args.model_profiles.relay_model_override = selected.model_profiles.relay_model_override;
         if openrouter_catalog::reconcile_route(args, previous) {
             self.adopt_openrouter_catalog(args);
         }
@@ -8078,7 +8101,7 @@ fn slash(
             if let Some(directory) = next.session.parent() {
                 std::fs::create_dir_all(directory)?;
             }
-            initialize_session(&mut next)?;
+            initialize_session(&mut next, true)?;
             view.restore(&next)?;
             view.clear_extension_chrome();
             next.session_transition = Some(pi_rs::SessionStartReason::New);
@@ -9023,8 +9046,12 @@ async fn run_terminal(
                     models,
                     provider_count,
                     llama_chat,
+                    restore_catalogs,
                 })) => {
                     view.model_list = None;
+                    for catalog in restore_catalogs {
+                        args.remember_advertised_models(catalog);
+                    }
                     if let Some(catalog) = llama_chat {
                         args.llama_chat_catalog = Some(catalog);
                     }
@@ -10716,7 +10743,7 @@ async fn run_terminal(
                                                 .as_ref()
                                                 .filter(|pending| {
                                                     pending.session == args.session
-                                                        && pending.model == args.model
+                                                        && pending.model == args.recorded_model()
                                                         && pending.provider.as_deref()
                                                             == args.recorded_provider()
                                                 })
@@ -10733,7 +10760,7 @@ async fn run_terminal(
                                                 provider: args
                                                     .recorded_provider()
                                                     .map(str::to_owned),
-                                                model: args.model.clone(),
+                                                model: args.recorded_model().to_owned(),
                                                 level: effective,
                                                 previous_level,
                                             });
@@ -11761,15 +11788,56 @@ fn model_scope_picker(args: &Cli, models: Vec<String>) -> Picker {
     Picker::scoped_models(args.provider.id(), models, enabled, presentation)
 }
 
+fn scope_has_literal_tag(choice: &super::model_selection::ScopedChoice, models: &[String]) -> bool {
+    if choice.thinking.is_none() {
+        return false;
+    }
+    // A relay may advertise the same spelling with different casing.
+    let pattern = choice.pattern();
+    models.iter().any(|id| id.eq_ignore_ascii_case(&pattern))
+}
+
 fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
     use super::model_selection::{ScopedChoice, catalogs_from_references, scoped_choices};
 
     if !args.has_model_scope() {
         return models.to_vec();
     }
-    let catalogs = catalogs_from_references(args, models);
     let mut enabled = Vec::new();
     let mut seen = BTreeSet::new();
+    if !args.model_scope.is_empty() && !args.model_scope_patterns.is_empty() {
+        // Show the session's actual cycle order. Re-resolving display names
+        // here can enable a different relay from the one selected by Ctrl+P.
+        // Keep unavailable patterns in their original positions as well.
+        let available: BTreeSet<_> = models.iter().map(String::as_str).collect();
+        // When a thinking suffix now spells another model's literal ID,
+        // show the original ID even if its row is no longer available.
+        let row = |choice: &ScopedChoice| {
+            let id = choice.qualified();
+            (available.contains(id.as_str()) || scope_has_literal_tag(choice, models)).then_some(id)
+        };
+        let current: Vec<_> = args.model_scope.iter().filter_map(row).collect();
+        let mut remaining = current.as_slice();
+        for pattern in &args.model_scope_patterns {
+            let matches: BTreeSet<_> = args
+                .model_scope_matches
+                .get(pattern)
+                .into_iter()
+                .flatten()
+                .filter_map(row)
+                .collect();
+            if matches.is_empty() {
+                enabled.push(pattern.clone());
+            } else if let Some(last) = remaining.iter().rposition(|id| matches.contains(id)) {
+                enabled.extend_from_slice(&remaining[..=last]);
+                remaining = &remaining[last + 1..];
+            }
+        }
+        enabled.extend_from_slice(remaining);
+        enabled.retain(|id| seen.insert(id.clone()));
+        return enabled;
+    }
+    let catalogs = catalogs_from_references(args, models);
     for pattern in model_scope_patterns(args) {
         let choices = scoped_choices([pattern.as_str()], &catalogs).0;
         if choices.is_empty() {
@@ -12066,19 +12134,26 @@ fn select_model(
 }
 
 fn save_current_default_model(args: &mut Cli) -> Result<()> {
-    save_default_model(args, &args.provider.clone(), &args.model.clone())
+    let provider = args.provider.clone();
+    let model = args.model.clone();
+    let default_model = args.recorded_model().to_owned();
+    save_default_model(args, &provider, &model, &default_model)
 }
 
-fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -> Result<()> {
-    let qualified = format!("{}/{model}", provider.id());
+fn save_default_model(
+    args: &mut Cli,
+    provider: &super::Provider,
+    model: &str,
+    default_model: &str,
+) -> Result<()> {
+    let qualified = format!("{}/{default_model}", provider.id());
     let add_to_scope = args.has_model_scope()
-        && !args
-            .model_scope
-            .iter()
-            .any(|choice| &choice.provider == provider && choice.model == model);
+        && !args.model_scope.iter().any(|choice| {
+            &choice.provider == provider && (choice.model == model || choice.model == default_model)
+        });
     let mut values = vec![
         ("defaultProvider".into(), json!(provider.id())),
-        ("defaultModel".into(), json!(model)),
+        ("defaultModel".into(), json!(default_model)),
     ];
     if add_to_scope {
         let mut enabled = args.settings.strings("enabledModels");
@@ -12093,15 +12168,19 @@ fn save_default_model(args: &mut Cli, provider: &super::Provider, model: &str) -
     }
     args.settings.set_user_values(&values)?;
     if add_to_scope {
-        if !args.model_scope_patterns.is_empty() && !args.model_scope_patterns.contains(&qualified)
-        {
-            args.model_scope_patterns.push(qualified);
-        }
-        args.model_scope.push(super::model_selection::ScopedChoice {
+        let choice = super::model_selection::ScopedChoice {
             provider: provider.clone(),
             model: model.into(),
             thinking: None,
-        });
+        };
+        if !args.model_scope_patterns.is_empty() {
+            if !args.model_scope_patterns.contains(&qualified) {
+                args.model_scope_patterns.push(qualified.clone());
+            }
+            args.model_scope_matches
+                .insert(qualified, vec![choice.clone()]);
+        }
+        args.model_scope.push(choice);
     }
     Ok(())
 }
@@ -12156,30 +12235,32 @@ fn prepare_model_cycle(
     reverse: bool,
     mode: crate::ModelChangeMode,
 ) -> Result<Option<Cli>> {
-    next_cycle_model(current, catalog_owner, models, reverse)
-        .map(|choice| {
-            current.prepare_model_change(
-                choice.provider,
-                choice.model,
-                choice.thinking,
-                pi_rs::ModelSelectSource::Cycle,
-                mode,
-            )
-        })
-        .transpose()
+    cycle_candidates(current, catalog_owner, models).prepare(current, reverse, mode, || Ok(()))
 }
 
+#[cfg(test)]
 fn next_cycle_model(
     current: &Cli,
     catalog_owner: &Cli,
     models: &[String],
     reverse: bool,
 ) -> Option<super::model_selection::ScopedChoice> {
-    use super::model_selection::{ScopedChoice, next_model, qualified_model};
+    let mut candidates = cycle_candidates(current, catalog_owner, models);
+    candidates.filter_destination(current, None);
+    candidates.next(current, reverse)
+}
 
-    let mut choices = if current.has_model_scope() {
-        current.model_scope.clone()
-    } else {
+fn cycle_candidates(
+    current: &Cli,
+    catalog_owner: &Cli,
+    models: &[String],
+) -> super::model_selection::CycleCandidates {
+    use super::model_selection::{CycleCandidates, ScopedChoice, qualified_model};
+
+    if current.has_model_scope() {
+        return CycleCandidates::for_scope(current);
+    }
+    let choices = {
         // Discovery results belong to the settled selection.
         let mut rebased;
         let models = if current.model_profiles.openrouter_snapshot()
@@ -12201,8 +12282,10 @@ fn next_cycle_model(
             })
             .collect()
     };
-    openrouter_catalog::filter_cycle_candidates(current, &mut choices);
-    next_model(current, &choices, reverse)
+    CycleCandidates {
+        choices,
+        ..Default::default()
+    }
 }
 
 fn model_cycle_status(args: &Cli, reasoning: Option<bool>) -> String {
@@ -12826,6 +12909,7 @@ fn start_model_picker(args: &Cli, view: &mut View, intent: ModelListIntent) {
 }
 
 fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
+    let generation = super::rpc::next_model_generation(args);
     let args = args.clone();
     let thinking = matches!(intent, ModelListIntent::ThinkingSettings);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -12851,6 +12935,12 @@ fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
             let llama_chat = catalogs
                 .iter()
                 .find_map(|catalog| catalog.llama_chat.clone());
+            let restore_catalogs = catalogs
+                .iter()
+                .filter_map(|catalog| {
+                    super::model_selection::restorable_catalog(&args, catalog, generation)
+                })
+                .collect();
             let mut models: Vec<_> = catalogs
                 .into_iter()
                 .flat_map(|catalog| {
@@ -12869,6 +12959,7 @@ fn start_model_discovery(args: &Cli, view: &mut View, intent: ModelListIntent) {
                 models,
                 provider_count,
                 llama_chat,
+                restore_catalogs,
             })
         })();
         let _ = sender.send(result);
@@ -12891,8 +12982,110 @@ fn model_scope_patterns(args: &Cli) -> Vec<String> {
     }
 }
 
+fn patterns_for_scope_rows(
+    patterns: &[String],
+    catalogs: &[super::model_selection::Catalog],
+    mut remaining: &[(String, String)],
+    fallback: impl Fn(&str, &str) -> String,
+) -> Vec<String> {
+    use super::model_selection::scoped_choices;
+
+    let mut matches: Vec<_> = patterns
+        .iter()
+        .map(|pattern| {
+            let choices = scoped_choices([pattern.as_str()], catalogs).0;
+            let rows = if choices.is_empty() {
+                vec![(pattern.clone(), pattern.clone())]
+            } else {
+                choices
+                    .iter()
+                    .map(|choice| (choice.qualified(), choice.pattern()))
+                    .collect()
+            };
+            Some(rows)
+        })
+        .collect();
+    let mut emitted = BTreeSet::new();
+    let mut edited = Vec::new();
+    loop {
+        // Scope resolution gives each model to its first matching pattern.
+        // A kept pattern only needs to describe the rows not already emitted.
+        let retained = matches.iter().enumerate().find_map(|(index, rows)| {
+            let mut count = 0;
+            for row in rows
+                .as_ref()?
+                .iter()
+                .filter(|(id, _)| !emitted.contains(id))
+            {
+                if remaining.get(count) != Some(row) {
+                    return None;
+                }
+                count += 1;
+            }
+            Some((index, count))
+        });
+        let count = if let Some((index, count)) = retained {
+            edited.push(patterns[index].clone());
+            matches[index] = None;
+            count
+        } else if let Some((id, pattern)) = remaining.first() {
+            edited.push(fallback(id, pattern));
+            1
+        } else {
+            break;
+        };
+        emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
+        remaining = &remaining[count..];
+    }
+    edited
+}
+
 fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
-    let patterns = model_scope_patterns(args);
+    use super::model_selection::{ScopedChoice, catalogs_from_references, scoped_choices};
+
+    let mut patterns = model_scope_patterns(args);
+    if let Some((catalog, enabled)) = picker.model_scope()
+        && !patterns.is_empty()
+    {
+        let catalogs = catalogs_from_references(args, catalog);
+        let available: BTreeSet<_> = catalog.iter().map(String::as_str).collect();
+        let reloaded = scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
+        let checked = enabled.iter().filter(|id| available.contains(id.as_str()));
+        // A literal tag can shadow a display name or thinking suffix.
+        // If a restart would change the cycle, reconstruct the patterns
+        // in picker order, keeping globs that still describe those rows.
+        if reloaded
+            .iter()
+            .map(ScopedChoice::qualified)
+            .ne(checked.cloned())
+        {
+            let rows: Vec<_> = enabled
+                .iter()
+                .map(|id| {
+                    let pattern = args
+                        .model_scope
+                        .iter()
+                        .find(|choice| choice.qualified() == *id)
+                        .map_or_else(|| id.clone(), ScopedChoice::pattern);
+                    (id.clone(), pattern)
+                })
+                .collect();
+            // A glob can still supply a level when the equivalent literal
+            // would name another model. Only disambiguate fallback rows.
+            patterns = patterns_for_scope_rows(&patterns, &catalogs, &rows, |id, pattern| {
+                if catalog
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(pattern))
+                {
+                    id.to_owned()
+                } else {
+                    pattern.to_owned()
+                }
+            });
+            let mut seen = BTreeSet::new();
+            patterns.retain(|pattern| seen.insert(pattern.clone()));
+        }
+    }
     // A refresh can make saved patterns cover the whole current catalog.
     // The session patterns record whether the scope is still restricted.
     let result = if patterns.is_empty() && !picker.model_scope_cleared() {
@@ -12917,6 +13110,7 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     };
     if enabled.is_empty() {
         args.model_scope_patterns.clear();
+        args.model_scope_matches.clear();
         args.model_scope.clear();
         return;
     }
@@ -12924,21 +13118,6 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     let available: BTreeSet<_> = catalog.iter().map(String::as_str).collect();
     let catalogs = catalogs_from_references(args, catalog);
     let patterns = model_scope_patterns(args);
-    let mut matches: Vec<_> = patterns
-        .iter()
-        .map(|pattern| {
-            let choices = scoped_choices([pattern.as_str()], &catalogs).0;
-            let rows = if choices.is_empty() {
-                vec![(pattern.clone(), pattern.clone())]
-            } else {
-                choices
-                    .iter()
-                    .map(|choice| (choice.qualified(), choice.pattern()))
-                    .collect()
-            };
-            Some(rows)
-        })
-        .collect();
     let mut selected = Vec::new();
     let mut remaining = Vec::new();
     for id in enabled {
@@ -12957,44 +13136,21 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
             };
             remaining.push((id.clone(), choice.pattern()));
             selected.push(choice);
+        } else if let Some(choice) = args.model_scope.iter().find(|choice| {
+            choice.qualified() == *id && scope_has_literal_tag(choice, catalog)
+        }) {
+            // The unavailable row still represents this scoped model.
+            // Pin it through unrelated edits and subsequent account refreshes.
+            remaining.push((id.clone(), choice.pattern()));
+            selected.push(choice.clone());
         } else {
             remaining.push((id.clone(), id.clone()));
         }
     }
 
-    let mut remaining = remaining.as_slice();
-    let mut emitted = BTreeSet::new();
-    let mut edited = Vec::new();
-    loop {
-        // Scope resolution gives each model to its first matching pattern.
-        // A kept pattern only needs to describe the rows not already emitted.
-        let retained = matches.iter().enumerate().find_map(|(index, rows)| {
-            let mut count = 0;
-            for row in rows
-                .as_ref()?
-                .iter()
-                .filter(|(id, _)| !emitted.contains(id))
-            {
-                if remaining.get(count) != Some(row) {
-                    return None;
-                }
-                count += 1;
-            }
-            Some((index, count))
-        });
-        let count = if let Some((index, count)) = retained {
-            edited.push(patterns[index].clone());
-            matches[index] = None;
-            count
-        } else if let Some((_, pattern)) = remaining.first() {
-            edited.push(pattern.clone());
-            1
-        } else {
-            break;
-        };
-        emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
-        remaining = &remaining[count..];
-    }
+    let mut edited = patterns_for_scope_rows(&patterns, &catalogs, &remaining, |_, pattern| {
+        pattern.to_owned()
+    });
     // An earlier pattern can shadow the thinking level of every current
     // match. Resolve each retained pattern on its own before clearing the scope.
     if picker.model_scope_enabled_all_by_edit()
@@ -13009,7 +13165,18 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         edited.clear();
         selected.clear();
     }
-    args.model_scope_patterns = edited;
+    args.set_scope_patterns(edited, &catalogs);
+    // A qualified ID with a level can now also be a literal model ID.
+    // Keep the row that was actually checked when saving an unrelated edit.
+    for choice in &selected {
+        if let Some(matches) = args.model_scope_matches.get_mut(&choice.pattern())
+            && !matches
+                .iter()
+                .any(|m| m.provider == choice.provider && m.model == choice.model)
+        {
+            matches.push(choice.clone());
+        }
+    }
     args.model_scope = selected;
 }
 
@@ -13730,7 +13897,11 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
             selection: Selection::Setting("expandTools".into(), json!(!view.expand_tools)),
         },
         Item {
-            label: format!("Save default model · {}/{}", args.provider.id(), args.model),
+            label: format!(
+                "Save default model · {}/{}",
+                args.provider.id(),
+                args.recorded_model()
+            ),
             selection: Selection::SaveDefaultModel,
         },
         Item {
@@ -14030,7 +14201,7 @@ fn select(
         Selection::EditSetting(key) => {
             let default = match key.as_str() {
                 "theme" => json!(args.theme_setting().unwrap_or("system")),
-                "defaultModel" => json!(args.model),
+                "defaultModel" => json!(args.recorded_model()),
                 "defaultThinkingLevel" => json!(args.thinking.as_deref().unwrap_or("off")),
                 "tuiMode" => json!(if args.tui_mode == Some(TuiMode::Regular) {
                     "regular"
@@ -14355,7 +14526,7 @@ fn apply_session(args: &mut Cli, view: &mut View, mut next: Cli) -> Result<()> {
         if let Some(directory) = next.session.parent() {
             std::fs::create_dir_all(directory)?;
         }
-        initialize_session(&mut next)?;
+        initialize_session(&mut next, true)?;
     }
     view.restore(&next)?;
     view.clear_extension_chrome();
@@ -14385,7 +14556,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         args.restore_session_model(&session)?;
         args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
             .await;
-        initialize_open_session(&mut args, &mut session)?;
+        initialize_open_session(&mut args, &mut session, false)?;
         return Ok(args);
     }
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -14399,7 +14570,7 @@ async fn prepare_initial_session_async(mut args: Cli) -> Result<Cli> {
         .map_err(|_| Error::Config("workspace discovery stopped".into()))??;
     args.load_llama_chat_catalog(super::operation_models::LlamaCachePolicy::ReadWrite)
         .await;
-    initialize_session(&mut args)?;
+    initialize_session(&mut args, false)?;
     Ok(args)
 }
 
@@ -14434,15 +14605,19 @@ pub(super) fn restore_workspace_cancellable(
 #[cfg(test)]
 fn prepare_initial_session(args: &mut Cli) -> Result<()> {
     restore_workspace(args)?;
-    initialize_session(args)
+    initialize_session(args, false)
 }
 
-fn initialize_session(args: &mut Cli) -> Result<()> {
+fn initialize_session(args: &mut Cli, restore_selection: bool) -> Result<()> {
     let mut session = args.open_session()?;
-    initialize_open_session(args, &mut session)
+    initialize_open_session(args, &mut session, restore_selection)
 }
 
-fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> {
+fn initialize_open_session(
+    args: &mut Cli,
+    session: &mut Session,
+    restore_selection: bool,
+) -> Result<()> {
     if session.host_binding().is_some() {
         return Err(Error::Session(
             "a managed session must be opened by its host".into(),
@@ -14454,7 +14629,9 @@ fn initialize_open_session(args: &mut Cli, session: &mut Session) -> Result<()> 
     if let Some(name) = &args.name {
         session.set_name(name)?;
     }
-    args.restore_session_model(session)?;
+    if restore_selection {
+        args.restore_session_model(session)?;
+    }
     super::thinking::adjust(args);
     args.record_automatic_model_selection(session)?;
     Ok(())
@@ -14474,8 +14651,7 @@ pub(super) fn restore_workspace_from_session(args: &mut Cli, session: Session) -
     args.trusted = decision.unwrap_or(false);
     args.trust_pending = decision.is_none();
     args.settings = args.settings.reload_latest(&args.workspace, args.trusted)?;
-    args.refresh_workspace_selection()?;
-    args.restore_session_model(&session)?;
+    args.restore_workspace_session_model(&session)?;
     drop(session);
     super::thinking::adjust(args);
     Ok(())
@@ -15799,6 +15975,229 @@ mod tests {
     }
 
     #[test]
+    fn terminal_qwen_cycle_keeps_scope_order_and_filters_the_confirmed_route() {
+        use super::*;
+        use crate::model_selection::{Catalog, restorable_catalog};
+        use clap::Parser;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const FIRST: &str = "qwen4-max";
+        const HIDDEN: &str = "qwen3.8-max";
+        const LAST: &str = "qwen3.6-flash";
+        const ADVERTISED: &str = "QWEN3.6-FLASH";
+        const ALTERNATE: &str = "qwen4-max-preview";
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "fixture",
+                "modelOverrides": {
+                    (LAST): {"maxTokens": 8192},
+                    (ALTERNATE): {"headers": {"Authorization": "Bearer alternate"}}
+                }
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = FIRST.into();
+        args.model_is_literal = true;
+        let scope_catalog = Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            [FIRST, HIDDEN, LAST, ALTERNATE].map(str::to_owned).to_vec(),
+        );
+        args.resolve_model_scope(
+            vec![
+                format!("{PROVIDER}/{FIRST}"),
+                format!("{PROVIDER}/{HIDDEN}"),
+                format!("{PROVIDER}/{LAST}:low"),
+                format!("{PROVIDER}/{ALTERNATE}"),
+            ],
+            &[scope_catalog],
+        );
+        let next = |args: &Cli, reverse| {
+            next_cycle_model(args, args, &[], reverse).map(|choice| choice.model)
+        };
+        assert_eq!(next(&args, false).as_deref(), Some(HIDDEN));
+        let publish = |args: &mut Cli, ids: &[&str], generation| {
+            let mut catalog = Catalog::static_models(args, args.provider.clone(), Vec::new());
+            catalog.advertised_models = Some(ids.iter().map(|id| (*id).to_owned()).collect());
+            args.remember_advertised_models(
+                restorable_catalog(args, &catalog, generation).unwrap(),
+            );
+        };
+        publish(&mut args, &[ADVERTISED, FIRST, "QWEN4-MAX-PREVIEW"], 1);
+        assert_eq!(next(&args, false).as_deref(), Some(ADVERTISED));
+        assert_eq!(next(&args, true).as_deref(), Some(ALTERNATE));
+        let selected = prepare_model_cycle(&args, &args, &[], false, crate::ModelChangeMode::Idle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.model, ADVERTISED);
+        assert_eq!(selected.recorded_model(), LAST);
+        assert_eq!(selected.thinking.as_deref(), Some("low"));
+        assert_eq!(
+            selected.selected_model_metadata().unwrap().max_tokens,
+            Some(8192)
+        );
+        assert_eq!(next(&selected, false).as_deref(), Some(ALTERNATE));
+        assert_eq!(next(&selected, true).as_deref(), Some(FIRST));
+
+        let mut refreshed = selected.clone();
+        publish(&mut refreshed, &[FIRST, LAST], 2);
+        assert_eq!(next(&refreshed, false).as_deref(), Some(ALTERNATE));
+        assert_eq!(next(&refreshed, true).as_deref(), Some(FIRST));
+        refreshed.model_scope.retain(|choice| choice.model == LAST);
+        assert_eq!(next(&refreshed, false), None);
+        assert_eq!(next(&refreshed, true), None);
+
+        args.model_scope.retain(|choice| choice.model != ALTERNATE);
+        publish(&mut args, &[FIRST], 2);
+        assert_eq!(next(&args, false), None);
+        assert_eq!(next(&args, true), None);
+        publish(&mut args, &[FIRST, LAST, ADVERTISED], 3);
+        assert_eq!(next(&args, false).as_deref(), Some(LAST));
+        assert_eq!(next(&args, true).as_deref(), Some(LAST));
+        args.model = LAST.into();
+        publish(&mut args, &[ADVERTISED], 4);
+        assert_eq!(next(&args, false), None);
+        assert_eq!(next(&args, true), None);
+    }
+
+    #[test]
+    fn save_default_model_preserves_qwen_relay_settings_after_reload() {
+        use super::*;
+        use clap::Parser;
+
+        const CHILD: &str = "PI_RS_TEST_SAVE_QWEN_RELAY_DEFAULT";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["PATH", "SystemRoot", "HOME", "USERPROFILE", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "interactive::tests::save_default_model_preserves_qwen_relay_settings_after_reload",
+                ])
+                .env("PI_RS_HOME", home.path())
+                .env(CHILD, "1")
+                .current_dir(home.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        let home = super::super::config::agent_dir();
+        let settings_path = home.join("settings.json");
+        let models_path = home.join("models.json");
+        let load_selection = |advertised: &str| {
+            let mut args = Cli::parse_from(["pi", "--offline", "--max-output-tokens", "20000"]);
+            args.workspace = home.clone();
+            args.settings = super::super::config::Settings::load(&home, false).unwrap();
+            args.model_profiles =
+                super::super::model_profiles::Profiles::load(&args.model_keys).unwrap();
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(vec![advertised.into()]),
+                generation: 0,
+            });
+            args.refresh_workspace_selection().unwrap();
+            args.apply_model_thinking_defaults();
+            args
+        };
+        for (saved, advertised, reloaded_id, advertised_override, max_tokens, thinking) in [
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "Qwen4-Max-Preview",
+                false,
+                8192,
+                "xhigh",
+            ),
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "QWEN4-MAX-PREVIEW",
+                true,
+                4096,
+                "low",
+            ),
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "Qwen3.6-Flash",
+                false,
+                8192,
+                "xhigh",
+            ),
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "QWEN3.6-FLASH",
+                true,
+                4096,
+                "low",
+            ),
+        ] {
+            let mut levels = json!({(format!("{PROVIDER}/{saved}")):"xhigh"});
+            let mut overrides = json!({(saved):{"maxTokens":8192}});
+            if advertised_override {
+                levels[format!("{PROVIDER}/{advertised}")] = json!("low");
+                overrides[advertised] = json!({"maxTokens":4096});
+            }
+            let settings = json!({
+                "defaultProvider":PROVIDER,
+                "defaultModel":saved,
+                "defaultThinkingLevel":"off",
+                "modelThinkingLevels":levels,
+                "enabledModels":[format!("{PROVIDER}/{saved}")],
+            });
+            let models = json!({"providers":{(PROVIDER):{
+                "baseUrl":"http://127.0.0.1:1/v1",
+                "modelOverrides":overrides,
+            }}});
+            std::fs::write(&settings_path, settings.to_string()).unwrap();
+            std::fs::write(&models_path, models.to_string()).unwrap();
+
+            let mut selected = load_selection(advertised);
+            assert_eq!(selected.model, advertised);
+            assert_eq!(selected.recorded_model(), saved);
+            save_current_default_model(&mut selected).unwrap();
+            drop(selected);
+            let persisted: Value =
+                serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+            assert_eq!(persisted, settings);
+            assert_eq!(
+                std::fs::read_to_string(&models_path).unwrap(),
+                models.to_string()
+            );
+
+            let reloaded = load_selection(reloaded_id);
+            assert_eq!(reloaded.model, reloaded_id);
+            assert_eq!(reloaded.recorded_model(), saved);
+            assert_eq!(reloaded.effective_max_output_tokens(), max_tokens);
+            assert_eq!(reloaded.thinking.as_deref(), Some(thinking));
+        }
+    }
+
+    #[test]
     fn model_discovery_failure_opens_the_running_scope() {
         use super::*;
         use clap::Parser;
@@ -15893,6 +16292,7 @@ mod tests {
                     models: Vec::new(),
                     provider_count: Some(0),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );
@@ -19814,7 +20214,7 @@ exit {exit}
             .into();
         args.model = "alpha".into();
         args.remember_initial_selection();
-        args.selection_discovery_pending = true;
+        args.selection_discovery_retry = super::super::SelectionDiscovery::Workspace;
         let mut view = super::View {
             async_transitions: true,
             ..Default::default()
@@ -22780,6 +23180,7 @@ exit {exit}
                 models: view.available_models.clone(),
                 provider_count: Some(1),
                 llama_chat: None,
+                restore_catalogs: Vec::new(),
             }))
             .unwrap();
         assert!(matches!(
@@ -22881,6 +23282,7 @@ exit {exit}
                     models: vec![model.into()],
                     provider_count: Some(1),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .unwrap();
             let discovery = view.model_list.take().unwrap();
@@ -22953,6 +23355,7 @@ exit {exit}
                 models: vec![relay_model.into(), format!("openrouter/{account_model}")],
                 provider_count: Some(1),
                 llama_chat: None,
+                restore_catalogs: Vec::new(),
             }))
             .unwrap();
         let discovery = view.model_list.take().unwrap();
@@ -23269,6 +23672,7 @@ exit {exit}
                     models: vec![removed.into()],
                     provider_count: None,
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );
@@ -23418,6 +23822,517 @@ exit {exit}
         assert_eq!(args.model_scope[0].model, wanted);
         assert_eq!(args.model_scope[0].thinking.as_deref(), Some("low"));
         assert_eq!(args.model_scope_patterns, [pattern]);
+    }
+
+    #[test]
+    fn terminal_cycle_keeps_new_provider_choices_after_openrouter_scope_refresh() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"models": [{"id": "fixture/alternate"}]}}
+        }))
+        .unwrap();
+        let old_rows = [
+            "openrouter/fixture/alternate",
+            "openrouter/fixture/bridge-old",
+            "openai/fixture-next",
+            "anthropic/fixture-next",
+            "anthropic/fixture-missing",
+            "anthropic/fixture-anchor",
+        ]
+        .map(str::to_owned);
+        let catalogs = catalogs_from_references(&args, &old_rows);
+        args.resolve_model_scope(
+            [
+                "openrouter/fixture/alternate",
+                "bridge:medium",
+                "fixture-next",
+                "anthropic/fixture-missing:low",
+                "anthropic/fixture-anchor",
+                "openrouter/openai/gpt-5.6-sol:high",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            &catalogs,
+        );
+        assert_eq!(
+            args.model_scope[1].qualified(),
+            "openrouter/fixture/bridge-old"
+        );
+
+        args.provider = args.model_profiles.provider("openai").unwrap();
+        args.model = "fixture/bridge-new".into();
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+            .unwrap();
+        let mut view = View {
+            available_models: [
+                "openrouter/fixture/alternate",
+                "openrouter/fixture/bridge-old",
+                "anthropic/fixture-next",
+                "anthropic/fixture-anchor",
+                "openai/fixture/bridge-new",
+                "openai/fixture-next",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+
+        for _ in 0..2 {
+            view.adopt_openrouter_catalog(&mut args);
+            assert_eq!(
+                args.model_scope
+                    .iter()
+                    .map(ScopedChoice::pattern)
+                    .collect::<Vec<_>>(),
+                [
+                    "openrouter/fixture/alternate",
+                    "openai/fixture/bridge-new:medium",
+                    "openai/fixture-next",
+                    "anthropic/fixture-next",
+                    "anthropic/fixture-missing:low",
+                    "anthropic/fixture-anchor",
+                    "openrouter/openai/gpt-5.6-sol:high",
+                ]
+            );
+            for (reverse, expected) in [
+                (false, "openai/fixture-next"),
+                (true, "openrouter/fixture/alternate"),
+            ] {
+                let next = next_cycle_model(&args, &args, &view.available_models, reverse).unwrap();
+                assert_eq!(next.qualified(), expected);
+            }
+        }
+
+        let missing = "anthropic/fixture-missing";
+        let pattern = "anthropic/fixture-missing:low";
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        let picker = view.picker.as_mut().unwrap();
+        let (catalog, enabled) = picker.model_scope().unwrap();
+        assert!(!catalog.iter().any(|id| id == missing));
+        assert_eq!(
+            enabled
+                .iter()
+                .filter(|id| id.starts_with(missing))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [pattern]
+        );
+
+        picker.paste("fixture-missing");
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == pattern));
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        save_model_scope(&mut args, picker, &path);
+        let saved = crate::config::read_object(&path).unwrap();
+        let enabled = saved["enabledModels"].as_array().unwrap();
+        assert!(enabled.iter().any(|id| id == "anthropic/fixture-anchor"));
+        assert!(
+            enabled
+                .iter()
+                .all(|id| !id.as_str().unwrap().starts_with(missing))
+        );
+    }
+
+    #[test]
+    fn terminal_scope_refresh_keeps_selected_qwen_and_finds_another_relay_fallback() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"},
+                "qwen-token-plan": {"baseUrl": "https://other-relay.example/v1"}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(
+            &json!({"openai/gpt-6.2-sol": {}, "qwen/qwen3.6-flash": {}}),
+        ))
+        .unwrap();
+        args.provider = args
+            .model_profiles
+            .provider("qwen-token-plan-individual")
+            .unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "fixture/anchor".into();
+        let mut view = View {
+            available_models: [
+                "openrouter/openai/gpt-6.2-sol",
+                "openrouter/qwen/qwen3.6-flash",
+                "qwen-token-plan-individual/fixture/anchor",
+                "qwen-token-plan/qwen/qwen3.6-flash-preview",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(
+            ["fixture/anchor:low", "qwen/qwen3.6-flash"]
+                .map(str::to_owned)
+                .to_vec(),
+            &catalogs,
+        );
+        let scope = |args: &Cli| {
+            args.model_scope
+                .iter()
+                .map(ScopedChoice::pattern)
+                .collect::<Vec<_>>()
+        };
+        let first = "qwen-token-plan-individual/fixture/anchor:low";
+        assert_eq!(scope(&args), [first, "openrouter/qwen/qwen3.6-flash"]);
+
+        // A newly advertised literal must not take over the first pattern.
+        view.available_models
+            .push("qwen-token-plan/fixture/anchor:low".into());
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let fallback = "qwen-token-plan/qwen/qwen3.6-flash-preview";
+        assert_eq!(scope(&args), [first, fallback]);
+        let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
+        assert_eq!(next.qualified(), fallback);
+    }
+
+    #[test]
+    fn terminal_scope_refresh_preserves_the_original_provider_for_a_shared_display_name() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        const OPENAI: &str = "openai/gpt-6.2-sol";
+        const OTHER: &str = "openrouter/openai/gpt-5.6-sol";
+        const OTHER_SCOPE: &str = "openrouter/openai/gpt-5.6-*:low";
+        const OTHER_WITH_LEVEL: &str = "openrouter/openai/gpt-5.6-sol:low";
+        const QWEN: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        const QWEN_WITH_LEVEL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openai": {"modelOverrides": {"gpt-6.2-sol": {"name": "family"}}},
+                "qwen-token-plan-individual": {
+                    "baseUrl": "https://relay.example/v1",
+                    "modelOverrides": {"qwen3.6-flash": {"name": "family"}}
+                },
+                "qwen-token-plan": {"baseUrl": "https://other-relay.example/v1"}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(
+            &json!({"openai/gpt-6.2-sol": {}, "openai/gpt-5.6-sol": {}, "qwen/qwen3.6-flash": {}}),
+        ))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openai").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "gpt-6.2-sol".into();
+        let mut view = View {
+            available_models: [
+                QWEN,
+                OPENAI,
+                OTHER,
+                "openrouter/openai/gpt-6.2-sol",
+                "openrouter/qwen/qwen3.6-flash",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+
+        // The relay comes first in the catalog, but OpenAI comes first in the scope.
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(
+            vec![OPENAI.into(), "family:low".into(), OTHER_SCOPE.into()],
+            &catalogs,
+        );
+        let scope = |args: &Cli| {
+            args.model_scope
+                .iter()
+                .map(ScopedChoice::pattern)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+
+        view.available_models
+            .push("qwen-token-plan/family:low".into());
+        // The qualified fallback saved by an unrelated edit is ambiguous too.
+        view.available_models.push(QWEN_WITH_LEVEL.into());
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(
+                &json!({"openai/gpt-6.2-sol": {}, "openai/gpt-5.6-sol": {}}),
+            ))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
+        assert_eq!(next.pattern(), QWEN_WITH_LEVEL);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        let picker = view.picker.as_mut().unwrap();
+        assert_eq!(picker.model_scope().unwrap().1, [OPENAI, QWEN, OTHER]);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == OPENAI));
+
+        let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let save = keys.first_binding("app.models.save").unwrap();
+        let read_saved = || {
+            crate::config::Settings::load_from_paths(directory.path(), false, &path)
+                .unwrap()
+                .strings("enabledModels")
+        };
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        let mut reopened = args.clone();
+        reopened.resolve_model_scope(read_saved(), &catalogs);
+        assert_eq!(scope(&reopened), [OPENAI, QWEN, OTHER_WITH_LEVEL]);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN, OTHER]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+
+        view.adopt_openrouter_catalog(&mut args);
+        let picker = view.picker.as_mut().unwrap();
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN, OTHER]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+
+        // After a toggle the qualified fallback can itself be ambiguous.
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        reopened.resolve_model_scope(read_saved(), &catalogs);
+        assert_eq!(scope(&reopened), [QWEN, OTHER_WITH_LEVEL]);
+        assert_eq!(reopened.model_scope[0].qualified(), QWEN);
+
+        // Keep the two colliding IDs on either side of OpenAI in the picker.
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == OPENAI));
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        picker.paste(QWEN_WITH_LEVEL);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == QWEN_WITH_LEVEL));
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        let expected = [QWEN, OTHER, OPENAI, QWEN_WITH_LEVEL];
+        assert_eq!(picker.model_scope().unwrap().1, expected);
+        assert!(!picker.model_scope_all_enabled());
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(read_saved(), [QWEN, OTHER_SCOPE, OPENAI, QWEN_WITH_LEVEL]);
+        reopened.resolve_model_scope(read_saved(), &catalogs);
+        assert_eq!(
+            reopened
+                .model_scope
+                .iter()
+                .map(ScopedChoice::qualified)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn saving_scope_after_partial_glob_deselection_keeps_literal_row_in_order() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        const BASE: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        const REMOVED: &str = "qwen-token-plan-individual/qwen3.6-flas1";
+        const LITERAL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
+        const OPENROUTER: &str = "openrouter/openai/gpt-5.6-sol";
+        const OPENROUTER_SCOPE: &str = "openrouter/openai/gpt-5.6-so?:low";
+        const OPENROUTER_TAG: &str = "openrouter/openai/gpt-5.6-sol:low";
+        const OPENAI: &str = "openai/gpt-6.2-sol";
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let models = [BASE, REMOVED, LITERAL, OPENROUTER, OPENROUTER_TAG, OPENAI]
+            .map(str::to_owned)
+            .to_vec();
+        let catalogs = catalogs_from_references(&args, &models);
+        let patterns = [
+            "qwen-token-plan-individual/qwen3.6-flas?:low",
+            OPENROUTER_SCOPE,
+            OPENAI,
+            "qwen3.6-flash:low",
+        ];
+        args.resolve_model_scope(patterns.map(str::to_owned).to_vec(), &catalogs);
+
+        let mut picker = model_scope_picker(&args, models);
+        let keys = Keys::default();
+        picker.paste(REMOVED);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == REMOVED));
+        assert!(matches!(
+            picker.input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, &picker);
+        let expected = [BASE, OPENROUTER, OPENAI, LITERAL];
+        assert_eq!(picker.model_scope().unwrap().1, expected);
+
+        assert!(matches!(
+            picker.input(keys.first_binding("app.models.save").unwrap(), &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, &mut picker, &path);
+        let saved = crate::config::Settings::load_from_paths(directory.path(), false, &path)
+            .unwrap()
+            .strings("enabledModels");
+        assert!(saved.iter().any(|pattern| pattern == OPENROUTER_SCOPE));
+        args.resolve_model_scope(saved, &catalogs);
+        assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(ScopedChoice::qualified)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn scoped_model_picker_keeps_a_missing_choice_separate_from_a_literal_thinking_id() {
+        use super::*;
+        use crate::model_selection::catalogs_from_references;
+        use clap::Parser;
+
+        const ANCHOR: &str = "openai/gpt-6.2-sol";
+        const BASE: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        for literal in [
+            "qwen-token-plan-individual/qwen3.6-flash:low",
+            "qwen-token-plan-individual/Qwen3.6-flash:low",
+        ] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {
+                    "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"}
+                }
+            }))
+            .unwrap();
+            let mut view = View {
+                available_models: [ANCHOR, BASE].map(str::to_owned).to_vec(),
+                ..View::default()
+            };
+            let catalogs = catalogs_from_references(&args, &view.available_models);
+            args.resolve_model_scope(vec![ANCHOR.into(), literal.into()], &catalogs);
+            assert_eq!(args.model_scope[1].qualified(), BASE);
+            assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+            view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+            view.available_models.retain(|id| id != BASE);
+            view.available_models.push(literal.into());
+            args.model_profiles = args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+                .unwrap();
+            view.adopt_openrouter_catalog(&mut args);
+
+            let picker = view.picker.as_mut().unwrap();
+            let (catalog, _) = picker.model_scope().unwrap();
+            assert!(!catalog.iter().any(|id| id == BASE));
+            assert!(catalog.iter().any(|id| id == literal));
+
+            let keys = Keys::default();
+            let lines = picker.render(&Theme::system(), 100, 20, &keys);
+            assert_eq!(
+                lines
+                    .iter()
+                    .flat_map(|line| &line.spans)
+                    .filter(|span| span.strikethrough && span.text == BASE)
+                    .count(),
+                1,
+                "the missing choice should have one unavailable row"
+            );
+            let advertised = lines
+                .iter()
+                .find(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| !span.strikethrough && span.text == literal.split_once('/').unwrap().1)
+                })
+                .expect("the advertised literal should have its own row");
+            assert!(!advertised.spans.iter().any(|span| span.text == "✓ "));
+
+            assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == ANCHOR));
+            let enter = keys.first_binding("tui.select.confirm").unwrap();
+            assert!(matches!(
+                picker.input(enter, &keys),
+                Input::UpdateModelScope { save: false }
+            ));
+            update_model_scope(&mut args, picker);
+            assert!(
+                args.model_scope
+                    .iter()
+                    .all(|choice| choice.qualified() != ANCHOR && choice.qualified() != literal),
+                "disabling the anchor must not select the literal model"
+            );
+
+            assert_eq!(picker.model_scope().unwrap().1, [BASE]);
+            args.model_profiles = args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+                .unwrap();
+            view.adopt_openrouter_catalog(&mut args);
+            let (catalog, enabled) = view.picker.as_ref().unwrap().model_scope().unwrap();
+            assert!(!catalog.iter().any(|id| id == BASE));
+            assert!(catalog.iter().any(|id| id == literal));
+            assert_eq!(enabled, [BASE]);
+            assert!(
+                args.model_scope
+                    .iter()
+                    .all(|choice| choice.qualified() != literal)
+            );
+        }
     }
 
     #[test]
@@ -23964,6 +24879,7 @@ exit {exit}
                     models: vec!["stale".into()],
                     provider_count: Some(1),
                     llama_chat: None,
+                    restore_catalogs: Vec::new(),
                 }))
                 .is_err()
         );

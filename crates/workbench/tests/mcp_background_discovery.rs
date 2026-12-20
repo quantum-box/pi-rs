@@ -154,6 +154,12 @@ fn mcp_rpc_thinking_change_is_committed_during_extension_input_hook() {
     run_fixture("live-thinking-extension");
 }
 
+#[cfg(unix)]
+#[test]
+fn mcp_terminal_live_model_switch_keeps_discovered_tools_and_shell_context() {
+    run_fixture("terminal-live-model");
+}
+
 #[test]
 fn mcp_disabling_pending_startup_withdraws_prompt_and_codemode() {
     run_fixture("disable");

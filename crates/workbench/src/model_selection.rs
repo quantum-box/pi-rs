@@ -3,7 +3,10 @@ use std::{cmp::Ordering, collections::BTreeMap};
 
 use pi_rs::{Error, Result};
 
-use super::{Cli, Provider, model_auth::Credential, operation_models::LlamaCachePolicy};
+use super::{
+    Cli, CompleteCatalog, ModelChangeMode, Provider, model_auth::Credential,
+    model_profiles::RelayModelOverride, openrouter_catalog, operation_models::LlamaCachePolicy,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
@@ -117,8 +120,15 @@ pub(super) fn is_unconfigured_retired_builtin_model(
     id: &str,
 ) -> bool {
     retired_builtin_model_id(provider, id).is_some_and(|canonical| {
-        profiles.model(provider, id).is_none()
-            && (canonical == id || profiles.model(provider, canonical).is_none())
+        if is_qwen_token_plan(provider) {
+            // Metadata overrides do not declare a model in the Qwen catalog.
+            !profiles
+                .configured_model_ids(provider)
+                .any(|configured| configured == id)
+        } else {
+            profiles.model(provider, id).is_none()
+                && (canonical == id || profiles.model(provider, canonical).is_none())
+        }
     })
 }
 
@@ -134,9 +144,30 @@ pub(super) fn configured_retired_model_id<'a>(
         .min_by_key(|configured| *configured != id)
 }
 
-fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
+pub(super) fn is_qwen_token_plan(provider: &Provider) -> bool {
+    matches!(
+        provider.id(),
+        "qwen-token-plan"
+            | "qwen-token-plan-cn"
+            | "qwen-token-plan-individual"
+            | "qwen-token-plan-individual-cn"
+    )
+}
+
+pub(super) fn has_distinct_model_spelling(models: &[String], id: &str) -> bool {
+    models.iter().any(|model| model == id)
+        && models
+            .iter()
+            .any(|model| model != id && model.eq_ignore_ascii_case(id))
+}
+
+pub(super) fn retired_builtin_model_id(provider: &Provider, id: &str) -> Option<&'static str> {
     let ids: &[_] = match provider.id() {
         "ant-ling" => &["Ling-2.6-flash", "Ling-2.6-1T", "Ring-2.6-1T"],
+        "qwen-token-plan" | "qwen-token-plan-cn" => {
+            &["qwen4-max-preview", "glm-5", "kimi-k2.5", "MiniMax-M2.5"]
+        }
+        "qwen-token-plan-individual" | "qwen-token-plan-individual-cn" => &["qwen4-max-preview"],
         "together" => &[
             "deepseek-ai/DeepSeek-V4-Pro-0813",
             "MiniMaxAI/MiniMax-M3",
@@ -418,6 +449,10 @@ pub struct Catalog {
     pub provider: Provider,
     client: Option<super::providers::Client>,
     pub models: Vec<String>,
+    // Alternate routes selectable by literal ID during scope resolution.
+    pub(super) scope_literal_models: Vec<String>,
+    // Exact scope IDs omitted from automatic relay fallback.
+    pub(super) scope_exact_relay_models: Vec<String>,
     aliases: Vec<(String, String)>,
     ranks: BTreeMap<String, f64>,
     pub(super) llama_chat: Option<std::sync::Arc<super::operation_models::LlamaChatCatalog>>,
@@ -433,12 +468,34 @@ impl Catalog {
             provider,
             client: None,
             models,
+            scope_literal_models: Vec::new(),
+            scope_exact_relay_models: Vec::new(),
             aliases,
             ranks,
             llama_chat: Default::default(),
             probe_details: false,
             advertised_models: None,
         }
+    }
+
+    fn exact_scope_id(&self, id: &str) -> Option<&String> {
+        self.models
+            .iter()
+            .chain(&self.scope_literal_models)
+            .filter(|model| model.eq_ignore_ascii_case(id))
+            .chain(
+                self.scope_exact_relay_models
+                    .iter()
+                    .filter(|model| model.as_str() == id),
+            )
+            .min_by_key(|model| is_qwen_token_plan(&self.provider) && model.as_str() != id)
+    }
+
+    pub(super) fn is_scope_only_model(&self, id: &str) -> bool {
+        self.scope_literal_models
+            .iter()
+            .chain(&self.scope_exact_relay_models)
+            .any(|model| model == id)
     }
 
     pub(super) async fn discovered_radius_catalog(
@@ -494,7 +551,7 @@ impl Catalog {
     pub async fn details(
         &self,
         models: &[String],
-        profiles: &super::model_profiles::Profiles,
+        args: &Cli,
     ) -> std::collections::BTreeMap<String, pi_rs::ollama::ModelDetails> {
         let mut details = if self.probe_details
             && let Some(client) = &self.client
@@ -511,9 +568,9 @@ impl Catalog {
                 detail.images = Some(router.images);
                 detail.reasoning = Some(router.reasoning());
             }
-            if let Some(metadata) = profiles.model(&self.provider, model) {
+            if let Some(metadata) = args.model_metadata(&self.provider, model) {
                 metadata.apply(
-                    profiles.model_adapter(&self.provider, model),
+                    args.model_profiles.model_adapter(&self.provider, model),
                     details.entry(model.clone()).or_default(),
                 );
             }
@@ -557,6 +614,7 @@ pub(super) async fn anonymous_local_models(provider: &Provider, endpoint: &str) 
 enum CatalogLookup {
     Selection(LlamaCachePolicy),
     Listing(LlamaCachePolicy),
+    WorkspaceOllama,
 }
 
 pub async fn catalog(args: &Cli, provider: Provider, probe: bool) -> Result<Catalog> {
@@ -652,6 +710,11 @@ async fn connected_catalog_with_lookup(
     catalog_with_client(args, provider, probe, models, client, lookup).await
 }
 
+pub(super) async fn workspace_ollama_catalog(args: &Cli) -> Result<Catalog> {
+    connected_catalog_with_lookup(args, Provider::Ollama, true, CatalogLookup::WorkspaceOllama)
+        .await
+}
+
 pub(super) async fn workspace_relay_catalog(args: &Cli, provider: Provider) -> Result<Catalog> {
     let models = args.model_profiles.model_ids(&provider);
     let client = args.connect_workspace_relay_catalog(&provider)?;
@@ -682,6 +745,7 @@ async fn catalog_with_client(
     let (listing, llama_cache) = match lookup {
         CatalogLookup::Selection(cache) => (false, cache),
         CatalogLookup::Listing(cache) => (true, cache),
+        CatalogLookup::WorkspaceOllama => (false, LlamaCachePolicy::ReadWrite),
     };
     let endpoint = args.endpoint_for(&provider);
     let credential = args.model_credential_for(&provider, endpoint);
@@ -781,7 +845,9 @@ async fn catalog_with_client(
                 advertised_models = Some(discovered);
                 probe_details = args.model_profiles.warning().is_none();
             }
-            Err(error) if models.is_empty() => return Err(error),
+            Err(error) if models.is_empty() || matches!(lookup, CatalogLookup::WorkspaceOllama) => {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
@@ -821,6 +887,8 @@ async fn catalog_with_client(
         provider,
         client,
         models,
+        scope_literal_models: Vec::new(),
+        scope_exact_relay_models: Vec::new(),
         aliases,
         ranks,
         llama_chat,
@@ -953,6 +1021,27 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 .then(|| Catalog::static_models(args, provider, models));
             }
             if include_workspace_models
+                && provider == Provider::Ollama
+                && let Some(catalog) = args.stored_catalog(&provider)
+            {
+                for model in catalog.models.iter().flatten() {
+                    if !models.contains(model)
+                        && args.model_endpoint_for(&provider, Some(model))
+                            == args.endpoint_for(&provider)
+                    {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models
+                && is_qwen_token_plan(&provider)
+                && let Some(advertised) = args.advertised_models(&provider)
+            {
+                for model in advertised {
+                    if !models.contains(model) {
+                        models.push(model.clone());
+                    }
+                }
+            } else if include_workspace_models
                 && !(provider.id() == "openrouter" && args.model_profiles.has_openrouter_catalog())
             {
                 for model in args
@@ -964,6 +1053,16 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         args.model_scope
                             .iter()
                             .filter(|choice| choice.provider == provider)
+                            // An unconfirmed saved Qwen ID may be in the scope.
+                            // Confirmed IDs are already in discovered_models.
+                            .filter(|choice| {
+                                !(is_qwen_token_plan(&provider)
+                                    && is_unconfigured_retired_builtin_model(
+                                        &args.model_profiles,
+                                        &provider,
+                                        &choice.model,
+                                    ))
+                            })
                             .map(|choice| &choice.model),
                     )
                 {
@@ -995,6 +1094,8 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                 provider,
                 client,
                 models,
+                scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases,
                 ranks,
                 llama_chat,
@@ -1026,18 +1127,16 @@ fn exact_scope_matches<'a>(
 ) -> Vec<(&'a Catalog, &'a str)> {
     if let Some(catalog) = qualified {
         let id = unqualified(model, catalog.provider.id());
-        if let Some(matched) = catalog.models.iter().find(|m| m.eq_ignore_ascii_case(id)) {
-            return vec![(catalog, matched)];
+        if let Some(matched) = catalog.exact_scope_id(id) {
+            return vec![(catalog, matched.as_str())];
         }
     }
     catalogs
         .iter()
         .filter_map(|catalog| {
-            let matched = catalog
-                .models
-                .iter()
-                .find(|id| id.eq_ignore_ascii_case(model))?;
-            Some((catalog, matched.as_str()))
+            catalog
+                .exact_scope_id(model)
+                .map(|id| (catalog, id.as_str()))
         })
         .collect()
 }
@@ -1274,6 +1373,11 @@ pub fn scoped_choices<'a>(
                 &catalog.aliases,
                 catalog.provider.id(),
                 |id| catalog.rank(id),
+                |reference| {
+                    catalog
+                        .exact_scope_id(unqualified(reference, catalog.provider.id()))
+                        .or_else(|| catalog.exact_scope_id(reference))
+                },
             );
             if resolved.choices.is_empty() {
                 continue;
@@ -1402,14 +1506,22 @@ fn resolve_cli_catalog_model(
                 models
                     .iter()
                     .find(|model| model.eq_ignore_ascii_case(id))
-                    .map(String::as_str)
-                    .or_else(|| retired_builtin_model_id(provider, id))
+                    .cloned()
+                    .or_else(|| {
+                        retired_builtin_model_id(provider, id).map(|canonical| {
+                            if args.is_retired_qwen_relay_model(provider, id) {
+                                id.to_owned()
+                            } else {
+                                canonical.to_owned()
+                            }
+                        })
+                    })
             };
             let known = explicit
                 .and_then(|(_, id)| exact_id(id))
                 .or_else(|| exact_id(reference));
             let qualified_fuzzy = known.is_none() && explicit.is_some();
-            let id = known.map(str::to_owned).or_else(|| {
+            let id = known.or_else(|| {
                 let (_, id) = explicit?;
                 let names = aliases(profiles, provider, models);
                 provider_fuzzy_match(
@@ -1546,6 +1658,23 @@ pub fn split_with_profiles(
     })
 }
 
+pub(super) fn fuzzy_profile_model(
+    value: &str,
+    ids: &[String],
+    provider: &Provider,
+    profiles: &super::model_profiles::Profiles,
+) -> Option<String> {
+    provider_fuzzy_match(
+        value,
+        ids,
+        &aliases(profiles, provider, ids),
+        provider.id(),
+        |id| profiles.model_rank(provider, id),
+        |_| true,
+    )
+    .cloned()
+}
+
 fn aliases(
     profiles: &super::model_profiles::Profiles,
     provider: &Provider,
@@ -1581,6 +1710,234 @@ fn canonical(model: String, ids: &[String], aliases: &[(String, String)]) -> Str
     if id == model { model } else { id.to_owned() }
 }
 
+pub(super) fn keeps_relay_catalog(args: &Cli, provider: &Provider) -> bool {
+    args.model_profiles.warning().is_none()
+        && is_qwen_token_plan(provider)
+        && args.retirement_requires_relay_catalog(provider)
+}
+
+pub(super) fn restorable_catalog(
+    args: &Cli,
+    catalog: &Catalog,
+    generation: u64,
+) -> Option<CompleteCatalog> {
+    if catalog.provider == Provider::Ollama {
+        args.complete_catalog(catalog, generation)
+    } else {
+        keeps_relay_catalog(args, &catalog.provider)
+            .then(|| args.complete_catalog(catalog, generation))
+            .flatten()
+    }
+}
+
+pub(super) fn available_catalog_model<'a>(
+    args: &'a Cli,
+    provider: &Provider,
+    model: &'a str,
+) -> Option<&'a str> {
+    if provider != &Provider::Ollama && !keeps_relay_catalog(args, provider) {
+        return Some(model);
+    }
+    let Some(advertised) = args.advertised_models(provider) else {
+        return Some(model);
+    };
+    // A provider-wide list only governs models on its own route.
+    if advertised.iter().any(|id| id == model)
+        || args
+            .model_profiles
+            .configured_model_ids(provider)
+            .any(|id| id == model)
+        || !args.models_share_catalog_route(provider, Some(model), None)
+    {
+        return Some(model);
+    }
+    if provider == &Provider::Ollama {
+        return None;
+    }
+    args.unique_qwen_relay_spelling(provider, model, advertised)
+}
+
+fn retired_scope_alias(
+    args: &Cli,
+    choice: &ScopedChoice,
+    catalogs: &mut Option<Vec<Catalog>>,
+) -> Option<RelayModelOverride> {
+    let provider = &choice.provider;
+    let model = &choice.model;
+    if !args.is_retired_qwen_relay_model(provider, model)
+        || !args.advertised_models(provider)?.contains(model)
+    {
+        return None;
+    }
+
+    // Resolve the full pattern before interpreting any thinking suffix.
+    // Another model can have a literal ID such as "model:low".
+    let catalogs = catalogs.get_or_insert_with(|| cached_catalogs(args));
+    let mut references = args.model_scope_patterns.iter().filter_map(|pattern| {
+        let pattern = pattern.trim();
+        let applies = scoped_choices([pattern], catalogs)
+            .0
+            .iter()
+            .any(|candidate| candidate.provider == *provider && candidate.model == *model);
+        if !applies {
+            return None;
+        }
+        let id = unqualified(pattern, provider.id());
+        Some(if id.eq_ignore_ascii_case(model) {
+            id
+        } else {
+            thinking_suffix(id).map_or(id, |(base, _)| base)
+        })
+    });
+    // The first match owns the scope position. A separate exact reference
+    // still gives the advertised spelling priority over a folded alias.
+    let saved = references.next()?;
+    if !saved.eq_ignore_ascii_case(model) || saved == model || references.any(|id| id == model) {
+        return None;
+    }
+    args.qwen_relay_alias(provider, saved)
+        .filter(|alias| alias.advertised == *model)
+}
+
+#[derive(Default)]
+pub(super) struct CycleCandidates {
+    pub(super) choices: Vec<ScopedChoice>,
+    pub(super) relay_overrides: Vec<RelayModelOverride>,
+}
+
+impl CycleCandidates {
+    pub(super) fn for_scope(args: &Cli) -> Self {
+        let mut candidates = Self::default();
+        candidates.extend_scope(args, &args.model_scope);
+        candidates
+    }
+
+    fn extend_scope(&mut self, args: &Cli, scope: &[ScopedChoice]) {
+        let mut catalogs = None;
+        for choice in scope {
+            let Some(model) = available_catalog_model(args, &choice.provider, &choice.model) else {
+                continue;
+            };
+            let mut candidate = choice.clone();
+            if model != choice.model {
+                // An exact scope entry keeps its own position and thinking level.
+                if scope
+                    .iter()
+                    .chain(&self.choices)
+                    .any(|entry| entry.provider == choice.provider && entry.model == model)
+                {
+                    continue;
+                }
+                self.relay_overrides.extend(args.relay_model_override(
+                    &choice.provider,
+                    &choice.model,
+                    model,
+                ));
+                candidate.model = model.to_owned();
+            } else if let Some(alias) = retired_scope_alias(args, choice, &mut catalogs)
+                && !scope
+                    .iter()
+                    .any(|entry| entry.provider == choice.provider && entry.model == alias.saved)
+            {
+                self.relay_overrides.push(alias);
+            }
+            self.choices.push(candidate);
+        }
+    }
+
+    pub(super) fn filter_destination(&mut self, args: &Cli, target: Option<Cli>) {
+        if !self
+            .choices
+            .iter()
+            .any(|choice| choice.provider.id() == "openrouter")
+        {
+            return;
+        }
+        if let Some(target) = target {
+            openrouter_catalog::filter_cycle_candidates_for_catalog(
+                args,
+                target,
+                &mut self.choices,
+            );
+        } else {
+            openrouter_catalog::filter_cycle_candidates(args, &mut self.choices);
+        }
+        if args.has_model_scope() && !args.model_scope_patterns.is_empty() {
+            // Re-resolving a bare pattern can add a different provider. Its
+            // route and advertised spelling still govern the replacement.
+            let refreshed = std::mem::take(&mut self.choices);
+            self.extend_scope(args, &refreshed);
+        }
+    }
+
+    pub(super) fn next(&self, args: &Cli, reverse: bool) -> Option<ScopedChoice> {
+        // Keep the session's saved slot when the relay reverts to its original
+        // spelling. A distinct, exact advertised choice still takes precedence.
+        let current = if self
+            .choices
+            .iter()
+            .any(|choice| choice.provider == args.provider && choice.model == args.model)
+        {
+            args.model.as_str()
+        } else {
+            let saved = args.recorded_model();
+            self.relay_overrides
+                .iter()
+                .find(|alias| alias.provider == args.provider.id() && alias.saved == saved)
+                .map_or(saved, |alias| alias.advertised.as_str())
+        };
+        next_model_from(args, (&args.provider, current), &self.choices, reverse)
+    }
+
+    pub(super) fn prepare(
+        mut self,
+        args: &Cli,
+        reverse: bool,
+        mode: ModelChangeMode,
+        check_cancelled: impl Fn() -> Result<()>,
+    ) -> Result<Option<Cli>> {
+        self.filter_destination(args, None);
+        let mut route_error = None;
+        loop {
+            check_cancelled()?;
+            let Some(next) = self.next(args, reverse) else {
+                return route_error.map_or(Ok(None), Err);
+            };
+            let relay_override = self
+                .relay_overrides
+                .iter()
+                .find(|alias| {
+                    alias.provider == next.provider.id() && alias.advertised == next.model
+                })
+                .cloned();
+            let prepared = args.prepare_model_change_with_relay_override(
+                next.provider.clone(),
+                next.model.clone(),
+                next.thinking.clone(),
+                pi_rs::ModelSelectSource::Cycle,
+                mode,
+                relay_override,
+            );
+            check_cancelled()?;
+            match prepared {
+                Ok(selected) if next.in_openrouter_catalog(&selected) => return Ok(Some(selected)),
+                // Preparing the destination can discover an account catalog.
+                Ok(selected) if args.has_model_scope() => {
+                    self.filter_destination(args, Some(selected));
+                }
+                Ok(_) => {}
+                Err(error @ Error::Config(_)) if next.provider.id() == "openrouter" => {
+                    route_error.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+            self.choices
+                .retain(|choice| choice.provider != next.provider || choice.model != next.model);
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn next_model(args: &Cli, available: &[ScopedChoice], reverse: bool) -> Option<ScopedChoice> {
     next_model_from(args, (&args.provider, &args.model), available, reverse)
 }
@@ -1619,15 +1976,24 @@ pub(super) fn unqualified<'a>(value: &'a str, provider: &str) -> &'a str {
         .map_or(value, |(_, model)| model.trim())
 }
 
-fn exact<'a>(value: &str, available: &'a [String], provider: &str) -> Option<&'a String> {
-    available
-        .iter()
-        .find(|model| model.eq_ignore_ascii_case(unqualified(value, provider)))
-        .or_else(|| {
-            available
-                .iter()
-                .find(|model| model.eq_ignore_ascii_case(value.trim()))
-        })
+pub(super) fn exact<T: AsRef<str>>(
+    value: &str,
+    available: impl IntoIterator<Item = T>,
+    provider: &str,
+) -> Option<T> {
+    let value = value.trim();
+    let named = unqualified(value, provider);
+    let mut full_match = None;
+    for model in available {
+        let id = model.as_ref();
+        if id.eq_ignore_ascii_case(named) {
+            return Some(model);
+        }
+        if full_match.is_none() && id.eq_ignore_ascii_case(value) {
+            full_match = Some(model);
+        }
+    }
+    full_match
 }
 
 pub(super) fn thinking_suffix(value: &str) -> Option<(&str, &str)> {
@@ -1723,21 +2089,17 @@ fn provider_fuzzy_match<'a>(
         .map(|(_, _, id)| id)
 }
 
-fn catalog_choice(
+fn catalog_choice<'a>(
     value: &str,
-    available: &[String],
-    names: &[(String, String)],
     lenient: bool,
-    provider: &str,
-    rank: impl Fn(&str) -> f64,
+    find_exact: impl Fn(&str) -> Option<&'a String>,
+    find_fuzzy: impl Fn(&str) -> Option<&'a String>,
 ) -> Option<(Choice, Option<String>)> {
     let mut text = value.trim();
     let mut thinking = None;
     let mut warning = None;
     loop {
-        if let Some(model) = exact(text, available, provider)
-            .or_else(|| provider_fuzzy_match(text, available, names, provider, &rank, |_| true))
-        {
+        if let Some(model) = find_exact(text).or_else(|| find_fuzzy(text)) {
             return Some((
                 Choice {
                     model: model.clone(),
@@ -1773,7 +2135,12 @@ fn split(
     if named.is_empty() {
         return Err(Error::Config("model ID is required".into()));
     }
-    if let Some((choice, _)) = catalog_choice(value, available, names, false, provider, rank) {
+    if let Some((choice, _)) = catalog_choice(
+        value,
+        false,
+        |text| exact(text, available, provider),
+        |text| provider_fuzzy_match(text, available, names, provider, &rank, |_| true),
+    ) {
         return Ok(choice);
     }
     literal_choice(named, true)
@@ -1802,12 +2169,13 @@ pub struct Scope {
     pub warnings: Vec<String>,
 }
 
-fn scope<'a>(
+fn scope<'a, 'model>(
     patterns: impl IntoIterator<Item = &'a str>,
-    available: &[String],
-    names: &[(String, String)],
+    available: &'model [String],
+    names: &'model [(String, String)],
     provider: &str,
     rank: impl Fn(&str) -> f64,
+    find_exact: impl Fn(&str) -> Option<&'model String>,
 ) -> Scope {
     let mut scope = Scope::default();
     for pattern in patterns
@@ -1844,9 +2212,9 @@ fn scope<'a>(
                     thinking: thinking.map(str::to_owned),
                 })
                 .collect()
-        } else if let Some((choice, warning)) =
-            catalog_choice(pattern, available, names, true, provider, &rank)
-        {
+        } else if let Some((choice, warning)) = catalog_choice(pattern, true, &find_exact, |text| {
+            provider_fuzzy_match(text, available, names, provider, &rank, |_| true)
+        }) {
             scope.warnings.extend(warning);
             vec![choice]
         } else {
@@ -2051,6 +2419,8 @@ mod tests {
                 ]
                 .map(str::to_owned)
                 .to_vec(),
+                scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases: Vec::new(),
                 ranks: Default::default(),
                 llama_chat: Default::default(),
@@ -2070,6 +2440,8 @@ mod tests {
                 ]
                 .map(str::to_owned)
                 .to_vec(),
+                scope_literal_models: Vec::new(),
+                scope_exact_relay_models: Vec::new(),
                 aliases: vec![("exact".into(), "alias".into())],
                 ranks: Default::default(),
                 llama_chat: Default::default(),
@@ -2178,6 +2550,138 @@ mod tests {
     }
 
     #[test]
+    fn qwen_alternate_routes_use_literal_scope_matching() {
+        use super::{Catalog, Cli, Provider, scoped_choices};
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi"]);
+        let provider = Provider::named("qwen-token-plan-individual").unwrap();
+        let mut relay = Catalog::static_models(
+            &args,
+            provider,
+            ["qwen4-max", "bracket1"].map(str::to_owned).to_vec(),
+        );
+        relay
+            .aliases
+            .push(("qwen4-max".into(), "Qwen display name".into()));
+        relay.scope_literal_models = [
+            "QWEN4-MAX",
+            "Project-Only",
+            "Bracket[1m]",
+            "Tagged",
+            "Tagged:high",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let local = Catalog::static_models(&args, Provider::Ollama, vec!["project-only".into()]);
+        let catalogs = [relay, local];
+
+        let (choices, warnings) = scoped_choices(
+            [
+                "qwen-token-plan-individual/qwen*:off",
+                "qwen-token-plan-individual/QWEN4-MAX:low",
+                "qwen-token-plan-individual/project-only:high",
+                "qwen-token-plan-individual/bracket[1m]:low",
+                "qwen-token-plan-individual/tagged:high",
+                "qwen-token-plan-individual/tagged:max",
+            ],
+            &catalogs,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            choices
+                .iter()
+                .map(super::ScopedChoice::pattern)
+                .collect::<Vec<_>>(),
+            [
+                "qwen-token-plan-individual/qwen4-max:off",
+                "qwen-token-plan-individual/QWEN4-MAX:low",
+                "qwen-token-plan-individual/Project-Only:high",
+                "qwen-token-plan-individual/Bracket[1m]:low",
+                "qwen-token-plan-individual/Tagged:high",
+                "qwen-token-plan-individual/Tagged:max",
+            ]
+        );
+        assert_eq!(choices[4].model, "Tagged:high");
+        assert_eq!(choices[4].thinking, None);
+
+        let (choices, warnings) = scoped_choices(
+            ["Qwen display name", "qwen-token-plan-individual/project"],
+            &catalogs,
+        );
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "qwen4-max");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("No models match pattern"));
+
+        let (choices, warnings) =
+            scoped_choices(["qwen-token-plan-individual/tagged:invalid"], &catalogs);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].model, "Tagged");
+        assert_eq!(choices[0].thinking, None);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("Invalid thinking level"));
+
+        let (choices, warnings) = scoped_choices(["project-only"], &catalogs);
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices[0].model, "Project-Only");
+        assert_eq!(choices[1].provider, Provider::Ollama);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("matches several providers"));
+    }
+
+    #[test]
+    fn qwen_relay_fallback_keeps_configured_route_ownership_for_each_advertised_id() {
+        use clap::Parser;
+        use serde_json::json;
+
+        let name = "qwen-token-plan-individual";
+        let lower = "qwen4-max";
+        let upper = "QWEN4-MAX";
+        let replacement = "relay-replacement";
+        let mut args = super::Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers":{(name):{
+                "baseUrl":"https://relay.example/v1",
+                "models":[{"id":upper,"baseUrl":"https://other.example/v1"}],
+            }}
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(name).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).to_owned();
+
+        for (generation, (advertised, expected)) in [
+            (vec![lower, replacement], vec![replacement]),
+            (vec![upper, lower, replacement], vec![lower, replacement]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                endpoint: args.endpoint.clone(),
+                provider: provider.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(advertised.into_iter().map(str::to_owned).collect()),
+                generation: generation as u64,
+            });
+            assert_eq!(
+                args.relay_fallback_models(&provider, false, "qwen4-max-preview")
+                    .unwrap(),
+                expected
+            );
+            // When the unavailable ID itself is ambiguous, a change of case
+            // must not put it back into the list of fallbacks.
+            assert_eq!(
+                args.relay_fallback_models(&provider, false, "Qwen4-Max")
+                    .unwrap(),
+                [replacement]
+            );
+        }
+    }
+
+    #[test]
     fn together_relay_fallback_keeps_merged_models_on_the_relay_route() {
         use clap::Parser;
         use serde_json::json;
@@ -2207,10 +2711,16 @@ mod tests {
                 "relay-configured".into(),
             ],
         ] {
-            args.complete_catalogs =
-                vec![("together".into(), args.endpoint.clone(), advertised.clone())];
+            args.remember_advertised_models(super::super::CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: None,
+                models: Some(advertised.clone()),
+                generation: 0,
+            });
             let models = args
-                .custom_together_fallback_models(&args.provider, true)
+                .relay_fallback_models(&args.provider, true, "retired")
                 .unwrap();
             assert!(
                 !models
@@ -2236,7 +2746,7 @@ mod tests {
                     .any(|id| id == "separate" || id == "Qwen/Qwen4-Max")
             );
             let preferred = args
-                .custom_together_fallback_models(&args.provider, false)
+                .relay_fallback_models(&args.provider, false, "retired")
                 .unwrap();
             assert!(
                 !preferred
@@ -2246,7 +2756,7 @@ mod tests {
         }
         args.complete_catalogs.clear();
         assert!(
-            args.custom_together_fallback_models(&args.provider, true)
+            args.relay_fallback_models(&args.provider, true, "retired")
                 .is_none()
         );
     }
@@ -2278,21 +2788,25 @@ mod tests {
             args.model = "moonshotai/Kimi-K3".into();
             args.remember_initial_selection();
             if let Some(endpoint) = catalog_endpoint {
-                args.complete_catalogs.push((
-                    "together".into(),
-                    endpoint.into(),
-                    if listed {
+                args.complete_catalogs.push(super::super::CompleteCatalog {
+                    provider: args.provider.clone(),
+                    endpoint: endpoint.into(),
+                    ollama_scope: None,
+                    qwen_configuration: None,
+                    models: Some(if listed {
                         vec![retired.into()]
                     } else {
                         Vec::new()
-                    },
-                ));
+                    }),
+                    generation: 0,
+                });
             }
             if listed {
                 args.discovered_models
                     .push(("together".into(), retired.into()));
             }
-            args.restore_branch_selection(retired.into(), None, Some("together"));
+            args.restore_branch_selection(retired.into(), None, Some("together"))
+                .unwrap();
             assert_eq!(
                 args.model, expected,
                 "{catalog_endpoint:?}, listed={listed}"
@@ -2625,7 +3139,14 @@ mod tests {
     }
 
     fn scope<'a>(patterns: impl IntoIterator<Item = &'a str>, available: &[String]) -> Scope {
-        super::scope(patterns, available, &[], "ollama", |_| 0.0)
+        super::scope(
+            patterns,
+            available,
+            &[],
+            "ollama",
+            |_| 0.0,
+            |text| super::exact(text, available, "ollama"),
+        )
     }
     #[test]
     fn cycling_starts_at_the_first_or_last_choice_when_current_model_is_missing() {

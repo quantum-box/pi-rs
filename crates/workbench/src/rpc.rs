@@ -1,6 +1,7 @@
 //! JSONL control over the same subprocess and journal as the terminal UI.
 use std::collections::VecDeque;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -10,7 +11,10 @@ use pi_rs::JSON_DIAGNOSTIC_RETRY_LIMIT;
 use pi_rs::{Error, Result, Session, json_syntax_diagnostic};
 use serde_json::{Value, json};
 
-use super::{Cli, interactive, process::Worker, sessions};
+#[cfg(test)]
+use super::SelectionDiscovery;
+use super::model_selection::{CycleCandidates, keeps_relay_catalog, restorable_catalog};
+use super::{Cli, CompleteCatalog, Provider, interactive, process::Worker, sessions};
 
 const CLEAR_STOPPED: &str = "worker stopped before processing clear_queue";
 const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
@@ -18,6 +22,41 @@ const SHUTDOWN_INPUT_GRACE: Duration = Duration::from_secs(5);
 struct PreparedTransition {
     next: Cli,
     resume_id: Option<uuid::Uuid>,
+}
+
+enum TransitionPreparation {
+    WaitingForCatalog,
+    Running(mpsc::Receiver<Result<PreparedTransition>>),
+}
+
+impl TransitionPreparation {
+    fn start(args: &Cli, path: Option<PathBuf>) -> Self {
+        let mut next = args.clone();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = if let Some(path) = path {
+                switch_session(&mut next, &path).map(Some)
+            } else {
+                prepare_new_session_draft(&mut next).map(|()| None)
+            }
+            .map(|resume_id| PreparedTransition { next, resume_id });
+            let _ = sender.send(result);
+        });
+        Self::Running(receiver)
+    }
+
+    fn poll(&self) -> Option<Result<PreparedTransition>> {
+        let Self::Running(receiver) = self else {
+            return None;
+        };
+        match receiver.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
+                "session transition worker stopped".into(),
+            ))),
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
 }
 
 pub(super) fn run(
@@ -108,18 +147,18 @@ pub(super) fn run(
     let mut pending_start = None;
     let mut pending_thinking: Option<PendingThinking> = None;
     let mut live_prompt = false;
-    let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
     let mut input_grace_mode_order = None;
     let mut eof_clear_timed_out = false;
-    let mut shutdown_waiting = false;
+    let mut shutdown_state = ShutdownState::None;
     let mut worker_pid = None;
-    let mut model_queries: Vec<(Value, mpsc::Receiver<Result<Value>>)> = Vec::new();
-    let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
+    let mut model_queries = Vec::<PendingModelListing>::new();
+    let mut transition: Option<(Value, TransitionPreparation)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
     let mut dispatch_order = 0u64;
     let mut startup_drain = None;
+    let mut early_startup_listing_boundary = 0;
     let mut stream = super::rpc_events::Stream::default();
     let shutdown = 'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -131,25 +170,45 @@ pub(super) fn run(
         // Drain accepted input before committing a completed transition. This
         // lets cancellation controls overtake commands queued during preparation.
         if transition.is_some() {
+            // Startup or a pending settings write can queue shutdown before
+            // the switch reaches the catalog wait.
+            let mut queued_shutdown = None;
+            if matches!(
+                &transition,
+                Some((_, TransitionPreparation::WaitingForCatalog))
+            ) && let Some(index) = shutdown_state.queued_shutdown_index(&deferred)
+            {
+                queued_shutdown = deferred.remove(index);
+            }
+
             let boundary = accepted.load(Ordering::Acquire);
-            while received < boundary {
-                let Ok(line) = receiver.recv() else { break; };
-                received += 1;
-                let request = match parse_request(&line?) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        response(&json!({"type":"parse"}), Err(error))?;
-                        continue;
+            while queued_shutdown.is_some() || received < boundary {
+                let from_startup_queue = queued_shutdown.is_some()
+                    && matches!(shutdown_state, ShutdownState::QueuedAtStartup { .. });
+                let request = if let Some(request) = queued_shutdown.take() {
+                    request
+                } else {
+                    let Ok(line) = receiver.recv() else { break; };
+                    received += 1;
+                    match parse_request(&line?) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            response(&json!({"type":"parse"}), Err(error))?;
+                            continue;
+                        }
                     }
                 };
                 if matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
                     let (pending, _) = transition.take().expect("pending transition");
-                    cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+                    cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
                     shutdown_deadline = None;
                     input_grace_mode_order = None;
                     if request["type"] == "shutdown" {
-                        shutdown_waiting = true;
-                        pending_shutdown = Some(request);
+                        shutdown_state = if from_startup_queue {
+                            ShutdownState::CancellingStartupSwitch(request)
+                        } else {
+                            ShutdownState::Pending(request)
+                        };
                         continue 'run;
                     }
                     response(&request, Ok(None))?;
@@ -158,45 +217,55 @@ pub(super) fn run(
                 defer_transition_request(request, &mut deferred)?;
             }
         }
-        if let Some((_, receiver)) = &transition {
-            let result = match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(Error::Config(
-                    "session transition worker stopped".into(),
-                ))),
-                Err(mpsc::TryRecvError::Empty) => None,
-            };
+        if model_queries.is_empty()
+            && matches!(
+                &transition,
+                Some((_, TransitionPreparation::WaitingForCatalog))
+            )
+        {
+            // The listing replies have been emitted. Recheck idleness before
+            // running the hook and keep the transition ahead of later commands.
+            let (request, _) = transition.take().expect("pending transition");
+            deferred.push_front(request);
+        }
+        if let Some((_, preparation)) = &transition {
+            let result = preparation.poll();
             if let Some(result) = result {
                 let (request, _) = transition.take().expect("pending transition");
-                let result = result.and_then(|PreparedTransition { mut next, resume_id }| {
-                    let (reason, session_id) = match resume_id {
-                        Some(id) => (pi_rs::SessionStartReason::Resume, id),
-                        None => {
-                            let parent = request["parentSession"]
-                                .as_str()
-                                .filter(|path| !path.is_empty());
-                            (
-                                pi_rs::SessionStartReason::New,
-                                finish_new_session(&mut next, parent)?,
-                            )
-                        }
-                    };
-                    let replaced = Worker::transition_rpc(
-                        &mut worker,
-                        &args,
-                        &next,
-                        reason,
-                        Some(session_id),
-                    )?;
-                    if !replaced {
-                        super::backend::check_startup_session(
-                            &Session::snapshot(&next.session)?,
+                let result = result.and_then(
+                    |PreparedTransition {
+                         mut next,
+                         resume_id,
+                     }| {
+                        let (reason, session_id) = match resume_id {
+                            Some(id) => (pi_rs::SessionStartReason::Resume, id),
+                            None => {
+                                let parent = request["parentSession"]
+                                    .as_str()
+                                    .filter(|path| !path.is_empty());
+                                (
+                                    pi_rs::SessionStartReason::New,
+                                    finish_new_session(&mut next, parent)?,
+                                )
+                            }
+                        };
+                        let replaced = Worker::transition_rpc(
+                            &mut worker,
+                            &args,
+                            &next,
+                            reason,
                             Some(session_id),
                         )?;
-                    }
-                    let previous = std::mem::replace(&mut args, next);
-                    Ok((replaced, previous))
-                });
+                        if !replaced {
+                            super::backend::check_startup_session(
+                                &Session::snapshot(&next.session)?,
+                                Some(session_id),
+                            )?;
+                        }
+                        let previous = std::mem::replace(&mut args, next);
+                        Ok((replaced, previous))
+                    },
+                );
                 match result {
                     Ok((replaced, previous)) => {
                         let start = PendingStart::Replacement {
@@ -216,28 +285,34 @@ pub(super) fn run(
                             error,
                             &accepted,
                             &mut deferred,
-                            &mut pending_shutdown,
+                            &mut shutdown_state,
                         )?);
                     }
                 }
             }
         }
-        let mut index = 0;
-        while index < model_queries.len() {
-            match model_queries[index].1.try_recv() {
-                Ok(result) => {
-                    let (request, _) = model_queries.swap_remove(index);
-                    response(&request, result.map(Some))?;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    let (request, _) = model_queries.swap_remove(index);
-                    response(
-                        &request,
-                        Err(Error::Config("model discovery worker stopped".into())),
-                    )?;
-                }
-                Err(mpsc::TryRecvError::Empty) => index += 1,
-            }
+        let listing_reply_boundary = poll_model_listings(
+            &mut model_queries,
+            &mut args,
+            || {
+                model_listing_startup_boundary(
+                    &accepted,
+                    pending_start.as_ref(),
+                    startup_drain.as_ref(),
+                )
+            },
+            // Worker queries such as get_commands can pause stdin dispatch.
+            pending_queries.is_empty().then_some(received),
+            &shutdown_state,
+            &deferred,
+            response,
+        )?;
+        if received < listing_reply_boundary {
+            // The reply can bypass a paused worker query. Keep its input
+            // boundary so a shutdown already accepted at startup can cancel
+            // the switch even though the listing has answered.
+            early_startup_listing_boundary =
+                early_startup_listing_boundary.max(listing_reply_boundary);
         }
         if startup_drain
             .as_ref()
@@ -356,7 +431,7 @@ pub(super) fn run(
                         &mut args,
                         boundary,
                         &mut deferred,
-                        &mut pending_shutdown,
+                        &mut shutdown_state,
                         response,
                     )?);
                 }
@@ -464,7 +539,7 @@ pub(super) fn run(
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
             && received == accepted.load(Ordering::Acquire);
-        let shutting_down = pending_shutdown.is_some();
+        let shutting_down = shutdown_state.is_pending();
         if let Some(order) = blocked_mode_order {
             input_grace_mode_order = input_grace_mode_order.max(Some(order));
         } else if !shutting_down
@@ -482,7 +557,7 @@ pub(super) fn run(
                 // Shutdown may have been queued during startup, before the input
                 // and mode were dispatched. Arm grace once the input holds the
                 // mode, even if shutdown itself is still behind that mode.
-                let blocked_shutdown = shutdown_waiting && input_pending_before_mode;
+                let blocked_shutdown = shutdown_state.rejects_new_requests() && input_pending_before_mode;
                 if shutting_down || eof_waiting_for_clear || blocked_shutdown {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
@@ -503,8 +578,11 @@ pub(super) fn run(
                     active.stop();
                     continue;
                 }
-            } else if pending_shutdown.is_some() {
-                break pending_shutdown.take();
+            } else if let ShutdownState::Pending(request)
+            | ShutdownState::CancellingStartupSwitch(request)
+            | ShutdownState::PendingAfterFailedStartup(request) = shutdown_state
+            {
+                break Some(request);
             }
         }
         // Keep a following session change from replacing the discovery worker.
@@ -574,7 +652,7 @@ pub(super) fn run(
                         && pending_modes.is_empty()
                         && pending_thinking.is_none()
                         && pending_aborts.is_empty()
-                        && pending_shutdown.is_none() =>
+                        && !shutdown_state.is_pending() =>
                 {
                     if let Some(active) = &mut worker {
                         // Even an idle worker can commit usage in session_shutdown.
@@ -609,7 +687,7 @@ pub(super) fn run(
                 }
             }
         };
-        if shutdown_waiting
+        if shutdown_state.rejects_new_requests()
             && !from_deferred
             && !bypasses_deferred(&request)
             && !draining.is_some_and(|drain| drain.failed)
@@ -620,12 +698,13 @@ pub(super) fn run(
             )?;
             continue;
         }
+        let listing_replied_early = received <= early_startup_listing_boundary;
         let request = if let Some(drain) = draining {
             let Some(request) = drain.route(
                 request,
                 &mut deferred,
-                &mut pending_shutdown,
-                &mut shutdown_waiting,
+                &mut shutdown_state,
+                listing_replied_early,
                 response,
             )?
             else {
@@ -699,7 +778,13 @@ pub(super) fn run(
                 "too many commands waiting for mode application"
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
-                shutdown_waiting = true;
+                shutdown_state = if pending_start.is_some() {
+                    ShutdownState::QueuedAtStartup {
+                        listing_replied_early,
+                    }
+                } else {
+                    ShutdownState::Queued
+                };
                 if input_pending_before_mode {
                     // An input hook can hold the mode and the deferred shutdown.
                     shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
@@ -718,12 +803,11 @@ pub(super) fn run(
         }
         if transition.is_some() && matches!(request["type"].as_str(), Some("abort" | "shutdown")) {
             let (pending, _) = transition.take().expect("pending transition");
-            cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
+            cancel_transition(&pending, &mut deferred, &mut shutdown_state, response)?;
             shutdown_deadline = None;
             input_grace_mode_order = None;
             if request["type"] == "shutdown" {
-                shutdown_waiting = true;
-                pending_shutdown = Some(request);
+                shutdown_state = ShutdownState::Pending(request);
                 continue;
             }
             response(&request, Ok(None))?;
@@ -743,15 +827,12 @@ pub(super) fn run(
                     Err(Error::Config("too many pending model queries".into())),
                 )?;
             } else {
-                let generation = next_model_generation(&args);
-                let args = args.clone();
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = available_models_at(&args, true, generation)
-                        .map(|(_, models)| json!({"models":models}));
-                    let _ = sender.send(result);
+                model_queries.push(PendingModelListing {
+                    request,
+                    configuration: Some(ModelListingConfiguration::capture(&args)),
+                    receiver: start_model_listing(&args),
+                    completed: None,
                 });
-                model_queries.push((request, receiver));
             }
             continue;
         }
@@ -782,6 +863,20 @@ pub(super) fn run(
                     }
                     Some(_) => None,
                 };
+                // Reserve the switch before running its hook. A queued startup
+                // shutdown retains this cancellation point if a listing replied
+                // while the input that contained shutdown was still unread.
+                if (!model_queries.is_empty()
+                    || matches!(
+                        shutdown_state,
+                        ShutdownState::QueuedAtStartup {
+                            listing_replied_early: true
+                        }
+                    ))
+                    && transition_uses_model_catalog(&args)
+                {
+                    return Ok(Some(TransitionPreparation::WaitingForCatalog));
+                }
                 if Worker::check_session_transition_cancellable(
                     Some(&cancelled),
                     Some(&mut worker),
@@ -797,21 +892,10 @@ pub(super) fn run(
                 )? {
                     return Ok(None);
                 }
-                let mut next = args.clone();
-                let (sender, receiver) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = if let Some(path) = path {
-                        switch_session(&mut next, &path).map(Some)
-                    } else {
-                        prepare_new_session_draft(&mut next).map(|()| None)
-                    }
-                    .map(|resume_id| PreparedTransition { next, resume_id });
-                    let _ = sender.send(result);
-                });
-                Ok(Some(receiver))
+                Ok(Some(TransitionPreparation::start(&args, path)))
             })();
             match prepared {
-                Ok(Some(receiver)) => transition = Some((request, receiver)),
+                Ok(Some(preparation)) => transition = Some((request, preparation)),
                 Ok(None) => response(&request, Ok(Some(json!({"cancelled":true}))))?,
                 Err(error) => {
                     startup_drain = Some(fail_transition(
@@ -819,7 +903,7 @@ pub(super) fn run(
                         error,
                         &accepted,
                         &mut deferred,
-                        &mut pending_shutdown,
+                        &mut shutdown_state,
                     )?);
                 }
             }
@@ -1112,11 +1196,10 @@ pub(super) fn run(
             }
         }
         if request["type"] == "shutdown" {
-            shutdown_waiting = true;
             if let Some(active) = &mut worker {
                 let _ = active.send(json!({"type":"stop_prompt_preparation"}));
             }
-            pending_shutdown = Some(request);
+            shutdown_state = ShutdownState::Pending(request);
             shutdown_deadline.get_or_insert_with(|| Instant::now() + SHUTDOWN_INPUT_GRACE);
             continue;
         }
@@ -1217,7 +1300,7 @@ pub(super) fn run(
                     error,
                     &accepted,
                     &mut deferred,
-                    &mut pending_shutdown,
+                    &mut shutdown_state,
                 )?);
             }
             (Some(previous), Ok(data)) if replaced => {
@@ -1289,6 +1372,73 @@ struct StartupDrain {
     failed: bool,
 }
 
+fn model_listing_startup_boundary(
+    accepted: &AtomicUsize,
+    pending_start: Option<&PendingStart>,
+    startup_drain: Option<&StartupDrain>,
+) -> usize {
+    if pending_start.is_some() {
+        accepted.load(Ordering::Acquire)
+    } else {
+        startup_drain.map_or(0, |drain| drain.boundary)
+    }
+}
+
+// A transition clones the catalogs before resolving its model scope and defaults.
+fn transition_uses_model_catalog(args: &Cli) -> bool {
+    args.ollama_catalog_scope().is_some()
+        || args
+            .model_profiles
+            .providers()
+            .any(|provider| keeps_relay_catalog(args, &provider))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShutdownState {
+    None,
+    Queued,
+    QueuedAtStartup { listing_replied_early: bool },
+    Pending(Value),
+    CancellingStartupSwitch(Value),
+    PendingAfterFailedStartup(Value),
+}
+
+impl ShutdownState {
+    fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Pending(_)
+                | Self::CancellingStartupSwitch(_)
+                | Self::PendingAfterFailedStartup(_)
+        )
+    }
+
+    fn rejects_new_requests(&self) -> bool {
+        !matches!(self, Self::None | Self::PendingAfterFailedStartup(_))
+    }
+
+    fn queued_shutdown_index(&self, deferred: &VecDeque<Value>) -> Option<usize> {
+        if !matches!(self, Self::Queued | Self::QueuedAtStartup { .. }) {
+            return None;
+        }
+        deferred
+            .iter()
+            .position(|request| request["type"] == "shutdown")
+    }
+
+    fn startup_switch_precedes_shutdown(&self, deferred: &VecDeque<Value>) -> bool {
+        matches!(self, Self::QueuedAtStartup { .. })
+            && self.queued_shutdown_index(deferred).is_some_and(|index| {
+                deferred.iter().take(index).any(|request| {
+                    matches!(
+                        request["type"].as_str(),
+                        Some("switch_session" | "new_session")
+                    )
+                })
+            })
+    }
+}
+
 fn bypasses_deferred(request: &Value) -> bool {
     matches!(
         request["type"].as_str(),
@@ -1307,8 +1457,8 @@ impl StartupDrain {
         &self,
         request: Value,
         deferred: &mut VecDeque<Value>,
-        pending_shutdown: &mut Option<Value>,
-        shutdown_waiting: &mut bool,
+        shutdown_state: &mut ShutdownState,
+        listing_replied_early: bool,
         mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
     ) -> Result<Option<Value>> {
         if self.failed {
@@ -1320,7 +1470,7 @@ impl StartupDrain {
             ) {
                 return Ok(Some(request));
             }
-            reject_failed_startup_request(request, pending_shutdown, respond)?;
+            reject_failed_startup_request(request, shutdown_state, respond)?;
             return Ok(None);
         }
         let shutdown = request["type"] == "shutdown";
@@ -1335,7 +1485,9 @@ impl StartupDrain {
             respond,
         )? && shutdown
         {
-            *shutdown_waiting = true;
+            *shutdown_state = ShutdownState::QueuedAtStartup {
+                listing_replied_early,
+            };
         }
         Ok(None)
     }
@@ -1375,7 +1527,7 @@ fn fail_startup(
     args: &mut Cli,
     boundary: usize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<StartupDrain> {
     if let PendingStart::Replacement {
@@ -1390,7 +1542,7 @@ fn fail_startup(
             )),
         )?;
     }
-    reject_failed_startup(boundary, deferred, pending_shutdown, respond)
+    reject_failed_startup(boundary, deferred, shutdown_state, respond)
 }
 
 fn fail_transition(
@@ -1398,21 +1550,21 @@ fn fail_transition(
     error: Error,
     accepted: &AtomicUsize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
 ) -> Result<StartupDrain> {
     let boundary = accepted.load(Ordering::Acquire);
     response(request, Err(error))?;
-    reject_failed_startup(boundary, deferred, pending_shutdown, response)
+    reject_failed_startup(boundary, deferred, shutdown_state, response)
 }
 
 fn reject_failed_startup(
     boundary: usize,
     deferred: &mut VecDeque<Value>,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<StartupDrain> {
     for queued in deferred.drain(..) {
-        reject_failed_startup_request(queued, pending_shutdown, &mut respond)?;
+        reject_failed_startup_request(queued, shutdown_state, &mut respond)?;
     }
     Ok(StartupDrain {
         boundary,
@@ -1422,12 +1574,17 @@ fn reject_failed_startup(
 
 fn reject_failed_startup_request(
     request: Value,
-    pending_shutdown: &mut Option<Value>,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<()> {
     match request["type"].as_str() {
-        Some("shutdown") if pending_shutdown.is_none() => {
-            *pending_shutdown = Some(request);
+        Some("shutdown") if !shutdown_state.is_pending() => {
+            // Preserve input admission when shutdown first arrives in a failed drain.
+            *shutdown_state = if shutdown_state.rejects_new_requests() {
+                ShutdownState::Pending(request)
+            } else {
+                ShutdownState::PendingAfterFailedStartup(request)
+            };
             Ok(())
         }
         Some("extension_ui_response") => Ok(()),
@@ -1595,7 +1752,7 @@ struct PendingMode {
 fn cancel_transition(
     pending: &Value,
     deferred: &mut std::collections::VecDeque<Value>,
-    shutdown_waiting: &mut bool,
+    shutdown_state: &mut ShutdownState,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
 ) -> Result<()> {
     respond(pending, Ok(Some(json!({"cancelled":true}))))?;
@@ -1605,7 +1762,7 @@ fn cancel_transition(
             Err(Error::Config("session transition cancelled".into())),
         )?;
     }
-    *shutdown_waiting = false;
+    *shutdown_state = ShutdownState::None;
     Ok(())
 }
 
@@ -2499,24 +2656,10 @@ fn command_cancellable(
         }
 
         "get_available_models" => {
-            let (_, models) = available_models(args, true)?;
-            Ok(Some(json!({"models":models})))
+            let models = available_models(args, true)?;
+            Ok(Some(models.list_response(args)))
         }
-        "cycle_model" => {
-            let (available, _) = available_models(args, false)?;
-            let Some(next) = super::model_selection::next_model(args, &available, false) else {
-                return Ok((Some(Value::Null), None));
-            };
-            args.change_model(
-                next.provider,
-                next.model,
-                next.thinking,
-                pi_rs::ModelSelectSource::Cycle,
-            )?;
-            Ok(Some(
-                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":args.has_model_scope()}),
-            ))
-        }
+        "cycle_model" => cycle_model(args, cancelled),
         "get_available_thinking_levels" => {
             Ok(Some(json!({"levels":super::thinking::available(args)})))
         }
@@ -2614,10 +2757,9 @@ fn command_cancellable(
                 &args.workspace,
             )?;
             drop(session);
-            let retry_discovery = args.selection_discovery_pending;
-            args.selection_discovery_pending = false;
+            let retry_discovery = std::mem::take(&mut args.selection_discovery_retry);
             let switched = switch_session_with_id(args, &destination, Some(session_id));
-            args.selection_discovery_pending = retry_discovery;
+            args.selection_discovery_retry = retry_discovery;
             switched?;
             let mut data = json!({"cancelled":false});
             if let Some(text) = text {
@@ -2652,8 +2794,9 @@ fn command_cancellable(
         "set_model" => {
             let provider_value = request.get("provider");
             let model_field = request.get("modelId");
+            let current_provider = args.provider.clone();
             let (Some(provider_id), Some(model)) = (
-                provider_value.map_or(Some(args.provider.id()), Value::as_str),
+                provider_value.map_or(Some(current_provider.id()), Value::as_str),
                 model_field.and_then(Value::as_str),
             ) else {
                 let display = |value: Option<&Value>| match value {
@@ -2686,27 +2829,63 @@ fn command_cancellable(
             {
                 (model_value(args, &provider, model), None)
             } else {
+                if provider_id == "openrouter" && !args.model_profiles.has_openrouter_catalog() {
+                    // The active model can suspend the account filter. Check the
+                    // requested route's snapshot before considering live discovery.
+                    let mut destination = args.clone();
+                    destination.provider = provider.clone();
+                    destination.model = model.to_owned();
+                    destination.model_is_literal = true;
+                    let profiles =
+                        crate::openrouter_catalog::reuse(&destination, args.model_profiles.clone());
+                    if profiles.has_openrouter_catalog()
+                        && !profiles.has_model_definition(&provider, model)
+                    {
+                        return Err(not_found());
+                    }
+                }
+                // Keep exact IDs from the last successful relay discovery.
+                // Before the first success, allow a saved retired ID retained in the scope.
+                let retained = keeps_relay_catalog(args, &provider)
+                    && args.advertised_models(&provider).map_or_else(
+                        || {
+                            args.is_retired_qwen_relay_model(&provider, model)
+                                && (args.model_scope.iter().any(|choice| {
+                                    choice.provider == provider && choice.model == model
+                                }) || args.initial_selection.as_ref().is_some_and(|initial| {
+                                    initial.provider == provider
+                                        && initial.model == model
+                                        && initial.endpoint == args.endpoint_for(&provider)
+                                }))
+                        },
+                        |ids| ids.iter().any(|id| id == model),
+                    );
                 let generation = next_model_generation(args);
-                let current = args.clone();
+                let mut current = args.clone();
+                current.model_profiles.relay_model_override = None;
                 let selected = provider.clone();
                 let candidate = model.to_owned();
-                super::model_selection::discover_models(move || async move {
+                let discovered = super::model_selection::discover_models(move || async move {
                     let probe = current.allow_endpoint_probes(current.endpoint_for(&selected));
                     let generated_router = selected.id() == "llama.cpp"
                         && current
                             .model_profiles
                             .llama_router(current.endpoint_for(&selected))
                             .is_some();
+                    let retained =
+                        retained.then(|| (model_value(&current, &selected, &candidate), None));
                     if !probe && !generated_router {
-                        return Ok(None);
+                        return Ok((retained, None));
                     }
                     let catalog =
                         super::model_selection::catalog(&current, selected, probe).await?;
+                    let retained = retained.filter(|_| catalog.advertised_models.is_none());
+                    let restore_catalog = restorable_catalog(&current, &catalog, generation);
                     if !catalog.models.contains(&candidate) {
-                        return Ok(None);
+                        return Ok((retained, restore_catalog));
                     }
                     let details = catalog
-                        .details(std::slice::from_ref(&candidate), &current.model_profiles)
+                        .details(std::slice::from_ref(&candidate), &current)
                         .await;
                     let radius = catalog.discovered_radius_catalog().await;
                     let metadata = radius
@@ -2729,12 +2908,19 @@ fn command_cancellable(
                         metadata,
                         &mut model,
                     );
-                    Ok(Some((
-                        model_with_input_details(model, details.get(&candidate)),
-                        catalog.llama_chat,
-                    )))
-                })?
-                .ok_or_else(not_found)?
+                    Ok((
+                        Some((
+                            model_with_input_details(model, details.get(&candidate)),
+                            catalog.llama_chat,
+                        )),
+                        restore_catalog,
+                    ))
+                });
+                let (selection, restore_catalog) = discovered?;
+                if let Some(catalog) = restore_catalog {
+                    args.remember_advertised_models(catalog);
+                }
+                selection.ok_or_else(not_found)?
             };
             let mode = if let Some(catalog) = llama_chat {
                 args.llama_chat_catalog = Some(catalog);
@@ -2742,19 +2928,34 @@ fn command_cancellable(
             } else {
                 crate::ModelChangeMode::Idle
             };
-            let profile_revision = args.model_profiles.revision().to_owned();
-            args.change_model_in_mode(
+            let selected = args.prepare_model_change(
                 provider,
                 model.to_owned(),
                 None,
                 pi_rs::ModelSelectSource::Set,
                 mode,
             )?;
-            let value = if profile_revision == args.model_profiles.revision() {
+            // Preparing the selection can restore the destination account catalog.
+            if provider_id == "openrouter"
+                && selected.model_profiles.has_openrouter_catalog()
+                && !selected
+                    .model_profiles
+                    .has_model_definition(&selected.provider, &selected.model)
+            {
+                return Err(not_found());
+            }
+            selected.record_model_selection(&mut selected.open_session()?)?;
+            let cleared_alias = args.provider == selected.provider
+                && args.model == selected.model
+                && args.saved_relay_model().is_some();
+            let value = if !cleared_alias
+                && args.model_profiles.revision() == selected.model_profiles.revision()
+            {
                 value
             } else {
-                model_value(args, &args.provider, &args.model)
+                model_value(&selected, &selected.provider, &selected.model)
             };
+            *args = selected;
             Ok(Some(value))
         }
         "edit_context" => {
@@ -3055,7 +3256,7 @@ fn apply_radius_metadata(
 }
 
 fn model_value_without_cache(args: &Cli, provider: &super::Provider, model: &str) -> Value {
-    let configured = args.model_profiles.model(provider, model);
+    let configured = args.model_metadata(provider, model);
     let name = configured
         .as_ref()
         .and_then(|metadata| metadata.name.as_deref())
@@ -3093,13 +3294,14 @@ struct ModelCacheKey {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct ModelCacheScope {
+pub(super) struct ModelCacheScope {
     provider: String,
     endpoint: String,
     discovery_endpoint: String,
     adapter: String,
     profiles_revision: String,
     auth_revision: String,
+    proxy_fingerprint: Option<String>,
     credential_hash: Option<String>,
     discovery_credential_hash: Option<String>,
 }
@@ -3139,7 +3341,7 @@ impl ModelImageCache {
     }
 }
 
-fn next_model_generation(args: &Cli) -> u64 {
+pub(super) fn next_model_generation(args: &Cli) -> u64 {
     let mut cache = args.rpc_model_images.lock().unwrap();
     cache.generation = cache
         .generation
@@ -3149,8 +3351,19 @@ fn next_model_generation(args: &Cli) -> u64 {
 }
 
 fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Option<ModelCacheKey> {
+    Some(ModelCacheKey {
+        scope: model_cache_scope(args, provider, Some(model))?,
+        model: model.to_owned(),
+    })
+}
+
+pub(super) fn model_cache_scope(
+    args: &Cli,
+    provider: &super::Provider,
+    model: Option<&str>,
+) -> Option<ModelCacheScope> {
     use sha2::{Digest, Sha256};
-    let endpoint = args.model_endpoint_for(provider, Some(model));
+    let endpoint = args.model_endpoint_for(provider, model);
     let discovery_endpoint = args.model_endpoint_for(provider, None);
     let credential = args.model_credential_for(provider, endpoint);
     let discovery_credential = args.model_credential_for(provider, discovery_endpoint);
@@ -3165,7 +3378,7 @@ fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Optio
             .is_some_and(super::model_auth::Credential::requires_resolution)
         || args
             .model_profiles
-            .header_settings(provider, endpoint, Some(model))
+            .header_settings(provider, endpoint, model)
             .has_dynamic_values()
         || args
             .model_profiles
@@ -3181,22 +3394,25 @@ fn model_cache_key(args: &Cli, provider: &super::Provider, model: &str) -> Optio
     };
     let credential_hash = credential.and_then(digest);
     let discovery_credential_hash = discovery_credential.and_then(digest);
-    Some(ModelCacheKey {
-        model: model.to_owned(),
-        scope: ModelCacheScope {
-            provider: provider.id().to_owned(),
-            endpoint: endpoint.to_owned(),
-            discovery_endpoint: discovery_endpoint.to_owned(),
-            adapter: args
-                .model_profiles
-                .model_adapter(provider, model)
-                .api()
-                .to_owned(),
-            profiles_revision: args.model_profiles.revision().to_owned(),
-            auth_revision: args.model_keys.revision().to_owned(),
-            credential_hash,
-            discovery_credential_hash,
-        },
+    let adapter = model.map_or_else(
+        || provider.adapter(),
+        |model| args.model_profiles.model_adapter(provider, model),
+    );
+    Some(ModelCacheScope {
+        provider: provider.id().to_owned(),
+        endpoint: endpoint.to_owned(),
+        discovery_endpoint: discovery_endpoint.to_owned(),
+        adapter: adapter.api().to_owned(),
+        profiles_revision: if provider.id() == "openrouter" {
+            args.model_profiles.revision()
+        } else {
+            args.model_profiles.base_revision()
+        }
+        .to_owned(),
+        auth_revision: args.model_keys.revision().to_owned(),
+        proxy_fingerprint: super::http_proxy::fingerprint(&args.settings),
+        credential_hash,
+        discovery_credential_hash,
     })
 }
 
@@ -3294,23 +3510,211 @@ fn complete_model_catalog(
     cache.evict();
 }
 
-fn available_models(
-    args: &Cli,
-    include_details: bool,
-) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
-    available_models_at(args, include_details, next_model_generation(args))
+#[derive(Clone, PartialEq, Eq)]
+struct ModelListingConfiguration {
+    workspace: std::path::PathBuf,
+    profiles_revision: String,
+    auth_revision: String,
+    proxy_fingerprint: Option<String>,
+    provider: Provider,
+    endpoint: String,
+}
+
+impl ModelListingConfiguration {
+    fn capture(args: &Cli) -> Self {
+        Self {
+            workspace: args.workspace.clone(),
+            profiles_revision: args.model_profiles.revision().to_owned(),
+            auth_revision: args.model_keys.revision().to_owned(),
+            proxy_fingerprint: super::http_proxy::fingerprint(&args.settings),
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+        }
+    }
+}
+
+fn poll_model_listings(
+    model_queries: &mut Vec<PendingModelListing>,
+    args: &mut Cli,
+    startup_boundary: impl Fn() -> usize,
+    input_received: Option<usize>,
+    shutdown_state: &ShutdownState,
+    deferred: &VecDeque<Value>,
+    mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
+) -> Result<usize> {
+    if model_queries.is_empty()
+        || matches!(shutdown_state, ShutdownState::CancellingStartupSwitch(_))
+    {
+        return Ok(0);
+    }
+    // Publish the catalog for earlier commands while the startup switch still
+    // needs its queued shutdown to cancel it.
+    let hold_reply = shutdown_state.startup_switch_precedes_shutdown(deferred)
+        && transition_uses_model_catalog(args);
+    let configuration = ModelListingConfiguration::capture(args);
+    let mut reply_boundary = 0;
+    let mut index = 0;
+    while index < model_queries.len() {
+        if let Some((boundary, result)) = model_queries[index].poll(
+            args,
+            &configuration,
+            &startup_boundary,
+            input_received,
+            hold_reply,
+            start_model_listing,
+        ) {
+            let listing = model_queries.swap_remove(index);
+            respond(&listing.request, result.map(Some))?;
+            reply_boundary = reply_boundary.max(boundary);
+        } else {
+            index += 1;
+        }
+    }
+    Ok(reply_boundary)
+}
+
+struct PendingModelListing {
+    request: Value,
+    configuration: Option<ModelListingConfiguration>,
+    receiver: mpsc::Receiver<Result<AvailableModels>>,
+    completed: Option<(usize, Result<AvailableModels>)>,
+}
+
+impl PendingModelListing {
+    fn poll(
+        &mut self,
+        args: &mut Cli,
+        current: &ModelListingConfiguration,
+        startup_boundary: impl FnOnce() -> usize,
+        input_received: Option<usize>,
+        hold_reply: bool,
+        restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
+    ) -> Option<(usize, Result<Value>)> {
+        if self.configuration.as_ref() != Some(current) {
+            // Remember the change even if the settings revert before the lookup finishes.
+            self.configuration = None;
+        }
+        if self.completed.is_none() {
+            let result = match self.receiver.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(Error::Config("model discovery worker stopped".into()))
+                }
+            };
+            // Unread startup input can still contain shutdown behind a switch.
+            self.completed = Some((startup_boundary(), result));
+        }
+        if self.configuration.is_none() {
+            self.receiver = restart(args);
+            self.configuration = Some(current.clone());
+            self.completed = None;
+            return None;
+        }
+        let (boundary, result) = self.completed.as_mut()?;
+        // A worker query can prevent further reads even after we captured the boundary.
+        if input_received.is_some_and(|received| received < *boundary) {
+            return None;
+        }
+        if hold_reply {
+            if let Ok(models) = result {
+                models.publish_catalogs(args);
+            }
+            return None;
+        }
+        self.completed
+            .take()
+            .map(|(boundary, result)| (boundary, result.map(|models| models.list_response(args))))
+    }
+}
+
+fn start_model_listing(args: &Cli) -> mpsc::Receiver<Result<AvailableModels>> {
+    let generation = next_model_generation(args);
+    let args = args.clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(available_models_at(args, true, generation));
+    });
+    receiver
+}
+
+#[derive(Default)]
+struct AvailableModels {
+    choices: Vec<super::model_selection::ScopedChoice>,
+    relay_overrides: Vec<super::model_profiles::RelayModelOverride>,
+    rows: Vec<Value>,
+    restore_catalogs: Vec<CompleteCatalog>,
+}
+
+impl AvailableModels {
+    fn publish_catalogs(&mut self, args: &mut Cli) {
+        for catalog in self.restore_catalogs.drain(..) {
+            args.remember_advertised_models(catalog);
+        }
+    }
+
+    fn list_response(mut self, args: &mut Cli) -> Value {
+        self.publish_catalogs(args);
+        json!({"models":self.rows})
+    }
+}
+
+fn available_models(args: &Cli, include_details: bool) -> Result<AvailableModels> {
+    available_models_at(args.clone(), include_details, next_model_generation(args))
+}
+
+fn cycle_model(
+    args: &mut Cli,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<Value>> {
+    let check_cancelled = || {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
+    let AvailableModels {
+        choices,
+        relay_overrides,
+        ..
+    } = available_models(args, false)?;
+    let Some(selected) = (CycleCandidates {
+        choices,
+        relay_overrides,
+    })
+    .prepare(args, false, super::ModelChangeMode::Idle, check_cancelled)?
+    else {
+        return Ok(Some(Value::Null));
+    };
+    selected.record_model_selection(&mut selected.open_session()?)?;
+    *args = selected;
+    Ok(Some(json!({
+        "model": model_value(args, &args.provider, &args.model),
+        "thinkingLevel": args.thinking.as_deref().unwrap_or("off"),
+        "isScoped": args.has_model_scope(),
+    })))
 }
 
 fn available_models_at(
-    args: &Cli,
+    mut args: Cli,
     include_details: bool,
     generation: u64,
-) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
+) -> Result<AvailableModels> {
     use super::model_selection::ScopedChoice;
     if !include_details && args.has_model_scope() {
-        return Ok((args.model_scope.clone(), Vec::new()));
+        let CycleCandidates {
+            choices,
+            relay_overrides,
+        } = CycleCandidates::for_scope(&args);
+        return Ok(AvailableModels {
+            choices,
+            relay_overrides,
+            ..Default::default()
+        });
     }
-    let args = args.clone();
+    args.model_profiles.relay_model_override = None;
     super::model_selection::discover_models(move || async move {
         let cache = super::operation_models::LlamaCachePolicy::ReadOnly;
         let mut catalogs = if include_details {
@@ -3326,11 +3730,10 @@ fn available_models_at(
                     .unwrap_or(usize::MAX)
             });
         }
-        let mut choices = Vec::new();
-        let mut rows = Vec::new();
+        let mut available = AvailableModels::default();
         for catalog in catalogs {
             let details = if include_details {
-                catalog.details(&catalog.models, &args.model_profiles).await
+                catalog.details(&catalog.models, &args).await
             } else {
                 Default::default()
             };
@@ -3341,6 +3744,9 @@ fn available_models_at(
             };
             if include_details && catalog.advertised_models.is_some() {
                 complete_model_catalog(&args, &catalog.provider, &catalog.models, generation);
+                available
+                    .restore_catalogs
+                    .extend(restorable_catalog(&args, &catalog, generation));
             }
             for model in catalog.models {
                 if include_details {
@@ -3355,16 +3761,18 @@ fn available_models_at(
                     );
                     let mut row = model_value_without_cache(&args, &catalog.provider, &model);
                     apply_radius_metadata(&args, &catalog.provider, &model, metadata, &mut row);
-                    rows.push(model_with_input_details(row, details.get(&model)));
+                    available
+                        .rows
+                        .push(model_with_input_details(row, details.get(&model)));
                 }
-                choices.push(ScopedChoice {
+                available.choices.push(ScopedChoice {
                     provider: catalog.provider.clone(),
                     model,
                     thinking: None,
                 });
             }
         }
-        Ok((choices, rows))
+        Ok(available)
     })
 }
 
@@ -4016,6 +4424,34 @@ mod tests {
     }
 
     #[test]
+    fn queued_shutdown_only_cancels_earlier_switches() {
+        let shutdown_state = ShutdownState::QueuedAtStartup {
+            listing_replied_early: false,
+        };
+        for command in ["switch_session", "new_session"] {
+            let mut deferred = VecDeque::from([
+                json!({"type":"get_messages"}),
+                json!({"type":command}),
+                json!({"type":"get_entries"}),
+                json!({"type":"shutdown"}),
+            ]);
+            assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+            assert_eq!(
+                ShutdownState::Queued.queued_shutdown_index(&deferred),
+                Some(3)
+            );
+            assert!(!ShutdownState::Queued.startup_switch_precedes_shutdown(&deferred));
+
+            let shutdown = deferred.pop_back().unwrap();
+            assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
+
+            deferred.push_front(shutdown);
+            deferred.push_back(json!({"type":"shutdown"}));
+            assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
+        }
+    }
+
+    #[test]
     fn cancelling_transition_responds_in_order_and_clears_deferred_shutdown() {
         let pending = json!({"type":"new_session", "id":"new"});
         let mut deferred = std::collections::VecDeque::from([
@@ -4023,12 +4459,12 @@ mod tests {
             json!({"type":"shutdown", "id":"stop"}),
             json!({"type":"prompt", "id":"prompt"}),
         ]);
-        let mut shutdown_waiting = true;
+        let mut shutdown_state = ShutdownState::Queued;
         let mut responses = Vec::new();
         cancel_transition(
             &pending,
             &mut deferred,
-            &mut shutdown_waiting,
+            &mut shutdown_state,
             |request, result| {
                 responses.push(response_value(request, result));
                 Ok(())
@@ -4045,7 +4481,7 @@ mod tests {
             ]
         );
         assert!(deferred.is_empty());
-        assert!(!shutdown_waiting);
+        assert_eq!(shutdown_state, ShutdownState::None);
     }
 
     #[test]
@@ -4089,8 +4525,7 @@ mod tests {
         let mut received = 0;
         let mut sent = Vec::new();
         let mut responses = Vec::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         while drain.contains(received) {
             let request = recv.try_recv().unwrap();
             received += 1;
@@ -4098,8 +4533,8 @@ mod tests {
                 .route(
                     request,
                     &mut deferred,
-                    &mut pending_shutdown,
-                    &mut shutdown_waiting,
+                    &mut shutdown_state,
+                    false,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4156,14 +4591,13 @@ mod tests {
         .unwrap();
 
         assert!(drain.contains(received));
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         let routed = drain
             .route(
                 abort.clone(),
                 &mut deferred,
-                &mut pending_shutdown,
-                &mut shutdown_waiting,
+                &mut shutdown_state,
+                false,
                 &mut respond,
             )
             .unwrap();
@@ -4197,8 +4631,7 @@ mod tests {
             failed: true,
         };
         let mut deferred = VecDeque::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         for (received, (command, cancel)) in commands.into_iter().enumerate() {
             let request = json!({"type":command,"id":received});
             let mut responses = Vec::new();
@@ -4207,8 +4640,8 @@ mod tests {
                 .route(
                     request.clone(),
                     &mut deferred,
-                    &mut pending_shutdown,
-                    &mut shutdown_waiting,
+                    &mut shutdown_state,
+                    false,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4221,7 +4654,10 @@ mod tests {
             } else if command == "shutdown" {
                 assert!(routed.is_none());
                 assert!(responses.is_empty());
-                assert_eq!(pending_shutdown.as_ref(), Some(&request));
+                assert_eq!(
+                    shutdown_state,
+                    ShutdownState::PendingAfterFailedStartup(request)
+                );
             } else {
                 assert!(routed.is_none());
                 assert_eq!(
@@ -4254,8 +4690,7 @@ mod tests {
             send.send(request).unwrap();
         }
         let mut deferred = VecDeque::new();
-        let mut pending_shutdown = None;
-        let mut shutdown_waiting = false;
+        let mut shutdown_state = ShutdownState::None;
         let mut responses = Vec::new();
         let mut respond = |request: &Value, result| {
             responses.push(response_value(request, result));
@@ -4271,7 +4706,7 @@ mod tests {
                 &mut args,
                 accepted.load(Ordering::Acquire),
                 &mut deferred,
-                &mut pending_shutdown,
+                &mut shutdown_state,
                 &mut respond,
             )
             .unwrap(),
@@ -4306,9 +4741,9 @@ mod tests {
                     .route(
                         request,
                         &mut deferred,
-                        &mut pending_shutdown,
-                        &mut shutdown_waiting,
-                        &mut respond,
+                        &mut shutdown_state,
+                        false,
+                        &mut respond
                     )
                     .unwrap()
                     .is_none()
@@ -4316,7 +4751,10 @@ mod tests {
         }
         assert!(deferred.is_empty());
         assert_eq!(recv.try_recv().unwrap(), later);
-        assert_eq!(pending_shutdown.unwrap()["id"], "stop");
+        assert_eq!(
+            shutdown_state,
+            ShutdownState::PendingAfterFailedStartup(json!({"type":"shutdown","id":"stop"}))
+        );
         assert_eq!(responses.len(), 3, "{responses:?}");
         for (event, id) in responses.iter().zip(["switch", "prompt", "name"]) {
             assert_eq!(event["id"], id);
@@ -5058,7 +5496,7 @@ mod tests {
             model_value(&args, &provider, "vision")["input"],
             json!(["text", "image"])
         );
-        let models = available_models(&args, true).unwrap().1;
+        let models = available_models(&args, true).unwrap().rows;
         assert!(
             models
                 .iter()
@@ -5898,6 +6336,2168 @@ mod tests {
     }
 
     #[test]
+    fn ollama_restore_catalog_ignores_late_rpc_results() {
+        let root = tempfile::tempdir().unwrap();
+        let provider = Provider::Ollama;
+        let mut args = Cli::try_parse_from([
+            "pi",
+            "--offline",
+            "--no-extensions",
+            "--models",
+            "ollama/relay-*",
+        ])
+        .unwrap();
+        args.workspace = root.path().into();
+        args.session = root.path().join("current.jsonl");
+        args.session_dir = Some(root.path().into());
+        args.model = "relay-beta".into();
+        let profiles = |key| {
+            super::super::model_profiles::Profiles::parse(&json!({
+                "providers":{"ollama":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":key}}
+            }))
+            .unwrap()
+        };
+        args.apply_model_profiles(profiles("first-fixture"))
+            .unwrap();
+        let listing = |args: &Cli, models: &[&str]| {
+            let mut catalog = super::super::model_selection::Catalog::static_models(
+                args,
+                provider.clone(),
+                Vec::new(),
+            );
+            catalog.advertised_models = Some(models.iter().map(|id| (*id).into()).collect());
+            AvailableModels {
+                restore_catalogs: vec![
+                    restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                ],
+                ..Default::default()
+            }
+        };
+        let is_empty_catalog = |args: &Cli| {
+            args.advertised_models(&provider)
+                .is_some_and(|models| models.is_empty())
+        };
+
+        args.remember_initial_selection();
+        listing(&args, &["relay-beta"]).list_response(&mut args);
+        args.refresh_workspace_selection().unwrap();
+        assert_eq!(args.model_scope[0].model, "relay-beta");
+
+        let old = listing(&args, &["relay-beta"]);
+        let new = listing(&args, &[]);
+        new.list_response(&mut args);
+        old.list_response(&mut args);
+        assert!(is_empty_catalog(&args));
+        assert!(available_models(&args, false).unwrap().choices.is_empty());
+        command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
+        assert!(args.model_scope.is_empty());
+        assert!(
+            !args
+                .discovered_models
+                .iter()
+                .any(|(id, model)| { id == provider.id() && model == "relay-beta" })
+        );
+
+        let old_credential = listing(&args, &["relay-beta"]);
+        args.apply_model_profiles(profiles("second-fixture"))
+            .unwrap();
+        assert!(args.advertised_models(&provider).is_none());
+        old_credential.list_response(&mut args);
+        args.apply_model_profiles(profiles("first-fixture"))
+            .unwrap();
+        assert!(is_empty_catalog(&args));
+
+        let old_endpoint = listing(&args, &["relay-beta"]);
+        let endpoint = std::mem::replace(
+            &mut args.endpoint,
+            "http://127.0.0.1:2/v1/chat/completions".into(),
+        );
+        old_endpoint.list_response(&mut args);
+        args.endpoint = endpoint;
+        assert!(is_empty_catalog(&args));
+    }
+
+    #[test]
+    fn scoped_rpc_cycle_uses_latest_qwen_listing_for_the_same_route() {
+        use crate::model_selection::Catalog;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        let name = "qwen-token-plan-individual";
+        let current = "qwen4-max";
+        let bundled = "qwen3.8-max";
+        let removed = "qwen4-max-preview";
+        let alternate = "relay-alternate";
+        let configured = "relay-configured";
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {(name): {
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "fixture-default",
+                "models": [{"id":configured}],
+                "modelOverrides": {
+                    (alternate): {"headers": {"Authorization": "Bearer fixture-alternate"}}
+                }
+            }}
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(name).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).into();
+        args.session = root.path().join("current.jsonl");
+        args.model = current.into();
+        let scope = Catalog::static_models(
+            &args,
+            provider.clone(),
+            [current, bundled, removed, alternate, configured]
+                .map(str::to_owned)
+                .to_vec(),
+        );
+        args.resolve_model_scope(
+            [current, bundled, removed, alternate, configured]
+                .map(|model| format!("{name}/{model}:low"))
+                .to_vec(),
+            &[scope],
+        );
+        let listing = |args: &mut Cli, ids: &[&str]| {
+            let mut catalog = Catalog::static_models(args, provider.clone(), Vec::new());
+            catalog.advertised_models = Some(ids.iter().map(|&id| id.to_owned()).collect());
+            let generation = next_model_generation(args);
+            AvailableModels {
+                restore_catalogs: vec![restorable_catalog(args, &catalog, generation).unwrap()],
+                ..Default::default()
+            }
+            .list_response(args);
+        };
+
+        listing(&mut args, &[current, bundled, removed]);
+        assert_eq!(available_models(&args, false).unwrap().choices.len(), 5);
+        listing(&mut args, &[current]);
+
+        let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], alternate);
+        assert_eq!(cycled["thinkingLevel"], "low");
+        assert_eq!(cycled["isScoped"], true);
+        let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], configured);
+        assert_eq!(args.model_scope.len(), 5);
+        let cycled = command(&json!({"type": "cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], current);
+        args.model_scope
+            .retain(|choice| [current, bundled, removed].contains(&choice.model.as_str()));
+        assert_eq!(
+            command(&json!({"type": "cycle_model"}), &mut args, &mut None).unwrap(),
+            Some(Value::Null)
+        );
+    }
+
+    #[test]
+    fn scoped_rpc_cycle_uses_the_refreshed_qwen_id_spelling() {
+        use crate::model_selection::Catalog;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const CURRENT: &str = "qwen4-max";
+        const ORIGINAL: &str = "qwen4-max-preview";
+        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+        let root = tempfile::tempdir().unwrap();
+        for separate_route in [false, true] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.workspace = root.path().into();
+            args.session = root.path().join(format!("qwen-{separate_route}.jsonl"));
+            let models = if separate_route {
+                json!([{"id": ADVERTISED, "baseUrl": "https://other-relay.example/v1"}])
+            } else {
+                json!([])
+            };
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl": "https://relay.example/v1",
+                    "apiKey": "fixture-default",
+                    "models": models,
+                    "modelOverrides": {(ORIGINAL): {"maxTokens": 8192}}
+                }}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.provider = provider.clone();
+            args.endpoint = args.model_profiles.endpoint(&provider).into();
+            args.model = CURRENT.into();
+            let scope = Catalog::static_models(
+                &args,
+                provider.clone(),
+                vec![CURRENT.into(), ORIGINAL.into(), ADVERTISED.into()],
+            );
+            args.resolve_model_scope(
+                vec![
+                    format!("{PROVIDER}/{CURRENT}"),
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                ],
+                &[scope],
+            );
+            let listing = |args: &mut Cli, ids: &[&str]| {
+                let models = ids.iter().map(|&id| id.to_owned()).collect::<Vec<_>>();
+                let mut catalog = Catalog::static_models(args, provider.clone(), models.clone());
+                let rows = models
+                    .iter()
+                    .map(|id| model_value_without_cache(args, &provider, id))
+                    .collect();
+                catalog.advertised_models = Some(models);
+                AvailableModels {
+                    rows,
+                    restore_catalogs: vec![
+                        restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }
+                .list_response(args)
+            };
+            let cycle = |args: &mut Cli| {
+                command(&json!({"type":"cycle_model"}), args, &mut None)
+                    .unwrap()
+                    .unwrap()
+            };
+
+            listing(&mut args, &[CURRENT, ORIGINAL, ADVERTISED]);
+            assert_eq!(cycle(&mut args)["model"]["id"], ORIGINAL);
+            assert_eq!(cycle(&mut args)["model"]["id"], CURRENT);
+
+            // The scope already resolved ":low" as a thinking level. A new
+            // literal ID with that suffix must not replace the selected model.
+            if !separate_route {
+                let literal = format!("{ORIGINAL}:low");
+                let refreshed = listing(&mut args, &[CURRENT, &literal]);
+                assert_eq!(refreshed["models"][1]["id"], literal);
+                assert_eq!(cycle(&mut args), Value::Null);
+                assert_eq!(args.model_scope[1].model, ORIGINAL);
+                assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+            }
+
+            // Publish the refreshed get_available_models catalog through its RPC response path.
+            let response = listing(&mut args, &[CURRENT, ADVERTISED]);
+            assert_eq!(response["models"][1]["id"], ADVERTISED);
+            assert_eq!(args.model, CURRENT);
+            let cycled = cycle(&mut args);
+            if separate_route {
+                assert_eq!(cycled, Value::Null);
+                continue;
+            }
+            assert_eq!(cycled["model"]["id"], ADVERTISED);
+            assert_eq!(cycled["model"]["maxTokens"], 8192);
+            assert_eq!(cycled["thinkingLevel"], "low");
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(args.recorded_model(), ORIGINAL);
+            assert_eq!(args.model_scope[1].model, ORIGINAL);
+
+            let explicit = command(
+                &json!({"type":"set_model", "provider":PROVIDER, "modelId":ADVERTISED}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(explicit["id"], ADVERTISED);
+            assert_ne!(explicit["maxTokens"], 8192);
+            assert_eq!(args.recorded_model(), ADVERTISED);
+            assert_eq!(cycle(&mut args)["model"]["id"], CURRENT);
+        }
+    }
+
+    #[test]
+    fn scoped_rpc_cycle_preserves_the_literal_qwen_id_from_the_first_listing() {
+        use crate::model_selection::Catalog;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const CURRENT: &str = "qwen4-max";
+        const ORIGINAL: &str = "qwen4-max-preview";
+        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+        let root = tempfile::tempdir().unwrap();
+        let mut launch = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        launch.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "fixture",
+                "modelOverrides": {(ORIGINAL): {"maxTokens": 8192}}
+            }}
+        }))
+        .unwrap();
+        let provider = launch.model_profiles.provider(PROVIDER).unwrap();
+        launch.provider = provider.clone();
+        launch.endpoint = launch.model_profiles.endpoint(&provider).into();
+        launch.model = CURRENT.into();
+        let cases = [
+            (
+                vec![format!("{PROVIDER}/{ORIGINAL}:low")],
+                ORIGINAL,
+                "low",
+                8192,
+            ),
+            (
+                vec![
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                    format!("{PROVIDER}/{ADVERTISED}:medium"),
+                ],
+                ADVERTISED,
+                "low",
+                393_216,
+            ),
+            (
+                vec![format!("{PROVIDER}/{ADVERTISED}:medium")],
+                ADVERTISED,
+                "medium",
+                393_216,
+            ),
+            (
+                vec![
+                    format!("{PROVIDER}/*preview:medium"),
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                ],
+                ADVERTISED,
+                "medium",
+                393_216,
+            ),
+        ];
+        let with_literal_suffix = (
+            vec![
+                format!("{PROVIDER}/{ORIGINAL}:medium"),
+                format!("{PROVIDER}/{ADVERTISED}:low"),
+            ],
+            ORIGINAL,
+            "medium",
+            8192,
+        );
+        let cases = cases.into_iter().map(|case| (case, false))
+            .chain([(with_literal_suffix, true)]);
+        for (index, ((patterns, recorded, level, max_tokens), literal_suffix)) in cases.enumerate() {
+            let mut args = launch.clone();
+            args.session = root.path().join(format!("first-listing-{index}.jsonl"));
+            let mut listed = vec![CURRENT.into(), ADVERTISED.into()];
+            if literal_suffix {
+                listed.push(format!("{ADVERTISED}:low"));
+            }
+            let mut catalog = Catalog::static_models(&args, provider.clone(), listed);
+            catalog.advertised_models = Some(catalog.models.clone());
+            args.remember_advertised_models(restorable_catalog(&args, &catalog, 1).unwrap());
+            let patterns = std::iter::once(format!("{PROVIDER}/{CURRENT}"))
+                .chain(patterns)
+                .collect();
+            let warnings = args.resolve_model_scope(patterns, std::slice::from_ref(&catalog));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(args.model_scope[1].model, ADVERTISED);
+            if literal_suffix {
+                assert_eq!(args.model_scope[2].model, format!("{ADVERTISED}:low"));
+                assert!(args.model_scope[2].thinking.is_none());
+            }
+
+            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cycled["model"]["id"], ADVERTISED);
+            assert_eq!(cycled["model"]["maxTokens"], max_tokens);
+            assert_eq!(cycled["thinkingLevel"], level);
+            assert_eq!(args.recorded_model(), recorded);
+            assert_eq!(
+                args.open_session().unwrap().model_selection().unwrap().0,
+                recorded
+            );
+        }
+    }
+
+    #[test]
+    fn completed_rpc_model_listing_waits_for_accepted_startup_shutdown() {
+        let mut args = Cli::try_parse_from(["pi", "--offline", "--provider", "ollama"]).unwrap();
+        let current = ModelListingConfiguration::capture(&args);
+        let accepted = AtomicUsize::new(4);
+        let (sender, receiver) = mpsc::channel();
+        assert!(sender.send(Ok(AvailableModels::default())).is_ok());
+        let mut listing = PendingModelListing {
+            request: json!({"type":"get_available_models","id":"list"}),
+            configuration: Some(current.clone()),
+            receiver,
+            completed: None,
+        };
+        let start = PendingStart::Current;
+        let startup = StartupDrain {
+            boundary: accepted.load(Ordering::Acquire),
+            failed: false,
+        };
+        let mut deferred = VecDeque::from([
+            json!({"type":"get_messages","id":"before"}),
+            json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
+        ]);
+        let mut shutdown_state = ShutdownState::None;
+
+        // List, read, and switch have been routed. Shutdown is accepted but unread.
+        assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
+        assert!(
+            listing
+                .poll(
+                    &mut args,
+                    &current,
+                    || model_listing_startup_boundary(&accepted, Some(&start), None),
+                    Some(3),
+                    false,
+                    |_| panic!("listing should use its completed result"),
+                )
+                .is_none()
+        );
+
+        assert!(
+            startup
+                .route(
+                    json!({"type":"shutdown","id":"stop"}),
+                    &mut deferred,
+                    &mut shutdown_state,
+                    false,
+                    |request, _| panic!("unexpected response to {request}"),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            shutdown_state,
+            ShutdownState::QueuedAtStartup {
+                listing_replied_early: false,
+            }
+        );
+        assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+
+        // Paused reads do not release a listing needed to cancel a queued switch.
+        let mut listings = vec![listing];
+        poll_model_listings(
+            &mut listings,
+            &mut args,
+            || panic!("listing already captured its boundary"),
+            None,
+            &shutdown_state,
+            &deferred,
+            |request, _| panic!("unexpected response to {request} before cancellation"),
+        )
+        .unwrap();
+        assert_eq!(listings.len(), 1);
+    }
+
+    #[test]
+    fn completed_rpc_model_listing_replies_when_worker_query_blocks_input() {
+        for boundary_already_captured in [false, true] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            let request = json!({"type":"get_available_models","id":"list"});
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"fixture-model"})],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let mut queries = vec![PendingModelListing {
+                request: request.clone(),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver,
+                completed: None,
+            }];
+            let accepted = AtomicUsize::new(4);
+            let start = PendingStart::Current;
+            let startup_boundary = || model_listing_startup_boundary(&accepted, Some(&start), None);
+            let shutdown = ShutdownState::None;
+            let deferred = VecDeque::new();
+
+            if boundary_already_captured {
+                // get_commands and get_state are accepted but both are still unread.
+                poll_model_listings(
+                    &mut queries,
+                    &mut args,
+                    startup_boundary,
+                    Some(2),
+                    &shutdown,
+                    &deferred,
+                    |request, _| panic!("unexpected response to {request} before the boundary"),
+                )
+                .unwrap();
+                assert_eq!(
+                    queries[0].completed.as_ref().map(|(boundary, _)| *boundary),
+                    Some(4)
+                );
+            }
+
+            // Dispatching get_commands pauses reads with get_state still unread.
+            let mut replies = Vec::new();
+            let reply_boundary = poll_model_listings(
+                &mut queries,
+                &mut args,
+                startup_boundary,
+                None,
+                &shutdown,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(reply_boundary, 4);
+            assert!(
+                queries.is_empty(),
+                "boundary already captured: {boundary_already_captured}"
+            );
+            assert_eq!(
+                replies,
+                [response_value(
+                    &request,
+                    Ok(Some(json!({"models":[{"id":"fixture-model"}]}))),
+                )],
+            );
+        }
+    }
+
+    #[test]
+    fn completed_rpc_model_listings_reply_during_ordinary_shutdown() {
+        let shutdown = json!({"type":"shutdown","id":"stop"});
+        let switch = json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"});
+        for (case, shutdown_state, deferred) in [
+            (
+                "switch and shutdown queued after startup",
+                ShutdownState::Queued,
+                VecDeque::from([switch, shutdown.clone()]),
+            ),
+            (
+                "shutdown in progress",
+                ShutdownState::Pending(shutdown.clone()),
+                VecDeque::new(),
+            ),
+            (
+                "shutdown queued at startup without a switch",
+                ShutdownState::QueuedAtStartup {
+                    listing_replied_early: false,
+                },
+                VecDeque::from([shutdown]),
+            ),
+        ] {
+            let mut args =
+                Cli::try_parse_from(["pi", "--offline", "--provider", "ollama"]).unwrap();
+            assert!(transition_uses_model_catalog(&args), "{case}");
+            let request = json!({"type":"get_available_models","id":"list"});
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"fixture-model"})],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let mut queries = vec![PendingModelListing {
+                request: request.clone(),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver,
+                completed: None,
+            }];
+            let mut replies = Vec::new();
+            poll_model_listings(
+                &mut queries,
+                &mut args,
+                || 0,
+                Some(0),
+                &shutdown_state,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(queries.is_empty(), "{case}");
+            assert_eq!(
+                replies,
+                [response_value(
+                    &request,
+                    Ok(Some(json!({"models":[{"id":"fixture-model"}]}))),
+                )],
+                "{case}",
+            );
+        }
+    }
+
+    #[test]
+    fn completed_rpc_model_listing_updates_catalog_before_scoped_cycle() {
+        use crate::model_selection::Catalog;
+
+        for shutdown_queued in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut args = Cli::try_parse_from(["pi", "--offline", "--no-extensions"]).unwrap();
+            args.workspace = root.path().into();
+            args.session = root.path().join("current.jsonl");
+            args.provider = Provider::Ollama;
+            args.model = "alpha".into();
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {"ollama": {"baseUrl": "https://ollama.example.invalid/v1"}}
+            }))
+            .unwrap();
+            args.endpoint = args.model_profiles.endpoint(&Provider::Ollama).into();
+            let initial = ["alpha", "removed", "next"].map(str::to_owned).to_vec();
+            let mut catalog = Catalog::static_models(&args, Provider::Ollama, initial.clone());
+            catalog.advertised_models = Some(initial);
+            args.resolve_model_scope(
+                ["ollama/alpha", "ollama/removed", "ollama/next"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                std::slice::from_ref(&catalog),
+            );
+            let old = restorable_catalog(&args, &catalog, next_model_generation(&args)).unwrap();
+            args.remember_advertised_models(old);
+            // Establish which model the old catalog would choose.
+            assert_eq!(
+                CycleCandidates::for_scope(&args)
+                    .next(&args, false)
+                    .unwrap()
+                    .model,
+                "removed"
+            );
+
+            let cycle = json!({"type":"cycle_model","id":"cycle"});
+            let mut deferred = VecDeque::new();
+            let startup_drain = shutdown_queued.then_some(StartupDrain {
+                boundary: 4,
+                failed: false,
+            });
+            let mut shutdown_state = ShutdownState::None;
+            if let Some(drain) = &startup_drain {
+                for request in [
+                    cycle.clone(),
+                    json!({"type":"switch_session","id":"switch","sessionPath":"target.jsonl"}),
+                    json!({"type":"shutdown","id":"stop"}),
+                ] {
+                    assert!(
+                        drain
+                            .route(
+                                request,
+                                &mut deferred,
+                                &mut shutdown_state,
+                                false,
+                                |request, _| panic!("unexpected response to {request}"),
+                            )
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    shutdown_state,
+                    ShutdownState::QueuedAtStartup {
+                        listing_replied_early: false,
+                    }
+                );
+            }
+
+            catalog.advertised_models = Some(["alpha", "next"].map(str::to_owned).to_vec());
+            let (sender, receiver) = mpsc::channel();
+            sender
+                .send(Ok(AvailableModels {
+                    rows: vec![json!({"id":"alpha"}), json!({"id":"next"})],
+                    restore_catalogs: vec![
+                        restorable_catalog(&args, &catalog, next_model_generation(&args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }))
+                .unwrap();
+            let mut queries = vec![PendingModelListing {
+                request: json!({"type":"get_available_models","id":"list"}),
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver,
+                completed: None,
+            }];
+
+            // On a ready worker, cycle is accepted but unread. In the startup
+            // case it is already buffered ahead of the switch and shutdown.
+            let (accepted, received) = if shutdown_queued { (5, 4) } else { (2, 1) };
+            let accepted = AtomicUsize::new(accepted);
+            let mut replies = Vec::new();
+            poll_model_listings(
+                &mut queries,
+                &mut args,
+                || model_listing_startup_boundary(&accepted, None, startup_drain.as_ref()),
+                Some(received),
+                &shutdown_state,
+                &deferred,
+                |request, result| {
+                    replies.push(response_value(request, result));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let cycle = if shutdown_queued {
+                assert!(replies.is_empty());
+                deferred.pop_front().unwrap()
+            } else {
+                assert_eq!(replies.len(), 1);
+                assert_eq!(replies[0]["data"]["models"][1]["id"], "next");
+                cycle
+            };
+            let cycled = command(&cycle, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["id"], "next");
+            assert_eq!(
+                Session::snapshot(&args.session)
+                    .unwrap()
+                    .model_selection()
+                    .unwrap()
+                    .0,
+                "next"
+            );
+            if shutdown_queued {
+                assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
+                assert!(queries[0].completed.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn pending_rpc_model_listing_retries_with_current_proxy_settings() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        let directory = tempfile::tempdir().unwrap();
+        let settings_path = directory.path().join("settings.json");
+        let settings = |proxy| {
+            std::fs::write(&settings_path, json!({"httpProxy": proxy}).to_string()).unwrap();
+            crate::config::Settings::load_from_paths(directory.path(), false, &settings_path)
+                .unwrap()
+        };
+
+        for (restore_original_proxy, hold_reply) in [(false, false), (true, false), (false, true)] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.workspace = directory.path().to_owned();
+            args.settings = settings("http://127.0.0.1:1");
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {"baseUrl": "http://127.0.0.1:2/v1"}}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            let listing = |args: &Cli, model: &str| {
+                let mut catalog = crate::model_selection::Catalog::static_models(
+                    args,
+                    provider.clone(),
+                    vec![model.into()],
+                );
+                catalog.advertised_models = Some(catalog.models.clone());
+                AvailableModels {
+                    rows: vec![model_value_without_cache(args, &provider, model)],
+                    restore_catalogs: vec![
+                        restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                    ],
+                    ..Default::default()
+                }
+            };
+
+            let request = json!({"id": "list", "type": "get_available_models"});
+            let accepted = AtomicUsize::new(1);
+            let start = PendingStart::Current;
+            let startup_boundary = || model_listing_startup_boundary(&accepted, Some(&start), None);
+            let (old_sender, old_receiver) = mpsc::channel();
+            let mut pending = PendingModelListing {
+                request,
+                configuration: Some(ModelListingConfiguration::capture(&args)),
+                receiver: old_receiver,
+                completed: None,
+            };
+            let old = listing(&args, "relay-before");
+            let old = if restore_original_proxy {
+                Some(old)
+            } else {
+                assert!(old_sender.send(Ok(old)).is_ok());
+                let initial = ModelListingConfiguration::capture(&args);
+                assert!(
+                    pending
+                        .poll(
+                            &mut args,
+                            &initial,
+                            startup_boundary,
+                            Some(0),
+                            false,
+                            |_| { panic!("completed lookup is waiting for input") }
+                        )
+                        .is_none()
+                );
+                None
+            };
+
+            args.settings = settings("http://127.0.0.1:3");
+            if let Some(old) = old {
+                let current = ModelListingConfiguration::capture(&args);
+                assert!(
+                    pending
+                        .poll(
+                            &mut args,
+                            &current,
+                            startup_boundary,
+                            Some(0),
+                            false,
+                            |_| { panic!("lookup still in flight") }
+                        )
+                        .is_none()
+                );
+                args.settings = settings("http://127.0.0.1:1");
+                assert!(old_sender.send(Ok(old)).is_ok());
+            }
+            let current = ModelListingConfiguration::capture(&args);
+
+            let (new_sender, new_receiver) = mpsc::channel();
+            assert!(
+                pending
+                    .poll(
+                        &mut args,
+                        &current,
+                        startup_boundary,
+                        Some(1),
+                        hold_reply,
+                        |args| {
+                            assert!(ModelListingConfiguration::capture(args) == current);
+                            assert!(new_sender.send(Ok(listing(args, "relay-after"))).is_ok());
+                            new_receiver
+                        }
+                    )
+                    .is_none()
+            );
+            assert!(
+                pending
+                    .poll(
+                        &mut args,
+                        &current,
+                        startup_boundary,
+                        Some(0),
+                        false,
+                        |_| { panic!("current lookup already started") }
+                    )
+                    .is_none()
+            );
+            assert!(args.advertised_models(&provider).is_none());
+
+            // A later command cannot extend the replacement lookup's boundary.
+            accepted.store(2, Ordering::Release);
+            let (boundary, models) = pending
+                .poll(
+                    &mut args,
+                    &current,
+                    startup_boundary,
+                    Some(1),
+                    false,
+                    |_| panic!("current lookup already started"),
+                )
+                .unwrap();
+            assert_eq!(boundary, 1);
+            let response = response_value(&pending.request, models.map(Some));
+            assert_eq!(response["id"], "list");
+            assert_eq!(response["command"], "get_available_models");
+            assert_eq!(response["success"], true);
+            let rows = response["data"]["models"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "relay-after");
+            assert_eq!(args.advertised_models(&provider).unwrap(), ["relay-after"]);
+        }
+    }
+
+    #[test]
+    fn qwen_resume_restores_a_previously_advertised_spelling_of_a_bundled_model() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "QWEN3.6-FLASH";
+        const BUNDLED: &str = "qwen3.6-flash";
+        const VARIANT: &str = "Qwen3.6-Flash";
+        const DEFAULT: &str = "qwen4-max";
+        const ALTERNATE: &str = "https://other-relay.example/v1";
+
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, Some("high"))
+            .unwrap();
+        session
+            .append_user_with_images("history".into(), vec![], None)
+            .unwrap();
+
+        let directory = tempfile::tempdir().unwrap();
+        let builtin = crate::model_profiles::Profiles::parse(&json!({})).unwrap();
+        let bundled = builtin
+            .model(&builtin.provider(PROVIDER).unwrap(), BUNDLED)
+            .unwrap();
+        for (advertised, local, expected, alias) in [
+            (vec![BUNDLED, DEFAULT], json!([]), BUNDLED, true),
+            (vec![VARIANT, DEFAULT], json!([]), VARIANT, true),
+            (vec![BUNDLED, VARIANT, DEFAULT], json!([]), DEFAULT, false),
+            (vec![BUNDLED, SAVED, DEFAULT], json!([]), SAVED, false),
+            (
+                vec![BUNDLED, DEFAULT],
+                json!([{"id":BUNDLED,"baseUrl":ALTERNATE}]),
+                DEFAULT,
+                false,
+            ),
+            (
+                vec![BUNDLED, DEFAULT],
+                json!([{"id":SAVED,"baseUrl":ALTERNATE,"maxTokens":4096}]),
+                SAVED,
+                false,
+            ),
+        ] {
+            let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl":"https://relay.example/v1",
+                    "apiKey":"fixture",
+                    "models":local,
+                    "modelOverrides":{
+                        (SAVED):{"maxTokens":8192},
+                        (BUNDLED):{"contextWindow":120000}
+                    }
+                }}
+            }))
+            .unwrap();
+            let provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.provider = provider.clone();
+            args.endpoint = args.model_profiles.endpoint(&provider).into();
+            args.model = DEFAULT.into();
+            args.remember_initial_selection();
+            args.remember_advertised_models(CompleteCatalog {
+                provider,
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(advertised.iter().map(|id| (*id).to_owned()).collect()),
+                generation: 0,
+            });
+
+            args.restore_session_model(&session).unwrap();
+            assert_eq!(args.model, expected, "advertised: {advertised:?}");
+            assert_eq!(args.thinking.as_deref(), Some("high"));
+            assert_eq!(args.recorded_model(), if alias { SAVED } else { expected });
+            if alias {
+                let metadata = args.selected_model_metadata().unwrap();
+                assert_eq!(metadata.max_tokens, Some(8192));
+                if expected == BUNDLED {
+                    assert_eq!(metadata.context_window, Some(120_000));
+                    args.session = directory.path().join("explicit.jsonl");
+                    let selection = command(
+                        &json!({"type":"set_model","provider":PROVIDER,"modelId":BUNDLED}),
+                        &mut args,
+                        &mut None,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(selection["maxTokens"], json!(bundled.max_tokens));
+                    assert_eq!(args.recorded_model(), BUNDLED);
+                } else {
+                    assert_eq!(metadata.context_window, bundled.context_window);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change() {
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_QWEN_RELAY_PROXY_REFRESH";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::qwen_history_restore_refreshes_the_catalog_after_a_same_directory_proxy_change",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let provider_id = "qwen-token-plan-individual";
+        let saved = "qwen4-max-preview";
+        let old_id = "QWEN4-MAX-PREVIEW";
+        let current = "relay-current";
+        let base = "http://127.0.0.1:1/v1";
+        let settings_path = super::super::config::agent_dir().join("settings.json");
+        let write_settings = |proxy: &str| {
+            std::fs::write(
+                &settings_path,
+                json!({"defaultProvider":provider_id, "defaultModel":current, "httpProxy":proxy})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+        write_settings("http://127.0.0.1:2");
+
+        let mut args = Cli::parse_from(["pi", "--no-trust", "--no-extensions"]);
+        args.workspace = workspace.clone();
+        args.session = workspace.join("launch.jsonl");
+        args.settings =
+            super::super::config::Settings::load_from_paths(&workspace, false, &settings_path)
+                .unwrap();
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers":{(provider_id):{
+                "baseUrl":base, "apiKey":"fixture-key", "models":[{"id":current}]
+            }}
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(provider_id).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).into();
+        args.model = current.into();
+        args.remember_initial_selection();
+
+        let mut old_catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            provider.clone(),
+            vec![old_id.into()],
+        );
+        old_catalog.advertised_models = Some(vec![old_id.into()]);
+        let old = args
+            .complete_catalog(&old_catalog, next_model_generation(&args))
+            .unwrap();
+        args.remember_advertised_models(old.clone());
+        args.discovered_models
+            .push((provider_id.into(), old_id.into()));
+        assert_eq!(args.advertised_models(&provider).unwrap(), [old_id]);
+
+        let history = workspace.join("history.jsonl");
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider_id), saved, Some("low"))
+            .unwrap();
+        session
+            .append_user_with_images("history".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        write_settings(&format!("http://{}", listener.local_addr().unwrap()));
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "missing catalog request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line.starts_with("CONNECT 127.0.0.1:1 ") {
+                read_fixture_headers(&mut reader);
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            assert!(
+                line.starts_with("GET /v1/models ")
+                    || line.starts_with("GET http://127.0.0.1:1/v1/models "),
+                "{line}"
+            );
+            read_fixture_headers(&mut reader);
+            let body = json!({"data":[{"id":current}]}).to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+
+        let switched = command(
+            &json!({"type":"switch_session","sessionPath":history}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["cancelled"], false);
+        assert_eq!(args.model, current);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [current]);
+        assert!(!args.discovered_models.iter().any(|(_, id)| id == old_id));
+        server.join().unwrap();
+
+        // An earlier lookup completing late cannot republish the old list.
+        let old = CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..old
+        };
+        args.remember_advertised_models(old);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [current]);
+
+        fn read_fixture_headers(reader: &mut impl BufRead) {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    return;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qwen_new_session_refreshes_the_same_relay_after_reloading_its_api_key() {
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_QWEN_RELAY_CONFIG_RELOAD";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "rpc::tests::qwen_new_session_refreshes_the_same_relay_after_reloading_its_api_key",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .current_dir(agent_dir.path())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const SAVED: &str = "qwen4-max-preview";
+        const OLD_ID: &str = "QWEN4-MAX-PREVIEW";
+        const NEW_ID: &str = "Qwen4-Max-Preview";
+        const OLD_KEY: &str = "invalid-fixture-key-before";
+        const NEW_KEY: &str = "invalid-fixture-key-after";
+        let home = super::super::config::agent_dir().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let write_models = |key| {
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{(PROVIDER):{"baseUrl":base, "apiKey":key}}}).to_string(),
+            )
+            .unwrap();
+        };
+        let settings_path = home.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({
+                "defaultProvider":PROVIDER,
+                "defaultModel":SAVED,
+                "enabledModels":[format!("{PROVIDER}/{SAVED}")],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_models(OLD_KEY);
+
+        let mut args = Cli::parse_from(["pi", "--offline", "--no-trust", "--no-extensions"]);
+        args.workspace = home.clone();
+        args.session = home.join("launch.jsonl");
+        args.session_dir = Some(home.join("sessions"));
+        args.settings =
+            super::super::config::Settings::load_from_paths(&home, false, &settings_path).unwrap();
+        args.model_profiles =
+            super::super::model_profiles::Profiles::load_for_cli(&args.model_keys).unwrap();
+        let provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).into();
+        args.model = SAVED.into();
+        args.remember_initial_selection();
+
+        let mut catalog = super::super::model_selection::Catalog::static_models(
+            &args,
+            provider.clone(),
+            vec![OLD_ID.into()],
+        );
+        catalog.advertised_models = Some(vec![OLD_ID.into()]);
+        let cached = args
+            .complete_catalog(&catalog, next_model_generation(&args))
+            .unwrap();
+        args.remember_advertised_models(cached.clone());
+        args.refresh_workspace_selection().unwrap();
+        assert_eq!(args.model, OLD_ID);
+        assert_eq!(args.recorded_model(), SAVED);
+
+        write_models(NEW_KEY);
+        args.reload_model_profiles().unwrap();
+        assert_eq!(
+            args.endpoint_for(&provider),
+            format!("{base}/chat/completions")
+        );
+        assert!(args.advertised_models(&provider).is_none());
+        assert_eq!(args.model, SAVED);
+        assert!(args.model_scope.iter().all(|choice| choice.model != OLD_ID));
+
+        // An old lookup finishing after reload must not publish its catalog.
+        let late = CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..cached
+        };
+        args.remember_advertised_models(late.clone());
+        assert!(args.advertised_models(&provider).is_none());
+
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "missing refreshed catalog request"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /v1/models "));
+            let mut new_key_used = false;
+            loop {
+                line.clear();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("authorization")
+                {
+                    new_key_used = value.trim().strip_prefix("Bearer ") == Some(NEW_KEY);
+                }
+            }
+            assert!(
+                new_key_used,
+                "catalog lookup must use the reloaded credential"
+            );
+            let body = json!({"data":[{"id":NEW_ID}]}).to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+        });
+
+        let response = command(&json!({"type":"new_session"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["cancelled"], false);
+        assert_eq!(args.model, NEW_ID);
+        assert_eq!(args.recorded_model(), SAVED);
+        // The configured scope retains its identity. Cycling resolves the
+        // spelling against the refreshed relay catalog, just like a request.
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].model, SAVED);
+        let cycle = available_models(&args, false).unwrap();
+        assert_eq!(cycle.choices.len(), 1);
+        assert_eq!(cycle.choices[0].provider, provider);
+        assert_eq!(cycle.choices[0].model, NEW_ID);
+        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW_ID]);
+        server.join().unwrap();
+        args.remember_advertised_models(CompleteCatalog {
+            generation: next_model_generation(&args),
+            ..late
+        });
+        assert_eq!(args.advertised_models(&provider).unwrap(), [NEW_ID]);
+    }
+
+    #[test]
+    fn qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope() {
+        use super::super::model_selection;
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_EXPLICIT_QWEN_RELAY_PROXY_REFRESH";
+        let Ok(case) = std::env::var(FIXTURE) else {
+            for case in ["bundled", "retired"] {
+                let home = tempfile::tempdir().unwrap();
+                let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+                child.env_clear();
+                for name in ["SystemRoot", "TEMP", "TMP", "TMPDIR"] {
+                    if let Some(value) = std::env::var_os(name) {
+                        child.env(name, value);
+                    }
+                }
+                let output = child
+                    .args([
+                        "--exact",
+                        "rpc::tests::qwen_explicit_model_refreshes_after_a_proxy_change_outside_its_scope",
+                    ])
+                    .env(FIXTURE, case)
+                    .env("PI_RS_HOME", home.path())
+                    .current_dir(home.path())
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{case}: {stdout}\n{stderr}"
+                );
+            }
+            return;
+        };
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        let retired = case == "retired";
+        let (original, old, refreshed, refreshed_ids) = if retired {
+            (
+                "qwen4-max-preview",
+                "QWEN4-MAX-PREVIEW",
+                "qwen4-max-preview",
+                vec!["qwen4-max-preview", "Qwen4-Max-Preview"],
+            )
+        } else {
+            (
+                "qwen3.6-flash",
+                "QWEN3.6-FLASH",
+                "Qwen3.6-Flash",
+                vec!["Qwen3.6-Flash"],
+            )
+        };
+        const BASE: &str = "http://127.0.0.1:1/v1";
+        const KEY: &str = "invalid-fixture-key";
+        let home = super::super::config::agent_dir().canonicalize().unwrap();
+        let settings = home.join("settings.json");
+        let start_proxy = |listener: TcpListener, ids: Vec<&'static str>| {
+            listener.set_nonblocking(true).unwrap();
+            std::fs::write(
+                &settings,
+                json!({"httpProxy":format!("http://{}", listener.local_addr().unwrap())})
+                    .to_string(),
+            )
+            .unwrap();
+            // A workspace refresh can probe /api/ps through this proxy after
+            // loading the catalog. Drain both requests before the listener is reused.
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || {
+                let mut saw_catalog = false;
+                loop {
+                    let socket = match listener.accept() {
+                        Ok((socket, _)) => socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            match stopped.recv_timeout(Duration::from_millis(5)) {
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                _ => break,
+                            }
+                        }
+                        Err(error) => panic!("accept failed: {error}"),
+                    };
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut reader = BufReader::new(socket);
+                    let read_line = |reader: &mut BufReader<_>| {
+                        let mut line = String::new();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        line
+                    };
+                    let mut request = read_line(&mut reader);
+                    if request.starts_with("CONNECT 127.0.0.1:1 ") {
+                        while read_line(&mut reader) != "\r\n" {}
+                        reader
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        request = read_line(&mut reader);
+                    }
+                    let catalog = request.starts_with("GET /v1/models ")
+                        || request.starts_with(&format!("GET {BASE}/models "));
+                    assert!(
+                        catalog
+                            || request.starts_with("GET /api/ps ")
+                            || request.starts_with("GET http://127.0.0.1:1/api/ps "),
+                        "{request}"
+                    );
+                    let mut authorized = false;
+                    loop {
+                        let line = read_line(&mut reader);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("authorization")
+                        {
+                            authorized = value.trim().strip_prefix("Bearer ") == Some(KEY);
+                        }
+                    }
+                    if !catalog {
+                        reader
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        continue;
+                    }
+                    assert!(authorized, "expected the Qwen relay credential");
+                    saw_catalog = true;
+                    let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+                    let body = json!({"data":models}).to_string();
+                    write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                }
+                assert!(saw_catalog, "missing catalog request for {ids:?}");
+            });
+            move || {
+                drop(stop);
+                worker.join().unwrap();
+            }
+        };
+
+        let startup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let refreshed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let startup_proxy = start_proxy(startup_listener, vec![old]);
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--no-trust",
+            "--no-extensions",
+            "--provider",
+            PROVIDER,
+            "--model",
+            original,
+            "--models",
+            "ollama/fixture",
+            "--max-output-tokens",
+            "20000",
+        ]);
+        args.workspace = home.clone();
+        args.session = home.join("launch.jsonl");
+        args.settings =
+            super::super::config::Settings::load_from_paths(&home, false, &settings).unwrap();
+        let overrides = if retired {
+            json!({(original):{"maxTokens":8192}})
+        } else {
+            json!({})
+        };
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                (PROVIDER): {"baseUrl":BASE, "apiKey":KEY, "modelOverrides":overrides},
+                "ollama": {"baseUrl":"https://ollama.invalid", "models":[{"id":"fixture"}]}
+            }
+        }))
+        .unwrap();
+        let provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.provider = provider.clone();
+        args.endpoint = args.model_profiles.endpoint(&provider).to_owned();
+        args.initial_connection = Some((provider.clone(), args.endpoint.clone()));
+        args.connection_explicit = true;
+        args.model_explicit = true;
+
+        // Use the startup catalog lookup and resolve the command-line reference.
+        let lookup = args.clone();
+        let catalog = model_selection::discover_models(move || async move {
+            model_selection::catalog(&lookup, lookup.provider.clone(), true).await
+        })
+        .unwrap();
+        startup_proxy();
+        let catalog = args.complete_catalog(&catalog, 0).unwrap();
+        args.remember_advertised_models(catalog);
+        let resolved = args
+            .explicit_qwen_relay_choice(original, args.advertised_models(&provider).unwrap())
+            .unwrap();
+        args.model = resolved.choice.model;
+        args.model_is_literal = true;
+        args.model_profiles.relay_model_override = resolved.relay_override;
+        let catalogs = model_selection::cached_catalogs(&args);
+        args.resolve_model_scope(vec![args.models.clone().unwrap()], &catalogs);
+        args.bind_initial_model_endpoint();
+        args.remember_initial_selection();
+        if let Some(model) = resolved.retired_lookup {
+            args.cli_qwen_relay_model =
+                Some(super::super::CliQwenRelayModel::RetiredSpelling(model));
+        }
+        assert_eq!(args.model, old);
+        assert_eq!(args.recorded_model(), if retired { old } else { original });
+        if retired {
+            assert_eq!(args.effective_max_output_tokens(), 20_000);
+        }
+
+        // First change the proxy. Then change the workspace without changing the proxy.
+        let other = home.join("another");
+        std::fs::create_dir(&other).unwrap();
+        for (workspace, id, ids) in [(&home, refreshed, refreshed_ids), (&other, old, vec![old])] {
+            let empty_session = workspace.join("empty.jsonl");
+            let mut session = Session::open(&empty_session).unwrap();
+            session.set_working_directory(workspace).unwrap();
+            drop(session);
+            let refreshed_proxy = start_proxy(refreshed_listener.try_clone().unwrap(), ids.clone());
+            let response = command(
+                &json!({"type":"switch_session","sessionPath":empty_session}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(response["cancelled"], false);
+            assert_eq!(args.workspace, *workspace);
+            assert_eq!(args.provider, provider);
+            assert_eq!(args.model, id);
+            assert_eq!(args.recorded_model(), if retired { id } else { original });
+            let mut expected_ids = ids;
+            expected_ids.sort_unstable();
+            assert_eq!(args.advertised_models(&provider).unwrap(), expected_ids.as_slice());
+            if retired {
+                let expected_limit = if id == original { 8192 } else { 20_000 };
+                assert_eq!(args.effective_max_output_tokens(), expected_limit);
+            }
+            assert_eq!(
+                args.model_endpoint_for(&provider, Some(&args.model)),
+                format!("{BASE}/chat/completions")
+            );
+            assert_eq!(args.model_scope.len(), 1);
+            assert_eq!(args.model_scope[0].provider, Provider::Ollama);
+            assert_eq!(args.model_scope[0].model, "fixture");
+            refreshed_proxy();
+        }
+    }
+
+    #[test]
+    fn qwen_explicit_scoped_model_refreshes_only_a_unique_alias_on_its_route() {
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const ORIGINAL: &str = "qwen3.6-flash";
+        const OLD: &str = "QWEN3.6-FLASH";
+        const NEW: &str = "Qwen3.6-Flash";
+        const OTHER: &str = "QWEN3.6-Flash";
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let profiles = |key, models: Value, overrides: Value| {
+            crate::model_profiles::Profiles::parse(&json!({
+                "providers": {(PROVIDER): {
+                    "baseUrl": "https://relay.example/v1",
+                    "apiKey": key,
+                    "models": models,
+                    "modelOverrides": overrides
+                }}
+            }))
+            .unwrap()
+        };
+        let remember = |args: &mut Cli, ids: &[&str]| {
+            args.remember_advertised_models(CompleteCatalog {
+                provider: args.provider.clone(),
+                endpoint: args.endpoint.clone(),
+                ollama_scope: None,
+                qwen_configuration: Some(args.qwen_catalog_configuration()),
+                models: Some(ids.iter().map(|id| (*id).to_owned()).collect()),
+                generation: next_model_generation(args),
+            });
+        };
+
+        for (launch, initial_overrides, ids, models, overrides, expected) in [
+            (OLD, json!({}), vec![NEW], json!([]), json!({}), NEW),
+            (ORIGINAL, json!({}), vec![NEW], json!([]), json!({}), NEW),
+            (
+                OLD,
+                json!({}),
+                vec![NEW, ORIGINAL],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW, OTHER],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW],
+                json!([{"id": NEW, "baseUrl": "https://other.example/v1"}]),
+                json!({}),
+                ORIGINAL,
+            ),
+            (
+                OLD,
+                json!({}),
+                vec![NEW],
+                json!([]),
+                json!({(NEW): {"headers": {"Authorization": "Bearer other-account"}}}),
+                ORIGINAL,
+            ),
+            (
+                ORIGINAL,
+                json!({(ORIGINAL): {"headers": {"Authorization": "Bearer dedicated-account"}}}),
+                vec![NEW],
+                json!([]),
+                json!({}),
+                ORIGINAL,
+            ),
+        ] {
+            let mut args = Cli::try_parse_from([
+                "pi",
+                "--offline",
+                "--provider",
+                PROVIDER,
+                "--model",
+                ORIGINAL,
+                "--models",
+                ORIGINAL,
+            ])
+            .unwrap();
+            args.workspace = workspace.clone();
+            args.session_dir = Some(workspace.join("sessions"));
+            args.model_profiles = profiles("old-key", json!([]), initial_overrides);
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+            args.connection_explicit = true;
+            args.model_explicit = true;
+            args.model_is_literal = true;
+            remember(&mut args, &[launch]);
+            let resolved = args
+                .explicit_qwen_relay_choice(
+                    ORIGINAL,
+                    args.advertised_models(&args.provider).unwrap(),
+                )
+                .unwrap();
+            args.model = resolved.choice.model;
+            args.model_profiles.relay_model_override = resolved.relay_override;
+            args.bind_initial_model_endpoint();
+            args.remember_initial_selection();
+            assert_eq!(args.model, launch);
+            assert_eq!(args.recorded_model(), ORIGINAL);
+
+            args.apply_model_profiles(profiles("new-key", models, overrides))
+                .unwrap();
+            assert!(args.advertised_models(&args.provider).is_none());
+            assert_eq!(args.model, ORIGINAL);
+            remember(&mut args, &ids);
+
+            let response = command(&json!({"type":"new_session"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(response["cancelled"], false);
+            assert_eq!(args.model, expected, "advertised: {ids:?}");
+            assert_eq!(args.recorded_model(), ORIGINAL);
+            assert_eq!(
+                args.model_endpoint_for(&args.provider, Some(&args.model)),
+                "https://relay.example/v1/chat/completions"
+            );
+            assert_eq!(
+                model_value(&args, &args.provider, &args.model)["maxTokens"],
+                65_536
+            );
+            assert_eq!(
+                Session::snapshot(&args.session)
+                    .unwrap()
+                    .model_selection()
+                    .unwrap()
+                    .0,
+                ORIGINAL
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route() {
+        use std::io::BufReader;
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_WORKSPACE_OLLAMA_PROXY";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::workspace_switch_reuses_ollama_scope_only_for_transient_failure_on_same_route",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Reply {
+            ConnectionRefused,
+            CloseBeforeHeaders,
+            CloseDuringBody,
+            Http(&'static str),
+        }
+        use Reply::{CloseBeforeHeaders, CloseDuringBody, ConnectionRefused, Http};
+
+        let alpha = "relay-fixture-alpha";
+        let beta = "relay-fixture-beta";
+        let gamma = "relay-fixture-gamma";
+        for (
+            (reply, same_endpoint, same_profile, same_proxy, keep_scope),
+            had_catalog,
+            dynamic_header,
+        ) in [
+            (ConnectionRefused, true, true, true, true),
+            (CloseBeforeHeaders, true, true, true, true),
+            (CloseDuringBody, true, true, true, true),
+            (Http("503 Service Unavailable"), true, true, true, true),
+            (Http("503 Service Unavailable"), false, true, true, false),
+            (Http("503 Service Unavailable"), true, false, true, false),
+            (Http("503 Service Unavailable"), true, true, false, false),
+            (Http("200 OK"), true, true, false, true),
+            (Http("401 Unauthorized"), true, true, true, false),
+            (Http("200 OK"), true, true, true, false),
+        ]
+        .into_iter()
+        .map(|case| (case, true, false))
+        .chain([
+            ((Http("200 OK"), true, true, false, true), false, false),
+            ((Http("200 OK"), true, true, false, true), false, true),
+        ]) {
+            let proxy_switch = !same_proxy && matches!(reply, Http("200 OK"));
+            let next = if proxy_switch {
+                "relay-fixture-new"
+            } else {
+                gamma
+            };
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let target_session = root.path().join("target.jsonl");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let endpoint = format!("http://{address}/v1");
+            let other_endpoint = format!("http://{address}/other/v1");
+            let (listener_closed, wait_for_close) = std::sync::mpsc::channel();
+            let (requests_finished, wait_for_requests) = std::sync::mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let read_request = |socket: &std::net::TcpStream| {
+                    let mut reader = BufReader::new(socket);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    let mut header = String::new();
+                    loop {
+                        header.clear();
+                        if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                            break;
+                        }
+                    }
+                    request
+                };
+                let read_http_request = |socket: &mut std::net::TcpStream| {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut line = read_request(socket);
+                    let tunneled = line.starts_with("CONNECT ");
+                    if !same_proxy && tunneled {
+                        socket
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .unwrap();
+                        line = read_request(socket);
+                    }
+                    (line, tunneled)
+                };
+                let serve_native_probe = |socket: &mut std::net::TcpStream, line: &str| {
+                    if line.starts_with("GET /api/ps ")
+                        || (proxy_switch && line.starts_with("GET /relay/api/ps "))
+                    {
+                        socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let initial = json!({"data":[{"id":alpha},{"id":beta}]}).to_string();
+                let updated = json!({"data":[{"id":alpha},{"id":gamma}]}).to_string();
+                let switched = if proxy_switch {
+                    json!({"data":[{"id":alpha},{"id":next}]}).to_string()
+                } else {
+                    r#"{"data":[]}"#.to_owned()
+                };
+                let path = if same_endpoint {
+                    "/v1/models"
+                } else {
+                    "/other/v1/models"
+                };
+                let mut listed_relay = false;
+                let before_switch = if had_catalog {
+                    vec![
+                        ("/v1/models", Http("200 OK"), initial.as_str(), false),
+                        ("/v1/models", Http("200 OK"), updated.as_str(), false),
+                    ]
+                } else {
+                    vec![("/v1/models", Http("503 Service Unavailable"), "{}", false)]
+                };
+                for (path, reply, body, expect_tunnel) in before_switch
+                    .into_iter()
+                    .chain(proxy_switch.then_some((
+                        path,
+                        Http("503 Service Unavailable"),
+                        "{}",
+                        true,
+                    )))
+                    .chain([(path, reply, switched.as_str(), proxy_switch)])
+                {
+                    if matches!(reply, ConnectionRefused) {
+                        drop(listener);
+                        listener_closed.send(()).unwrap();
+                        return;
+                    }
+                    let mut socket = loop {
+                        let (mut socket, _) = listener.accept().unwrap();
+                        let (line, tunneled) = read_http_request(&mut socket);
+                        if line.starts_with("GET /relay/v1/models ") {
+                            assert!(
+                                proxy_switch && !listed_relay,
+                                "unexpected relay request: {line}"
+                            );
+                            listed_relay = true;
+                            let body = r#"{"data":[{"id":"relay-advertised"}]}"#;
+                            write!(
+                                socket,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .unwrap();
+                            continue;
+                        }
+                        if serve_native_probe(&mut socket, &line) {
+                            continue;
+                        }
+                        assert!(line.starts_with(&format!("GET {path} ")), "{line}");
+                        if expect_tunnel {
+                            assert!(tunneled, "session switch must use the new proxy");
+                        }
+                        break socket;
+                    };
+                    let (status, content_length) = match reply {
+                        CloseBeforeHeaders => continue,
+                        CloseDuringBody => ("200 OK", body.len() + 1),
+                        Http(status) => (status, body.len()),
+                        ConnectionRefused => unreachable!(),
+                    };
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
+                    )
+                    .unwrap();
+                }
+                if proxy_switch {
+                    // Session restore and scoped cycling can still look up thinking
+                    // capabilities after the final catalog response.
+                    listener.set_nonblocking(true).unwrap();
+                    loop {
+                        // Check completion before accepting so queued requests are
+                        // checked even if the client has already finished.
+                        let finished = matches!(
+                            wait_for_requests.try_recv(),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected)
+                        );
+                        match listener.accept() {
+                            Ok((mut socket, _)) => {
+                                socket.set_nonblocking(false).unwrap();
+                                let (line, _) = read_http_request(&mut socket);
+                                assert!(
+                                    serve_native_probe(&mut socket, &line),
+                                    "unexpected request after the final Ollama catalog: {line}"
+                                );
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                if finished {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("could not accept fixture connection: {error}"),
+                        }
+                    }
+                }
+            });
+
+            let mut args = Cli::try_parse_from([
+                "pi",
+                "--offline",
+                "--no-trust",
+                "--models",
+                "ollama/relay-fixture-*",
+            ])
+            .unwrap();
+            let profiles = |key| {
+                let mut providers = json!({"ollama":{"baseUrl":endpoint, "apiKey":key}});
+                if dynamic_header {
+                    providers["ollama"]["headers"] =
+                        json!({"X-Fixture-Auth": format!("${FIXTURE}")});
+                }
+                if !had_catalog {
+                    providers["ollama"]["models"] = json!([{"id":alpha}]);
+                }
+                if proxy_switch {
+                    providers["relay"] = json!({
+                        "baseUrl": format!("http://{address}/relay/v1"),
+                        "api": "openai-completions",
+                        "apiKey": "relay-fixture-key",
+                        "models": [{"id":"relay-scoped"}],
+                    });
+                }
+                super::super::model_profiles::Profiles::parse(&json!({"providers":providers}))
+                    .unwrap()
+            };
+            args.workspace = root.path().to_owned();
+            args.session = root.path().join("current.jsonl");
+            args.session_dir = Some(root.path().into());
+            args.no_extensions = true;
+            args.endpoint = format!("{endpoint}/chat/completions");
+            args.model_profiles = profiles("first-fixture");
+            assert_eq!(args.ollama_catalog_scope().is_none(), dynamic_header);
+            args.model = alpha.into();
+            args.connection_explicit = proxy_switch;
+            args.provider_argument = proxy_switch.then(|| "ollama".into());
+            args.remember_initial_selection();
+            if had_catalog {
+                args.selection_discovery_retry = SelectionDiscovery::Workspace;
+            }
+            args.refresh_workspace_selection().unwrap();
+            let scope = |args: &Cli| {
+                args.model_scope
+                    .iter()
+                    .map(|choice| choice.model.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                scope(&args),
+                if had_catalog {
+                    vec![alpha, beta]
+                } else {
+                    vec![alpha]
+                }
+            );
+            let old = AvailableModels {
+                restore_catalogs: args.complete_catalogs.clone(),
+                ..Default::default()
+            };
+            let listing = command(
+                &json!({"type":"get_available_models"}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            let listed: Vec<_> = listing["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["provider"] == "ollama")
+                .map(|row| row["id"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                listed,
+                if had_catalog {
+                    vec![alpha, gamma]
+                } else {
+                    vec![alpha]
+                }
+            );
+            if !had_catalog {
+                assert!(args.advertised_models(&Provider::Ollama).is_none());
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
+                args.refresh_workspace_selection().unwrap();
+                assert_eq!(scope(&args), [alpha]);
+            }
+            if same_endpoint
+                && same_profile
+                && same_proxy
+                && matches!(reply, Http("503 Service Unavailable"))
+            {
+                assert_eq!(scope(&args), [alpha, beta]);
+                assert_eq!(
+                    command(&json!({"type":"cycle_model"}), &mut args, &mut None).unwrap(),
+                    Some(Value::Null)
+                );
+                assert_eq!(args.model, alpha);
+                command(&json!({"type":"new_session"}), &mut args, &mut None).unwrap();
+                assert_eq!(scope(&args), [alpha, gamma]);
+                let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result["isScoped"], true);
+                assert_eq!(result["model"]["id"], gamma);
+            }
+            if matches!(reply, ConnectionRefused) {
+                wait_for_close.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            if !same_endpoint {
+                args.endpoint = format!("{other_endpoint}/chat/completions");
+                args.endpoint_explicit = true;
+                args.initial_connection = Some((Provider::Ollama, args.endpoint.clone()));
+            }
+            if !same_profile {
+                args.apply_model_profiles(profiles("second-fixture"))
+                    .unwrap();
+            }
+            if !same_proxy && !proxy_switch {
+                let settings = target.join("settings.json");
+                std::fs::write(
+                    &settings,
+                    json!({"httpProxy": format!("http://{address}")}).to_string(),
+                )
+                .unwrap();
+                args.settings =
+                    super::super::config::Settings::load_from_paths(&target, false, &settings)
+                        .unwrap();
+            }
+
+            if proxy_switch {
+                assert!(
+                    listing["models"].as_array().unwrap().iter().any(|row| {
+                        row["provider"] == "relay" && row["id"] == "relay-advertised"
+                    })
+                );
+                args.models = Some("ollama/relay-fixture-*,relay/*".into());
+                args.no_trust = false;
+                args.trust = true;
+                let project = args.workspace.join(".pi");
+                std::fs::create_dir(&project).unwrap();
+                std::fs::write(
+                    project.join("settings.json"),
+                    json!({"httpProxy": format!("http://{address}")}).to_string(),
+                )
+                .unwrap();
+                let retry_session = root.path().join("retry.jsonl");
+                for path in [&target_session, &retry_session] {
+                    Session::open(path)
+                        .unwrap()
+                        .set_working_directory(root.path())
+                        .unwrap();
+                }
+                command(
+                    &json!({"type":"switch_session","sessionPath":target_session}),
+                    &mut args,
+                    &mut None,
+                )
+                .unwrap();
+                assert_eq!(
+                    scope(&args),
+                    if had_catalog {
+                        vec!["relay-scoped"]
+                    } else {
+                        vec![alpha, "relay-scoped"]
+                    }
+                );
+                assert!(args.advertised_models(&Provider::Ollama).is_none());
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Proxy);
+                command(
+                    &json!({"type":"switch_session","sessionPath":retry_session}),
+                    &mut args,
+                    &mut None,
+                )
+                .unwrap();
+                assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
+            } else {
+                args.workspace = target;
+                args.session = target_session;
+                args.refresh_workspace_selection().unwrap();
+            }
+            let expected_len = match (proxy_switch, keep_scope) {
+                (true, _) => 3,
+                (false, true) => 2,
+                (false, false) => 0,
+            };
+            assert_eq!(
+                args.model_scope.len(),
+                expected_len,
+                "{reply:?}, same endpoint: {same_endpoint}, same profile: {same_profile}, same proxy: {same_proxy}"
+            );
+            old.list_response(&mut args);
+            let advertised = args.advertised_models(&Provider::Ollama);
+            if keep_scope {
+                if dynamic_header {
+                    assert!(advertised.is_none());
+                    assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
+                    assert!(
+                        args.complete_catalogs
+                            .iter()
+                            .all(|catalog| catalog.provider != Provider::Ollama)
+                    );
+                } else {
+                    assert_eq!(advertised.unwrap(), [alpha, next]);
+                }
+                let expected = if proxy_switch {
+                    vec![alpha, next, "relay-scoped"]
+                } else {
+                    vec![alpha, next]
+                };
+                assert_eq!(scope(&args), expected, "{reply:?}");
+                for &id in expected[1..].iter().chain(&expected[..1]) {
+                    let result = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(result["isScoped"], true, "{result}");
+                    assert_eq!(result["model"]["id"], id, "{result}");
+                }
+            } else if matches!(reply, Http("200 OK")) {
+                assert!(advertised.is_some_and(|models| models.is_empty()));
+            } else {
+                assert!(advertised.is_none(), "{reply:?}");
+            }
+            drop(requests_finished);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn workspace_discovery_retains_success_and_retries_a_timed_out_provider() {
         use std::io::Read;
         let root = tempfile::tempdir().unwrap();
@@ -5950,7 +8550,7 @@ mod tests {
         args.remember_initial_selection();
         args.workspace = target.clone();
         args.settings = super::super::config::Settings::load(&target, true).unwrap();
-        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100))
+        args.refresh_workspace_selection_with_timeout(Duration::from_millis(100), None)
             .unwrap();
         assert_eq!(args.model, "fast");
         assert_eq!(
@@ -5960,17 +8560,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["fast"]
         );
-        assert!(args.selection_discovery_pending);
+        assert_eq!(
+            args.selection_discovery_retry,
+            SelectionDiscovery::Workspace
+        );
         std::thread::sleep(Duration::from_millis(200));
-        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2))
+        args.refresh_workspace_selection_with_timeout(Duration::from_secs(2), None)
             .unwrap();
         assert!(
             args.model_scope.iter().any(|choice| choice.model == "late"),
-            "catalog={:?} pending={}",
+            "catalog={:?} retry={:?}",
             args.discovered_models,
-            args.selection_discovery_pending
+            args.selection_discovery_retry
         );
-        assert!(!args.selection_discovery_pending);
+        assert_eq!(args.selection_discovery_retry, SelectionDiscovery::Idle);
         fast_thread.join().unwrap();
         slow_thread.join().unwrap();
     }
@@ -6228,14 +8831,19 @@ mod tests {
         const INITIAL: &str = "openai/gpt-6.2-sol";
         const MASKED: &str = "anthropic/claude-fable-5.2";
         const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const SAVED_QWEN: &str = "qwen4-max-preview";
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
         args.session = directory.path().join("session.jsonl");
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
-            "providers": {"openrouter": {
-                "apiKey":"fixture-a",
-                "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
-            }}
+            "providers": {
+                "openrouter": {
+                    "apiKey":"fixture-a",
+                    "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
+                },
+                (QWEN): {"baseUrl":"http://127.0.0.1:1/v1", "apiKey":"fixture-qwen"}
+            }
         }))
         .unwrap()
         .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
@@ -6248,9 +8856,22 @@ mod tests {
 
         let models = args.model_profiles.model_ids(&args.provider);
         assert!(!models.iter().any(|id| id == MASKED));
-        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
-        args.resolve_model_scope(vec![format!("openrouter/{MASKED}")], &catalogs);
-        assert!(args.model_scope.is_empty());
+        let qwen = args.model_profiles.provider(QWEN).unwrap();
+        assert!(args.advertised_models(&qwen).is_none());
+        let catalogs = [
+            Catalog::static_models(&args, args.provider.clone(), models),
+            Catalog::static_models(&args, qwen, vec![SAVED_QWEN.into()]),
+        ];
+        args.resolve_model_scope(
+            vec![
+                format!("{QWEN}/qwen4-max-[p]review:low"),
+                format!("openrouter/{MASKED}"),
+            ],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].model, SAVED_QWEN);
+        let retained = args.model_scope[0].clone();
 
         let response = command(
             &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
@@ -6268,10 +8889,1176 @@ mod tests {
             .await
             .unwrap();
         assert!(catalog.models.iter().any(|id| id == MASKED));
-        let (cycle_scope, _) = available_models(&args, false).unwrap();
-        assert_eq!(cycle_scope.len(), 1);
-        let next = crate::model_selection::next_model(&args, &cycle_scope, false).unwrap();
-        assert_eq!(next.model, MASKED);
+        let cycle_scope = available_models(&args, false).unwrap().choices;
+        assert_eq!(cycle_scope.len(), 2);
+        assert!(cycle_scope[0] == retained);
+        assert_eq!(cycle_scope[1].model, MASKED);
+
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["id"], SAVED_QWEN);
+        assert_eq!(cycled["thinkingLevel"], "low");
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_preserves_resolved_qwen_scope_suffixes() {
+        for literal_on_startup in [false, true] {
+            assert_openrouter_account_change_qwen_scope(
+                literal_on_startup,
+                Some("qwen4-max:low"),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_keeps_qwen_thinking_when_a_prefixed_tag_appears() {
+        assert_openrouter_account_change_qwen_scope(
+            false,
+            Some("qwen-token-plan-individual/qwen4-max:low"),
+            false,
+        );
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_skips_an_unlisted_qwen_literal() {
+        assert_openrouter_account_change_qwen_scope(true, None, false);
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_keeps_a_separately_scoped_qwen_base() {
+        assert_openrouter_account_change_qwen_scope(true, None, true);
+    }
+
+    #[test]
+    fn rpc_cycle_model_keeps_resolved_qwen_thinking_when_openrouter_shares_the_id() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+        let tag = format!("{SHARED}:low");
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![format!("openrouter/{ALTERNATE}"), tag.clone()],
+            &catalogs,
+        );
+        let alternate = ("openrouter", ALTERNATE, None);
+        let resolved_qwen = (QWEN, SHARED, Some("low"));
+        assert_eq!(scope_entries(&args.model_scope), [alternate, resolved_qwen]);
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED, tag.as_str()]);
+        assert!(args.advertised_models(&qwen).unwrap().contains(&tag));
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [
+                alternate,
+                ("openrouter", SHARED, Some("low")),
+                resolved_qwen
+            ]
+        );
+
+        // The destination account masks the OpenRouter copy. The same bare pattern
+        // already supplied the Qwen slot, whose ID and thinking level still apply.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["thinkingLevel"], "low");
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert_eq!(scope_entries(&args.model_scope), [alternate, resolved_qwen]);
+    }
+
+    #[test]
+    fn rpc_cycle_model_keeps_resolved_qwen_when_another_relay_adds_a_literal_tag() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const OTHER_QWEN: &str = "qwen-token-plan";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const ANCHOR: &str = "fixture/anchor";
+
+        let (_directory, mut args, qwen) =
+            openrouter_qwen_scope_fixture_with_relay(QWEN, ALTERNATE, Some(OTHER_QWEN));
+        let other = args.model_profiles.provider(OTHER_QWEN).unwrap();
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let tag = format!("{SHARED}:low");
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED]);
+        publish_qwen_scope_listing(&mut args, &other, &[ANCHOR]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                tag.clone(),
+                format!("{OTHER_QWEN}/{ANCHOR}"),
+            ],
+            &catalogs,
+        );
+        let alternate = ("openrouter", ALTERNATE, None);
+        let resolved_qwen = (QWEN, SHARED, Some("low"));
+        let anchor = (OTHER_QWEN, ANCHOR, None);
+        let unmasked = [
+            alternate,
+            ("openrouter", SHARED, Some("low")),
+            resolved_qwen,
+            anchor,
+        ];
+        assert_eq!(scope_entries(&args.model_scope), unmasked);
+
+        // ANCHOR pins the second relay's source catalog to its own resolved ID.
+        publish_qwen_scope_listing(&mut args, &other, &[ANCHOR, tag.as_str()]);
+        assert_eq!(
+            args.advertised_models(&other).unwrap(),
+            [ANCHOR, tag.as_str()]
+        );
+        assert_eq!(scope_entries(&args.model_scope), unmasked);
+
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["thinkingLevel"], "low");
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [alternate, resolved_qwen, anchor]
+        );
+    }
+
+    #[test]
+    fn rpc_cycle_model_uses_new_exact_qwen_match_for_masked_openrouter_model() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const PREVIEW: &str = "qwen/qwen3.6-flash-preview";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+        let openrouter = args.provider.clone();
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&openrouter, SHARED)
+        );
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["provider"], "openrouter");
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[PREVIEW]);
+        assert_eq!(args.advertised_models(&qwen).unwrap(), [PREVIEW]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                SHARED.into(),
+                format!("{QWEN}/{PREVIEW}"),
+            ],
+            &catalogs,
+        );
+        let original_scope = [
+            ("openrouter", ALTERNATE, None),
+            ("openrouter", SHARED, None),
+            (QWEN, PREVIEW, None),
+        ];
+        assert_eq!(scope_entries(&args.model_scope), original_scope);
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[PREVIEW, SHARED]);
+        assert_eq!(args.advertised_models(&qwen).unwrap(), [PREVIEW, SHARED]);
+        assert_eq!(scope_entries(&args.model_scope), original_scope);
+        assert_eq!(args.model, ALTERNATE);
+
+        // Once OpenRouter masks SHARED, its bare pattern can use the newly
+        // advertised exact Qwen ID. PREVIEW came from a separate pattern.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&openrouter, SHARED)
+        );
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [
+                ("openrouter", ALTERNATE, None),
+                (QWEN, SHARED, None),
+                (QWEN, PREVIEW, None),
+            ]
+        );
+        for (provider, model) in [(QWEN, PREVIEW), ("openrouter", ALTERNATE), (QWEN, SHARED)] {
+            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cycled["model"]["provider"], provider);
+            assert_eq!(cycled["model"]["id"], model);
+            assert_eq!(cycled["isScoped"], true);
+        }
+    }
+
+    #[test]
+    fn rpc_return_to_openrouter_preserves_existing_qwen_scope_order_and_thinking() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const ANCHOR: &str = "fixture/anchor";
+        const PREVIEW: &str = "qwen/qwen3.6-flash-preview";
+
+        for return_request in [
+            json!({"type":"set_model", "provider":"openrouter", "modelId":INITIAL}),
+            json!({"type":"cycle_model"}),
+        ] {
+            let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+            command(
+                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(args.model, ALTERNATE);
+            assert!(!args.model_profiles.has_openrouter_catalog());
+
+            publish_qwen_scope_listing(&mut args, &qwen, &[ANCHOR, PREVIEW]);
+            assert_eq!(args.advertised_models(&qwen).unwrap(), [ANCHOR, PREVIEW]);
+            let catalogs = cached_catalogs(&args);
+            args.resolve_model_scope(
+                vec![
+                    format!("openrouter/{INITIAL}"),
+                    format!("{SHARED}:high"),
+                    format!("{QWEN}/{ANCHOR}"),
+                    format!("{QWEN}/{PREVIEW}:low"),
+                ],
+                &catalogs,
+            );
+            let initial = ("openrouter", INITIAL, None);
+            let anchor = (QWEN, ANCHOR, None);
+            let preview = (QWEN, PREVIEW, Some("low"));
+            assert_eq!(
+                scope_entries(&args.model_scope),
+                [
+                    initial,
+                    ("openrouter", SHARED, Some("high")),
+                    anchor,
+                    preview
+                ]
+            );
+
+            // Once SHARED is masked, the partial match must preserve PREVIEW's existing slot.
+            command(&return_request, &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(args.model, INITIAL, "{return_request}");
+            assert!(args.model_profiles.has_openrouter_catalog());
+            assert_eq!(
+                scope_entries(&args.model_scope),
+                [initial, anchor, preview],
+                "{return_request}"
+            );
+
+            let next = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next["model"]["provider"], QWEN, "{return_request}");
+            assert_eq!(next["model"]["id"], ANCHOR, "{return_request}");
+            assert_eq!(next["isScoped"], true);
+        }
+    }
+
+    #[test]
+    fn rpc_return_to_openrouter_preserves_fallback_for_a_masked_display_name() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const OTHER_QWEN: &str = "qwen-token-plan";
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const ALTERNATE: &str = "fixture/alternate";
+        const MASKED: &str = "qwen/qwen3.6-flash";
+        const RELAY_MODEL: &str = "qwen3.6-flash";
+        const DISPLAY_NAME: &str = "Qwen: Qwen3.6 Flash";
+
+        let (_directory, mut args, _) = openrouter_qwen_scope_fixture_with_providers(
+            QWEN,
+            ALTERNATE,
+            json!({
+                (QWEN): {
+                    "baseUrl": "https://relay.example/v1",
+                    "apiKey": "fixture-qwen",
+                    "modelOverrides": {
+                        (RELAY_MODEL): {"name": format!("{DISPLAY_NAME} Individual Relay")}
+                    }
+                },
+                (OTHER_QWEN): {
+                    "baseUrl": "https://other-relay.example/v1",
+                    "apiKey": "fixture-other",
+                    "modelOverrides": {(RELAY_MODEL): {"name": DISPLAY_NAME}}
+                }
+            }),
+        );
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{INITIAL}"),
+                DISPLAY_NAME.into(),
+                format!("{QWEN}/{RELAY_MODEL}"),
+            ],
+            &catalogs,
+        );
+        let initial = ("openrouter", INITIAL, None);
+        let individual = (QWEN, RELAY_MODEL, None);
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [initial, ("openrouter", MASKED, None), individual]
+        );
+
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":INITIAL}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+
+        let next = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next["model"]["provider"], OTHER_QWEN);
+        assert_eq!(next["model"]["id"], RELAY_MODEL);
+        assert_eq!(next["isScoped"], true);
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [initial, (OTHER_QWEN, RELAY_MODEL, None), individual]
+        );
+    }
+
+    fn openrouter_qwen_scope_fixture(
+        qwen_id: &str,
+        alternate: &str,
+    ) -> (tempfile::TempDir, Cli, Provider) {
+        openrouter_qwen_scope_fixture_with_relay(qwen_id, alternate, None)
+    }
+
+    fn openrouter_qwen_scope_fixture_with_relay(
+        qwen_id: &str,
+        alternate: &str,
+        other_relay: Option<&str>,
+    ) -> (tempfile::TempDir, Cli, Provider) {
+        let mut providers = json!({
+            (qwen_id): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
+        });
+        if let Some(other_relay) = other_relay {
+            providers[other_relay] =
+                json!({"baseUrl": "https://other-relay.example/v1", "apiKey": "fixture-other"});
+        }
+        openrouter_qwen_scope_fixture_with_providers(qwen_id, alternate, providers)
+    }
+
+    fn openrouter_qwen_scope_fixture_with_providers(
+        qwen_id: &str,
+        alternate: &str,
+        mut providers: Value,
+    ) -> (tempfile::TempDir, Cli, Provider) {
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        providers["openrouter"] = json!({
+            "apiKey": "fixture-a",
+            "models": [{"id": alternate, "headers": {"Authorization": "Bearer fixture-b"}}]
+        });
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": providers
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = INITIAL.into();
+        args.model_is_literal = true;
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        let qwen = args.model_profiles.provider(qwen_id).unwrap();
+        (directory, args, qwen)
+    }
+
+    fn publish_qwen_scope_listing(args: &mut Cli, qwen: &Provider, ids: &[&str]) -> Value {
+        use crate::model_selection::Catalog;
+
+        let models: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let mut catalog = Catalog::static_models(args, qwen.clone(), models.clone());
+        catalog.advertised_models = Some(models);
+        AvailableModels {
+            rows: ids
+                .iter()
+                .map(|id| model_value_without_cache(args, qwen, id))
+                .collect(),
+            restore_catalogs: vec![
+                restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+            ],
+            ..Default::default()
+        }
+        .list_response(args)
+    }
+
+    fn scope_entries(
+        choices: &[crate::model_selection::ScopedChoice],
+    ) -> Vec<(&str, &str, Option<&str>)> {
+        choices
+            .iter()
+            .map(|choice| {
+                (
+                    choice.provider.id(),
+                    choice.model.as_str(),
+                    choice.thinking.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_openrouter_account_change_qwen_scope(
+        literal_on_startup: bool,
+        updated_tag: Option<&str>,
+        include_base_pattern: bool,
+    ) {
+        use crate::model_selection::cached_catalogs;
+
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const BASE: &str = "qwen4-max";
+        const TAG: &str = "qwen4-max:low";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+
+        let (first_id, first_thinking) = if literal_on_startup {
+            publish_qwen_scope_listing(&mut args, &qwen, &[BASE, TAG]);
+            (TAG, None)
+        } else {
+            publish_qwen_scope_listing(&mut args, &qwen, &[BASE]);
+            (BASE, Some("low"))
+        };
+        let mut patterns = vec![format!("{QWEN}/{TAG}"), format!("openrouter/{MASKED}")];
+        if include_base_pattern {
+            // A different level distinguishes this match from interpreting TAG as a suffix.
+            patterns.push(format!("{QWEN}/qwen4-m[a]x:high"));
+        }
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(patterns, &catalogs);
+        let first_choice = (QWEN, first_id, first_thinking);
+        let base_choice = (QWEN, BASE, Some("high"));
+        let mut initial_scope = vec![first_choice];
+        if literal_on_startup && include_base_pattern {
+            initial_scope.push(base_choice);
+        }
+        assert_eq!(scope_entries(&args.model_scope), initial_scope);
+
+        // Publish the relay result using the get_available_models response path.
+        let mut updated_ids = vec![BASE];
+        updated_ids.extend(updated_tag);
+        let listing = publish_qwen_scope_listing(&mut args, &qwen, &updated_ids);
+        let listed_ids: Vec<_> = listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed_ids, updated_ids);
+        let advertised_ids: Vec<_> = args
+            .advertised_models(&qwen)
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(advertised_ids, updated_ids);
+        assert_eq!(scope_entries(&args.model_scope), initial_scope);
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        // The alternate route makes MASKED available without changing the resolved Qwen slots.
+        let mut expected_scope = initial_scope;
+        expected_scope.insert(1, ("openrouter", MASKED, None));
+        assert_eq!(scope_entries(&args.model_scope), expected_scope);
+
+        // Keep the scope identity and filter the cycle candidates against the new listing.
+        let mut expected_candidates = expected_scope;
+        if !updated_ids.contains(&first_id) {
+            expected_candidates.remove(0);
+        }
+        let candidates = available_models(&args, false).unwrap().choices;
+        assert_eq!(scope_entries(&candidates), expected_candidates);
+
+        // Cycling also checks OpenRouter's destination account, which still masks MASKED.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        if let Some(&(_, model, thinking)) = expected_candidates
+            .iter()
+            .find(|(provider, _, _)| *provider == QWEN)
+        {
+            assert_eq!(cycled["model"]["provider"], QWEN);
+            assert_eq!(cycled["model"]["id"], model);
+            assert_eq!(cycled["isScoped"], true);
+            if let Some(level) = thinking {
+                assert_eq!(cycled["thinkingLevel"], level);
+            }
+        } else {
+            assert!(cycled.is_null(), "{cycled}");
+            assert_eq!(args.model, ALTERNATE);
+        }
+    }
+
+    #[test]
+    fn rpc_set_model_checks_the_confirmed_destination_openrouter_catalog_without_probing() {
+        use crate::openrouter_catalog::{SessionCatalog, account};
+        use std::net::TcpListener;
+
+        const FIXTURE: &str = "PI_RS_TEST_OPENROUTER_SET_MODEL_SNAPSHOT";
+        if std::env::var_os(FIXTURE).is_none() {
+            let agent_dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "rpc::tests::rpc_set_model_checks_the_confirmed_destination_openrouter_catalog_without_probing",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, "1")
+                .env("PI_RS_HOME", agent_dir.path())
+                .env("NO_PROXY", "127.0.0.1")
+                .env_remove("no_proxy")
+                .env_remove("http_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return;
+        }
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const LOCAL: &str = "fixture/local";
+        const UNKNOWN: &str = "fixture/unknown";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "baseUrl": base,
+                "apiKey": "fixture-a",
+                "models": [
+                    {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                     "headers": {"Authorization": "Bearer fixture-b"}},
+                    {"id": LOCAL, "maxTokens": 4096}
+                ]
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        let set_model = |args: &mut Cli, model: &str| {
+            command(
+                &json!({"type": "set_model", "provider": "openrouter", "modelId": model}),
+                args,
+                &mut None,
+            )
+        };
+
+        assert_eq!(set_model(&mut args, MASKED).unwrap().unwrap()["id"], MASKED);
+        assert_eq!(
+            set_model(&mut args, ALLOWED).unwrap().unwrap()["id"],
+            ALLOWED
+        );
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+            .unwrap();
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        assert_eq!(
+            set_model(&mut args, ALTERNATE).unwrap().unwrap()["id"],
+            ALTERNATE
+        );
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        assert!(
+            args.model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+
+        let before = Session::snapshot(&args.session).unwrap();
+        let expected_error = format!("Model not found: openrouter/{MASKED}");
+        assert!(matches!(
+            set_model(&mut args, MASKED),
+            Err(Error::Config(message)) if message == expected_error
+        ));
+        listener.set_nonblocking(true).unwrap();
+        let (done, stop) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        let mut reader = std::io::BufReader::new(&mut stream);
+                        let mut headers = String::new();
+                        let mut line = String::new();
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                                break;
+                            }
+                            headers.push_str(&line);
+                        }
+                        // Answer the request so the regression fails without waiting for a timeout.
+                        let body = r#"{"data":[{"id":"fixture/unknown"}]}"#;
+                        write!(
+                            reader.get_mut(),
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                        return Some(headers);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("{error}"),
+                }
+                if !matches!(
+                    stop.recv_timeout(Duration::from_millis(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return None;
+                }
+            }
+        });
+        let unknown = set_model(&mut args, UNKNOWN);
+        drop(done);
+        let request = server.join().unwrap();
+        assert!(request.is_none(), "unexpected model discovery: {request:?}");
+        let expected_error = format!("Model not found: openrouter/{UNKNOWN}");
+        assert!(matches!(
+            unknown,
+            Err(Error::Config(message)) if message == expected_error
+        ));
+
+        let after = Session::snapshot(&args.session).unwrap();
+        assert_eq!(after.records().len(), before.records().len());
+        assert_eq!(after.model_selection(), before.model_selection());
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let selected = set_model(&mut args, LOCAL).unwrap().unwrap();
+        assert_eq!(selected["id"], LOCAL);
+        assert_eq!(selected["maxTokens"], 4096);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        let selected = set_model(&mut args, ALLOWED).unwrap().unwrap();
+        assert_eq!(selected["id"], ALLOWED);
+        assert_eq!(selected["maxTokens"], 23456);
+        assert!(
+            !args.model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+        assert_eq!(
+            Session::snapshot(&args.session)
+                .unwrap()
+                .model_selection()
+                .unwrap()
+                .0,
+            ALLOWED
+        );
+    }
+
+    #[test]
+    fn rpc_cycle_model_checks_the_destination_openrouter_account() {
+        use std::sync::atomic::AtomicBool;
+
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const BROKEN: &str = "fixture/invalid-header";
+        const ALTERNATE_URL: &str = "https://eu.openrouter.ai/api/v1";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey": "fixture-a",
+                "models": [
+                    {"id": ALTERNATE, "baseUrl": ALTERNATE_URL,
+                     "headers": {"Authorization": "Bearer fixture-b"}},
+                    {"id": BROKEN, "headers": {"X-Fixture": "invalid\nvalue"}}
+                ]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        let catalog = args.model_profiles.openrouter_snapshot().unwrap().clone();
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        let scoped = crate::model_selection::Catalog::static_models(
+            &args,
+            args.provider.clone(),
+            args.model_profiles.model_ids(&args.provider),
+        );
+        args.resolve_model_scope(
+            [ALTERNATE, MASKED, BROKEN, ALLOWED]
+                .map(|id| format!("openrouter/{id}"))
+                .to_vec(),
+            &[scoped],
+        );
+
+        command(
+            &json!({"type": "set_model", "provider": "openrouter", "modelId": ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        let alternate_endpoint = args.model_endpoint_for(&args.provider, Some(ALTERNATE));
+        assert!(alternate_endpoint.starts_with(ALTERNATE_URL));
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| choice.model.as_str())
+                .collect::<Vec<_>>(),
+            [ALTERNATE, MASKED, BROKEN, ALLOWED]
+        );
+
+        let request = json!({"type": "cycle_model"});
+        let original_selection = Session::snapshot(&args.session).unwrap().model_selection();
+        assert!(matches!(
+            command_cancellable(&request, &mut args, &mut None, Some(&AtomicBool::new(true))),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(args.model, ALTERNATE);
+        assert_eq!(
+            Session::snapshot(&args.session).unwrap().model_selection(),
+            original_selection
+        );
+
+        let session = std::mem::replace(&mut args.session, directory.path().to_owned());
+        assert!(command(&request, &mut args, &mut None).is_err());
+        args.session = session;
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+        assert_eq!(cycled["model"]["id"], ALLOWED);
+        assert_eq!(cycled["model"]["maxTokens"], 23456);
+        assert_eq!(cycled["isScoped"], true);
+        assert_eq!(args.model_profiles.openrouter_snapshot(), Some(&catalog));
+        assert_eq!(args.model_token().as_deref(), Some("fixture-a"));
+        assert_eq!(
+            Session::snapshot(&args.session)
+                .unwrap()
+                .model_selection()
+                .unwrap()
+                .0,
+            ALLOWED
+        );
+    }
+
+    #[test]
+    fn rpc_cycle_model_resolves_partial_openrouter_scope_for_the_destination_account() {
+        use crate::model_selection::{cached_catalogs, next_model};
+        use crate::openrouter_catalog::{SessionCatalog, account, filter_cycle_candidates};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "openai/gpt-6.2-sol-pro";
+        const ALTERNATE: &str = "fixture/alternate";
+        const LOCAL: &str = "fixture-local";
+        const ALTERNATE_SCOPE: &str = "openrouter/fixture/alternate";
+        const LOCAL_SCOPE: &str = "openai/fixture-local";
+        const PARTIAL_SCOPE: &str = "openrouter/openai/gpt-6.2-so:medium";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut settled = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        settled.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey": "fixture-a",
+                    "models": [
+                        {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                         "headers": {"Authorization": "Bearer fixture-b"}}
+                    ],
+                    "modelOverrides": {(MASKED): {"rank": -1}}
+                },
+                "openai": {"apiKey": "fixture-c", "models": [{"id": LOCAL}]}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {"maxTokens": 23456}})))
+        .unwrap();
+        settled.provider = settled.model_profiles.provider("openrouter").unwrap();
+        settled.endpoint = settled.model_profiles.endpoint(&settled.provider).into();
+        settled.initial_connection = Some((settled.provider.clone(), settled.endpoint.clone()));
+        settled.model = ALLOWED.into();
+        settled.model_is_literal = true;
+        settled.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&settled, &settled.model_profiles).unwrap(),
+            &settled.model_profiles,
+            settled.model_keys.openrouter_revision(),
+        );
+
+        let cases = [
+            (vec![ALTERNATE_SCOPE, PARTIAL_SCOPE], ALLOWED, ALLOWED),
+            (
+                vec![
+                    LOCAL_SCOPE,
+                    ALTERNATE_SCOPE,
+                    PARTIAL_SCOPE,
+                    "openrouter/openai/gpt-6.2-sol:high",
+                ],
+                ALLOWED,
+                LOCAL,
+            ),
+            (
+                vec![
+                    ALTERNATE_SCOPE,
+                    "openrouter/openai/gpt-6.2-sol-pro",
+                    LOCAL_SCOPE,
+                    PARTIAL_SCOPE,
+                ],
+                LOCAL,
+                ALLOWED,
+            ),
+        ];
+        let catalogs = cached_catalogs(&settled);
+        for (index, (patterns, forward, reverse)) in cases.into_iter().enumerate() {
+            let mut args = settled.clone();
+            args.session = directory.path().join(format!("session-{index}.jsonl"));
+            args.resolve_model_scope(patterns.into_iter().map(str::to_owned).collect(), &catalogs);
+            command(
+                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap();
+            assert!(!args.model_profiles.has_openrouter_catalog());
+            assert!(args.model_scope.iter().any(|choice| choice.model == MASKED));
+
+            let mut choices = args.model_scope.clone();
+            filter_cycle_candidates(&args, &mut choices);
+            assert_eq!(next_model(&args, &choices, true).unwrap().model, reverse);
+            assert!(!args.model_profiles.has_openrouter_catalog());
+
+            let request = json!({"type":"cycle_model"});
+            let mut cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["id"], forward);
+            if forward == LOCAL {
+                assert_eq!(args.model_token().as_deref(), Some("fixture-c"));
+                cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            }
+            assert_eq!(cycled["model"]["id"], ALLOWED);
+            assert_eq!(cycled["model"]["maxTokens"], 23456);
+            assert_eq!(cycled["thinkingLevel"], "medium");
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(args.model_token().as_deref(), Some("fixture-a"));
+            assert_eq!(
+                args.model_profiles.openrouter_snapshot(),
+                settled.model_profiles.openrouter_snapshot()
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_cycle_model_resolves_bare_scope_to_openai_after_openrouter_account_change() {
+        use crate::model_selection::cached_catalogs;
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "openai/gpt-6.2-sol-pro";
+        const ALTERNATE: &str = "fixture/alternate";
+        const DIRECT: &str = "gpt-6.2-sol";
+        const NEXT: &str = "fixture-next";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey": "fixture-a",
+                    "models": [
+                        {"id": ALTERNATE, "baseUrl": "http://127.0.0.1:1/v1",
+                         "headers": {"Authorization": "Bearer fixture-b"}}
+                    ],
+                    "modelOverrides": {(MASKED): {"rank": -2}}
+                },
+                "openai": {
+                    "apiKey": "fixture-c",
+                    "models": [{"id": NEXT}],
+                    "modelOverrides": {(DIRECT): {"rank": -1}}
+                }
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&args.provider, MASKED)
+        );
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        assert_eq!(args.model, ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                "gpt-6.2-so:medium".into(),
+                format!("openai/{NEXT}"),
+            ],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope.len(), 3);
+        assert_eq!(args.model_scope[0].model, ALTERNATE);
+        assert_eq!(args.model_scope[1].provider.id(), "openrouter");
+        assert_eq!(args.model_scope[1].model, MASKED);
+        assert_eq!(args.model_scope[2].model, NEXT);
+
+        let request = json!({"type":"cycle_model"});
+        let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+        assert_eq!(cycled["model"]["provider"], "openai");
+        assert_eq!(cycled["model"]["id"], DIRECT);
+        assert_eq!(cycled["thinkingLevel"], "medium");
+        assert_eq!(cycled["isScoped"], true);
+        assert_eq!(args.model_token().as_deref(), Some("fixture-c"));
+        let session = Session::snapshot(&args.session).unwrap();
+        assert_eq!(session.model_provider(), Some("openai"));
+        assert_eq!(
+            session.model_selection(),
+            Some((DIRECT.into(), Some("medium".into())))
+        );
+        assert_eq!(
+            args.model_scope
+                .iter()
+                .map(|choice| choice.pattern())
+                .collect::<Vec<_>>(),
+            [
+                format!("openrouter/{ALTERNATE}"),
+                format!("openai/{DIRECT}:medium"),
+                format!("openai/{NEXT}"),
+            ]
+        );
+
+        for (provider, model) in [
+            ("openai", NEXT),
+            ("openrouter", ALTERNATE),
+            ("openai", DIRECT),
+            ("openai", NEXT),
+        ] {
+            let cycled = command(&request, &mut args, &mut None).unwrap().unwrap();
+            assert_eq!(cycled["model"]["provider"], provider);
+            assert_eq!(cycled["model"]["id"], model);
+            assert_eq!(cycled["isScoped"], true);
+            assert_eq!(
+                args.model_profiles.has_openrouter_catalog(),
+                provider == "openai"
+            );
+            if model == DIRECT {
+                assert_eq!(cycled["thinkingLevel"], "medium");
+            }
+        }
+    }
+
+    #[test]
+    fn rpc_cycle_model_filters_qwen_replacements_after_openrouter_account_change() {
+        use crate::model_selection::{Catalog, cached_catalogs, restorable_catalog};
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const ALLOWED: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "qwen/qwen3.6-flash";
+        const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const BUNDLED: &str = "qwen3.6-flash";
+        const WIRE: &str = "QWEN3.6-FLASH";
+        let root = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = root.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey":"fixture-a",
+                    "models":[{"id":ALTERNATE,"baseUrl":"http://127.0.0.1:1/v1",
+                               "headers":{"Authorization":"Bearer fixture-b"}}],
+                    "modelOverrides":{(MASKED):{"rank":-4}}
+                },
+                (QWEN): {
+                    "apiKey":"fixture-c","baseUrl":"https://relay.example/v1",
+                    "modelOverrides":{(BUNDLED):{"rank":-3}}
+                }
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(ALLOWED):{}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = ALLOWED.into();
+        args.model_is_literal = true;
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
+        );
+        command(
+            &json!({"type":"set_model","provider":"openrouter","modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap();
+        let qwen = args.model_profiles.provider(QWEN).unwrap();
+        let publish = |args: &mut Cli, id: &str, generation| {
+            let mut catalog = Catalog::static_models(args, qwen.clone(), vec![]);
+            catalog.advertised_models = Some(vec![id.into()]);
+            args.remember_advertised_models(
+                restorable_catalog(args, &catalog, generation).unwrap(),
+            );
+        };
+        publish(&mut args, "qwen4-max", 1);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![format!("openrouter/{ALTERNATE}"), "3.6-fla:low".into()],
+            &catalogs,
+        );
+        assert_eq!(args.model_scope[1].model, MASKED);
+        let mut replacements = args.model_scope.clone();
+        crate::openrouter_catalog::filter_cycle_candidates(&args, &mut replacements);
+        assert_eq!(replacements[1].provider.id(), QWEN);
+        assert_eq!(replacements[1].model, BUNDLED);
+        let request = json!({"type":"cycle_model"});
+        assert_eq!(
+            command(&request, &mut args, &mut None).unwrap(),
+            Some(Value::Null)
+        );
+        assert_eq!(args.model, ALTERNATE);
+        publish(&mut args, WIRE, 2);
+        let selected = command(&request, &mut args, &mut None).unwrap().unwrap();
+        assert_eq!(selected["model"]["provider"], QWEN);
+        assert_eq!(selected["model"]["id"], WIRE);
+        assert_eq!(selected["thinkingLevel"], "low");
+        assert_eq!(args.recorded_model(), BUNDLED);
     }
 
     #[test]

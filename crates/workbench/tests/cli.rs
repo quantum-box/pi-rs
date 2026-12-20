@@ -4163,7 +4163,26 @@ fn ant_ling_print_sends_binary_thinking_for_the_default_model() {
 fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
     for (provider, model, level, effort) in [
         ("qwen-token-plan", "qwen3.7-plus", "high", None),
+        ("qwen-token-plan", "qwen3.8-flash", "off", None),
+        ("qwen-token-plan-cn", "qwen3.8-max", "off", None),
+        (
+            "qwen-token-plan-individual",
+            "qwen3.6-flash",
+            "medium",
+            None,
+        ),
+        (
+            "qwen-token-plan-individual-cn",
+            "qwen3.7-max",
+            "medium",
+            None,
+        ),
+        ("qwen-token-plan-individual-cn", "qwen3.7-max", "off", None),
         ("qwen-token-plan-cn", "glm-5.2", "high", Some("high")),
+        ("qwen-token-plan-cn", "qwen3.6-plus", "medium", None),
+        ("qwen-token-plan", "qwen3.6-plus", "off", None),
+        ("qwen-token-plan", "qwen4-max", "off", None),
+        ("qwen-token-plan-individual", "deepseek-v4-pro", "off", None),
         (
             "qwen-token-plan-individual",
             "qwen3.8-max",
@@ -4172,7 +4191,7 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
         ),
         (
             "qwen-token-plan-individual-cn",
-            "qwen4-max-preview",
+            "qwen4-max",
             "xhigh",
             Some("xhigh"),
         ),
@@ -4213,8 +4232,14 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
             reader.read_exact(&mut bytes).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(body["model"], model);
-            assert_eq!(body["enable_thinking"], true);
+            assert_eq!(body["enable_thinking"], level != "off");
             assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
+            let budget = match (model, level) {
+                ("qwen3.7-plus", "high") => Some(16_384),
+                ("qwen3.6-flash" | "qwen3.6-plus" | "qwen3.7-max", "medium") => Some(8_192),
+                _ => None,
+            };
+            assert_eq!(body.get("thinking_budget").and_then(Value::as_u64), budget);
             assert!(body.get("store").is_none());
             assert_eq!(body["messages"][0]["role"], "system");
             let function = &body["tools"][0]["function"];
@@ -4247,6 +4272,10 @@ fn qwen_token_plans_use_model_specific_thinking_and_tool_format() {
                 "--offline",
                 "--tools",
                 "read",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
                 "--provider",
                 provider,
                 "--model",
@@ -5945,11 +5974,12 @@ fn write_selection_usage_extension(directory: &std::path::Path) -> std::path::Pa
     use std::os::unix::fs::PermissionsExt;
     let extension = directory.join("selection.py");
     std::fs::write(&extension, r##"#!/usr/bin/env python3
-import json, os, socket, sys
+import json, os, socket, sys, time
 duplex = '--pi-rs-extension-v1' not in sys.argv
 frame = json.loads(sys.stdin.readline()) if duplex else None
 request = frame['request'] if duplex else json.load(sys.stdin)
 mixed_entries = os.environ.get('PI_RS_TEST_MIXED_TRANSITION_ENTRIES') == '1'
+transition_gate = os.environ.get('PI_RS_TEST_SESSION_TRANSITION_GATE')
 
 def append_usage(note):
     assert frame['has_usage_records']
@@ -5961,10 +5991,17 @@ def append_usage(note):
 
 if request['type'] == 'describe':
     result = {'id':'selection', 'dependencies':[], 'commands':[], 'tools':[],
-              'lifecycle_hook':True, 'session_lifecycle_hook':True, 'model_selection_hook':True,
-              'lifecycle_host_calls':True, 'session_transition_hook':True,
-              'transition_hook_host_calls':mixed_entries}
+              'session_transition_hook':True, 'transition_hook_host_calls':mixed_entries}
+    if not transition_gate:
+        result.update(lifecycle_hook=True, session_lifecycle_hook=True,
+                      model_selection_hook=True, lifecycle_host_calls=True)
 elif request['type'] == 'before_session_transition':
+    if transition_gate:
+        open(os.path.join(transition_gate, 'hook-entered'), 'w').close()
+        release = os.path.join(transition_gate, 'release-hook')
+        deadline = time.monotonic() + 12
+        while not os.path.exists(release) and time.monotonic() < deadline:
+            time.sleep(0.01)
     event = request['event']
     target_key = 'targetSessionFile' if duplex else 'target_session_file'
     target = event[target_key] if event['type'] == 'session_before_switch' else None
@@ -8514,6 +8551,421 @@ fn rpc_model_discovery_does_not_block_other_commands() {
     reader.join().unwrap();
     server.join().unwrap();
     assert!(status.success());
+}
+
+#[tokio::test]
+async fn rpc_model_listing_preserves_switch_rejection_and_shutdown() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const CHUNK: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture\"},\"finish_reason\":null}]}\n\n";
+    const FINISH: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target.jsonl");
+    Session::open(&target)
+        .unwrap()
+        .set_working_directory(root.path())
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (chat_socket, chat_ready) = tokio::sync::oneshot::channel();
+    let (list_socket, list_ready) = tokio::sync::oneshot::channel();
+    let server = std::thread::spawn(move || {
+        let mut chat_socket = Some(chat_socket);
+        let socket = handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap();
+                }
+            }
+            if first.starts_with("GET /v1/models ") {
+                return Some(socket);
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+            reader.read_exact(&mut vec![0; content_length]).unwrap();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CHUNK}",
+                CHUNK.len() + FINISH.len()
+            )
+            .unwrap();
+            chat_socket.take().unwrap().send(socket).unwrap();
+            None
+        });
+        list_socket.send(socket).unwrap();
+    });
+
+    let mut child = tokio::process::Command::from(relay_fixture_cli(root.path(), false))
+        .args([
+            "--mode",
+            "rpc",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "off",
+            "--endpoint",
+            &endpoint,
+            "--no-extensions",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut next_event = async || -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("RPC event timed out")
+            .unwrap()
+            .expect("RPC stdout closed");
+        serde_json::from_str(&line).unwrap()
+    };
+
+    input
+        .write_all(b"{\"type\":\"prompt\",\"message\":\"start streaming\"}\n")
+        .await
+        .unwrap();
+    let mut chat = tokio::time::timeout(Duration::from_secs(10), chat_ready)
+        .await
+        .expect("chat request timed out")
+        .unwrap();
+    while next_event().await["assistantMessageEvent"]["type"] != "text_delta" {}
+
+    input
+        .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
+        .await
+        .unwrap();
+    let listing = tokio::time::timeout(Duration::from_secs(5), list_ready)
+        .await
+        .expect("model listing request timed out")
+        .unwrap();
+    let switch = json!({"type":"switch_session","id":"busy-switch","sessionPath":target});
+    input
+        .write_all(format!("{switch}\n").as_bytes())
+        .await
+        .unwrap();
+    let rejected = loop {
+        let event = next_event().await;
+        assert_ne!(event["id"], "list", "{event}");
+        assert_ne!(event["type"], "agent_settled", "{event}");
+        if event["id"] == "busy-switch" {
+            break event;
+        }
+    };
+    assert_eq!(rejected["success"], false, "{rejected}");
+    assert_eq!(
+        rejected["error"], "wait for the current operation before switching sessions",
+        "{rejected}"
+    );
+
+    chat.write_all(FINISH.as_bytes()).unwrap();
+    drop(chat);
+    while next_event().await["type"] != "agent_settled" {}
+
+    let switch = json!({"type":"switch_session","id":"idle-switch","sessionPath":target});
+    input
+        .write_all(format!("{switch}\n{{\"type\":\"shutdown\",\"id\":\"stop\"}}\n").as_bytes())
+        .await
+        .unwrap();
+    for id in ["idle-switch", "stop"] {
+        let reply = loop {
+            let event = next_event().await;
+            if event["type"] == "response" {
+                break event;
+            }
+        };
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["success"], true, "{reply}");
+        if id == "idle-switch" {
+            assert_eq!(reply["data"]["cancelled"], true, "{reply}");
+        }
+    }
+    // Keep stdin and the unanswered HTTP request open until the child exits.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("explicit shutdown waited for the model listing")
+            .unwrap()
+            .success()
+    );
+    drop(input);
+    drop(listing);
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_model_listing_defers_switch_hook_and_allows_shutdown() {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+    for shutdown_while_listing in [false, true] {
+        let case = if shutdown_while_listing {
+            "shutdown while listing"
+        } else {
+            "switch after listing"
+        };
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("target.jsonl");
+        Session::open(&target)
+            .unwrap()
+            .set_working_directory(root.path())
+            .unwrap();
+        let hook_entered = root.path().join("hook-entered");
+        let release_hook = root.path().join("release-hook");
+        let stderr_path = root.path().join("stderr");
+        // The gate fixture registers only the transition hook for this test.
+        let extension = write_selection_usage_extension(root.path());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (list_socket, list_ready) = tokio::sync::oneshot::channel();
+        let last_http_request = std::cell::RefCell::new(String::new());
+        let server = {
+            let last_http_request = &last_http_request;
+            async move {
+                // Read connections concurrently so an idle peer cannot hold up discovery.
+                let mut peers = FuturesUnordered::new();
+                loop {
+                    let (first, mut socket) = tokio::select! {
+                        accepted = listener.accept() => {
+                            let (socket, _) = accepted.map_err(|error| format!("HTTP accept failed: {error}"))?;
+                            peers.push(async move {
+                                let mut reader = tokio::io::BufReader::new(socket);
+                                let mut first = String::new();
+                                if reader.read_line(&mut first).await.ok()? == 0 {
+                                    return None;
+                                }
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    if reader.read_line(&mut line).await.ok()? == 0 || line == "\r\n" {
+                                        break;
+                                    }
+                                }
+                                Some((first, reader.into_inner()))
+                            });
+                            continue;
+                        }
+                        request = peers.next(), if !peers.is_empty() => {
+                            let Some(request) = request.flatten() else {
+                                continue;
+                            };
+                            request
+                        }
+                    };
+                    *last_http_request.borrow_mut() = first.trim_end().to_owned();
+                    if first.starts_with("GET /v1/models ") {
+                        drop(listener);
+                        return list_socket
+                            .send(socket)
+                            .map_err(|_| "RPC list HTTP receiver closed".to_owned());
+                    }
+                    if !first.starts_with("GET /api/ps ") {
+                        return Err(format!("unexpected HTTP request: {first:?}"));
+                    }
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .map_err(|error| format!("HTTP /api/ps reply failed: {error}"))?;
+                }
+            }
+        };
+
+        let mut child = tokio::process::Command::from(relay_fixture_cli(root.path(), false))
+            .env("PI_RS_TEST_SESSION_TRANSITION_GATE", root.path())
+            .args([
+                "--mode",
+                "rpc",
+                "--provider",
+                "ollama",
+                "--model",
+                "fixture-model",
+                "--thinking",
+                "off",
+                "--endpoint",
+                &endpoint,
+                "--extension",
+            ])
+            .arg(extension)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr_path).unwrap())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut group = CliFixtureGroup::new(&child);
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut last_event = String::new();
+        let exchange = async {
+            let mut next_reply = async |id: &str, phase: &str| {
+                let context = format!("RPC {id} ({phase})");
+                let reply = tokio::time::timeout(RPC_TIMEOUT, async {
+                    loop {
+                        last_event = lines
+                            .next_line()
+                            .await
+                            .map_err(|error| format!("{context}: stdout read failed: {error}"))?
+                            .ok_or_else(|| format!("{context}: stdout closed"))?;
+                        let event: Value = serde_json::from_str(&last_event)
+                            .map_err(|error| format!("{context}: invalid JSON: {error}"))?;
+                        if event["type"] == "response" {
+                            return Ok::<_, String>(event);
+                        }
+                    }
+                })
+                .await
+                .map_err(|_| format!("{context}: response timed out after {RPC_TIMEOUT:?}"))??;
+                if reply["id"] != id || reply["success"] != true {
+                    return Err(format!("{context}: unexpected response: {reply}"));
+                }
+                Ok(reply)
+            };
+
+            input
+                .write_all(b"{\"type\":\"get_state\",\"id\":\"ready\"}\n")
+                .await
+                .map_err(|error| format!("RPC ready (initial worker startup): stdin: {error}"))?;
+            next_reply("ready", "initial worker startup").await?;
+
+            input
+                .write_all(b"{\"type\":\"get_available_models\",\"id\":\"list\"}\n")
+                .await
+                .map_err(|error| format!("RPC list (start discovery): stdin: {error}"))?;
+            let mut listing = tokio::time::timeout(RPC_TIMEOUT, list_ready)
+                .await
+                .map_err(|_| "RPC list (start discovery): GET /v1/models timed out".to_owned())?
+                .map_err(|_| "RPC list (start discovery): HTTP fixture closed".to_owned())?;
+            let switch = json!({"type":"switch_session","id":"switch","sessionPath":target});
+            // The abort_bash reply acknowledges that RPC has routed the earlier switch.
+            input
+                .write_all(
+                    format!("{switch}\n{{\"type\":\"abort_bash\",\"id\":\"barrier\"}}\n")
+                        .as_bytes(),
+                )
+                .await
+                .map_err(|error| {
+                    format!("RPC switch and barrier (listing pending): stdin: {error}")
+                })?;
+            next_reply("barrier", "switch routed while listing is pending").await?;
+            if hook_entered.exists() {
+                return Err("RPC barrier: switch hook entered while listing was pending".to_owned());
+            }
+
+            let shutdown = b"{\"type\":\"shutdown\",\"id\":\"stop\"}\n";
+            let switched = if shutdown_while_listing {
+                input
+                    .write_all(shutdown)
+                    .await
+                    .map_err(|error| format!("RPC stop (cancel pending switch): stdin: {error}"))?;
+                next_reply("switch", "cancel switch while listing is pending").await?
+            } else {
+                let body = r#"{"data":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                listing
+                    .write_all(reply.as_bytes())
+                    .await
+                    .map_err(|error| format!("RPC list (finish discovery): HTTP reply: {error}"))?;
+                next_reply("list", "catalog returned before switch").await?;
+                tokio::time::timeout(RPC_TIMEOUT, async {
+                    while !hook_entered.exists() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .map_err(|_| {
+                    "RPC switch (after listing): hook did not enter within 5s".to_owned()
+                })?;
+                std::fs::write(&release_hook, "")
+                    .map_err(|error| format!("RPC switch (release hook): {error}"))?;
+                next_reply("switch", "replacement worker startup").await?
+            };
+            if switched["data"]["cancelled"] != shutdown_while_listing {
+                return Err(format!(
+                    "RPC switch ({case}): unexpected cancellation: {switched}"
+                ));
+            }
+            if hook_entered.exists() == shutdown_while_listing {
+                return Err(format!("RPC switch ({case}): unexpected hook-entry state"));
+            }
+
+            let stop_phase = if shutdown_while_listing {
+                "shutdown after cancelling pending switch"
+            } else {
+                input
+                    .write_all(shutdown)
+                    .await
+                    .map_err(|error| format!("RPC stop (after switch): stdin: {error}"))?;
+                "shutdown after completed switch"
+            };
+            next_reply("stop", stop_phase).await?;
+            // Keep stdin and the listing socket open through explicit shutdown.
+            let status = tokio::time::timeout(RPC_TIMEOUT, child.wait())
+                .await
+                .map_err(|_| format!("RPC stop ({stop_phase}): process did not exit within 5s"))?
+                .map_err(|error| format!("RPC stop ({stop_phase}): process wait: {error}"))?;
+            if !status.success() {
+                return Err(format!(
+                    "RPC stop ({stop_phase}): process exited with {status}"
+                ));
+            }
+            if hook_entered.exists() == shutdown_while_listing {
+                return Err(format!(
+                    "RPC stop ({stop_phase}): unexpected hook-entry state"
+                ));
+            }
+            drop(listing);
+            Ok(())
+        };
+        // Dropping the HTTP future also closes its listener and pending peers.
+        if let Err(error) = tokio::try_join!(server, exchange) {
+            drop(input);
+            let _ = std::fs::write(&release_hook, "");
+            let cleanup = group.reap_after_failure(&mut child).await;
+            panic!(
+                "{case}: {error}; {cleanup}; last HTTP request: {:?}; last RPC event: {}",
+                last_http_request.borrow(),
+                cli_fixture_diagnostics(last_event.as_bytes(), &stderr_path)
+            );
+        }
+        group.disarm();
+    }
 }
 
 #[test]
@@ -12450,6 +12902,66 @@ fn default_model_and_provider_are_read_as_separate_fields() {
 fn startup_replaces_only_missing_retired_builtin_defaults() {
     for (settings, credential, models, extra, saved_session_model, expected) in [
         (
+            json!({"defaultProvider":"qwen-token-plan-individual-cn","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("qwen-token-plan-individual-cn", "qwen3.8-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off",
+                "enabledModels":["qwen-token-plan-individual/qwen4-max*"]}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({"providers":{"qwen-token-plan-individual":{"modelOverrides":{
+                "qwen4-max-preview":{"maxTokens":8192}
+            }}}}),
+            vec![],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off",
+                "enabledModels":["qwen-token-plan-individual/qwen4-max*"]}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({}),
+            vec![
+                "--endpoint",
+                "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+            ],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan","defaultModel":"MiniMax-M2.5","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_TEAM_API_KEY",
+            json!({}),
+            vec![],
+            None,
+            ("qwen-token-plan", "qwen3.8-max", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-cn","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+            json!({"providers":{"qwen-token-plan-cn":{"models":[{"id":"qwen4-max-preview"}]}}}),
+            vec![],
+            None,
+            ("qwen-token-plan-cn", "qwen4-max-preview", "off"),
+        ),
+        (
+            json!({"defaultProvider":"qwen-token-plan-individual","defaultModel":"qwen4-max-preview","defaultThinkingLevel":"off"}),
+            "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY",
+            json!({}),
+            vec![
+                "--provider",
+                "qwen-token-plan-individual",
+                "--model",
+                "qwen4-max-preview",
+            ],
+            None,
+            ("qwen-token-plan-individual", "qwen4-max-preview", "off"),
+        ),
+        (
             json!({"defaultProvider":"together","defaultModel":"Prism-ML/Ternary-Bonsai-27B"}),
             "TOGETHER_API_KEY",
             json!({}),
@@ -12733,7 +13245,3479 @@ fn startup_replaces_only_missing_retired_builtin_defaults() {
     }
 }
 
-fn together_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
+#[test]
+fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation() {
+    let individual = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let current = "qwen4-max";
+    let cases = [
+        (individual, preview, None, &[][..], None, preview),
+        (
+            individual,
+            preview,
+            None,
+            &["qwen4-max*"][..],
+            None,
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &["qwen3.8-max*"][..],
+            None,
+            "qwen3.8-max",
+        ),
+        (individual, preview, None, &[current][..], None, current),
+        (
+            individual,
+            preview,
+            None,
+            &[current, preview][..],
+            None,
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[current][..],
+            Some("qwen-token-plan-individual/qwen4-max*"),
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[preview][..],
+            Some("qwen-token-plan-individual/qwen4-max"),
+            current,
+        ),
+        (
+            individual,
+            preview,
+            Some(current),
+            &["qwen4-max*"][..],
+            None,
+            current,
+        ),
+        (
+            "qwen-token-plan-cn",
+            "MiniMax-M2.5",
+            None,
+            &[],
+            None,
+            "MiniMax-M2.5",
+        ),
+        (
+            "qwen-token-plan-individual-cn",
+            preview,
+            Some(preview),
+            &["qwen4-max*"],
+            None,
+            preview,
+        ),
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("MiniMax-M2.5"),
+            &[],
+            None,
+            "MiniMax-M2.5",
+        ),
+        ("qwen-token-plan", "kimi-k2.5", None, &[], None, "kimi-k2.5"),
+        ("qwen-token-plan", "glm-5", None, &[], None, "glm-5"),
+        (
+            "qwen-token-plan",
+            "glm-5",
+            Some(current),
+            &[],
+            None,
+            current,
+        ),
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("minimax-m2.5"),
+            &[current, "MiniMax-M2.5"],
+            None,
+            "minimax-m2.5",
+        ),
+    ];
+    let override_cases = [
+        (
+            individual,
+            preview,
+            Some("QWEN4-MAX-PREVIEW"),
+            &[][..],
+            None,
+            "QWEN4-MAX-PREVIEW",
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &["qwen4-max*"][..],
+            None,
+            preview,
+        ),
+        (
+            individual,
+            preview,
+            None,
+            &[current][..],
+            Some("qwen-token-plan-individual/qwen4-max*"),
+            preview,
+        ),
+        (
+            "qwen-token-plan",
+            "MiniMax-M2.5",
+            Some("minimax-m2.5"),
+            &[current, "MiniMax-M2.5"],
+            None,
+            "minimax-m2.5",
+        ),
+    ];
+    for ((provider, saved, advertised, scope, cli_scope, expected), max_override) in
+        cases.into_iter().map(|case| (case, None)).chain(
+            override_cases
+                .into_iter()
+                .map(|case| (case, Some(8192_u64))),
+        )
+    {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings =
+            json!({"defaultProvider":provider, "defaultModel":saved, "defaultThinkingLevel":"off"});
+        let recased_preview = expected == "QWEN4-MAX-PREVIEW";
+        if recased_preview {
+            settings["defaultThinkingLevel"] = json!("low");
+            settings["modelThinkingLevels"] = json!({(format!("{provider}/{saved}")):"xhigh"});
+        }
+        if !scope.is_empty() {
+            settings["enabledModels"] = json!(
+                scope
+                    .iter()
+                    .map(|pattern| format!("{provider}/{pattern}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        let saved_settings = settings.to_string();
+        let path = root.path().join("settings.json");
+        std::fs::write(&path, &saved_settings).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        if let Some(max_tokens) = max_override {
+            let mut profile = json!({"modelOverrides":{(saved):{"maxTokens":max_tokens}}});
+            if recased_preview {
+                profile["baseUrl"] = json!(endpoint);
+            }
+            let profiles = json!({"providers":{(provider):profile}});
+            std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
+        }
+        // Discovery, listing and RPC checks reuse this listener before the
+        // prompt. Start its 30-second response deadline with the prompt.
+        let (start_prompt, prompt) = std::sync::mpsc::channel::<Instant>();
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            let deadline = std::cell::Cell::new(None);
+            let keep_waiting = || {
+                match prompt.try_recv() {
+                    Ok(until) => deadline.set(Some(until)),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return false,
+                }
+                deadline.get().is_none_or(|until| Instant::now() < until)
+            };
+            handle_proxy_requests_while(listener, keep_waiting, |mut socket, mut reader, first| {
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    let (status, body) = if let Some(id) = advertised {
+                        ("200 OK", json!({"data":[{"id":id}]}).to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET /api/ps ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut data = vec![0; length];
+                reader.read_exact(&mut data).unwrap();
+                let body: Value = serde_json::from_slice(&data).unwrap();
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, body))
+            })
+        });
+        let connection = ["--endpoint", endpoint.as_str(), "--api-key", "fixture"];
+        let mut selection = connection.to_vec();
+        if let Some(scope) = cli_scope {
+            selection.extend(["--models", scope]);
+        }
+
+        let legacy = match expected {
+            "MiniMax-M2.5" | "minimax-m2.5" => {
+                Some((None, 196_608_u64, max_override.unwrap_or(32_768)))
+            }
+            "kimi-k2.5" => Some((None, 262_144, 98_304)),
+            "glm-5" => Some((Some("high"), 202_752, 16_384)),
+            "qwen4-max-preview" | "QWEN4-MAX-PREVIEW" => {
+                Some((Some("xhigh"), 1_000_000, max_override.unwrap_or(393_216)))
+            }
+            _ => None,
+        };
+        if cli_scope.is_some() && legacy.is_some() {
+            let listing = relay_fixture_cli(root.path(), false)
+                .args(connection)
+                .args(["--mode", "json", "--list-models", saved])
+                .output()
+                .unwrap();
+            assert!(
+                listing.status.success(),
+                "{}",
+                String::from_utf8_lossy(&listing.stderr)
+            );
+            for line in String::from_utf8(listing.stdout).unwrap().lines() {
+                let row: Value = serde_json::from_str(line).unwrap();
+                assert_ne!(row["model"], saved, "{settings}: {row}");
+            }
+        }
+        if advertised == Some("MiniMax-M2.5") {
+            let listing = relay_fixture_cli(root.path(), false)
+                .args(connection)
+                .args(["--list-models", saved])
+                .output()
+                .unwrap();
+            assert!(
+                listing.status.success(),
+                "{}",
+                String::from_utf8_lossy(&listing.stderr)
+            );
+            let listing = String::from_utf8(listing.stdout).unwrap();
+            let row = listing.lines().nth(1).unwrap();
+            assert_eq!(
+                row.split_whitespace().collect::<Vec<_>>(),
+                [provider, saved, "196.6K", "32.8K", "yes", "no"],
+                "{listing}"
+            );
+        }
+        if max_override.is_some() && expected != saved {
+            let mut explicit = connection.to_vec();
+            explicit.extend(["--provider", provider, "--model", expected]);
+            let unoverridden_max = if recased_preview { 393_216 } else { 32_768 };
+            for state in saved_session_states(saved_model_rpc(root.path(), &explicit, &[])) {
+                assert_eq!(state["model"]["id"], expected, "{state}");
+                assert_eq!(state["model"]["maxTokens"], unoverridden_max, "{state}");
+                if recased_preview {
+                    assert_eq!(state["thinkingLevel"], "low", "{state}");
+                }
+            }
+            if recased_preview {
+                let qualified = format!("{provider}/{expected}");
+                let explicit = ["--model", &qualified, "--api-key", "fixture"];
+                for state in saved_session_states(saved_model_rpc(root.path(), &explicit, &[])) {
+                    assert_eq!(state["model"]["id"], expected, "{state}");
+                    assert_eq!(state["model"]["maxTokens"], unoverridden_max, "{state}");
+                    assert_eq!(state["thinkingLevel"], "low", "{state}");
+                }
+            }
+        }
+        let rpc = saved_model_rpc(root.path(), &selection, &[]);
+        if provider == individual
+            && saved == preview
+            && !recased_preview
+            && (scope.is_empty() || max_override.is_some() || advertised == Some(current))
+        {
+            let mut commands = Vec::new();
+            for command in [
+                json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
+                json!({"id":"preview", "type":"set_model", "provider":provider, "modelId":preview}),
+                json!({"id":"state", "type":"get_state"}),
+            ] {
+                writeln!(commands, "{command}").unwrap();
+            }
+            let output = relay_fixture_rpc(root.path(), &selection, &[], &commands);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let events: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+            assert_eq!(response("current")["success"], true, "{events:?}");
+            assert_eq!(
+                response("preview")["success"],
+                advertised.is_none(),
+                "{events:?}"
+            );
+            if let Some(max_tokens) = max_override {
+                assert_eq!(response("preview")["data"]["maxTokens"], max_tokens);
+            }
+            assert_eq!(response("state")["data"]["model"]["id"], expected);
+        }
+        let mut print = relay_fixture_cli(root.path(), false);
+        print.args(selection);
+        if legacy.is_some() {
+            print.args([
+                "--thinking",
+                "high",
+                "--tools",
+                "read",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
+            ]);
+        }
+        start_prompt
+            .send(Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        let output = print.args(["--print", "hello"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{settings}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+        let (listed, body) = server.join().unwrap();
+        assert!(listed, "{settings}");
+        assert_eq!(body["model"], expected, "{settings}");
+        if let Some((effort, _, max_tokens)) = legacy {
+            assert_eq!(body["enable_thinking"], true, "{expected}: {body}");
+            assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), effort);
+            assert!(body.get("thinking_budget").is_none(), "{expected}: {body}");
+            assert_eq!(
+                body["max_tokens"],
+                max_tokens.min(20_000),
+                "{expected}: {body}"
+            );
+            assert!(body.get("store").is_none(), "{expected}: {body}");
+            assert_eq!(body["messages"][0]["role"], "system");
+            assert_eq!(body["tools"][0]["function"]["strict"], true);
+        }
+        for state in saved_session_states(rpc) {
+            if recased_preview {
+                assert_eq!(state["thinkingLevel"], "xhigh", "{state}");
+            }
+            let model = &state["model"];
+            assert_eq!(model["provider"], provider, "{settings}");
+            assert_eq!(model["id"], expected, "{settings}");
+            if let Some((_, context_window, max_tokens)) = legacy {
+                assert_eq!(model["api"], "openai-completions");
+                assert_eq!(model["reasoning"], true, "{model}");
+                assert_eq!(model["contextWindow"], context_window, "{model}");
+                assert_eq!(model["maxTokens"], max_tokens, "{model}");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), saved_settings);
+    }
+}
+
+#[test]
+fn qwen_relay_unlisted_model_keeps_its_tag_with_explicit_thinking() {
+    for (thinking, expected) in [(Some("off"), "relay-only:low"), (None, "relay-only")] {
+        let root = tempfile::tempdir().unwrap();
+        // Exercise custom endpoint fallback when the local catalog cannot be read.
+        std::fs::write(root.path().join("models.json"), "{").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut flags = vec![
+            "--provider",
+            "qwen-token-plan-individual",
+            "--endpoint",
+            endpoint.as_str(),
+            "--api-key",
+            "fixture",
+            "--model",
+            "relay-only:low",
+        ];
+        if let Some(level) = thinking {
+            flags.extend(["--thinking", level]);
+        }
+        let (_, _, body) = qwen_relay_print_request(root.path(), &flags, listener, &["qwen4-max"]);
+        assert_eq!(body["model"], expected, "{flags:?}: {body}");
+    }
+}
+
+#[test]
+fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
+    let provider = "qwen-token-plan-individual";
+    let base = "qwen4-max-preview";
+    let tag = "qwen4-max-preview:high";
+    let thinking_reference = "qwen4-max-preview:xhigh";
+    for (configured, qualified, advertised) in [
+        (true, false, None),
+        (false, false, Some(tag)),
+        (true, true, None),
+        (false, true, Some(tag)),
+        (false, false, Some(base)),
+        (false, true, Some(base)),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut providers = json!({"ollama":{"baseUrl":"http://127.0.0.1:1/v1"}});
+        if configured {
+            providers[provider] = json!({"models":[{"id":tag,"reasoning":true}]});
+        }
+        if advertised == Some(base) {
+            providers[provider]["modelOverrides"] =
+                json!({(thinking_reference):{"reasoning":true}});
+            providers[provider]["headers"] = json!({"Authorization":"Bearer fixture"});
+        }
+        if qualified {
+            providers[provider]["baseUrl"] = json!(endpoint);
+        }
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultThinkingLevel":"low"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":providers}).to_string(),
+        )
+        .unwrap();
+        let server =
+            advertised.map(|id| qwen_relay_catalog_fixture(listener, vec![Some(vec![id])]));
+        let (model, expected_id, expected_thinking) = if advertised == Some(base) {
+            (thinking_reference, base, "xhigh")
+        } else {
+            (tag, tag, "low")
+        };
+        let qualified_model = format!("{provider}/{model}");
+        let reference = if qualified {
+            qualified_model.as_str()
+        } else {
+            model
+        };
+        let mut flags = vec!["--api-key", "fixture", "--model", reference];
+        if !qualified {
+            flags.extend(["--provider", provider, "--endpoint", endpoint.as_str()]);
+        }
+        if advertised.is_some() {
+            flags.extend(["--models", reference]);
+        }
+        for state in saved_session_states(saved_model_rpc(root.path(), &flags, &[])) {
+            assert_eq!(state["model"]["provider"], provider, "{flags:?}: {state}");
+            assert_eq!(state["model"]["id"], expected_id, "{flags:?}: {state}");
+            assert_eq!(
+                state["thinkingLevel"], expected_thinking,
+                "{flags:?}: {state}"
+            );
+        }
+        if let Some(server) = server {
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn qwen_relay_prefixed_model_id_reaches_chat_request() {
+    enum Scope {
+        Flag,
+        Settings,
+        None,
+    }
+
+    enum Route {
+        Inferred,
+        Provider,
+        Endpoint,
+    }
+    enum Catalog {
+        Full,
+        Both,
+        Configured,
+        ConfiguredAndShort,
+        Base,
+        BundledBase,
+        ConfiguredBase,
+        ConfiguredBaseAndTag,
+        ConfiguredBaseInheritedRoute,
+        ConfiguredBaseSameRoute,
+        ConfiguredBaseAndAdvertisedRoute,
+        OverriddenBase,
+    }
+
+    let international = "qwen-token-plan-individual";
+    let china = "qwen-token-plan-individual-cn";
+    for (provider, route, scope, catalog, suffix) in [
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::Full,
+            ":high",
+        ),
+        (
+            china,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::Both,
+            ":high",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::Full,
+            ":high",
+        ),
+        (
+            china,
+            Route::Provider,
+            Scope::None,
+            Catalog::Configured,
+            ":high",
+        ),
+        (
+            china,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::ConfiguredAndShort,
+            ":high",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::ConfiguredAndShort,
+            ":prod",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::ConfiguredAndShort,
+            "",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::Base,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::Base,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::BundledBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Settings,
+            Catalog::BundledBase,
+            "",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            "",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseAndTag,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseInheritedRoute,
+            "",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseSameRoute,
+            ":high",
+        ),
+        (
+            international,
+            Route::Endpoint,
+            Scope::Flag,
+            Catalog::ConfiguredBase,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Provider,
+            Scope::Flag,
+            Catalog::ConfiguredBaseAndAdvertisedRoute,
+            ":xhigh",
+        ),
+        (
+            international,
+            Route::Inferred,
+            Scope::Flag,
+            Catalog::OverriddenBase,
+            ":xhigh",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let configured_base = matches!(
+            catalog,
+            Catalog::ConfiguredBase
+                | Catalog::ConfiguredBaseAndTag
+                | Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseSameRoute
+                | Catalog::ConfiguredBaseAndAdvertisedRoute
+        );
+        let use_configured_route =
+            matches!(catalog, Catalog::ConfiguredBase) && !matches!(route, Route::Endpoint);
+        let preserve_base = (configured_base && !matches!(catalog, Catalog::ConfiguredBaseAndTag))
+            || matches!(catalog, Catalog::OverriddenBase);
+        let requires_project = matches!(
+            catalog,
+            Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseSameRoute
+                | Catalog::OverriddenBase
+        );
+        let base = if configured_base
+            || matches!(catalog, Catalog::BundledBase | Catalog::OverriddenBase)
+        {
+            "qwen4-max"
+        } else if suffix.is_empty() {
+            "relay-custom"
+        } else {
+            "qwen4-max-preview"
+        };
+        let advertised_base = base.to_ascii_uppercase();
+        let tag = format!("{base}{suffix}");
+        let full_id = format!(
+            "{}/{}",
+            provider.to_ascii_uppercase(),
+            tag.to_ascii_uppercase()
+        );
+        let reference = format!("{provider}/{tag}");
+        let mut settings = json!({"defaultThinkingLevel":"low"});
+        if matches!(scope, Scope::Settings) {
+            settings["enabledModels"] = json!([reference]);
+        }
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+
+        // Supply wire capabilities without putting the discovered IDs in the configured catalog.
+        let reasoning = json!({
+            "reasoning":true,
+            "compat":{"thinkingFormat":"qwen","supportsReasoningEffort":true},
+            "thinkingLevelMap":{"low":"low","high":"high"},
+        });
+        let mut profile = json!({"modelOverrides":{(full_id.as_str()):reasoning}});
+        if !matches!(catalog, Catalog::BundledBase) {
+            profile["modelOverrides"][tag.as_str()] = reasoning.clone();
+        }
+        if matches!(catalog, Catalog::BundledBase) {
+            let mut advertised_reasoning = reasoning.clone();
+            advertised_reasoning["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            profile["modelOverrides"][advertised_base.as_str()] = advertised_reasoning;
+        }
+        if !matches!(route, Route::Endpoint) {
+            profile["baseUrl"] = json!(endpoint);
+        }
+        if matches!(catalog, Catalog::Configured | Catalog::ConfiguredAndShort) {
+            profile["models"] = json!([{"id":full_id}]);
+        }
+        if configured_base {
+            let address = listener.local_addr().unwrap();
+            let alternate_url = format!("http://{address}/configured/v1");
+            let mut model = reasoning.clone();
+            model["id"] = json!(base);
+            match catalog {
+                Catalog::ConfiguredBaseInheritedRoute
+                | Catalog::ConfiguredBaseAndAdvertisedRoute => {}
+                Catalog::ConfiguredBaseSameRoute => {
+                    model["baseUrl"] = json!(format!("http://{address}/v1/"));
+                }
+                _ => model["baseUrl"] = json!(alternate_url),
+            }
+            model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            if requires_project {
+                model["headers"] = json!({"X-Project":"selected"});
+            }
+            let mut models = vec![model];
+            if matches!(catalog, Catalog::ConfiguredBaseSameRoute) {
+                models.insert(0, json!({"id":advertised_base}));
+            }
+            if matches!(catalog, Catalog::ConfiguredBaseAndAdvertisedRoute) {
+                let mut alternate = reasoning.clone();
+                alternate["id"] = json!(advertised_base);
+                alternate["baseUrl"] = json!(alternate_url);
+                models.push(alternate);
+            }
+            profile["models"] = json!(models);
+            if !matches!(route, Route::Endpoint) {
+                profile["apiKey"] = json!("fixture");
+            }
+        }
+        if matches!(catalog, Catalog::OverriddenBase) {
+            let mut model = reasoning.clone();
+            model["headers"] = json!({"X-Project":"selected"});
+            model["thinkingLevelMap"]["xhigh"] = json!("xhigh");
+            profile["modelOverrides"][base] = model;
+        }
+        if preserve_base {
+            let mut alternate = reasoning.clone();
+            alternate["thinkingLevelMap"] = json!({"low":"medium","high":null,"xhigh":"max"});
+            if requires_project {
+                alternate["headers"] = json!({"X-Project":"advertised"});
+            }
+            profile["modelOverrides"][advertised_base.as_str()] = alternate;
+        }
+        let models = json!({"providers":{
+            (provider):profile,
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
+        }});
+        std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+
+        let advertised = match catalog {
+            Catalog::Full | Catalog::Configured => json!([{"id":full_id}]),
+            Catalog::Both => json!([{"id":full_id}, {"id":tag}, {"id":advertised_base}]),
+            Catalog::ConfiguredAndShort => json!([{"id":tag}]),
+            Catalog::Base
+            | Catalog::BundledBase
+            | Catalog::ConfiguredBase
+            | Catalog::ConfiguredBaseInheritedRoute
+            | Catalog::ConfiguredBaseSameRoute
+            | Catalog::OverriddenBase => json!([{"id":advertised_base}]),
+            Catalog::ConfiguredBaseAndTag => json!([{"id":advertised_base}, {"id":full_id}]),
+            Catalog::ConfiguredBaseAndAdvertisedRoute => {
+                json!([{"id":advertised_base}, {"id":base}])
+            }
+        };
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut length = 0;
+                let mut project = None;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.is_empty() || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("x-project") {
+                            project = Some(value.trim().to_owned());
+                        }
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    let body = json!({"data":advertised}).to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                let configured_route = first.starts_with("POST /configured/v1/chat/completions ");
+                assert!(
+                    configured_route || first.starts_with("POST /v1/chat/completions "),
+                    "{first}"
+                );
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let accepts_model = if configured_route {
+                    configured_base && request["model"] == base
+                } else {
+                    (preserve_base && request["model"] == base)
+                        || advertised
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|model| model["id"] == request["model"])
+                };
+                let status = if requires_project && project.as_deref() != Some("selected") {
+                    Some("403 Forbidden")
+                } else if !accepts_model {
+                    Some("404 Not Found")
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    write!(
+                        socket,
+                        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                    return Some((listed, configured_route, request, project));
+                }
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, configured_route, request, project))
+            })
+        });
+
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args(["--model", &reference]);
+        if !matches!(route, Route::Inferred) {
+            command.args(["--provider", provider]);
+        }
+        if matches!(route, Route::Endpoint) {
+            command.args(["--endpoint", &endpoint]);
+        }
+        if provider == china {
+            command.env("PI_RS_MODEL_TOKEN", "fixture");
+        } else {
+            command.args(["--api-key", "fixture"]);
+        }
+        if matches!(scope, Scope::Flag) {
+            command.args(["--models", &reference]);
+        }
+        let output = command.args(["--print", "hello"]).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+        let (listed, configured_route, request, project) = server.join().unwrap();
+        if !matches!(scope, Scope::None) {
+            assert!(listed, "{command:?}");
+        }
+        assert_eq!(configured_route, use_configured_route, "{command:?}");
+        let (expected_id, expected_effort) = match catalog {
+            Catalog::Full | Catalog::Configured | Catalog::ConfiguredBaseAndTag => {
+                (full_id.as_str(), "low")
+            }
+            Catalog::ConfiguredBaseAndAdvertisedRoute | Catalog::OverriddenBase => (base, "xhigh"),
+            Catalog::ConfiguredBase => (base, if suffix.is_empty() { "low" } else { "xhigh" }),
+            Catalog::ConfiguredBaseInheritedRoute => (base, "low"),
+            Catalog::ConfiguredBaseSameRoute => (base, "high"),
+            Catalog::Both | Catalog::ConfiguredAndShort => (tag.as_str(), "low"),
+            Catalog::BundledBase if suffix.is_empty() => (advertised_base.as_str(), "low"),
+            Catalog::Base | Catalog::BundledBase => (advertised_base.as_str(), "xhigh"),
+        };
+        assert_eq!(request["model"], expected_id, "{command:?}: {request}");
+        assert_eq!(
+            project.as_deref(),
+            requires_project.then_some("selected"),
+            "{command:?}"
+        );
+        assert_eq!(request["enable_thinking"], true, "{command:?}: {request}");
+        assert_eq!(
+            request["reasoning_effort"], expected_effort,
+            "{command:?}: {request}"
+        );
+    }
+}
+
+#[test]
+fn qwen_relay_explicit_model_spelling_controls_request_headers() {
+    let provider = "qwen-token-plan-individual";
+    for (reference, advertised_ids, expected_id, expected_project) in [
+        ("QWEN4-MAX", &["QWEN4-MAX"][..], "QWEN4-MAX", None),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX:high",
+            &["QWEN4-MAX"],
+            "QWEN4-MAX",
+            None,
+        ),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX",
+            &["qwen4-Max", "qwen-token-plan-individual/QWEN4-MAX"],
+            "qwen-token-plan-individual/QWEN4-MAX",
+            None,
+        ),
+        (
+            "qwen-token-plan-individual/QWEN4-MAX:high ",
+            &["QWEN4-MAX"],
+            "QWEN4-MAX",
+            None,
+        ),
+        ("  QWEN4-MAX:high  ", &["QWEN4-MAX"], "QWEN4-MAX", None),
+        ("qwen4-max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        ("Qwen4-Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        ("Qwen4 Max", &["QWEN4-MAX"], "qwen4-max", Some("selected")),
+        (
+            "Qwen4 Ma:high",
+            &["QWEN4-MAX"],
+            "qwen4-max",
+            Some("selected"),
+        ),
+        ("relay-unlisted", &["QWEN4-MAX"], "relay-unlisted", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let models = json!({"providers":{
+            (provider):{
+                "baseUrl":base_url,
+                "models":[{"id":"qwen4-max","name":"Qwen4 Max","headers":{"X-Project":"selected"}}]
+            },
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"},
+        }});
+        std::fs::write(root.path().join("models.json"), models.to_string()).unwrap();
+
+        let advertised: Vec<_> = advertised_ids.iter().map(|id| json!({"id": id})).collect();
+        let catalog = json!({"data": advertised}).to_string();
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut length = 0;
+                let mut project = None;
+                for line in reader.by_ref().lines().map(std::result::Result::unwrap) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("x-project") {
+                            assert!(project.replace(value.trim().to_owned()).is_none());
+                        }
+                    }
+                }
+                if first.starts_with("GET /v1/models ") {
+                    listed = true;
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}", catalog.len()).unwrap();
+                    return None;
+                }
+                if first.starts_with("GET ") {
+                    socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    return None;
+                }
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some((listed, request, project))
+            })
+        });
+
+        let output = relay_fixture_cli(root.path(), false)
+            .args([
+                "--provider",
+                provider,
+                "--api-key",
+                "fixture",
+                "--models",
+                "qwen4-max",
+                "--model",
+                reference,
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{reference}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let (listed, request, project) = server.join().unwrap();
+        assert!(listed, "{reference}");
+        assert_eq!(request["model"], expected_id, "{reference}: {request}");
+        assert_eq!(project.as_deref(), expected_project, "{reference}");
+    }
+}
+
+#[test]
+fn explicit_qwen_model_binds_the_inline_key_to_its_exact_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const KEY: &str = "fixture-inline-key";
+    const PRIMARY: &str = "qwen4-max";
+    const ALTERNATE: &str = "QWEN4-MAX";
+
+    for (id, explicit_provider, pinned, listing_status, route, expected_project) in [
+        (PRIMARY, false, false, Some(200), "/v1", Some("primary")),
+        (PRIMARY, false, false, Some(503), "/v1", Some("primary")),
+        (PRIMARY, true, false, Some(503), "/v1", Some("primary")),
+        (
+            ALTERNATE,
+            true,
+            false,
+            None,
+            "/alternate/v1",
+            Some("alternate"),
+        ),
+        (PRIMARY, true, true, Some(200), "/pinned/v1", None),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let pinned_endpoint = format!("{origin}/pinned/v1/chat/completions");
+        let profiles = json!({"providers": {
+            (PROVIDER): {
+                "baseUrl": format!("{origin}/v1"),
+                "headers": {"X-Project": "primary"},
+                "models": [{
+                    "id": ALTERNATE,
+                    "baseUrl": format!("{origin}/alternate/v1"),
+                    "headers": {"X-Project": "alternate"},
+                }],
+            },
+            "ollama": {"baseUrl": "http://127.0.0.1:1/v1"}
+        }});
+        std::fs::write(root.path().join("models.json"), profiles.to_string()).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut listed = false;
+            handle_proxy_requests(listener, |mut socket, mut reader, first| {
+                let mut headers = std::collections::BTreeMap::new();
+                for line in reader.by_ref().lines().map(std::result::Result::unwrap) {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let (name, value) = line.split_once(':').unwrap();
+                    headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+                }
+                if first.starts_with("GET ") {
+                    let expected = format!("GET {route}/models ");
+                    if !first.starts_with(&expected) {
+                        write!(socket, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        return None;
+                    }
+                    assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                    let (status, body) = match listing_status {
+                        Some(503) => ("503 Service Unavailable", String::new()),
+                        Some(200) => ("200 OK", json!({"data": [{"id": PRIMARY}]}).to_string()),
+                        _ => panic!("unexpected model lookup: {first}"),
+                    };
+                    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    listed = true;
+                    return None;
+                }
+
+                assert!(
+                    first.starts_with(&format!("POST {route}/chat/completions ")),
+                    "{first}"
+                );
+                assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
+                assert_eq!(
+                    headers.get("x-project").map(String::as_str),
+                    expected_project
+                );
+                let mut body = vec![0; headers["content-length"].parse().unwrap()];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(request["model"], id);
+                let events = concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                Some(listed)
+            })
+        });
+
+        let reference = format!("{PROVIDER}/{id}");
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args(["--api-key", KEY, "--model", &reference]);
+        if explicit_provider {
+            command.args(["--provider", PROVIDER]);
+        }
+        if pinned {
+            command.args(["--endpoint", &pinned_endpoint]);
+        }
+        if listing_status.is_some() {
+            command.args(["--models", &reference]);
+        }
+        let output = command
+            .args([
+                "--model-timeout-secs",
+                "5",
+                "--no-extensions",
+                "--no-tools",
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{reference} via {route}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout, b"fixture answer\n");
+        assert_eq!(server.join().unwrap(), listing_status.is_some());
+    }
+}
+
+#[test]
+fn explicit_qwen_model_rejects_an_ambiguous_route_without_using_the_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    for alternate in [
+        json!({"id": "QWEN4-MAX", "baseUrl": format!("{origin}/alternate/v1")}),
+        json!({"id": "QWEN4-MAX", "headers": {"Authorization": "Bearer fixture-alternate"}}),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers": {"qwen-token-plan-individual": {
+                "baseUrl": format!("{origin}/v1"),
+                "models": [alternate],
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let output = relay_fixture_cli(root.path(), false)
+            .args([
+                "--api-key",
+                "fixture-inline-key",
+                "--model",
+                "qwen-token-plan-individual/Qwen4-Max",
+                "--model-timeout-secs",
+                "1",
+                "--no-extensions",
+                "--no-tools",
+                "--print",
+                "hello",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("is ambiguous for qwen-token-plan-individual"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("QWEN4-MAX, qwen4-max"), "{stderr}");
+        assert!(matches!(
+            listener.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+}
+
+#[test]
+fn qwen_relay_folded_id_requires_an_exact_spelling_across_model_override_accounts() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const BUNDLED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{
+            (PROVIDER): {
+                "baseUrl":base,
+                "apiKey":"fixture-account-a",
+                "modelOverrides":{
+                    (BUNDLED):{"headers":{"Authorization":"Bearer fixture-account-b"}}
+                }
+            },
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listed =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    let output = relay_fixture_cli(root.path(), false)
+        .args([
+            "--provider",
+            PROVIDER,
+            "--models",
+            BUNDLED,
+            "--model",
+            "Qwen3.6-Flash",
+            "--model-timeout-secs",
+            "2",
+            "--no-extensions",
+            "--no-tools",
+            "--print",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    listed.join().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("QWEN3.6-FLASH, qwen3.6-flash") && stderr.contains("is ambiguous"),
+        "{stderr}"
+    );
+    listener.set_nonblocking(true).unwrap();
+    assert!(matches!(
+        listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+
+    for (id, expected_token) in [
+        (BUNDLED, "Bearer fixture-account-b"),
+        (ADVERTISED, "Bearer fixture-account-a"),
+    ] {
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &["--provider", PROVIDER, "--models", BUNDLED, "--model", id],
+            listener.try_clone().unwrap(),
+            &[ADVERTISED],
+        );
+        assert_eq!(body["model"], id);
+        assert_eq!(authorization.as_deref(), Some(expected_token));
+    }
+}
+
+#[test]
+fn qwen_relay_advertised_spelling_keeps_bundled_limits_in_print_rpc_and_resume() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const BUNDLED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+    const NEW_SPELLING: &str = "Qwen3.6-Flash";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{
+            (PROVIDER):{"baseUrl":base,"apiKey":"fixture"},
+            "ollama":{"baseUrl":"http://127.0.0.1:1/v1"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":PROVIDER,"defaultModel":"qwen3.7-plus"}).to_string(),
+    )
+    .unwrap();
+
+    let explicit = [
+        "--provider",
+        PROVIDER,
+        "--models",
+        BUNDLED,
+        "--model",
+        BUNDLED,
+        "--max-output-tokens",
+        "100000",
+        "--thinking",
+        "high",
+    ];
+    let listed =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    for state in saved_session_states(saved_model_rpc(&workspace, &explicit, &[])) {
+        assert_eq!(state["model"]["id"], ADVERTISED, "{state}");
+        assert_eq!(state["model"]["maxTokens"], 65_536, "{state}");
+    }
+    listed.join().unwrap();
+
+    let history = workspace.join("alias.jsonl");
+    let mut print = isolated_cli_command(&workspace);
+    print
+        .args(["--offline", "--no-trust", "--no-mcp", "--session"])
+        .arg(&history);
+    let (_, _, body) = qwen_relay_print_request_with_command(
+        print,
+        &explicit,
+        listener.try_clone().unwrap(),
+        &[ADVERTISED],
+    );
+    assert_eq!(body["model"], ADVERTISED, "{body}");
+    assert_eq!(body["max_tokens"], 65_536, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((BUNDLED.into(), Some("high".into())))
+    );
+
+    let resume = qwen_relay_resume_command(&workspace, &history);
+    let (_, _, body) = qwen_relay_print_request_with_command(
+        resume,
+        &["--max-output-tokens", "100000"],
+        listener,
+        &[NEW_SPELLING, "qwen3.7-plus"],
+    );
+    assert_eq!(body["model"], NEW_SPELLING, "{body}");
+    assert_eq!(body["max_tokens"], 65_536, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
+}
+
+#[test]
+fn qwen_saved_defaults_use_the_advertised_spelling_on_startup_and_new_session() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    for (saved, advertised, expected_saved_level) in [
+        ("qwen3.6-flash", "QWEN3.6-FLASH", "high"),
+        ("qwen4-max-preview", "QWEN4-MAX-PREVIEW", "xhigh"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers": {
+                (PROVIDER): {
+                    "baseUrl": base,
+                    "apiKey": "fixture-relay",
+                    "modelOverrides": {(saved): {"maxTokens": 8192}}
+                },
+                "ollama": {"baseUrl": "http://127.0.0.1:1/v1"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider": PROVIDER,
+                "defaultModel": saved,
+                "defaultThinkingLevel": "off",
+                "modelThinkingLevels": {(format!("{PROVIDER}/{saved}")): "high"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let first = format!("{PROVIDER}/qwen4-max");
+        let scoped = format!("{first},{PROVIDER}/{saved}:low");
+        for (flags, expected_level) in [
+            (&[][..], expected_saved_level),
+            (&["--models", scoped.as_str()][..], "low"),
+        ] {
+            let listed = qwen_relay_catalog_fixture(
+                listener.try_clone().unwrap(),
+                vec![Some(vec!["qwen4-max", advertised])],
+            );
+            for state in saved_session_states(saved_model_rpc(root.path(), flags, &[])) {
+                assert_eq!(state["model"]["id"], advertised, "{state}");
+                assert_eq!(state["model"]["maxTokens"], 8192, "{state}");
+                assert_eq!(state["thinkingLevel"], expected_level, "{state}");
+            }
+            listed.join().unwrap();
+        }
+
+        // The RPC workspace initialization can retry a failed bundled default lookup.
+        let failures = if saved == "qwen3.6-flash" {
+            vec![None, None]
+        } else {
+            vec![None]
+        };
+        let listed = qwen_relay_catalog_fixture(listener.try_clone().unwrap(), failures);
+        let output = relay_fixture_rpc(
+            root.path(),
+            &[],
+            &[],
+            b"{\"id\":\"state\",\"type\":\"get_state\"}\n",
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let state = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "state")
+            .unwrap();
+        assert_eq!(state["data"]["model"]["id"], saved, "{state}");
+        assert_eq!(state["data"]["model"]["maxTokens"], 8192, "{state}");
+        listed.join().unwrap();
+
+        let (_, authorization, body) =
+            qwen_relay_print_request(root.path(), &[], listener, &[advertised]);
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+        assert_eq!(body["model"], advertised, "{body}");
+        assert_eq!(body["max_tokens"], 8192, "{body}");
+    }
+}
+
+#[test]
+fn qwen_relay_resume_resolves_the_model_selected_after_the_last_request() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen3.6-flash";
+    const ADVERTISED: &str = "QWEN3.6-FLASH";
+    const LOCAL: &str = "fixture-local";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":"ollama", "defaultModel":LOCAL}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers": {
+            (PROVIDER): {
+                "baseUrl": base, "apiKey": "fixture-relay",
+                "modelOverrides": {(SAVED): {"maxTokens": 8192}}
+            },
+            "ollama": {"baseUrl": "http://127.0.0.1:1/v1", "models":[{"id":LOCAL}]}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+
+    let history = workspace.join("history.jsonl");
+    {
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session.select_model(LOCAL, Some("off")).unwrap();
+        session.record_request_identity("ollama", LOCAL).unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
+
+    let catalog =
+        qwen_relay_catalog_fixture(listener.try_clone().unwrap(), vec![Some(vec![ADVERTISED])]);
+    let scope = format!("ollama/{LOCAL},{PROVIDER}/{SAVED}:low");
+    let mut child = isolated_cli_command(&workspace)
+        .args(["--offline", "--no-trust", "--no-mcp", "--no-extensions"])
+        .args(["--mode", "rpc", "--models", &scope, "--session"])
+        .arg(&history)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        "{}",
+        json!({"id":"cycle", "type":"cycle_model"})
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cycled = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|event| event["id"] == "cycle")
+        .unwrap();
+    assert_eq!(cycled["data"]["model"]["id"], ADVERTISED, "{cycled}");
+    assert_eq!(cycled["data"]["thinkingLevel"], "low", "{cycled}");
+    catalog.join().unwrap();
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+
+    let resume = qwen_relay_resume_command(&workspace, &history);
+    let (_, authorization, body) =
+        qwen_relay_print_request_with_command(resume, &[], listener, &[ADVERTISED]);
+    assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+    assert_eq!(body["model"], ADVERTISED, "{body}");
+    assert_eq!(body["max_tokens"], 8192, "{body}");
+    assert_eq!(body["enable_thinking"], true, "{body}");
+    assert!(body["thinking_budget"].is_number(), "{body}");
+    assert_eq!(
+        Session::snapshot(&history).unwrap().model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+}
+
+#[test]
+fn qwen_saved_models_skip_ambiguous_relay_spellings_without_an_exact_match() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const FALLBACK: &str = "qwen4-max";
+
+    for (saved, upper, title) in [
+        ("qwen3.6-flash", "QWEN3.6-FLASH", "Qwen3.6-Flash"),
+        (
+            "qwen4-max-preview",
+            "QWEN4-MAX-PREVIEW",
+            "Qwen4-Max-Preview",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            workspace.join("settings.json"),
+            json!({
+                "defaultProvider":PROVIDER, "defaultModel":saved, "defaultThinkingLevel":"off"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers": {
+                (PROVIDER): {"baseUrl":base, "apiKey":"fixture-relay"}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        for (advertised, expected) in [
+            (vec![upper, title, FALLBACK], FALLBACK),
+            (vec![title, upper, FALLBACK, saved], saved),
+        ] {
+            let catalog = qwen_relay_catalog_fixture(
+                listener.try_clone().unwrap(),
+                vec![Some(advertised.clone())],
+            );
+            for model in saved_model_states(saved_model_rpc(&workspace, &[], &[])) {
+                assert_eq!(model["id"], expected, "{advertised:?}: {model}");
+            }
+            catalog.join().unwrap();
+
+            let history = workspace.join(format!("{expected}.jsonl"));
+            {
+                let mut session = Session::open(&history).unwrap();
+                session.set_working_directory(&workspace).unwrap();
+                session
+                    .select_provider_model(Some(PROVIDER), saved, Some("low"))
+                    .unwrap();
+                session
+                    .append_user_with_images("saved conversation".into(), vec![], None)
+                    .unwrap();
+            }
+            let resume = qwen_relay_resume_command(&workspace, &history);
+            let (_, authorization, body) = qwen_relay_print_request_with_command(
+                resume,
+                &[],
+                listener.try_clone().unwrap(),
+                &advertised,
+            );
+            assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+            assert_eq!(body["model"], expected, "{advertised:?}: {body}");
+        }
+
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(vec![upper, title])],
+        );
+        let output = saved_model_rpc(&workspace, &["--provider", PROVIDER], &[]);
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("no model is available"), "{stderr}");
+        catalog.join().unwrap();
+
+        let history = workspace.join("exact.jsonl");
+        {
+            let mut session = Session::open(&history).unwrap();
+            session.set_working_directory(&workspace).unwrap();
+            session
+                .select_provider_model(Some(PROVIDER), upper, Some("low"))
+                .unwrap();
+            session
+                .append_user_with_images("saved conversation".into(), vec![], None)
+                .unwrap();
+        }
+        let resume = qwen_relay_resume_command(&workspace, &history);
+        let (_, _, body) =
+            qwen_relay_print_request_with_command(resume, &[], listener, &[upper, title]);
+        assert_eq!(body["model"], upper, "{body}");
+    }
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_uses_confirmed_relay_catalog() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
+    let current = "qwen4-max";
+    for (requested, advertised, scope, expected, level, switch_workspace) in [
+        (preview, &[current][..], &[][..], current, "off", false),
+        (uppercase, &[current], &[], current, "off", false),
+        (preview, &[uppercase], &[], uppercase, "xhigh", false),
+        (
+            uppercase,
+            &[uppercase],
+            &[current, preview],
+            uppercase,
+            "xhigh",
+            true,
+        ),
+        (
+            preview,
+            &["relay-next"],
+            &[preview, "relay-next", current],
+            "relay-next",
+            "off",
+            false,
+        ),
+        (
+            preview,
+            &["qwen3.8-max", current],
+            &[preview, "qwen4-max:low", "qwen3.8-max:xhigh"],
+            current,
+            "low",
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = json!({
+            "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"off"
+        });
+        if !scope.is_empty() {
+            settings["enabledModels"] = json!(
+                scope
+                    .iter()
+                    .map(|id| format!("{provider}/{id}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        if expected == uppercase {
+            settings["modelThinkingLevels"] = json!({(format!("{provider}/{preview}")):"xhigh"});
+            std::fs::write(
+                root.path().join("models.json"),
+                json!({"providers":{(provider):{
+                    "modelOverrides":{(preview):{"maxTokens":8192}}
+                }}})
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let listed = advertised.contains(&requested);
+        let mut catalogs = vec![None, Some(advertised.to_vec())];
+        if switch_workspace {
+            catalogs.extend([None, None]);
+        }
+        let server = qwen_relay_catalog_fixture(listener, catalogs);
+        let mut commands = vec![
+            json!({"id":"start", "type":"get_state"}),
+            json!({"id":"current", "type":"set_model", "provider":provider, "modelId":current}),
+            json!({"id":"requested", "type":"set_model", "provider":provider, "modelId":requested}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"after", "type":"get_state"}),
+        ];
+        if switch_workspace {
+            let target = root.path().join("target");
+            std::fs::create_dir(&target).unwrap();
+            let target_session = root.path().join("target.jsonl");
+            Session::open(&target_session)
+                .unwrap()
+                .set_working_directory(&target)
+                .unwrap();
+            commands.extend([
+                json!({"id":"switch", "type":"switch_session", "sessionPath":target_session}),
+                json!({"id":"switched", "type":"get_state"}),
+                json!({"id":"new-in-target", "type":"new_session"}),
+                json!({"id":"after-switch", "type":"get_state"}),
+            ]);
+        }
+        if advertised == ["qwen3.8-max", current] {
+            commands.push(json!({"id":"cycle", "type":"cycle_model"}));
+        }
+        let events = qwen_relay_rpc_events(root.path(), &endpoint, commands);
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        assert_eq!(
+            response("start")["data"]["model"]["id"],
+            preview,
+            "{events:?}"
+        );
+        assert_eq!(response("current")["success"], true, "{events:?}");
+        assert_eq!(response("requested")["success"], listed, "{events:?}");
+        if listed {
+            assert_eq!(response("requested")["data"]["id"], requested, "{events:?}");
+            assert_eq!(
+                response("requested")["data"]["maxTokens"],
+                393_216,
+                "{events:?}"
+            );
+        }
+        assert_eq!(response("new")["data"]["cancelled"], false, "{events:?}");
+        let after = &response("after")["data"];
+        assert_eq!(after["model"]["id"], expected, "{events:?}");
+        assert_eq!(after["thinkingLevel"], level, "{events:?}");
+        if advertised == ["qwen3.8-max", current] {
+            let cycled = &response("cycle")["data"];
+            assert_eq!(cycled["isScoped"], true, "{events:?}");
+            assert_eq!(cycled["model"]["id"], "qwen3.8-max", "{events:?}");
+        }
+        if expected == uppercase {
+            assert_eq!(after["model"]["maxTokens"], 8192, "{events:?}");
+        }
+        if switch_workspace {
+            assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+            assert_eq!(
+                response("new-in-target")["data"]["cancelled"],
+                false,
+                "{events:?}"
+            );
+            for id in ["switched", "after-switch"] {
+                let state = &response(id)["data"];
+                assert_eq!(state["model"]["id"], preview, "{events:?}");
+                assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
+                assert_eq!(state["thinkingLevel"], "xhigh", "{events:?}");
+            }
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_token_plan_print_resumes_with_the_relay_spelling_of_the_historical_model() {
+    assert_qwen_token_plan_print_relay_resume(
+        &[
+            "QWEN4-MAX-PREVIEW",
+            "QWEN4-MAX-PREVIEW",
+            "Qwen4-Max-Preview",
+        ],
+        None,
+    );
+}
+
+#[test]
+fn qwen_token_plan_print_keeps_imported_model_overrides_after_the_relay_reply() {
+    assert_qwen_token_plan_print_relay_resume(&["QWEN4-MAX-PREVIEW"; 2], Some("low"));
+}
+
+fn assert_qwen_token_plan_print_relay_resume(
+    advertised: &'static [&'static str],
+    imported_thinking: Option<&str>,
+) {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let current = "qwen4-max";
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let history = workspace.join("history.jsonl");
+    if let Some(level) = imported_thinking {
+        let source = workspace.join("pi.jsonl");
+        let entries = [
+            json!({"type":"session","version":3,"cwd":workspace}),
+            json!({"type":"message","id":"user","parentId":null,"message":{"role":"user","content":"saved conversation"}}),
+            json!({"type":"model_change","id":"model","parentId":"user","provider":provider,"modelId":saved}),
+            json!({"type":"thinking_level_change","id":"thinking","parentId":"model","thinkingLevel":level}),
+        ];
+        let mut file = std::fs::File::create(&source).unwrap();
+        for entry in entries {
+            writeln!(file, "{entry}").unwrap();
+        }
+        drop(file);
+        let output = isolated_cli_command(&workspace)
+            .args(["--offline", "--no-trust", "--no-mcp", "--session"])
+            .arg(&history)
+            .arg("import")
+            .arg(&source)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    } else {
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider), saved, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({
+            "defaultProvider":provider, "defaultModel":current, "defaultThinkingLevel":"off",
+            "modelThinkingLevels":{(format!("{provider}/{saved}")):"xhigh"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
+            .to_string(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = std::thread::spawn(move || {
+        let mut listings = Vec::new();
+        let mut requests = Vec::new();
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            if first.starts_with("GET /v1/models ") {
+                let mut models = vec![json!({"id":current})];
+                if let Some(&id) = advertised.get(requests.len()) {
+                    listings.push(id);
+                    models.push(json!({"id":id}));
+                }
+                let body = json!({"data":models}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                return None;
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let events = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"fixture answer\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            requests.push(serde_json::from_slice::<Value>(&body).unwrap());
+            (requests.len() == advertised.len() + 1)
+                .then(|| (std::mem::take(&mut listings), std::mem::take(&mut requests)))
+        })
+    });
+    for session_mode in
+        std::iter::repeat_n("--resume=history.jsonl", advertised.len()).chain(["--no-session"])
+    {
+        let output = isolated_cli_command(&workspace)
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--endpoint",
+                &endpoint,
+                "--api-key",
+                "fixture",
+                "--max-output-tokens",
+                "20000",
+                "--output-budget",
+                "20000",
+                "--print",
+                session_mode,
+                "続けて",
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{session_mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("fixture answer"));
+    }
+
+    let (listings, requests) = server.join().unwrap();
+    assert_eq!(listings.as_slice(), advertised);
+    for (body, &model) in requests.iter().zip(advertised) {
+        assert_eq!(body["model"], model, "{body}");
+        assert_eq!(body["max_tokens"], 8192, "{body}");
+        assert_eq!(body["enable_thinking"], true, "{body}");
+        assert_eq!(
+            body["reasoning_effort"],
+            imported_thinking.unwrap_or("xhigh"),
+            "{body}"
+        );
+    }
+    let fresh = requests.last().unwrap();
+    assert_eq!(fresh["model"], current, "{fresh}");
+    assert_eq!(fresh["max_tokens"], 20_000, "{fresh}");
+    assert_eq!(fresh["enable_thinking"], false, "{fresh}");
+    assert!(fresh.get("reasoning_effort").is_none(), "{fresh}");
+}
+
+#[tokio::test]
+async fn qwen_token_plan_rpc_live_thinking_keeps_the_advertised_image_profile() {
+    use base64::Engine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().canonicalize().unwrap();
+    let journal = workspace.join("history.jsonl");
+    {
+        let mut session = Session::open(&journal).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, Some("xhigh"))
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+    }
+    image::RgbImage::new(40, 20)
+        .save(workspace.join("fixture.png"))
+        .unwrap();
+    std::fs::write(
+        workspace.join("settings.json"),
+        json!({"defaultProvider":PROVIDER, "defaultModel":"qwen4-max"}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("models.json"),
+        json!({"providers":{(PROVIDER):{"modelOverrides":{
+            (SAVED):{"inputLimits":{"images":{"resize":{"maxWidth":64}}}},
+            (ADVERTISED):{"inputLimits":{"images":{"resize":{"maxWidth":16}}}}
+        }}}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (started, first_request) = tokio::sync::oneshot::channel();
+    let (release, thinking_changed) = std::sync::mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut started = Some(started);
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let (content_type, response) = if first.starts_with("GET /v1/models ") {
+                (
+                    "application/json",
+                    json!({"data":[{"id":ADVERTISED}, {"id":"qwen4-max"}]}).to_string(),
+                )
+            } else if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            } else {
+                assert!(first.starts_with("POST /v1/chat/completions "), "{first}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let Some(started) = started.take() else {
+                    let events = concat!(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: [DONE]\n\n",
+                    );
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+                    return Some(request);
+                };
+                started.send(request).unwrap();
+                thinking_changed
+                    .recv_timeout(Duration::from_secs(15))
+                    .unwrap();
+                let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":"fixture-read","type":"function",
+                    "function":{"name":"read","arguments":"{\"path\":\"fixture.png\"}"}
+                }]},"finish_reason":null}]});
+                let finish =
+                    json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                (
+                    "text/event-stream",
+                    format!("data: {call}\n\ndata: {finish}\n\ndata: [DONE]\n\n"),
+                )
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            None
+        })
+    });
+
+    let mut child = tokio::process::Command::from(relay_fixture_cli(&workspace, false))
+        .args([
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+            "--no-extensions",
+            "--tools",
+            "read",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut events = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+
+    let output = tokio::time::timeout(Duration::from_secs(25), async {
+        let switch = json!({"type":"switch_session", "id":"resume", "sessionPath":journal});
+        input
+            .write_all(format!("{switch}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = events.next_line().await.unwrap().expect("switch response");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["id"] == "resume" {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["cancelled"], false, "{event}");
+                break;
+            }
+        }
+
+        let prompt = json!({"type":"prompt", "id":"prompt", "message":"Read fixture.png"});
+        input
+            .write_all(format!("{prompt}\n").as_bytes())
+            .await
+            .unwrap();
+        let first = first_request.await.unwrap();
+        assert_eq!(first["model"], ADVERTISED, "{first}");
+        assert_eq!(first["reasoning_effort"], "xhigh", "{first}");
+
+        // Hold the first model response until the worker has committed the change.
+        let thinking = json!({"type":"set_thinking_level", "id":"thinking", "level":"low"});
+        input
+            .write_all(format!("{thinking}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = events
+                .next_line()
+                .await
+                .unwrap()
+                .expect("thinking response");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(event["type"], "agent_end", "{event}");
+            if event["id"] == "thinking" {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+        }
+        release.send(()).unwrap();
+
+        loop {
+            let line = events.next_line().await.unwrap().expect("agent_end");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "agent_end" {
+                break;
+            }
+        }
+        drop(input);
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("RPC live thinking and image tool round trip timed out");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let second = server.join().unwrap();
+    assert_eq!(second["model"], ADVERTISED, "{second}");
+    assert_eq!(second["reasoning_effort"], "low", "{second}");
+    let image_url = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .find_map(|part| part["image_url"]["url"].as_str())
+        .expect("read image in the follow-up model request");
+    let (_, data) = image_url.split_once(";base64,").unwrap();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    assert_eq!(image::load_from_memory(&bytes).unwrap().width(), 16);
+
+    let session = Session::open(&journal).unwrap();
+    assert_eq!(
+        session.model_selection(),
+        Some((SAVED.into(), Some("low".into())))
+    );
+}
+
+#[test]
+fn qwen_token_plan_rpc_restores_historical_model_with_advertised_spelling() {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let advertised = "QWEN4-MAX-PREVIEW";
+    let current = "qwen4-max";
+    for (default_model, different_workspace) in [(saved, false), (current, false), (current, true)]
+    {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().canonicalize().unwrap();
+        let workspace = if different_workspace {
+            let target = launch.join("target");
+            std::fs::create_dir(&target).unwrap();
+            target
+        } else {
+            launch.clone()
+        };
+        std::fs::write(
+            launch.join("settings.json"),
+            json!({"defaultProvider":provider, "defaultModel":default_model}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            launch.join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{(saved):{"maxTokens":8192}}}}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let create_history = |workspace: &std::path::Path, name: &str, model: &str| {
+            let path = workspace.join(name);
+            let mut session = Session::open(&path).unwrap();
+            session.set_working_directory(workspace).unwrap();
+            session
+                .select_provider_model(Some(provider), model, Some("high"))
+                .unwrap();
+            session
+                .append_user_with_images("saved conversation".into(), vec![], None)
+                .unwrap();
+            path
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut listings = Vec::new();
+        if default_model == current {
+            listings.extend([None, None, None]);
+        }
+        listings.push(Some(vec![advertised, current]));
+        let server = qwen_relay_catalog_fixture(listener, listings);
+        let ordinary_model = "fixture-uncatalogued-model";
+        let mut requests = vec![json!({"id":"start", "type":"get_state"})];
+        if default_model == current {
+            // An ordinary saved ID can still be used with no complete relay list.
+            // An eager lookup would exclude this ID before the old model is restored.
+            let ordinary = create_history(&launch, "ordinary.jsonl", ordinary_model);
+            requests.extend([
+                json!({"id":"ordinary", "type":"switch_session", "sessionPath":ordinary}),
+                json!({"id":"ordinary-state", "type":"get_state"}),
+            ]);
+        }
+        let path = create_history(&workspace, "history.jsonl", saved);
+        requests.extend([
+            json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
+            json!({"id":"restored", "type":"get_state"}),
+        ]);
+        if default_model == saved {
+            let exact = create_history(&workspace, "exact.jsonl", advertised);
+            requests.extend([
+                json!({"id":"switch-exact", "type":"switch_session", "sessionPath":exact}),
+                json!({"id":"exact", "type":"get_state"}),
+            ]);
+        } else {
+            requests.extend([
+                json!({"id":"fresh", "type":"new_session"}),
+                json!({"id":"fresh-state", "type":"get_state"}),
+            ]);
+        }
+        let events = qwen_relay_rpc_events(&launch, &endpoint, requests);
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        let expected_start = if default_model == saved {
+            advertised
+        } else {
+            current
+        };
+        assert_eq!(
+            response("start")["data"]["model"]["id"],
+            expected_start,
+            "{events:?}"
+        );
+        if default_model == current {
+            assert_eq!(
+                response("ordinary")["data"]["cancelled"],
+                false,
+                "{events:?}"
+            );
+            assert_eq!(
+                response("ordinary-state")["data"]["model"]["id"],
+                ordinary_model,
+                "{events:?}"
+            );
+        }
+        assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+        let state = &response("restored")["data"];
+        assert_eq!(state["messageCount"], 1, "{events:?}");
+        assert_eq!(state["model"]["provider"], provider, "{events:?}");
+        assert_eq!(state["model"]["id"], advertised, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], 8192, "{events:?}");
+        // This relay profile does not support high. Pi clamps to the next
+        // supported level when restoring a saved choice.
+        assert_eq!(
+            state["model"]["thinkingLevels"],
+            json!(["low", "medium", "xhigh"]),
+            "{events:?}"
+        );
+        assert_eq!(state["thinkingLevel"], "xhigh", "{events:?}");
+        if default_model == saved {
+            assert_eq!(response("switch-exact")["data"]["cancelled"], false);
+            let state = &response("exact")["data"];
+            assert_eq!(state["model"]["id"], advertised, "{events:?}");
+            assert_eq!(state["model"]["maxTokens"], 393_216, "{events:?}");
+        } else {
+            assert_eq!(response("fresh")["data"]["cancelled"], false, "{events:?}");
+            let state = &response("fresh-state")["data"];
+            assert_eq!(state["model"]["id"], current, "{events:?}");
+            assert_eq!(state["model"]["maxTokens"], 262_144, "{events:?}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_relay_resume_keeps_a_distinct_advertised_id_over_a_configured_alias() {
+    let provider = "qwen-token-plan-individual";
+    let saved = "qwen4-max-preview";
+    let configured = "QWEN4-MAX-PREVIEW";
+    for (advertised, expected, max_tokens, thinking) in [
+        (vec![configured, saved], saved, 8192, "xhigh"),
+        (vec![configured], configured, 4096, "off"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        std::fs::write(
+            workspace.join("settings.json"),
+            json!({
+                "defaultProvider":provider, "defaultModel":"qwen4-max", "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{provider}/{saved}")):"xhigh"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers":{(provider):{
+                "models":[{"id":configured,"maxTokens":4096,"reasoning":false}],
+                "modelOverrides":{(saved):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let path = workspace.join("history.jsonl");
+        let mut session = Session::open(&path).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(provider), saved, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut advertised = advertised;
+        advertised.push("qwen4-max");
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(advertised)]);
+        let events = qwen_relay_rpc_events(
+            &workspace,
+            &endpoint,
+            [
+                json!({"id":"switch", "type":"switch_session", "sessionPath":path}),
+                json!({"id":"restored", "type":"get_state"}),
+            ],
+        );
+        let response = |id| events.iter().find(|event| event["id"] == id).unwrap();
+        assert_eq!(response("switch")["data"]["cancelled"], false, "{events:?}");
+        let state = &response("restored")["data"];
+        assert_eq!(state["model"]["id"], expected, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], max_tokens, "{events:?}");
+        assert_eq!(state["thinkingLevel"], thinking, "{events:?}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_relay_retirement_keeps_distinct_advertised_scope_ids() {
+    let provider = "qwen-token-plan-individual";
+    let lower = "qwen4-max";
+    let upper = "QWEN4-MAX";
+    let scope = format!("{provider}/{lower}");
+    for (advertised, expected, max_tokens) in [
+        (vec![upper, lower], lower, 8192),
+        (vec![upper], upper, 4096),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider,"defaultModel":"qwen4-max-preview"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{
+                (lower):{"maxTokens":8192}, (upper):{"maxTokens":4096},
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(advertised)]);
+        let output = saved_model_rpc(
+            root.path(),
+            &[
+                "--endpoint",
+                &endpoint,
+                "--api-key",
+                "fixture",
+                "--models",
+                &scope,
+            ],
+            &[],
+        );
+        for model in saved_model_states(output) {
+            assert_eq!(model["id"], expected, "{model}");
+            assert_eq!(model["maxTokens"], max_tokens, "{model}");
+        }
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_relay_saved_default_keeps_its_exact_advertised_spelling() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const CONFIGURED: &str = "QWEN4-MAX-PREVIEW";
+
+    for (default, advertised, scoped, expected, max_tokens, thinking) in [
+        (SAVED, vec![CONFIGURED, SAVED], false, SAVED, 8192, "xhigh"),
+        (SAVED, vec![CONFIGURED, SAVED], true, SAVED, 8192, "xhigh"),
+        (SAVED, vec![CONFIGURED], true, CONFIGURED, 4096, "off"),
+        (SAVED, vec![SAVED], true, SAVED, 8192, "xhigh"),
+        (
+            CONFIGURED,
+            vec![CONFIGURED, SAVED],
+            true,
+            CONFIGURED,
+            4096,
+            "off",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut settings = json!({
+            "defaultProvider":PROVIDER, "defaultModel":default, "defaultThinkingLevel":"off",
+            "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+        });
+        if scoped {
+            settings["enabledModels"] = json!([
+                format!("{PROVIDER}/{CONFIGURED}"),
+                format!("{PROVIDER}/{SAVED}")
+            ]);
+        }
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":base, "apiKey":"fixture-relay",
+                "models":[{"id":CONFIGURED,"maxTokens":4096,"reasoning":false}],
+                "modelOverrides":{(SAVED):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(advertised.clone())],
+        );
+        for state in saved_session_states(saved_model_rpc(root.path(), &[], &[])) {
+            assert_eq!(state["model"]["id"], expected, "{state}");
+            assert_eq!(state["model"]["maxTokens"], max_tokens, "{state}");
+            assert_eq!(state["thinkingLevel"], thinking, "{state}");
+        }
+        catalog.join().unwrap();
+
+        let (path, authorization, body) =
+            qwen_relay_print_request(root.path(), &[], listener, &advertised);
+        assert!(path.starts_with("POST /v1/chat/completions "), "{path}");
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-relay"));
+        assert_eq!(body["model"], expected, "{body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{body}");
+    }
+}
+
+#[test]
+fn qwen_relay_retirement_uses_an_alternate_route_only_when_explicitly_scoped() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const LOWER: &str = "qwen4-max";
+    const UPPER: &str = "QWEN4-MAX";
+    for (flag_scope, saved_scope, alternate, reference) in [
+        (false, false, UPPER, UPPER),
+        (true, false, UPPER, UPPER),
+        (false, true, UPPER, UPPER),
+        (true, false, "Project-Only", "project-only"),
+        (false, true, "Project-Only", "project-only"),
+    ] {
+        let scope = format!("{PROVIDER}/{reference}:low");
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut settings = json!({
+            "defaultProvider":PROVIDER, "defaultModel":"qwen4-max-preview",
+        });
+        if saved_scope {
+            settings["enabledModels"] = json!([scope]);
+        }
+        std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
+                "models":[{
+                    "id":alternate, "baseUrl":format!("{origin}/alternate/v1"),
+                    "headers":{"Authorization":"Bearer fixture-alternate"},
+                    "maxTokens":4096,
+                }],
+                "modelOverrides":{(LOWER):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut flags = vec!["--provider", PROVIDER];
+        if flag_scope {
+            flags.extend(["--models", scope.as_str()]);
+        }
+        let (expected, path_prefix, credential, max_tokens) = if flag_scope || saved_scope {
+            (alternate, "/alternate/v1", "Bearer fixture-alternate", 4096)
+        } else {
+            (LOWER, "/v1", "Bearer fixture-relay", 8192)
+        };
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(vec![UPPER, LOWER])],
+        );
+        for model in saved_model_states(saved_model_rpc(root.path(), &flags, &[])) {
+            assert_eq!(model["id"], expected, "{model}");
+            assert_eq!(model["maxTokens"], max_tokens, "{model}");
+        }
+        catalog.join().unwrap();
+
+        let (path, authorization, body) =
+            qwen_relay_print_request(root.path(), &flags, listener, &[UPPER, LOWER]);
+        assert!(
+            path.starts_with(&format!("POST {path_prefix}/chat/completions ")),
+            "{path}"
+        );
+        assert_eq!(authorization.as_deref(), Some(credential));
+        assert_eq!(body["model"], expected, "{body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{body}");
+    }
+}
+
+#[test]
+fn qwen_relay_scope_prefers_a_single_exact_advertised_id_over_an_alternate_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const LOWER: &str = "qwen4-max";
+    const UPPER: &str = "QWEN4-MAX";
+    let advertised = [LOWER, "relay-replacement"];
+
+    for (reference, expected, path_prefix, credential, max_tokens) in [
+        (LOWER, LOWER, "/v1", "Bearer fixture-relay", 8192),
+        (
+            UPPER,
+            UPPER,
+            "/alternate/v1",
+            "Bearer fixture-alternate",
+            4096,
+        ),
+        (
+            "Qwen4-Max",
+            UPPER,
+            "/alternate/v1",
+            "Bearer fixture-alternate",
+            4096,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":PROVIDER, "defaultModel":"qwen4-max-preview"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
+                "models":[{
+                    "id":UPPER, "baseUrl":format!("{origin}/alternate/v1"),
+                    "headers":{"Authorization":"Bearer fixture-alternate"},
+                    "maxTokens":4096, "reasoning":true,
+                }],
+                "modelOverrides":{(LOWER):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let scope = format!("{PROVIDER}/{reference}:low");
+        let flags = ["--models", scope.as_str()];
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(advertised.to_vec())],
+        );
+        let states = saved_session_states(saved_model_rpc(root.path(), &flags, &[]));
+        for (phase, state) in ["startup", "new_session"].into_iter().zip(states) {
+            assert_eq!(state["model"]["id"], expected, "{scope} {phase}: {state}");
+            assert_eq!(
+                state["model"]["maxTokens"], max_tokens,
+                "{scope} {phase}: {state}"
+            );
+            assert_eq!(state["thinkingLevel"], "low", "{scope} {phase}: {state}");
+        }
+        catalog.join().unwrap();
+
+        let (path, authorization, body) =
+            qwen_relay_print_request(root.path(), &flags, listener, &advertised);
+        assert!(
+            path.starts_with(&format!("POST {path_prefix}/chat/completions ")),
+            "{scope}: {path}"
+        );
+        assert_eq!(authorization.as_deref(), Some(credential), "{scope}");
+        assert_eq!(body["model"], expected, "{scope}: {body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{scope}: {body}");
+    }
+}
+
+#[test]
+fn qwen_relay_selection_and_restoration_keep_model_routes_separate() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const ALIAS: &str = "QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    for (alternate_path, alias_auth, saved_auth, advertised) in [
+        (true, None, None, [SAVED, CURRENT]),
+        (false, Some("Bearer fixture-alias"), None, [SAVED, CURRENT]),
+        (false, None, Some("Bearer fixture-saved"), [ALIAS, CURRENT]),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let mut provider = json!({
+            "baseUrl":format!("{origin}/v1"), "apiKey":"fixture-relay",
+            "modelOverrides":{(SAVED):{"maxTokens":8192}},
+        });
+        if alternate_path {
+            provider["models"] = json!([{
+                "id":ALIAS, "baseUrl":format!("{origin}/alternate/v1"), "maxTokens":4096,
+            }]);
+        }
+        if let Some(auth) = alias_auth {
+            provider["models"] = json!([{
+                "id":ALIAS, "headers":{"Authorization":auth}, "maxTokens":4096,
+            }]);
+        }
+        if let Some(auth) = saved_auth {
+            provider["modelOverrides"][SAVED]["headers"] = json!({"Authorization":auth});
+        }
+        std::fs::write(
+            workspace.join("models.json"),
+            json!({"providers":{(PROVIDER):provider}}).to_string(),
+        )
+        .unwrap();
+        let settings = |default| {
+            json!({
+                "defaultProvider":PROVIDER, "defaultModel":default, "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+            })
+            .to_string()
+        };
+        let settings_path = workspace.join("settings.json");
+        std::fs::write(&settings_path, settings(CURRENT)).unwrap();
+
+        let history = workspace.join("history.jsonl");
+        let mut session = Session::open(&history).unwrap();
+        session.set_working_directory(&workspace).unwrap();
+        session
+            .select_provider_model(Some(PROVIDER), SAVED, None)
+            .unwrap();
+        session
+            .append_user_with_images("saved conversation".into(), vec![], None)
+            .unwrap();
+        drop(session);
+
+        let scope = format!("{PROVIDER}/{CURRENT},{PROVIDER}/{SAVED}");
+        let explicit = format!("{PROVIDER}/{SAVED}");
+        let resume = format!("--resume={}", history.display());
+        let check_request = |flags: &[&str]| {
+            let mut command = isolated_cli_command(&workspace);
+            command.args(["--offline", "--no-trust", "--no-mcp"]);
+            let (path, authorization, body) = qwen_relay_print_request_with_command(
+                command,
+                flags,
+                listener.try_clone().unwrap(),
+                &advertised,
+            );
+            assert!(
+                path.starts_with("POST /v1/chat/completions "),
+                "{flags:?}: {path}"
+            );
+            assert_eq!(
+                authorization.as_deref(),
+                Some(saved_auth.unwrap_or("Bearer fixture-relay")),
+                "{flags:?}",
+            );
+            assert_eq!(body["model"], SAVED, "{flags:?}: {body}");
+            assert_eq!(body["max_tokens"], 8192, "{flags:?}: {body}");
+            assert_eq!(body["reasoning_effort"], "xhigh", "{flags:?}: {body}");
+        };
+        check_request(&["--models", &scope, "--model", &explicit, "--no-session"]);
+        check_request(&["--models", &scope, &resume]);
+
+        let catalog = qwen_relay_catalog_fixture(
+            listener.try_clone().unwrap(),
+            vec![Some(advertised.to_vec())],
+        );
+        let output = relay_fixture_rpc(
+            &workspace,
+            &["--models", &scope],
+            &[],
+            br#"{"id":"cycle","type":"cycle_model"}
+"#,
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let cycled = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|event| event["id"] == "cycle")
+            .unwrap();
+        assert_eq!(cycled["data"]["model"]["id"], SAVED, "{cycled}");
+        assert_eq!(cycled["data"]["model"]["maxTokens"], 8192, "{cycled}");
+        assert_eq!(cycled["data"]["thinkingLevel"], "xhigh", "{cycled}");
+        catalog.join().unwrap();
+
+        let saved_settings = if saved_auth.is_some() {
+            json!({
+                "defaultModel":explicit, "defaultThinkingLevel":"off",
+                "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+            })
+            .to_string()
+        } else {
+            settings(SAVED)
+        };
+        std::fs::write(&settings_path, saved_settings).unwrap();
+        let catalog = qwen_relay_catalog_fixture(listener, vec![Some(advertised.to_vec())]);
+        for state in saved_session_states(saved_model_rpc(&workspace, &["--models", &scope], &[])) {
+            assert_eq!(state["model"]["id"], SAVED, "{state}");
+            assert_eq!(state["model"]["maxTokens"], 8192, "{state}");
+            assert_eq!(state["thinkingLevel"], "xhigh", "{state}");
+        }
+        catalog.join().unwrap();
+    }
+}
+
+fn qwen_relay_resume_command(workspace: &std::path::Path, history: &std::path::Path) -> Command {
+    let mut resume = isolated_cli_command(workspace);
+    resume
+        .args(["--offline", "--no-trust", "--no-mcp"])
+        .arg(format!("--resume={}", history.display()));
+    resume
+}
+
+fn qwen_relay_print_request(
+    root: &std::path::Path,
+    flags: &[&str],
+    listener: TcpListener,
+    advertised: &[&str],
+) -> (String, Option<String>, Value) {
+    qwen_relay_print_request_with_command(
+        relay_fixture_cli(root, false),
+        flags,
+        listener,
+        advertised,
+    )
+}
+
+fn qwen_relay_print_request_with_command(
+    command: Command,
+    flags: &[&str],
+    listener: TcpListener,
+    advertised: &[&str],
+) -> (String, Option<String>, Value) {
+    qwen_relay_print_request_with_catalog(command, flags, listener, Some(advertised))
+}
+
+fn qwen_relay_print_request_with_catalog(
+    mut command: Command,
+    flags: &[&str],
+    listener: TcpListener,
+    advertised: Option<&[&str]>,
+) -> (String, Option<String>, Value) {
+    let catalog = advertised.map(|ids| {
+        let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+        json!({"data":models}).to_string()
+    });
+    let server = std::thread::spawn(move || {
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            let mut length = 0;
+            let mut authorization = None;
+            for line in reader.by_ref().lines().map(std::result::Result::unwrap) {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    } else if name.eq_ignore_ascii_case("authorization") {
+                        authorization = Some(value.trim().to_owned());
+                    }
+                }
+            }
+            if first.starts_with("GET /v1/models ")
+                && let Some(catalog) = &catalog
+            {
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}", catalog.len()).unwrap();
+                return None;
+            }
+            if first.starts_with("GET ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let events = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+            Some((first, authorization, serde_json::from_slice(&body).unwrap()))
+        })
+    });
+    // Both CLI budgets must exceed the model limit for it to affect the request.
+    command.args(["--output-budget", "100000"]);
+    if !flags.contains(&"--max-output-tokens") {
+        command.args(["--max-output-tokens", "100000"]);
+    }
+    let output = command
+        .args(flags)
+        .args(["--no-extensions", "--no-tools", "--print", "hello"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"ok\n");
+    server.join().unwrap()
+}
+
+#[test]
+fn qwen_relay_explicit_retired_model_keeps_its_spelling_when_unlisted() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const SAVED: &str = "qwen4-max-preview";
+    const EXPLICIT: &str = "QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let settings = json!({
+        "defaultProvider":PROVIDER, "defaultModel":SAVED, "defaultThinkingLevel":"low",
+        "modelThinkingLevels":{(format!("{PROVIDER}/{SAVED}")):"xhigh"},
+    })
+    .to_string();
+    let settings_path = root.path().join("settings.json");
+    std::fs::write(&settings_path, &settings).unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{(PROVIDER):{
+            "baseUrl":endpoint,
+            "modelOverrides":{(SAVED):{"maxTokens":8192}},
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+
+    let qualified = format!("{PROVIDER}/{EXPLICIT}");
+    let scope = format!("{PROVIDER}/{CURRENT}");
+    for explicit in [
+        &[
+            "--endpoint",
+            endpoint.as_str(),
+            "--provider",
+            PROVIDER,
+            "--model",
+            EXPLICIT,
+        ][..],
+        &["--model", qualified.as_str()][..],
+    ] {
+        let mut flags = vec![
+            "--api-key",
+            "fixture",
+            "--models",
+            scope.as_str(),
+            "--max-output-tokens",
+            "20000",
+        ];
+        flags.extend_from_slice(explicit);
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &flags,
+            listener.try_clone().unwrap(),
+            &[CURRENT],
+        );
+        assert_eq!(
+            authorization.as_deref(),
+            Some("Bearer fixture"),
+            "{flags:?}"
+        );
+        assert_eq!(body["model"], EXPLICIT, "{flags:?}: {body}");
+        assert_eq!(body["max_tokens"], 20_000, "{flags:?}: {body}");
+        assert_eq!(body["reasoning_effort"], "low", "{flags:?}: {body}");
+    }
+    assert_eq!(std::fs::read_to_string(settings_path).unwrap(), settings);
+}
+
+#[test]
+fn qwen_relay_explicit_retired_model_prefers_a_matching_route() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const RETIRED: &str = "qwen4-max-preview";
+    const UPPER: &str = "QWEN4-MAX-PREVIEW";
+    const PREFIXED: &str = "QWEN-TOKEN-PLAN-INDIVIDUAL/QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    for (requested, authorized, advertised, expected_id) in [
+        (UPPER, Some(RETIRED), CURRENT, RETIRED),
+        ("Qwen4-Max-Preview", Some(UPPER), CURRENT, UPPER),
+        (UPPER, None, PREFIXED, PREFIXED),
+        (RETIRED, None, PREFIXED, PREFIXED),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let overrides = match authorized {
+            Some(id) => json!({(id):{"headers":{"Authorization":"Bearer fixture-model"}}}),
+            None => json!({(RETIRED):{"maxTokens":8192}}),
+        };
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":base_url,
+                "apiKey":"fixture-provider",
+                "modelOverrides":overrides,
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let reference = format!("{PROVIDER}/{requested}");
+        let scope = format!("{PROVIDER}/{CURRENT}");
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &["--models", &scope, "--model", &reference],
+            listener,
+            &[advertised],
+        );
+        let expected_auth = if authorized.is_some() {
+            "Bearer fixture-model"
+        } else {
+            "Bearer fixture-provider"
+        };
+        assert_eq!(body["model"], expected_id, "{reference}: {body}");
+        assert_eq!(authorization.as_deref(), Some(expected_auth), "{reference}");
+    }
+}
+
+#[test]
+fn qwen_relay_advertised_retired_id_uses_metadata_for_its_exact_spelling() {
+    const PROVIDER: &str = "qwen-token-plan-individual";
+    const RETIRED: &str = "qwen4-max-preview";
+    const MIXED: &str = "Qwen4-Max-Preview";
+    const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+    const CURRENT: &str = "qwen4-max";
+
+    for (requested, override_id, expected_max_tokens) in [
+        (RETIRED, MIXED, 20_000),
+        (RETIRED, RETIRED, 20_000),
+        (MIXED, RETIRED, 20_000),
+        (RETIRED, ADVERTISED, 8192),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(PROVIDER):{
+                "baseUrl":base_url,
+                "apiKey":"fixture-provider",
+                "modelOverrides":{(override_id):{"maxTokens":8192}},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let reference = format!("{PROVIDER}/{requested}");
+        let scope = format!("{PROVIDER}/{CURRENT}");
+        let (_, authorization, body) = qwen_relay_print_request(
+            root.path(),
+            &[
+                "--models",
+                &scope,
+                "--model",
+                &reference,
+                "--max-output-tokens",
+                "20000",
+            ],
+            listener,
+            &[CURRENT, ADVERTISED],
+        );
+        assert_eq!(
+            body["model"], ADVERTISED,
+            "{reference} with {override_id}: {body}",
+        );
+        assert_eq!(
+            body["max_tokens"], expected_max_tokens,
+            "{reference} with {override_id}: {body}",
+        );
+        assert_eq!(authorization.as_deref(), Some("Bearer fixture-provider"));
+    }
+}
+
+#[test]
+fn qwen_relay_startup_scope_prefers_exact_model_spelling() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
+    for (pattern, expected, max_tokens, thinking) in [
+        (preview.to_owned(), preview, 8192, "xhigh"),
+        (format!("{provider}/{preview}"), preview, 8192, "xhigh"),
+        (uppercase.to_owned(), uppercase, 393_216, "low"),
+        ("Qwen4-Max-Preview".into(), uppercase, 393_216, "low"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"low",
+                "enabledModels":[pattern],
+                "modelThinkingLevels":{(format!("{provider}/{preview}")):"xhigh"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{(preview):{"maxTokens":8192}}}}})
+                .to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(listener, vec![Some(vec![uppercase, preview])]);
+        let events = qwen_relay_rpc_events(
+            root.path(),
+            &endpoint,
+            [json!({"id":"startup", "type":"get_state"})],
+        );
+        let response = events
+            .iter()
+            .find(|event| event["id"] == "startup")
+            .unwrap();
+        let state = &response["data"];
+        assert_eq!(state["model"]["id"], expected, "{pattern}: {response}");
+        assert_eq!(
+            state["model"]["maxTokens"], max_tokens,
+            "{pattern}: {response}"
+        );
+        assert_eq!(state["thinkingLevel"], thinking, "{pattern}: {response}");
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn qwen_token_plan_rpc_explicit_reselection_uses_the_relay_id_settings() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let uppercase = "QWEN4-MAX-PREVIEW";
+    let current = "qwen4-max";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({
+            "defaultProvider":provider, "defaultModel":preview, "defaultThinkingLevel":"low",
+            "modelThinkingLevels":{(format!("{provider}/{preview}")):"xhigh"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{(provider):{"modelOverrides":{(preview):{"maxTokens":8192}}}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = qwen_relay_catalog_fixture(
+        listener,
+        vec![None, Some(vec![uppercase]), Some(vec![uppercase])],
+    );
+    let events = qwen_relay_rpc_events(
+        root.path(),
+        &endpoint,
+        [
+            json!({"id":"first-select", "type":"set_model", "provider":provider, "modelId":uppercase}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"inherited", "type":"get_state"}),
+            json!({"id":"different", "type":"set_model", "provider":provider, "modelId":current}),
+            json!({"id":"reselect", "type":"set_model", "provider":provider, "modelId":uppercase}),
+            json!({"id":"explicit", "type":"get_state"}),
+            json!({"id":"reset", "type":"new_session"}),
+            json!({"id":"restored", "type":"get_state"}),
+        ],
+    );
+    let data = |id| &events.iter().find(|event| event["id"] == id).unwrap()["data"];
+    assert_eq!(data("first-select")["maxTokens"], 393_216, "{events:?}");
+    assert_eq!(data("new")["cancelled"], false, "{events:?}");
+    assert_eq!(data("different")["id"], current, "{events:?}");
+    assert_eq!(data("reselect")["id"], uppercase, "{events:?}");
+    assert_eq!(data("reselect")["maxTokens"], 393_216, "{events:?}");
+    assert_eq!(data("reset")["cancelled"], false, "{events:?}");
+    for (id, max_tokens, level) in [
+        ("inherited", 8192, "xhigh"),
+        ("explicit", 393_216, "low"),
+        ("restored", 8192, "xhigh"),
+    ] {
+        let state = data(id);
+        assert_eq!(state["model"]["id"], uppercase, "{events:?}");
+        assert_eq!(state["model"]["maxTokens"], max_tokens, "{events:?}");
+        assert_eq!(state["thinkingLevel"], level, "{events:?}");
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_uses_listed_relay_catalog() {
+    let provider = "qwen-token-plan-individual";
+    let preview = "qwen4-max-preview";
+    let current = "qwen4-max";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("settings.json"),
+        json!({"defaultProvider":provider, "defaultModel":preview}).to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let server = qwen_relay_catalog_fixture(listener, vec![None, Some(vec![current])]);
+    let events = qwen_relay_rpc_events(
+        root.path(),
+        &endpoint,
+        [
+            json!({"id":"before", "type":"get_state"}),
+            json!({"id":"listed", "type":"get_available_models"}),
+            json!({"id":"new", "type":"new_session"}),
+            json!({"id":"after", "type":"get_state"}),
+        ],
+    );
+    let position = |id| events.iter().position(|event| event["id"] == id).unwrap();
+    assert_eq!(
+        events[position("before")]["data"]["model"]["id"],
+        preview,
+        "{events:?}"
+    );
+    let listed = &events[position("listed")];
+    assert!(
+        listed["data"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|model| model["provider"] == provider && model["id"] == current),
+        "{listed}"
+    );
+    assert!(position("listed") < position("new"), "{events:?}");
+    assert_eq!(
+        events[position("new")]["data"]["cancelled"],
+        false,
+        "{events:?}"
+    );
+    assert_eq!(
+        events[position("after")]["data"]["model"]["id"],
+        current,
+        "{events:?}"
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn qwen_token_plan_print_uses_the_confirmed_implicit_relay_default() {
+    let provider = "qwen-token-plan-individual";
+    let preferred = "qwen3.8-max";
+    let alternate = "QWEN3.8-MAX";
+    let replacement = "qwen4-max";
+    for (advertised, separate_auth, expected, max_tokens, effort) in [
+        (Some(&[replacement][..]), false, replacement, 16_384, "high"),
+        (Some(&[alternate][..]), false, alternate, 8192, "xhigh"),
+        (None, false, preferred, 8192, "xhigh"),
+        (Some(&[alternate][..]), true, preferred, 8192, "xhigh"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut preferred_override = json!({"maxTokens":8192});
+        let token = if separate_auth {
+            let token = "Bearer fixture-alternate";
+            preferred_override["headers"] = json!({"Authorization":token});
+            token
+        } else {
+            "Bearer fixture"
+        };
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{
+                "baseUrl":base, "apiKey":"fixture",
+                "modelOverrides":{
+                    (preferred):preferred_override,
+                    (replacement):{"maxTokens":16_384}
+                }
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider, "modelThinkingLevels":{
+                (format!("{provider}/{preferred}")):"high",
+                (format!("{provider}/{replacement}")):"high"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let (_, authorization, body) = qwen_relay_print_request_with_catalog(
+            relay_fixture_cli(root.path(), false),
+            &[],
+            listener,
+            advertised,
+        );
+        assert_eq!(authorization.as_deref(), Some(token));
+        assert_eq!(body["model"], expected, "{body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{body}");
+        assert_eq!(body["reasoning_effort"], effort, "{body}");
+    }
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_refreshes_the_implicit_relay_model() {
+    let provider = "qwen-token-plan-individual";
+    let current = "qwen4-max";
+    let preferred = "qwen3.8-max";
+    let alternate = "QWEN3.8-MAX";
+    for (initial, explicit, scope, advertised, expected) in [
+        (
+            preferred,
+            false,
+            &[preferred, current][..],
+            current,
+            current,
+        ),
+        ("relay-only", false, &["relay-only"][..], current, current),
+        (
+            preferred,
+            true,
+            &[preferred, current][..],
+            current,
+            preferred,
+        ),
+        (preferred, false, &[][..], alternate, alternate),
+        (preferred, true, &[][..], alternate, preferred),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let enabled_models: Vec<_> = scope.iter().map(|id| format!("{provider}/{id}")).collect();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({
+                "defaultProvider":provider, "enabledModels":enabled_models,
+                "modelThinkingLevels":{(format!("{provider}/{preferred}")):"high"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{
+                (preferred):{"maxTokens":8192},
+                (alternate):{"contextWindow":900_000}
+            }}}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut catalogs = Vec::new();
+        if !explicit || !scope.is_empty() {
+            catalogs.push(Some(vec![initial, current]));
+        }
+        catalogs.push(Some(vec![advertised]));
+        let server = qwen_relay_catalog_fixture(listener, catalogs);
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args([
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+        ]);
+        if explicit {
+            command.args(["--model", initial]);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut rpc = |id: &str, kind: &str| {
+            writeln!(input, "{}", json!({"id":id, "type":kind})).unwrap();
+            loop {
+                let event = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+                if event["type"] == "response" && event["id"] == id {
+                    assert_eq!(event["success"], true, "{event}");
+                    break event;
+                }
+            }
+        };
+        let before = rpc("before", "get_state");
+        assert_eq!(before["data"]["model"]["id"], initial, "{before}");
+        let listed = rpc("listed", "get_available_models");
+        assert!(
+            listed["data"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["provider"] == provider && model["id"] == advertised),
+            "{listed}"
+        );
+        let new = rpc("new", "new_session");
+        assert_eq!(new["data"]["cancelled"], false, "{new}");
+        let after = rpc("after", "get_state");
+        assert_eq!(after["data"]["model"]["provider"], provider, "{after}");
+        assert_eq!(after["data"]["model"]["id"], expected, "{after}");
+        if expected == alternate {
+            assert_eq!(after["data"]["model"]["maxTokens"], 8192, "{after}");
+            assert_eq!(after["data"]["model"]["contextWindow"], 900_000, "{after}");
+            assert_eq!(after["data"]["thinkingLevel"], "xhigh", "{after}");
+        }
+
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
+fn qwen_relay_rpc_events(
+    root: &std::path::Path,
+    endpoint: &str,
+    requests: impl IntoIterator<Item = Value>,
+) -> Vec<Value> {
+    let mut commands = Vec::new();
+    for command in requests {
+        writeln!(commands, "{command}").unwrap();
+    }
+    let output = relay_fixture_rpc(
+        root,
+        &["--endpoint", endpoint, "--api-key", "fixture"],
+        &[],
+        &commands,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn qwen_relay_catalog_fixture(
+    listener: TcpListener,
+    catalogs: Vec<Option<Vec<&'static str>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut catalogs = catalogs.into_iter();
+        handle_proxy_requests(listener, |mut socket, mut reader, first| {
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+            }
+            if first.starts_with("GET /api/ps ") {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                return None;
+            }
+            assert!(first.starts_with("GET /v1/models "), "{first}");
+            if let Some(ids) = catalogs.next().unwrap() {
+                let body =
+                    json!({"data":ids.iter().map(|id| json!({"id":id})).collect::<Vec<_>>()})
+                        .to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                socket
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+            }
+            (catalogs.len() == 0).then_some(())
+        })
+    })
+}
+
+fn relay_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "HOME", "USERPROFILE", "TEMP", "TMP"] {
@@ -12750,12 +16734,26 @@ fn together_fixture_cli(root: &std::path::Path, trusted: bool) -> Command {
     command
 }
 
-fn together_saved_model_rpc(
+fn saved_model_rpc(
     root: &std::path::Path,
     extra: &[&str],
     credentials: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut child = together_fixture_cli(root, false)
+    relay_fixture_rpc(
+        root,
+        extra,
+        credentials,
+        b"{\"id\":\"state\",\"type\":\"get_state\"}\n{\"id\":\"new\",\"type\":\"new_session\"}\n{\"id\":\"after\",\"type\":\"get_state\"}\n",
+    )
+}
+
+fn relay_fixture_rpc(
+    root: &std::path::Path,
+    extra: &[&str],
+    credentials: &[(&str, &str)],
+    requests: &[u8],
+) -> std::process::Output {
+    let mut child = relay_fixture_cli(root, false)
         .envs(credentials.iter().copied())
         .args(["--mode", "rpc"])
         .args(extra)
@@ -12764,9 +16762,7 @@ fn together_saved_model_rpc(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let write = child.stdin.take().unwrap().write_all(
-        b"{\"id\":\"state\",\"type\":\"get_state\"}\n{\"id\":\"new\",\"type\":\"new_session\"}\n{\"id\":\"after\",\"type\":\"get_state\"}\n",
-    );
+    let write = child.stdin.take().unwrap().write_all(requests);
     let output = child.wait_with_output().unwrap();
     if output.status.success() {
         write.unwrap();
@@ -12774,7 +16770,11 @@ fn together_saved_model_rpc(
     output
 }
 
-fn together_saved_model_states(output: std::process::Output) -> [Value; 2] {
+fn saved_model_states(output: std::process::Output) -> [Value; 2] {
+    saved_session_states(output).map(|mut state| state["model"].take())
+}
+
+fn saved_session_states(output: std::process::Output) -> [Value; 2] {
     assert!(
         output.status.success(),
         "{}",
@@ -12790,7 +16790,7 @@ fn together_saved_model_states(output: std::process::Output) -> [Value; 2] {
             .any(|event| event["id"] == "new" && event["success"] == true)
     );
     ["state", "after"]
-        .map(|id| events.iter().find(|event| event["id"] == id).unwrap()["data"]["model"].clone())
+        .map(|id| events.iter().find(|event| event["id"] == id).unwrap()["data"].clone())
 }
 
 #[test]
@@ -12899,10 +16899,10 @@ fn together_retired_fallback_uses_the_relay_catalog_across_workspace_restore() {
                 ("TOGETHER_API_KEY", "official-together-fixture"),
             ]
         };
-        let output = together_saved_model_rpc(root.path(), flags, credentials);
+        let output = saved_model_rpc(root.path(), flags, credentials);
         server.join().unwrap();
         if let Some((provider, id)) = expected {
-            for model in together_saved_model_states(output) {
+            for model in saved_model_states(output) {
                 assert_eq!(model["provider"], provider);
                 assert_eq!(model["id"], id);
             }
@@ -12957,9 +16957,9 @@ fn together_relay_fallback_respects_case_insensitive_model_route_ownership() {
             let body = json!({"data":advertised.into_iter().map(|id| json!({"id":id})).collect::<Vec<_>>()}).to_string();
             write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let output = together_saved_model_rpc(root.path(), &["--provider", "together"], &[]);
+        let output = saved_model_rpc(root.path(), &["--provider", "together"], &[]);
         server.join().unwrap();
-        for model in together_saved_model_states(output) {
+        for model in saved_model_states(output) {
             assert_eq!(model["provider"], "together");
             let id = model["id"].as_str().unwrap();
             assert!(!id.eq_ignore_ascii_case("moonshotai/Kimi-K3"), "{id}");
@@ -13032,7 +17032,7 @@ fn check_together_workspace_catalogue_refresh(initial_catalogue: Value, initial_
         }
     });
 
-    let mut child = together_fixture_cli(root.path(), false)
+    let mut child = relay_fixture_cli(root.path(), false)
         .args(["--mode", "rpc", "--workspace"])
         .arg(&launch)
         .stdin(Stdio::piped())
@@ -13115,7 +17115,7 @@ fn explicit_catalog_read_keeps_the_proxy_for_remote_routes_in_offline_mode() {
         });
     });
 
-    let mut child = together_fixture_cli(root.path(), false)
+    let mut child = relay_fixture_cli(root.path(), false)
         .args([
             "--mode",
             "rpc",
@@ -13314,7 +17314,7 @@ fn together_workspace_discovery_is_direct_and_replacement_inference_uses_the_pro
         }
     });
 
-    let mut child = together_fixture_cli(root.path(), true)
+    let mut child = relay_fixture_cli(root.path(), true)
         .args([
             "--no-tools",
             "--no-skills",
@@ -13415,7 +17415,7 @@ fn together_saved_retired_id_uses_the_configured_case_and_model_route() {
         json!({"defaultModel":"together/thinkingmachines/Inkling"}),
     ] {
         std::fs::write(root.path().join("settings.json"), settings.to_string()).unwrap();
-        for model in together_saved_model_states(together_saved_model_rpc(root.path(), &[], &[])) {
+        for model in saved_model_states(saved_model_rpc(root.path(), &[], &[])) {
             assert_eq!(model["provider"], "together");
             assert_eq!(model["id"], "ThinkingMachines/INKLING");
             assert_eq!(model["api"], "anthropic-messages");
@@ -13467,7 +17467,7 @@ fn together_saved_retired_id_uses_the_configured_case_and_model_route() {
         let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
     });
-    let output = together_fixture_cli(root.path(), false)
+    let output = relay_fixture_cli(root.path(), false)
         .args(["--api-key", "inline-fixture", "--print", "fixture prompt"])
         .output()
         .unwrap();

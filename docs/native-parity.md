@@ -175,10 +175,13 @@ Pi v1.6.0 held the first model response open while exercising the pickers,
 direct commands, and Save as Default. The queued follow-up used the newly
 selected model or thinking level, and only saving changed the global default.
 Model scopes (`--models` and `enabledModels`) add all available providers that
-share an exact unqualified model ID and warn about the ambiguity. A literal ID
-containing glob characters takes precedence over glob expansion across providers,
-with an optional thinking suffix applied to the selected models. Bare partial
-scope matches are ranked across the available catalogs. If the winning ID is
+match an unqualified model ID and warn about the ambiguity. Within a provider,
+pi-rs uses the first case-insensitive match in catalog order. For Qwen Token
+Plan, an exact spelling takes precedence so a relay can route two IDs that
+differ only by case. A literal ID containing glob characters takes precedence
+over glob expansion across providers, with an optional thinking suffix applied
+to the selected models. Bare partial scope matches are ranked across the
+available catalogs. If the winning ID is
 shared, all matching providers are included and a warning names them.
 The native exact display-name shortcut remains available for scopes.
 With no explicit provider or endpoint, a known `--model` ID can select the only
@@ -260,7 +263,7 @@ as `'${CLIENT_SECRET}'` or use `!command` to resolve the secret during login
 without storing its value in that configuration file.
 
 Local package sources expand `~` using a nonempty `HOME` or the platform
-home-directory fallback, including `~\` on Windows. On Unix an explicitly
+home-directory fallback, including `~` on Windows. On Unix an explicitly
 empty `HOME` remains empty. Relative home values resolve from the source
 settings scope, matching Pi. On Windows, local package sources and resource
 filters accept Git Bash/MSYS, Cygwin, and WSL drive spellings such as `/c/...`,
@@ -554,9 +557,142 @@ or inference acceptance with an xAI subscription.
 
 ### Qwen Token Plan checkpoint
 
-The four Qwen Token Plan providers use the Pi v1.6.0 chat catalogs,
-including the 13-model `qwen-token-plan-individual-cn` catalog. The
-international providers default to QwenCloud, and the China providers default
+The four Qwen Token Plan catalogs follow [Pi's selection rules](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/ai/catalog/providers/qwen-token-plan.ts)
+with the December 15, 2026 models.dev v2 snapshot. Each Team region lists
+19 chat models and each Individual region lists 13, including `qwen4-max`.
+If a saved default names the retired `qwen4-max-preview`, or a Team model
+removed in this snapshot, startup selects an available model on an official
+endpoint. On a custom relay, startup, RPC `new_session`, and session resume
+use the same catalog rule for saved bundled and retired IDs, including a
+previously advertised spelling of a bundled ID. The exact saved ID takes
+precedence. A single case-insensitive match on the same route
+supplies the request spelling. If a confirmed list has no exact match and
+the folded spelling is absent or ambiguous, selection falls back to an
+available model or reports that none is available. An exact scoped ID can
+select a specific advertised variant.
+If discovery fails before a list has been confirmed, the saved ID and its
+settings remain available. The list governs the provider's URL and
+authorization. A model-specific route or authorization in `modelOverrides`
+can keep the saved ID available independently.
+
+Saving a relay selection as the default stores its original ID. A session
+also records the selected ID and thinking level. Resume checks that
+selection against the relay catalog when probes are allowed, including when
+the previous request used a different model or a different spelling. On the
+same relay route, overrides for the advertised ID take precedence field by
+field, with the saved ID supplying missing model metadata. Request headers
+and credentials follow the advertised ID's route. For an imported Pi branch,
+pi-rs records the saved ID and thinking level before requesting a reply
+through the relay alias. Later resumes can
+resolve the current relay spelling and reuse the saved ID's overrides. A
+thinking level change during a request in interactive or RPC mode preserves
+the saved ID even if the request fails
+before recording an assistant reply. Image resizing and tool execution keep
+using the advertised model's effective settings. When
+the history has no recorded thinking level, restoration can use the saved
+model's configured level. Explicit RPC
+selection uses the advertised ID's
+own settings. A scope that excludes the saved model can select another model.
+When a confirmed Qwen relay listing drops the implicit provider default,
+startup and RPC `new_session` select an available scoped model or fall back
+to the provider's relay catalog. If the listing supplies a single spelling of
+the implicit default on the same route, requests use that spelling and retain
+the original model's settings as a fallback. Before a list is confirmed, startup
+can still use the bundled default. An explicit `--model` keeps its selection.
+Code Mode reports the selected relay model's input types and limits using
+the same route as inference, including after a live model switch. When the
+terminal switches to a model with updated OpenRouter limits, Code Mode uses
+the captured limits once the worker applies the selection.
+RPC `new_session` uses
+the latest successful relay catalog discovered by `set_model` or
+`get_available_models` within the same workspace, endpoint, and model,
+authentication, and proxy configuration. Reloading changed model or
+authentication configuration, including an API key change at the same URL,
+invalidates the old list and its advertised spelling. Changing `httpProxy`
+also invalidates the previous catalog, including when switching to a session
+in the same directory. The next session selection fetches a fresh list when
+it needs that relay, and earlier lookups cannot publish against the changed
+configuration. Scoped cycling in the terminal and RPC skips models absent
+from the latest applicable Qwen relay or Ollama listing, including bundled
+models. A transient lookup failure keeps the last confirmed list. Without a confirmed
+list, cycling uses the scope resolved from configured and bundled models.
+Cycling in either direction follows scope order and stays on the current
+model when it is the sole candidate. If a Qwen relay lists one matching ID
+with different casing, cycling uses that spelling when both IDs share the
+listing's route. The scope position and thinking suffix still apply. An exact
+model ID ending in `:low` remains distinct from a thinking suffix on a
+different choice. As in [Pi's scoped cycling](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/core/agent-session.ts#L2820-L2832),
+refreshing the list filters the resolved scope. A suffix that was resolved
+as a thinking level does not become part of a different model's ID when
+that ID appears in a later listing. The advertised ID's settings
+take precedence, with the original ID's settings as a fallback. When a live
+selection takes effect, image reads and queued images use that selection's
+resize limits during the same run. An explicit selection clears the alias.
+A model definition in `models.json` or a model-specific endpoint or
+authorization keeps the scoped choice available. A literal scoped ID can
+select a retired model whose authorization comes from `modelOverrides`.
+If the relay confirms retirement, the first available scoped model takes
+precedence over the provider fallback. A literal ID in `--models` or
+`enabledModels` can select its configured model-specific URL and settings.
+Literal matching prefers the exact spelling and accepts a case-insensitive
+match when no exact spelling exists. At startup and in RPC `new_session`,
+an exact ID advertised by the relay uses its own URL and settings, even if a
+differently cased configured model has a separate URL and the relay advertises
+only one spelling. The automatic relay fallback uses the provider URL and
+authorization.
+When discovery remains unavailable, RPC `set_model` can return to a retired
+relay model retained at startup or in the scope.
+Retired IDs used on custom relays keep their previous request and thinking
+settings. At startup and in RPC `new_session`, Pi's thinking-level clamp
+selects the first supported higher level when the requested level is
+unavailable, then searches lower levels if needed. For the retired
+`qwen4-max-preview` on a custom relay, a saved per-model `high` becomes
+`xhigh` and a scoped `:low` remains `low`. Model listings show the relay
+compatibility metadata for advertised retired IDs without adding entries.
+For scoped discovery on a custom Qwen relay, `--model provider/id` looks for
+both the short `id` and the literal `provider/id`, with exact matches taking
+precedence over case-insensitive matches. A matching configured model or
+known ID with model overrides keeps its request settings.
+Metadata-only `modelOverrides` entries refine request settings for the exact
+selected ID. When selection finds a retired ID in the relay catalog, it uses
+the advertised spelling. Overrides that supply model-specific authorization
+can also identify a separate route.
+An exact advertised spelling uses its own settings even when a differently
+cased configured model uses the same URL. An exact bundled ID keeps its URL
+and request settings when discovery fails or a differently cased definition
+uses another route. A single advertised alias can provide the relay spelling
+for a bundled ID on the same route. The selection keeps the bundled limits
+and capabilities, and the session records the original ID so a resume can
+resolve the current relay spelling. If a scoped `--model` uses the relay's
+catalog at startup, a session switch or `new_session` can refresh its spelling
+on the original endpoint. A proxy change triggers this lookup even if the
+model scope names only other providers. The original ID is used when the
+list has that exact spelling or offers no unique match on the same route.
+A case-insensitive configured match has precedence over the advertised
+spelling when both use the same route.
+An explicitly supplied retired ID keeps its command-line spelling when neither
+form matches a configured model, an advertised model, or an override with
+model-specific authorization. Model overrides and per-model thinking settings
+apply to the selected ID. If a retired short ID resolves to a differently
+cased spelling on the same relay route, session refresh matches against the
+original command-line spelling. Request metadata follows the exact ID
+selected for each request.
+For a reference without an exact match, conflicting endpoints or authorization,
+including authorization from `modelOverrides`, require an exact model ID.
+Multiple configured or advertised spellings also require an exact ID. The
+CLI supports partial IDs and display names after checking literal IDs. If the
+complete reference has no match, a valid thinking suffix is parsed and the
+same lookup runs on the base ID. If neither ID resolves on a Qwen relay,
+[Pi’s custom model fallback](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/core/model-resolver.ts#L513-L518)
+keeps the suffix in the model ID when `--thinking` is explicit. For example,
+`--model relay-only:low --thinking off` sends `relay-only:low`. Omitting
+`--thinking` sends `relay-only` and requests `low`.
+These rules also apply with an explicit `--provider`. The explicit
+`--endpoint` flag takes precedence over model URLs. A CLI key is bound to
+the resolved endpoint before discovery and is held back while the route is
+ambiguous.
+User catalog entries keep their configured IDs. The international providers
+default to QwenCloud, and the China providers default
 to Qianwen AI Platform. Both regions still recognize their former Aliyun host
 when explicitly configured. An API key saved with an endpoint stays scoped to
 that endpoint. A Pi auth entry without an endpoint follows the named provider's official
@@ -568,7 +704,11 @@ The Team providers prefer `QWEN_TOKEN_PLAN_TEAM_API_KEY` and
 `QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY`. Each also accepts its region's
 original variable as a fallback. Chat requests keep the system role and use
 Qwen's `enable_thinking` switch, with `reasoning_effort` where the selected
-model supports it.
+model supports it. Models with a separate toggle can turn thinking off
+even when the effort list omits `none`. Qwen 3.6 and 3.7 use
+`thinking_budget` when thinking is enabled, leaving room for the answer.
+Effort models omit the budget field. Kimi models without a bounded budget
+range also omit the field.
 For models declaring strict-mode support, unconstrained and preferred fallback
 tools use `strict: false`, while successfully prepared strict tools use
 `strict: true` with the transformed schema.
@@ -2039,6 +2179,8 @@ including time spent waiting for cleanup.
 If worker prompt preparation starts a declared connection that fails, its
 automatic retry is deferred to a later prompt, even if another server's
 declaration changes during the current wait.
+A model selected in the terminal during initial discovery uses the discovered
+tools and supplies the shell context when the next model request starts.
 Once a server publishes tools, model requests and tool dispatch use the last successful
 catalog while automatic `tools/list` rechecks run in the background. Each server
 has at most one outstanding recheck, bounded by its request timeout and ten
@@ -3085,7 +3227,7 @@ participate in matching. An unusable positive file-URL glob is skipped on its
 own. Native filesystem-pattern validation still applies to other entries.
 A positive theme glob starting with `~/` uses a
 literal `~` directory at the package root when present and expands against
-the home directory otherwise. Windows applies the same rule to `~\` and recognizes Git Bash/MSYS,
+the home directory otherwise. Windows applies the same rule to `~` and recognizes Git Bash/MSYS,
 Cygwin, and WSL drive spellings before detecting volume-relative paths.
 Theme glob scans stay inside the package and honor its ignore rules. A positive
 theme glob skips files with a dot-prefixed component below the package root.
@@ -3448,6 +3590,33 @@ reported. Optional reasoning and image output counts are included when the
 provider supplies them, including explicit zero. Local cost estimates use
 the separate image output rate when the model declares one.
 [Pinned Pi Decision protocol](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/ai/src/api/pi-decision.ts#L16-L46)
+
+In `models.json`, `imageModelOverrides` and `classifierModelOverrides` apply
+after `models` definitions and match the provider, model type, and ID.
+`modelOverrides` continues to apply to chat. A definition adds or replaces the
+entry of its type and ID. A replacement uses its explicit model API first
+and then inherits the previous entry's API before using the provider default.
+A routed replacement uses the model URL, then the provider URL, then the
+previous entry's URL. In a Pi-only operation profile, a metadata-only
+replacement retains its bundled route. A bundled replacement that supplies
+model headers can use a configured provider URL while keeping its inherited
+API. User model headers and override headers in these profiles require a
+configured route. The provider key and headers bind to the provider URL.
+Without a provider URL, distinct models can share credentials through a
+common configured base. A model inherits those credentials only if all
+declarations of its type and ID use the same operation API and resolve to
+the same request endpoint. Different base URLs can share credentials if all
+configured routes for the provider use the same operation API and resolve
+to the same request endpoint. The available-model list checks credential
+inheritance per model, including for models that share an endpoint.
+Overrides merge partial cost rates and nested input
+limits, and support image `output` or classifier `contextWindow` and `compat`.
+Model override headers take precedence at the configured endpoint. Pi-only
+provider defaults and override headers stay off the remaining bundled routes.
+Automatically discovered Radius and llama.cpp models receive override metadata
+with their existing routing and authentication. Account-specific Copilot
+classifier hosts receive the bundled client headers.
+[Pi provider composition](https://github.com/earendil-works/pi/blob/f19bfccfb24ca3a6055900b4a1ab40e9d0ee8a20/packages/coding-agent/src/core/provider-composer.ts)
 
 Codemode supports OpenAI Decisions classifier models, including the pinned
 GPT-6 Luna catalog, image input, named answer conversion, usage pricing tiers,
@@ -4248,9 +4417,11 @@ During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
 a tool, initial MCP discovery, or a turn-end hook. The extension hook starts
 asynchronously. The session records usage from this hook while the first prompt
-waits for direct MCP discovery. An in-flight model request and its
-response metadata keep the original level. The next model request, including
-a follow-up within the same run, uses the new selection.
+waits for direct MCP discovery. A change committed during that wait sets the
+thinking level at prompt start and the shell tool's `PI_REASONING_LEVEL`.
+An in-flight model request and its response metadata keep the original level.
+The next model request, including a follow-up within the same run, uses the new
+selection.
 For a live llama.cpp router selection, the response reports the worker's
 effective level in `data.level`. The change event and state use that same
 level, even if the router's capabilities changed during selection.
@@ -4345,6 +4516,14 @@ matches. Saving an unrestricted selection removes the user-level
 matches leaves the scope intact. Ctrl+P cycles through scoped models
 that are still available in the refreshed OpenRouter catalog, even if the
 scope picker was never opened.
+If a relay adds an ID whose spelling matches a selected model plus its
+thinking suffix, the new ID stays unchecked. A missing original model
+appears once as unavailable. When a display name or a thinking
+suffix would select a different ID on restart, saving uses the originally
+selected IDs for that pattern, following [Pi's row ID persistence](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5816-L5823).
+The current session keeps its thinking level. When both rows share the
+same pattern key, saving keeps their positions in the cycle. Unrelated
+patterns retain their wildcards and thinking levels.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
@@ -6871,7 +7050,21 @@ terminal model command. Other namespaces remain part of the model ID.
 An available catalog gives literal model tags priority over thinking suffixes.
 Direct startup without a catalog uses the existing suffix syntax and makes no
 discovery request. Resolved IDs are passed literally to the hidden worker, so
-a tag or namespace is interpreted only once.
+a tag or namespace is interpreted only once. When changing workspaces,
+a transient Ollama discovery failure, including a disconnect before headers
+or during the response body, can preserve scoped IDs from the latest successful
+list for the same endpoint, connection profile, and proxy setting. A new
+session in the same workspace rebuilds its scope from the latest successful
+list, including lists fetched through RPC. A proxy change during a session
+switch triggers fresh discovery for scoped Ollama models even in the same
+directory and after an initial lookup failure. This also applies when the
+route's authentication settings prevent catalog caching. If discovery triggered
+by this proxy change alone fails, the next switch in the same directory retries
+only Ollama. Scoped RPC cycling uses the resolved scope without fetching a
+model list. It can query native thinking capabilities through `/api/ps`.
+An authentication failure during workspace discovery discards the prior list.
+A successful response replaces it, including an empty model list. Older results
+cannot restore discarded IDs.
 
 CLI and RPC loopback checks cover provider validation, qualified discovery,
 thinking suffixes, and literal tagged IDs through a worker. Workspace tests
@@ -7317,8 +7510,33 @@ the first choice and reverse cycling selects the last, even for a single choice.
 RPC returns `null` if the list is empty or its sole entry is already active.
 A configured scope with zero available matches remains active for both controls.
 RPC `get_available_models` returns the available catalogs independently of
-the cycling scope. Account-backed routes use configured and cached catalog
-data and retain models discovered at startup. GitHub Copilot listings reread
+the cycling scope. An explicit Qwen relay model outside that scope also
+refreshes its advertised spelling on a workspace or proxy change, provided
+its configured route still matches. A listing still running when its workspace or model
+configuration changes is retried against the current configuration under the
+same request ID. An idle session transition can wait for a pending listing
+before running its `session_before_switch` hook and resolving its model
+selection. RPC `abort` and `shutdown` can cancel the transition during that
+wait. This includes shutdown queued behind a transition while a mode change
+is being saved or during startup. If a listing answers while `get_commands`
+pauses startup dispatch, a shutdown already accepted behind the switch
+can still cancel it before the switch hook starts. During startup,
+RPC can hold the reply until it has routed the input accepted when it observed
+the listing's completion, within the startup drain boundary once that boundary
+is set. Later input does not extend the wait. If a worker query such as
+`get_commands` pauses input dispatch, the listing can reply before that
+boundary is reached. A shutdown already queued at startup behind a switch
+can still hold the listing reply beyond the drain. A preceding
+`cycle_model` can already use the completed catalog. After startup, RPC
+applies and answers completed listings without waiting for unread input,
+including while a normal shutdown is in progress.
+Explicit shutdown can exit before unfinished listings complete. When a
+shutdown queued at startup cancels a switch that is waiting for the catalog,
+the listing reply can remain pending until exit. Stdin EOF drains accepted
+listings. RPC rejects session switches during active operations even
+while a listing is pending.
+Account-backed routes use configured and cached catalog data and retain
+models discovered at startup. GitHub Copilot listings reread
 the saved subscription or API key. Concurrent listings serialize reads and
 snapshot updates, with a single 100 ms wait budget per caller.
 Read-only stores use the checked configuration snapshot. On read failure they
@@ -8807,9 +9025,23 @@ own scoped credentials. Live Copilot classifier requests were not verified.
 Native
 `models.json` also accepts configured entries with `type: "classifier"` or
 `type: "image"` for supported endpoints.
-Cloudflare Workers AI System One classifiers include Pi's five pinned catalog
-entries and support the `/run` request and response envelopes. The official
-endpoint uses an explicit account ID from stored credential metadata or
+Cloudflare Workers AI System One includes six bundled classifiers and supports
+the `/run` request and response envelopes. Clef 2 (`@cf/cloudflare/clef-2`)
+accepts up to 32 PNG, JPEG, or WebP images per request. The other bundled Clef
+models accept up to four. System One checks `inputLimits.images.maxPerRequest`
+before sending the request. System One treats whole-number JSON forms such as
+`2`, `2.0`, and `2e0` as the same limit. For these four IDs, pi-rs uses the
+bundled limit when a classifier configured for the Workers AI System One API
+omits it.
+A smaller configured value takes precedence, and a larger value is capped at
+the bundled limit. The catalog reports the effective limit, including the
+local safety ceiling of 32 images for System One classifiers that accept
+images. The bundled limits apply under the `cloudflare-workers-ai` provider
+and to the official Workers AI endpoint under a custom provider name. At the
+pinned upstream revision, System One reads
+the limit directly from the supplied model metadata.
+[Upstream System One image limits](https://github.com/earendil-works/pi/blob/569f35024161e31e59ad2f7d716e66a6187b6d90/packages/ai/src/api/system-one-shared.ts#L133-L145)
+The official endpoint uses an explicit account ID from stored credential metadata or
 `CLOUDFLARE_ACCOUNT_ID`; Pi does not discover accounts over the network.
 Endpoint-scoped credentials supply a stored account only when it reconstructs
 their exact official classifier endpoint.
@@ -9208,8 +9440,14 @@ definitions and explicit overrides retain their usual precedence. When a model
 is selected during a reply, the terminal worker applies the same account
 catalog snapshot as the parent. Cycling models during a reply uses the account
 catalog and scope of the pending or most recently accepted model selection.
-Cycling skips candidates excluded by the cached catalog of the account they
-would use, while keeping explicit local model definitions eligible.
+Terminal and RPC cycling check candidates against the cached catalog for the
+account each candidate would use, while keeping explicit local model definitions
+eligible. RPC cycling skips excluded candidates and continues in scope order.
+It uses the existing snapshot for these checks and restores the matching catalog
+when it selects a model on that account. RPC `set_model` checks the confirmed
+destination catalog before recording the selection or probing `/models`.
+Locally defined models remain eligible, and routes without a confirmed
+account catalog use their ordinary model list.
 A refresh that completes during a reply still allows steering and follow-up
 input in the active session. Before sending, the terminal checks the queued
 message against the 8 MiB serialized size limit,
@@ -9253,8 +9491,33 @@ first candidate is OpenRouter. It keeps the same provider preference order if th
 candidate. Startup leaves credential commands to the usual request or catalog
 refresh paths. On a model change, the workbench rechecks the catalog URL and
 authorization. A model-specific route or authorization can suspend the account
-filter. Returning to the original account can restore its matching snapshot
+filter. The resulting scope update refreshes OpenRouter choices and preserves
+the existing choices and thinking levels for other providers. For an already
+scoped Qwen relay, the update uses the resolved model IDs to recover their
+positions. A later listing cannot turn a literal tag into a thinking level
+or turn a thinking level into a new model ID. Cycling checks the current
+listing and skips missing IDs. A separately scoped base ID keeps its own
+level. Returning to the original account can restore its matching snapshot
 from memory or disk.
+When that snapshot excludes a scoped cycle candidate, the workbench resolves
+its original scope pattern with the destination OpenRouter catalog and the
+other providers' current catalogs before advancing. An unqualified pattern can
+select a model from another provider. A pattern that already selected a Qwen
+relay model keeps that choice when the account changes, even if another
+relay has since advertised the same pattern as a literal ID. When an
+account changes or the terminal refreshes OpenRouter, patterns without
+a prior relay selection can use the latest listing for an exact or partial
+match from any relay. The workbench records each pattern's matches before
+deduplication, so shared display names and changes in catalog order do not
+reassign an existing relay selection. The enabled rows in `/scoped-models`
+follow the resolved session order used by Ctrl+P. Toggling an unrelated
+row preserves the selected relay ID and its thinking level. If a model
+is unavailable, the picker shows its unresolved pattern once, including
+any thinking suffix. Removing that row removes the saved selection.
+If the replacement resolves to a relay model already in scope, that model
+keeps its own position and thinking level. New matches enter the refreshed
+scope in pattern order, so subsequent RPC and terminal cycles continue
+from the selected model.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from
@@ -9328,7 +9591,11 @@ Google Cloud credential was available for acceptance testing.
 
 ### OpenAI Codex
 
-The direct OpenAI and Codex catalogs include the Pi v1.6.0 entries.
+The direct OpenAI and Codex catalogs include [Pi's GPT-6.3 Astra entry](https://github.com/earendil-works/pi/blob/e679abd353e314fbc393b855faf21b36a4f2dbb1/packages/ai/catalog/providers/openai-codex.ts).
+Its 272,000-token context and 128,000-token output limits also apply to
+the Azure entry. The Azure model still requires a configured deployment.
+Both direct routes support tool search and additional tools. Codex maps
+`minimal` to `low`. Neither direct route offers `off` for this model.
 Codex models advertising mid-conversation effort use configuration updates
 before earlier replies and for the current reply. This includes switching
 thinking off when the model maps that setting to `none`. The request keeps
@@ -9336,7 +9603,7 @@ its top-level reasoning effort stable for prompt-cache reuse. System text is
 sent at the beginning of the ordered input, using the model's instruction
 role. This keeps the system prefix stable as turns are appended on GPT-6.2.
 
-`openai-codex` exposes ten pinned models through the ChatGPT Codex
+`openai-codex` exposes eleven pinned models through the ChatGPT Codex
 Responses route. It supports native HTTP streaming, model-specific reasoning
 levels, image inputs, tool calls, and endpoint-bound response replay.
 Codex's provider-side output limit starts at 16 tokens. With that limit enabled,
@@ -10103,7 +10370,23 @@ steering and follow-up inputs.
 ### Queued image preparation checkpoint
 
 New RPC and TUI prompt images are prepared before the worker accepts
-them, using the active model. Loopback checks covered a raw RPC prompt,
+them, using the active model. At queue delivery the worker checks those
+attachments against the delivery model's limits again, including Pi's
+default size limits when there is no per-model resize configuration. Input
+hooks can attach images after admission, and a model switch can tighten
+the limits. In-budget bytes and previously delivered messages stay
+unchanged. A more permissive model cannot recover pixels removed at
+admission. Disabling `images.autoResize` also disables the delivery check.
+The worker uses one applied profile throughout a delivery batch even if
+another model is selected while a message hook runs. A terminal run that
+starts with queued images reports the delivery model in `agent_start.model`
+and keeps it through any compaction required before the first turn request.
+A retry after a preparation or provider failure can adopt a newer selection,
+as can subsequent turns. Tests compare the provider request and journal
+after a live switch and cover images queued by RPC and terminal input hooks.
+[Pi's queued input handling](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/coding-agent/src/core/agent-session.ts#L1245-L1262)
+
+Loopback checks covered a raw RPC prompt,
 a follow-up queued during streaming, the journaled resized bytes, and
 rejection of invalid image data before any model request.
 

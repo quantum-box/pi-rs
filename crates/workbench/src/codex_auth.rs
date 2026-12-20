@@ -891,8 +891,8 @@ mod tests {
     fn codex_has_pinned_defaults_and_oauth_stays_on_its_endpoint() {
         let provider = Provider::named(PROVIDER).unwrap();
         let profiles = Profiles::default();
-        assert_eq!(profiles.model_ids(&provider).len(), 10);
-        assert_eq!(profiles.model_ids(&provider)[0], "gpt-6.1-sol");
+        assert_eq!(profiles.model_ids(&provider).len(), 11);
+        assert_eq!(profiles.model_ids(&provider)[0], "gpt-6.3-astra");
         let upstream = json!({"openai-codex":{
             "type":"oauth","access":fake_jwt("fixture"),"refresh":"fixture","expires":1,
         }});

@@ -8,6 +8,13 @@ fn environment(lower: &str, upper: &str) -> Option<String> {
         .or_else(|| std::env::var(upper).ok())
 }
 
+pub(super) fn fingerprint(settings: &crate::config::Settings) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    settings
+        .string("httpProxy")
+        .map(|proxy| format!("{:x}", Sha256::digest(proxy.as_bytes())))
+}
+
 pub(super) fn configured(settings: &crate::config::Settings) -> Result<Vec<Proxy>> {
     let (http, https, excluded) = settings_values(settings);
     proxies(http.as_deref(), https.as_deref(), &excluded)

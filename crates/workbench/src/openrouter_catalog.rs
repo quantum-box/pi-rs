@@ -9,7 +9,10 @@ use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Cli, config, http_proxy, model_auth, model_profiles, model_selection::ScopedChoice};
+use super::{
+    Cli, config, http_proxy, model_auth, model_profiles,
+    model_selection::{Catalog, ScopedChoice, keeps_relay_catalog},
+};
 use model_profiles::{Profiles, normalize_openrouter_catalog};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -476,22 +479,148 @@ pub(super) fn filter_cycle_candidates(args: &Cli, choices: &mut Vec<ScopedChoice
         return;
     }
     target.model_profiles = reuse(&target, target.model_profiles.clone());
+    filter_cycle_candidates_for_catalog(args, target, choices);
+}
+
+pub(super) fn filter_cycle_candidates_for_catalog(
+    args: &Cli,
+    mut target: Cli,
+    choices: &mut Vec<ScopedChoice>,
+) {
+    use super::model_selection::{cached_catalogs, scoped_choices};
+
     if !target.model_profiles.has_openrouter_catalog() {
         return;
     }
+    target.model.clear();
+    let Some(catalog_account) = account(&target, &target.model_profiles) else {
+        return;
+    };
+    let Some(provider) = target.model_profiles.provider("openrouter") else {
+        return;
+    };
+    target.provider.clone_from(&provider);
     target.model_is_literal = true;
-    choices.retain(|choice| {
-        if choice.provider.id() != "openrouter"
-            || target
-                .model_profiles
-                .has_model_definition(&choice.provider, &choice.model)
-        {
-            return true;
+    let uses_catalog = |target: &mut Cli, model: &str| {
+        target.model.clear();
+        target.model.push_str(model);
+        account(target, &target.model_profiles).as_ref() == Some(&catalog_account)
+    };
+    let excluded: Vec<_> = choices
+        .iter()
+        .map(|choice| {
+            choice.provider == provider
+                && !target
+                    .model_profiles
+                    .has_model_definition(&provider, &choice.model)
+                && uses_catalog(&mut target, &choice.model)
+        })
+        .collect();
+    if !excluded.iter().any(|&excluded| excluded) {
+        return;
+    }
+
+    let original = std::mem::take(choices).into_iter();
+    if args.model_scope_patterns.is_empty() {
+        choices.extend(
+            original
+                .zip(excluded)
+                .filter_map(|(choice, excluded)| (!excluded).then_some(choice)),
+        );
+        return;
+    }
+
+    let pinned = has_scoped_relay(args, &args.model_scope);
+    let same_model = |left: &ScopedChoice, right: &ScopedChoice| {
+        left.provider == right.provider && left.model == right.model
+    };
+
+    // Locate each pattern in the existing cycle before replacing its masked
+    // matches. A later pattern may have matched the same ID before deduplication.
+    let mut patterns_at = vec![Vec::new(); original.len() + 1];
+    let mut cursor = 0;
+    for pattern in &args.model_scope_patterns {
+        let resolved = prior_matches(args, pattern);
+        let mut slot = None;
+        let mut end = cursor;
+        for (index, choice) in original.as_slice().iter().enumerate() {
+            if resolved.iter().any(|matched| same_model(choice, matched)) {
+                end = end.max(index + 1);
+                if excluded[index] {
+                    slot.get_or_insert(index.max(cursor));
+                }
+            }
         }
-        target.provider.clone_from(&choice.provider);
-        target.model.clone_from(&choice.model);
-        account(&target, &target.model_profiles).as_ref() != Some(&catalog_account)
-    });
+        if let Some(slot) = slot {
+            patterns_at[slot].push((pattern.as_str(), resolved));
+        }
+        cursor = end;
+    }
+
+    // Resolve replacements from the full destination catalog. A separate
+    // relay pattern may have selected only a partial match for this one.
+    let mut catalogs = cached_catalogs(args);
+    let mut models = target.model_profiles.model_ids(&provider);
+    models.retain(|model| uses_catalog(&mut target, model));
+    let catalog = Catalog::static_models(&target, provider.clone(), models);
+    if let Some(source) = catalogs
+        .iter_mut()
+        .find(|source| source.provider == provider)
+    {
+        *source = catalog;
+    } else {
+        catalogs.push(catalog);
+    }
+
+    let mut push_unique = |choice: ScopedChoice| {
+        if !choices.iter().any(|prior| same_model(prior, &choice)) {
+            choices.push(choice);
+        }
+    };
+    let mut retained = original.zip(excluded);
+    for patterns in patterns_at {
+        for (pattern, source) in patterns {
+            let (replacements, _) = scoped_choices([pattern], &catalogs);
+            // The pattern owns its relay selection, even if a different relay
+            // has since advertised a literal ID matching its thinking suffix.
+            let selected_relay = pinned && has_scoped_relay(args, &source);
+            for choice in replacements {
+                if source.iter().any(|prior| same_model(prior, &choice)) {
+                    continue;
+                }
+                // A replacement can also match a later relay slot. Leave its
+                // position and thinking level to the pattern that selected it.
+                if pinned
+                    && keeps_relay_catalog(args, &choice.provider)
+                    && (selected_relay || already_scoped_relay(args, &choice))
+                {
+                    continue;
+                }
+                push_unique(choice);
+            }
+        }
+        if let Some((choice, false)) = retained.next() {
+            push_unique(choice);
+        }
+    }
+}
+
+fn has_scoped_relay(args: &Cli, scope: &[ScopedChoice]) -> bool {
+    scope
+        .iter()
+        .any(|choice| keeps_relay_catalog(args, &choice.provider))
+}
+
+fn already_scoped_relay(args: &Cli, choice: &ScopedChoice) -> bool {
+    use super::model_selection::available_catalog_model;
+
+    let advertised = available_catalog_model(args, &choice.provider, &choice.model);
+    args.model_scope.iter().any(|prior| {
+        prior.provider == choice.provider
+            && (prior.model == choice.model
+                || advertised.is_some()
+                    && advertised == available_catalog_model(args, &prior.provider, &prior.model))
+    })
 }
 
 pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool {
@@ -510,10 +639,107 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     args.model_profiles = profiles;
     args.thinking_profile = None;
     if !args.model_scope_patterns.is_empty() {
-        let catalogs = super::model_selection::cached_catalogs(args);
-        args.resolve_model_scope(args.model_scope_patterns.clone(), &catalogs);
+        let mut catalogs = super::model_selection::cached_catalogs(args);
+        // Include retained defaults when matching the patterns that establish cycle order.
+        for choice in &args.model_scope {
+            if args.is_retired_qwen_relay_model(&choice.provider, &choice.model) {
+                args.include_unconfirmed_qwen_default_in_scope(
+                    &choice.provider,
+                    &choice.model,
+                    &mut catalogs,
+                );
+            }
+        }
+        refresh_model_scope(args, &mut catalogs);
     }
     true
+}
+
+fn prior_matches(args: &Cli, pattern: &str) -> Vec<ScopedChoice> {
+    // A workspace or credential change can remove a previously resolved ID.
+    args.model_scope_matches
+        .get(pattern)
+        .into_iter()
+        .flatten()
+        .filter(|prior| {
+            args.model_scope.iter().any(|active| {
+                active.provider == prior.provider && active.model == prior.model
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+fn refreshed_choices(args: &mut Cli, catalogs: &mut [Catalog]) -> Vec<ScopedChoice> {
+    use super::model_selection::scoped_choices;
+
+    // Use the actual matches, not another lookup by display name. The new
+    // account can change both the model metadata and the provider order.
+    let mut next = std::collections::BTreeMap::new();
+    let mut pinned = Vec::new();
+    for pattern in &args.model_scope_patterns {
+        let mut relays = prior_matches(args, pattern);
+        relays.retain(|choice| keeps_relay_catalog(args, &choice.provider));
+        if relays.is_empty() {
+            next.insert(
+                pattern.clone(),
+                scoped_choices([pattern.as_str()], catalogs).0,
+            );
+        } else {
+            pinned.push((pattern, relays));
+        }
+    }
+
+    // Resolve unrelated patterns first, while all providers are available.
+    // For a bound pattern only its own relay IDs may match a second time.
+    for (pattern, relays) in pinned {
+        for catalog in catalogs.iter_mut() {
+            if keeps_relay_catalog(args, &catalog.provider) {
+                let ids = relays
+                    .iter()
+                    .filter(|choice| choice.provider == catalog.provider)
+                    .map(|choice| choice.model.clone())
+                    .collect();
+                *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
+            }
+        }
+        let mut matches = scoped_choices([pattern.as_str()], catalogs).0;
+        for choice in relays {
+            if !matches.iter().any(|entry| {
+                entry.provider == choice.provider && entry.model == choice.model
+            }) {
+                matches.push(choice);
+            }
+        }
+        next.insert(pattern.clone(), matches);
+    }
+    args.model_scope_matches = next;
+    args.model_scope_patterns
+        .iter()
+        .flat_map(|pattern| args.model_scope_matches[pattern].iter().cloned())
+        .collect()
+}
+
+pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {
+    let resolved = refreshed_choices(args, catalogs);
+    let mut retained = args
+        .model_scope
+        .iter()
+        .filter(|choice| choice.provider.id() != "openrouter");
+    let mut scope = Vec::new();
+    // A refreshed pattern can introduce a choice from any provider. Keep
+    // unrelated choices in their existing order even if discovery omitted them.
+    for choice in resolved {
+        let same_model =
+            |prior: &ScopedChoice| prior.provider == choice.provider && prior.model == choice.model;
+        if let Some(index) = retained.clone().position(same_model) {
+            scope.extend(retained.by_ref().take(index + 1).cloned());
+        } else if !scope.iter().any(same_model) {
+            scope.push(choice);
+        }
+    }
+    scope.extend(retained.cloned());
+    args.model_scope = scope;
 }
 
 pub(super) fn eligible(args: &Cli) -> bool {

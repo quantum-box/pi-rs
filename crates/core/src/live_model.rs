@@ -16,12 +16,41 @@ pub struct LiveModelSelection {
 }
 
 type SelectionCompletion = Box<dyn FnOnce(Result<crate::ExtensionStates>) + Send>;
-type PendingSelection = (Arc<LiveModelSelection>, SelectionCompletion);
+struct PendingSelection {
+    selection: Arc<LiveModelSelection>,
+    recorded_model: String,
+    complete: SelectionCompletion,
+}
 
 #[derive(Clone)]
 pub(crate) struct StagedSelection {
     pub selection: Arc<LiveModelSelection>,
-    pub journaled: bool,
+    recorded_model: Option<String>,
+    journaled: bool,
+    on_apply: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl StagedSelection {
+    pub(crate) fn apply(
+        &self,
+        session: &mut Session,
+        observe: &mut dyn FnMut(Notification<'_>),
+    ) -> Result<()> {
+        if self.journaled {
+            return Ok(());
+        }
+        session.apply_live_model_selection_for_model(
+            &self.selection,
+            self.recorded_model
+                .as_deref()
+                .unwrap_or(&self.selection.model),
+            observe,
+        )?;
+        if let Some(on_apply) = &self.on_apply {
+            on_apply();
+        }
+        Ok(())
+    }
 }
 
 /// Routes selection-hook usage to the current journal owner during catalog discovery.
@@ -76,14 +105,56 @@ impl LiveModelControl {
 
     /// Replace any selection that has not reached a request boundary yet.
     pub fn select(&self, selection: Arc<LiveModelSelection>) {
-        self.stage(selection, false);
+        self.select_for_model(selection, None);
     }
 
-    fn stage(&self, selection: Arc<LiveModelSelection>, journaled: bool) {
+    /// Stage a selection whose journal ID may differ from the request model ID.
+    #[doc(hidden)]
+    pub fn select_for_model(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: Option<String>,
+    ) {
+        self.stage(selection, recorded_model, false, None);
+    }
+
+    /// Publish associated host settings when the session applies this selection.
+    #[doc(hidden)]
+    pub fn select_for_model_on_apply(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: Option<String>,
+        on_apply: impl Fn() + Send + Sync + 'static,
+    ) {
+        self.stage(selection, recorded_model, false, Some(Arc::new(on_apply)));
+    }
+
+    fn stage(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: Option<String>,
+        journaled: bool,
+        on_apply: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         *self.0.selection.lock().expect("live model control") = Some(StagedSelection {
             selection,
+            recorded_model,
             journaled,
+            on_apply,
         });
+    }
+
+    /// Persist the staged selection when the active run settles.
+    #[doc(hidden)]
+    pub fn apply_staged(
+        &self,
+        session: &mut Session,
+        observe: &mut dyn FnMut(Notification<'_>),
+    ) -> Result<()> {
+        if let Some(next) = self.selection() {
+            next.apply(session, observe)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn selection(&self) -> Option<StagedSelection> {
@@ -97,13 +168,29 @@ impl LiveModelControl {
         selection: Arc<LiveModelSelection>,
         complete: impl FnOnce(Result<crate::ExtensionStates>) + Send + 'static,
     ) -> Result<()> {
+        let recorded_model = selection.model.clone();
+        self.submit_thinking_for_model(selection, recorded_model, complete)
+    }
+
+    /// Submit a thinking-only update with the session's recorded model ID.
+    #[doc(hidden)]
+    pub fn submit_thinking_for_model(
+        &self,
+        selection: Arc<LiveModelSelection>,
+        recorded_model: String,
+        complete: impl FnOnce(Result<crate::ExtensionStates>) + Send + 'static,
+    ) -> Result<()> {
         let mut pending = self.0.pending.lock().expect("pending live model");
         if pending.is_some() {
             return Err(crate::Error::Config(
                 "a model selection is already pending".into(),
             ));
         }
-        *pending = Some((selection, Box::new(complete)));
+        *pending = Some(PendingSelection {
+            selection,
+            recorded_model,
+            complete: Box::new(complete),
+        });
         self.0.ready.notify_one();
         Ok(())
     }
@@ -121,7 +208,12 @@ impl LiveModelControl {
     /// Commit a submitted change in the agent or as the run settles.
     #[doc(hidden)]
     pub fn commit_pending(&self, session: &mut Session, observe: &mut dyn FnMut(Notification<'_>)) {
-        let Some((selection, complete)) = self.take_pending() else {
+        let Some(PendingSelection {
+            selection,
+            recorded_model,
+            complete,
+        }) = self.take_pending()
+        else {
             return;
         };
         let result = if session.host_binding().is_some() {
@@ -132,23 +224,21 @@ impl LiveModelControl {
             let before = session.records().len();
             let result = session.select_thinking_level(
                 selection.provider.as_deref(),
-                &selection.model,
+                &recorded_model,
                 selection.thinking.as_deref().unwrap_or("off"),
             );
-            for record in &session.records()[before..] {
-                observe(Notification::Committed(record));
-            }
+            observe_selection(session, before, &selection, &recorded_model, observe);
             result
         };
         complete(result.map(|()| {
-            self.stage(selection, true);
+            self.stage(selection, None, true, None);
             session.extension_states()
         }));
     }
 
     #[doc(hidden)]
     pub fn reject_pending(&self, error: crate::Error) {
-        if let Some((_, complete)) = self.take_pending() {
+        if let Some(PendingSelection { complete, .. }) = self.take_pending() {
             complete(Err(error));
         }
     }
@@ -158,8 +248,55 @@ impl LiveModelControl {
     }
 }
 
+/// Execution identity for a journal notification emitted by a live selection.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ObservedLiveModel {
+    pub provider: String,
+    pub model: String,
+    pub thinking: Option<String>,
+    /// The journal ID when the relay uses a different request ID.
+    pub recorded_model: Option<String>,
+}
+
 thread_local! {
+    static LIVE_MODEL: std::cell::RefCell<Option<ObservedLiveModel>> = const { std::cell::RefCell::new(None) };
     static REQUEST_THINKING: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The execution model associated with the live journal change being observed.
+#[doc(hidden)]
+pub fn observed_live_model() -> Option<ObservedLiveModel> {
+    LIVE_MODEL.with(|model| model.borrow().clone())
+}
+
+fn observe_selection(
+    session: &Session,
+    before: usize,
+    selection: &LiveModelSelection,
+    recorded_model: &str,
+    observe: &mut dyn FnMut(Notification<'_>),
+) {
+    let records = &session.records()[before..];
+    if records.is_empty() {
+        return;
+    }
+    struct Restore(Option<ObservedLiveModel>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LIVE_MODEL.with(|model| model.replace(self.0.take()));
+        }
+    }
+    let model = ObservedLiveModel {
+        provider: selection.request_provider.clone(),
+        model: selection.model.clone(),
+        thinking: selection.thinking.clone(),
+        recorded_model: (selection.model != recorded_model).then(|| recorded_model.to_owned()),
+    };
+    let _restore = Restore(LIVE_MODEL.with(|current| current.replace(Some(model))));
+    for record in records {
+        observe(Notification::Committed(record));
+    }
 }
 
 /// The live selection captured by the request currently being observed.
@@ -244,10 +381,19 @@ impl Session {
         selection: &LiveModelSelection,
         observe: &mut dyn FnMut(Notification<'_>),
     ) -> Result<()> {
+        self.apply_live_model_selection_for_model(selection, &selection.model, observe)
+    }
+
+    fn apply_live_model_selection_for_model(
+        &mut self,
+        selection: &LiveModelSelection,
+        recorded_model: &str,
+        observe: &mut dyn FnMut(Notification<'_>),
+    ) -> Result<()> {
         let existing = self.model_selection();
         let same_model = existing
             .as_ref()
-            .is_some_and(|(model, _)| model == &selection.model)
+            .is_some_and(|(model, _)| model == recorded_model)
             && self.model_provider() == selection.provider.as_deref();
         let same_thinking = existing.as_ref().and_then(|(_, level)| level.as_deref())
             == selection.thinking.as_deref();
@@ -256,21 +402,19 @@ impl Session {
             if same_model && let Some(thinking) = selection.thinking.as_deref() {
                 self.select_thinking_level(
                     selection.provider.as_deref(),
-                    &selection.model,
+                    recorded_model,
                     thinking,
                 )?;
             } else {
                 self.select_provider_model(
                     selection.provider.as_deref(),
-                    &selection.model,
+                    recorded_model,
                     selection.thinking.as_deref(),
                 )?;
             }
         }
         self.record_request_identity(&selection.request_provider, &selection.model)?;
-        for record in &self.records()[before..] {
-            observe(Notification::Committed(record));
-        }
+        observe_selection(self, before, selection, recorded_model, observe);
         Ok(())
     }
 }

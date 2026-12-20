@@ -12,6 +12,7 @@ use serde_json::{Map, Value, json};
 use super::{
     Cli,
     model_auth::{Credential, Keys},
+    model_profiles::{InputLimits, validate_headers},
     pi_messages::{PiMessages, RadiusCatalogCache},
     providers::{Client, Provider},
     radius_catalog,
@@ -34,6 +35,7 @@ pub(super) const TOOL: &str = "pi_model_operation";
 const RESPONSE_LIMIT: usize = 7 * 1024 * 1024;
 const CLASSIFIER_MAX_RETRIES: usize = 2;
 const MAX_SERVER_RETRY_DELAY: Duration = Duration::from_secs(60);
+const CLOUDFLARE_ACCOUNT_PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
 const CLOUDFLARE_TEMPLATE: &str =
     "https://api.cloudflare.com/client/v4/accounts/piaccountplaceholder/ai";
 
@@ -45,7 +47,7 @@ enum Kind {
     Image,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 enum Api {
     #[serde(rename = "openai-decisions")]
     OpenAiDecisions,
@@ -68,6 +70,25 @@ enum Api {
 }
 
 impl Api {
+    fn for_operation(
+        name: &str,
+        kind: Kind,
+        model_api: Option<Self>,
+        provider: &Value,
+    ) -> Option<Self> {
+        model_api
+            .or_else(|| serde_json::from_value(provider["api"].clone()).ok())
+            .or(match (name, kind) {
+                ("typesafe" | "openrouter" | "github-copilot", Kind::Classifier) => {
+                    Some(Self::SystemOne)
+                }
+                ("openai", Kind::Classifier) => Some(Self::OpenAiDecisions),
+                ("openrouter", Kind::Image) => Some(Self::OpenRouterImages),
+                _ => None,
+            })
+            .filter(|api| api.kind() == kind)
+    }
+
     fn kind(self) -> Kind {
         match self {
             Self::SystemOne
@@ -465,6 +486,210 @@ struct Configured {
     compat: Compat,
 }
 
+impl Configured {
+    fn accepts_images(&self) -> bool {
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.iter().any(|kind| kind == "image"))
+    }
+
+    fn normalize_image_request_limit(&mut self) {
+        if let Some(limit) = self
+            .input_limits
+            .as_mut()
+            .and_then(|limits| limits.get_mut("images"))
+            .and_then(|images| images.get_mut("maxPerRequest"))
+        {
+            normalize_integer(limit);
+        }
+    }
+
+    fn apply_image_request_cap(&mut self, cap: u64) {
+        let mut limits = match self.input_limits.take() {
+            Some(Value::Object(limits)) => limits,
+            _ => Map::new(),
+        };
+        let mut images = match limits.remove("images") {
+            Some(Value::Object(images)) => images,
+            _ => Map::new(),
+        };
+        let max_images = images
+            .get("maxPerRequest")
+            .and_then(Value::as_u64)
+            .map_or(cap, |configured| configured.min(cap));
+        images.insert("maxPerRequest".into(), json!(max_images));
+        limits.insert("images".into(), Value::Object(images));
+        self.input_limits = Some(Value::Object(limits));
+    }
+}
+
+fn normalize_integer(value: &mut Value) {
+    if let Value::Number(number) = value
+        && number.is_f64()
+        && let Some(integer) = number.as_f64()
+        && integer.fract() == 0.0
+        && (0.0..u64::MAX as f64).contains(&integer)
+    {
+        *number = (integer as u64).into();
+    }
+}
+
+// JSON Schema treats numbers such as 2.0 as integers.
+fn normalize_limit_numbers(limits: &mut Map<String, Value>) {
+    for value in limits.values_mut() {
+        if let Value::Object(nested) = value {
+            normalize_limit_numbers(nested);
+        } else {
+            normalize_integer(value);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CostOverride {
+    input: Option<f64>,
+    output: Option<f64>,
+    image_output: Option<f64>,
+    cache_read: Option<f64>,
+    cache_write: Option<f64>,
+    tiers: Option<Vec<CostTier>>,
+}
+
+impl CostOverride {
+    fn apply(&self, cost: &mut Cost) {
+        cost.input = self.input.unwrap_or(cost.input);
+        cost.output = self.output.unwrap_or(cost.output);
+        cost.image_output = self.image_output.or(cost.image_output);
+        cost.cache_read = self.cache_read.unwrap_or(cost.cache_read);
+        cost.cache_write = self.cache_write.unwrap_or(cost.cache_write);
+        if let Some(tiers) = &self.tiers {
+            cost.tiers.clone_from(tiers);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationOverride {
+    name: Option<String>,
+    input: Option<Vec<String>>,
+    input_limits: Option<Map<String, Value>>,
+    cost: Option<CostOverride>,
+    output: Option<Vec<String>>,
+    context_window: Option<u32>,
+    #[serde(default)]
+    compat: Compat,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+}
+
+impl OperationOverride {
+    fn parse(provider: &str, kind: Kind, id: &str, raw: &Value) -> Result<Self> {
+        let invalid = || {
+            Error::Config(format!(
+                "invalid {kind:?} model override for {provider}/{id}"
+            ))
+        };
+        let mut fields = raw.as_object().ok_or_else(invalid)?.clone();
+        // Each map accepts only the fields owned by its model type.
+        if kind == Kind::Image {
+            fields.remove("contextWindow");
+            fields.remove("compat");
+        } else {
+            fields.remove("output");
+        }
+        if let Some(Value::Object(limits)) = fields.get_mut("inputLimits") {
+            normalize_limit_numbers(limits);
+        }
+        if let Some(window) = fields.get_mut("contextWindow") {
+            normalize_integer(window);
+        }
+        let mut patch: Self =
+            serde_json::from_value(Value::Object(fields)).map_err(|_| invalid())?;
+        let mut cost = Cost::default();
+        if let Some(prices) = &patch.cost {
+            prices.apply(&mut cost);
+        }
+        let valid_limits = patch.input_limits.as_ref().is_none_or(|limits| {
+            serde_json::from_value::<InputLimits>(Value::Object(limits.clone()))
+                .is_ok_and(InputLimits::valid)
+        });
+        let valid_modalities = |values: &[String]| {
+            values
+                .iter()
+                .all(|value| matches!(value.as_str(), "text" | "image"))
+        };
+        if !cost.valid()
+            || !valid_limits
+            || patch.name.as_ref().is_some_and(String::is_empty)
+            || patch.context_window == Some(0)
+            || patch
+                .input
+                .as_deref()
+                .is_some_and(|input| !valid_modalities(input))
+            || patch.output.as_deref().is_some_and(|output| {
+                !valid_modalities(output) || !output.iter().any(|value| value == "image")
+            })
+        {
+            return Err(invalid());
+        }
+        patch.headers = validate_headers(patch.headers).map_err(|_| invalid())?;
+        Ok(patch)
+    }
+
+    fn apply_metadata(&self, model: &mut Configured) {
+        if let Some(name) = &self.name {
+            model.name = Some(name.clone());
+        }
+        if let Some(input) = &self.input {
+            model.input = Some(input.clone());
+        }
+        if let Some(limits) = &self.input_limits {
+            merge_input_limits(
+                model.input_limits.get_or_insert(Value::Null),
+                limits,
+                &["images", "resize"],
+            );
+        }
+        if let Some(cost) = &self.cost {
+            cost.apply(&mut model.cost);
+        }
+        if let Some(output) = &self.output {
+            model.output = Some(output.clone());
+        }
+        model.context_window = self.context_window.or(model.context_window);
+        model.compat.image_input = self.compat.image_input.or(model.compat.image_input);
+        model.compat.send_image_opt_in_header = self
+            .compat
+            .send_image_opt_in_header
+            .or(model.compat.send_image_opt_in_header);
+    }
+}
+
+// Pi merges input limits at the top level, in images, and in images.resize.
+fn merge_input_limits(base: &mut Value, patch: &Map<String, Value>, nested: &[&str]) {
+    if !base.is_object() {
+        *base = Value::Object(Map::new());
+    }
+    let base = base.as_object_mut().expect("input limits object");
+    for (field, value) in patch {
+        if let Some((child, rest)) = nested.split_first()
+            && field.as_str() == *child
+        {
+            if let Some(value) = value.as_object() {
+                merge_input_limits(
+                    base.entry(field.clone()).or_insert(Value::Null),
+                    value,
+                    rest,
+                );
+            }
+        } else {
+            base.insert(field.clone(), value.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Entry {
     provider: String,
@@ -473,12 +698,15 @@ struct Entry {
     base: Url,
     endpoint: Url,
     api_key: Option<String>,
+    bundled_headers: BTreeMap<String, String>,
     cloudflare_default: bool,
     llama_root: Option<Url>,
 }
 
+type OperationOverrides = BTreeMap<String, BTreeMap<(Kind, String), OperationOverride>>;
+
 #[derive(Clone, Default)]
-pub(super) struct Catalogue(Vec<Entry>);
+pub(super) struct Catalogue(Vec<Entry>, Arc<OperationOverrides>);
 
 /// Whether the provider defaults describe operations rather than chat routes.
 pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
@@ -498,93 +726,192 @@ pub(super) fn pi_operation_defaults(provider: &Value) -> bool {
     })
 }
 
+struct OperationDefinition {
+    model: Value,
+    declared: bool,
+    separate_bundled_route: bool,
+}
+
+struct OperationRoute<'a> {
+    definition: &'a Value,
+    api: Option<Api>,
+}
+
+// A declaration replaces an entry in place, or appends to the provider's list.
+fn model_definitions<'a>(
+    name: &str,
+    bundled: &Value,
+    profile: &'a Value,
+    isolated: bool,
+) -> (Vec<OperationDefinition>, Vec<OperationRoute<'a>>) {
+    let mut models: Vec<_> = bundled["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .cloned()
+        .map(|model| OperationDefinition {
+            model,
+            declared: false,
+            separate_bundled_route: isolated,
+        })
+        .collect();
+    let mut declared_routes = Vec::new();
+    for definition in profile["models"].as_array().into_iter().flatten() {
+        let kind = match definition["type"].as_str() {
+            Some("classifier") => Kind::Classifier,
+            Some("image") => Kind::Image,
+            _ => continue,
+        };
+        let mut model = definition.clone();
+        let previous = models.iter_mut().find(|entry| {
+            entry.model["type"] == definition["type"] && entry.model["id"] == definition["id"]
+        });
+        let mut keep_bundled = false;
+        if let Some(previous) = &previous {
+            // Model headers can use the provider's configured route without changing the API.
+            let headers_use_provider_url = profile["baseUrl"].as_str().is_some()
+                && model["headers"]
+                    .as_object()
+                    .is_some_and(|headers| !headers.is_empty());
+            keep_bundled = previous.separate_bundled_route
+                && model["api"].is_null()
+                && model["baseUrl"].is_null()
+                && !headers_use_provider_url;
+            // An explicit model API wins. Otherwise inherit the API of the
+            // entry of the same type and ID before using provider defaults.
+            if model["api"].is_null() {
+                model["api"] = previous.model["api"].clone();
+            }
+            let inherit_base =
+                keep_bundled || (!previous.separate_bundled_route && profile["baseUrl"].is_null());
+            if model["baseUrl"].is_null() && inherit_base {
+                model["baseUrl"] = previous.model["baseUrl"].clone();
+            }
+        }
+        if isolated && !keep_bundled {
+            // Keep each declaration's API so superseded routes still constrain credential binding.
+            let api = serde_json::from_value(model["api"].clone())
+                .ok()
+                .and_then(|model_api| Api::for_operation(name, kind, model_api, profile));
+            declared_routes.push(OperationRoute { definition, api });
+        }
+        let entry = OperationDefinition {
+            model,
+            declared: true,
+            separate_bundled_route: keep_bundled,
+        };
+        if let Some(previous) = previous {
+            *previous = entry;
+        } else {
+            models.push(entry);
+        }
+    }
+    (models, declared_routes)
+}
+
 impl Catalogue {
+    fn apply_discovered_overrides(&self, entry: &mut Entry) {
+        if let Some(patch) = self
+            .1
+            .get(&entry.provider)
+            .and_then(|patches| patches.get(&(entry.api.kind(), entry.model.id.clone())))
+        {
+            // Discovered endpoints keep their existing credential and header policy.
+            patch.apply_metadata(&mut entry.model);
+            if matches!(entry.api, Api::SystemOne) && entry.model.accepts_images() {
+                entry.model.normalize_image_request_limit();
+                entry
+                    .model
+                    .apply_image_request_cap(wire::MAX_LOCAL_INPUT_IMAGES);
+            }
+        }
+    }
+
+    fn radius_entries(&self, catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
+        let mut entries = radius_entries(catalog, kind);
+        for entry in &mut entries {
+            self.apply_discovered_overrides(entry);
+        }
+        entries
+    }
+
     pub fn parse(providers: &Map<String, Value>) -> Result<Self> {
-        let mut combined: Map<String, Value> =
+        let bundled: Map<String, Value> =
             serde_json::from_str(include_str!("../assets/operation-models-v1.6.0.json"))
                 .expect("pinned Pi model operation catalogue");
-        let mut decision_profiles = Vec::new();
-        for (provider, configured) in providers {
-            let name = provider.to_ascii_lowercase();
-            let operation_defaults = pi_operation_defaults(configured);
-            let Some(configured) = configured.as_object() else {
-                continue;
-            };
-            let mut entry = combined
-                .remove(&name)
-                .and_then(|entry| entry.as_object().cloned())
-                .unwrap_or_default();
-            let mut models = entry
-                .remove("models")
-                .and_then(|models| models.as_array().cloned())
-                .unwrap_or_default();
-            for model in configured
-                .get("models")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if matches!(model["type"].as_str(), Some("image" | "classifier"))
-                    && let Some(index) = models.iter().position(|built_in| {
-                        built_in["type"] == model["type"] && built_in["id"] == model["id"]
-                    })
-                {
-                    models.remove(index);
-                }
-            }
-            if operation_defaults {
-                // Keep the decision configuration off the remaining bundled
-                // operations, even when the provider name is built in.
-                let mut decision = configured.clone();
-                if let Some(models) = decision.get_mut("models").and_then(Value::as_array_mut) {
-                    models.retain(|model| {
-                        matches!(model["type"].as_str(), Some("classifier" | "image"))
-                    });
-                }
-                decision_profiles.push((name.clone(), Value::Object(decision)));
-            } else {
-                models.extend(
-                    configured
-                        .get("models")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .cloned(),
-                );
-                entry.extend(configured.clone());
-            }
-            entry.insert("models".into(), json!(models));
-            combined.insert(name, json!(entry));
-        }
+        // Save the service limits before configured models replace bundled entries.
+        let workers_ai_image_caps: BTreeMap<_, _> = bundled
+            .get("cloudflare-workers-ai")
+            .and_then(|provider| provider["models"].as_array())
+            .into_iter()
+            .flatten()
+            .filter(|model| model["api"] == "cloudflare-workers-ai-system-one")
+            .filter_map(|model| {
+                let cap = model["inputLimits"]["images"]["maxPerRequest"].as_u64()?;
+                Some((model["id"].as_str()?.to_owned(), cap))
+            })
+            .collect();
+        let profiles: BTreeMap<_, _> = providers
+            .iter()
+            .filter(|(_, profile)| profile.is_object())
+            .map(|(name, profile)| (name.to_ascii_lowercase(), profile))
+            .collect();
+        let names: BTreeSet<_> = bundled.keys().chain(profiles.keys()).collect();
+        let mut overrides = OperationOverrides::new();
         let mut result = Vec::new();
         let mut seen = BTreeSet::new();
-        for (name, provider, operation_defaults) in combined
-            .iter()
-            .map(|(name, provider)| (name, provider, false))
-            .chain(
-                decision_profiles
-                    .iter()
-                    .map(|(name, provider)| (name, provider, true)),
-            )
-        {
-            let name = name.to_ascii_lowercase();
-            // Bind configured credentials only to an unambiguous user-declared base.
-            let configured_binding = if provider["baseUrl"].as_str().is_none() {
-                providers
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-                    .and_then(|(_, configured)| configured_model_binding(&name, configured))
+        for name in names {
+            let bundled = bundled.get(name).unwrap_or(&Value::Null);
+            let user_profile = profiles.get(name).copied().unwrap_or(&Value::Null);
+            let profile = profiles.get(name).copied().unwrap_or(bundled);
+            let isolated = pi_operation_defaults(profile);
+            let mut patches = BTreeMap::new();
+            for (kind, field) in [
+                (Kind::Image, "imageModelOverrides"),
+                (Kind::Classifier, "classifierModelOverrides"),
+            ] {
+                if let Some(raw) = profile.get(field) {
+                    let raw = raw
+                        .as_object()
+                        .ok_or_else(|| Error::Config(format!("invalid {field} for {name}")))?;
+                    for (id, raw) in raw {
+                        patches.insert(
+                            (kind, id.clone()),
+                            OperationOverride::parse(name, kind, id, raw)?,
+                        );
+                    }
+                }
+            }
+
+            // Include superseded routes when binding credentials. A typed
+            // replacement may inherit a route from an earlier declaration.
+            let configured_binding = configured_model_binding(name, profile);
+            let (definitions, declared_routes) =
+                model_definitions(name, bundled, user_profile, isolated);
+            let route_definitions = || declared_routes.iter().map(|route| route.definition);
+            let inferred_base = if profile["baseUrl"].as_str().is_some() {
+                None
+            } else if isolated {
+                unambiguous_model_base(route_definitions())
+            } else if official_base(name).is_none() {
+                profile["models"]
+                    .as_array()
+                    .and_then(unambiguous_model_base)
             } else {
                 None
             };
-            let inferred_base = if provider["baseUrl"].as_str().is_none()
-                && (operation_defaults || official_base(&name).is_none())
+
+            for OperationDefinition {
+                model,
+                declared,
+                separate_bundled_route,
+            } in definitions
             {
-                unambiguous_model_base(provider)
-            } else {
-                None
-            };
-            for model in provider["models"].as_array().into_iter().flatten() {
+                let provider = if separate_bundled_route {
+                    bundled
+                } else {
+                    profile
+                };
                 let kind = match model["type"].as_str() {
                     Some("classifier") => Kind::Classifier,
                     Some("image") => Kind::Image,
@@ -597,19 +924,7 @@ impl Catalogue {
                 }
                 let mut configured: Configured = serde_json::from_value(model.clone())
                     .map_err(|_| Error::Config(format!("invalid model operation for {name}")))?;
-                let Some(api) = configured
-                    .api
-                    .or_else(|| serde_json::from_value(provider["api"].clone()).ok())
-                    .or(match (name.as_str(), kind) {
-                        ("typesafe" | "openrouter" | "github-copilot", Kind::Classifier) => {
-                            Some(Api::SystemOne)
-                        }
-                        ("openai", Kind::Classifier) => Some(Api::OpenAiDecisions),
-                        ("openrouter", Kind::Image) => Some(Api::OpenRouterImages),
-                        _ => None,
-                    })
-                    .filter(|api| api.kind() == kind)
-                else {
+                let Some(api) = Api::for_operation(name, kind, configured.api, provider) else {
                     continue;
                 };
                 if name.is_empty()
@@ -631,24 +946,30 @@ impl Catalogue {
                         configured.id
                     )));
                 }
+                let patch = patches.get(&(kind, configured.id.clone()));
+                if let Some(patch) = patch {
+                    patch.apply_metadata(&mut configured);
+                }
                 // Pi Decision is an explicitly configured route. A known
                 // provider name does not establish an official decision endpoint.
                 let default_base = match api {
                     Api::PiDecision | Api::PiImage => None,
-                    _ => official_base(&name),
+                    _ => official_base(name),
                 };
-                let base = configured
+                let configured_base = configured
                     .base_url
                     .as_deref()
-                    .or_else(|| provider["baseUrl"].as_str())
-                    .or(default_base)
-                    .ok_or_else(|| {
-                        Error::Config(format!("operation provider {name} requires baseUrl"))
-                    })?;
+                    .or_else(|| provider["baseUrl"].as_str());
+                let has_configured_base = configured_base.is_some();
+                let allow_user_model_headers =
+                    !isolated || (!separate_bundled_route && has_configured_base);
+                let base = configured_base.or(default_base).ok_or_else(|| {
+                    Error::Config(format!("operation provider {name} requires baseUrl"))
+                })?;
                 let cloudflare =
                     name == "cloudflare-workers-ai" && matches!(api, Api::WorkersAiSystemOne);
                 let cloudflare_default = cloudflare
-                    && (base.contains("{CLOUDFLARE_ACCOUNT_ID}")
+                    && (base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
                         || (configured.base_url.is_none() && provider["baseUrl"].is_null()));
                 let endpoint_for = |base: &str| {
                     let (base, endpoint) = operation_endpoints(base, api, cloudflare)?;
@@ -664,17 +985,63 @@ impl Catalogue {
                     }
                 };
                 let (base, endpoint) = endpoint_for(base)?;
-                let key_base = match &configured_binding {
-                    Some(binding) => binding.as_deref(),
-                    None => provider["baseUrl"]
-                        .as_str()
-                        .or(default_base)
-                        .or(inferred_base.as_deref()),
+                if matches!(api, Api::SystemOne | Api::WorkersAiSystemOne) {
+                    configured.normalize_image_request_limit();
+                    let bundled_cap = if matches!(api, Api::WorkersAiSystemOne)
+                        && (cloudflare || official_cloudflare_endpoint(&endpoint))
+                    {
+                        workers_ai_image_caps.get(&configured.id).copied()
+                    } else {
+                        None
+                    };
+                    if configured.accepts_images() || bundled_cap.is_some() {
+                        configured.apply_image_request_cap(
+                            bundled_cap.map_or(wire::MAX_LOCAL_INPUT_IMAGES, |cap| {
+                                cap.min(wire::MAX_LOCAL_INPUT_IMAGES)
+                            }),
+                        );
+                    }
+                }
+                let use_configured_auth = if isolated
+                    && !separate_bundled_route
+                    && provider["baseUrl"].as_str().is_none()
+                {
+                    has_configured_base
+                        && !declared_routes.is_empty()
+                        && declared_routes
+                            .iter()
+                            .zip(model_binding_bases(route_definitions()))
+                            .filter(|(route, _)| {
+                                // Distinct models can share a base across APIs. Replacements
+                                // still have to agree with that model's earlier routes.
+                                inferred_base.is_none()
+                                    || (route.definition["type"] == model["type"]
+                                        && route.definition["id"] == model["id"])
+                            })
+                            .all(|(route, base)| {
+                                route.api == Some(api)
+                                    && base
+                                        .filter(|base| {
+                                            !cloudflare
+                                                || base.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER)
+                                                    == cloudflare_default
+                                        })
+                                        .and_then(|base| endpoint_for(base).ok())
+                                        .is_some_and(|(_, candidate)| candidate == endpoint)
+                            })
+                } else {
+                    let key_base = match &configured_binding {
+                        Some(binding) => binding.as_deref(),
+                        None => provider["baseUrl"]
+                            .as_str()
+                            .or(default_base)
+                            .or(inferred_base.as_deref().filter(|_| !separate_bundled_route)),
+                    };
+                    key_base
+                        .map(endpoint_for)
+                        .transpose()?
+                        .is_some_and(|(_, candidate)| candidate == endpoint)
                 };
-                let key_endpoint = key_base
-                    .map(endpoint_for)
-                    .transpose()?
-                    .map(|(_, endpoint)| endpoint);
                 let inherited: BTreeMap<String, String> = if provider["headers"].is_null() {
                     BTreeMap::new()
                 } else {
@@ -683,9 +1050,9 @@ impl Catalogue {
                     })?
                 };
                 let mut headers = BTreeMap::new();
+                let mut bundled_headers = BTreeMap::new();
                 // Provider headers can carry credentials under arbitrary names. Bind
                 // all of them to the provider's resolved endpoint, just like its key.
-                let inherit_headers = key_endpoint.as_ref() == Some(&endpoint);
                 for (inherited, header, value) in inherited
                     .into_iter()
                     .map(|(header, value)| (true, header, value))
@@ -698,9 +1065,20 @@ impl Catalogue {
                     let header = HeaderName::from_bytes(header.as_bytes()).map_err(|_| {
                         Error::Config(format!("invalid operation provider header name for {name}"))
                     })?;
-                    if !inherited || inherit_headers {
+                    if !inherited && !declared {
+                        bundled_headers.insert(header.as_str().to_owned(), value.clone());
+                    }
+                    let send = if inherited {
+                        use_configured_auth
+                    } else {
+                        !declared || allow_user_model_headers
+                    };
+                    if send {
                         headers.insert(header.as_str().to_owned(), value);
                     }
+                }
+                if let Some(patch) = patch.filter(|_| allow_user_model_headers) {
+                    headers.extend(patch.headers.clone());
                 }
                 configured.headers = headers;
                 let inherited: Compat = if provider["compat"].is_null() {
@@ -716,7 +1094,7 @@ impl Catalogue {
                     .compat
                     .send_image_opt_in_header
                     .or(inherited.send_image_opt_in_header);
-                let api_key = (key_endpoint.as_ref() == Some(&endpoint))
+                let api_key = use_configured_auth
                     .then(|| provider["apiKey"].as_str().map(str::to_owned))
                     .flatten();
                 result.push(Entry {
@@ -726,12 +1104,16 @@ impl Catalogue {
                     base,
                     endpoint,
                     api_key,
+                    bundled_headers,
                     cloudflare_default,
                     llama_root: None,
                 });
             }
+            if !patches.is_empty() {
+                overrides.insert(name.clone(), patches);
+            }
         }
-        Ok(Self(result))
+        Ok(Self(result, Arc::new(overrides)))
     }
     async fn list(
         &self,
@@ -755,6 +1137,8 @@ impl Catalogue {
                 let key = (
                     model.provider.as_str(),
                     model.endpoint.as_str(),
+                    // Models at the same endpoint can differ in provider key inheritance.
+                    model.api_key.is_some(),
                     allows_keyless,
                     model.llama_root.is_some(),
                 );
@@ -796,12 +1180,13 @@ pub(super) fn cloudflare_model_binding(models: &[Value]) -> Option<Option<String
         return None;
     }
     let binding = (|| {
-        let first = models.first()?["baseUrl"].as_str()?;
+        let mut bases = model_binding_bases(models);
+        let first = bases.next()??;
         let expected = operation_endpoints(first, Api::WorkersAiSystemOne, true)
             .ok()?
             .1;
-        for model in models {
-            let base = model["baseUrl"].as_str()?;
+        for base in bases {
+            let base = base?;
             if operation_endpoints(base, Api::WorkersAiSystemOne, true)
                 .ok()?
                 .1
@@ -823,7 +1208,7 @@ fn model_level_binding(provider: &Value) -> Option<Option<String>> {
                 .iter()
                 .any(|model| model["baseUrl"].as_str().is_some())
         })
-        .map(|_| unambiguous_model_base(provider))
+        .map(unambiguous_model_base)
 }
 
 pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<Option<String>> {
@@ -853,12 +1238,35 @@ pub(super) fn configured_model_binding(name: &str, provider: &Value) -> Option<O
     }
 }
 
-fn unambiguous_model_base(provider: &Value) -> Option<String> {
-    let models = provider["models"].as_array()?;
+// Keep each declared route in the binding check, even if a later definition
+// replaces it. Only a typed replacement can inherit a missing base URL.
+fn model_binding_bases<'a>(
+    models: impl IntoIterator<Item = &'a Value>,
+) -> impl Iterator<Item = Option<&'a str>> {
+    let mut previous_bases = BTreeMap::new();
+    models.into_iter().map(move |model| {
+        let base = &model["baseUrl"];
+        let (Some(kind @ ("image" | "classifier")), Some(id)) =
+            (model["type"].as_str(), model["id"].as_str())
+        else {
+            return base.as_str();
+        };
+        let key = (kind, id);
+        if let Some(base) = base.as_str() {
+            previous_bases.insert(key, base);
+            Some(base)
+        } else if base.is_null() {
+            previous_bases.get(&key).copied()
+        } else {
+            None
+        }
+    })
+}
+
+fn unambiguous_model_base<'a>(models: impl IntoIterator<Item = &'a Value>) -> Option<String> {
     let mut bases = BTreeSet::new();
-    for model in models {
-        let raw = model["baseUrl"].as_str()?;
-        let mut base = Url::parse(raw).ok()?;
+    for base in model_binding_bases(models) {
+        let mut base = Url::parse(base?).ok()?;
         let path = base.path().trim_end_matches('/').to_owned();
         base.set_path(&path);
         bases.insert(base.to_string());
@@ -945,14 +1353,13 @@ fn operation_endpoints(value: &str, api: Api, cloudflare: bool) -> Result<(Url, 
         let endpoint = llama_cpp::endpoint(&base, route);
         return Ok((base, endpoint));
     }
-    const PLACEHOLDER: &str = "{CLOUDFLARE_ACCOUNT_ID}";
-    if value.contains(PLACEHOLDER) {
-        if !cloudflare || value.matches(PLACEHOLDER).count() != 1 {
+    if value.contains(CLOUDFLARE_ACCOUNT_PLACEHOLDER) {
+        if !cloudflare || value.matches(CLOUDFLARE_ACCOUNT_PLACEHOLDER).count() != 1 {
             return Err(Error::Config(
                 "invalid Cloudflare account placeholder".into(),
             ));
         }
-        let replaced = value.replace(PLACEHOLDER, "piaccountplaceholder");
+        let replaced = value.replace(CLOUDFLARE_ACCOUNT_PLACEHOLDER, "piaccountplaceholder");
         let (base, endpoint) = endpoints(&replaced, route)?;
         if endpoint != endpoints(CLOUDFLARE_TEMPLATE, route)?.1 {
             return Err(Error::Config(
@@ -973,6 +1380,16 @@ async fn resolve_header(value: &str, env: Option<&Map<String, Value>>) -> Option
 }
 
 impl Entry {
+    fn configured_headers(&self, endpoint: &Url) -> &BTreeMap<String, String> {
+        if endpoint == &self.endpoint {
+            &self.model.headers
+        } else {
+            // Copilot can route to an account-specific host. Its bundled client
+            // headers can follow that route, while user headers are endpoint-bound.
+            &self.bundled_headers
+        }
+    }
+
     fn allows_keyless(&self, keys: &Keys) -> bool {
         self.llama_root.is_some()
             || matches!(self.api, Api::LlamaCppClassifier)
@@ -1124,10 +1541,7 @@ impl Entry {
     }
 
     fn accepts_images(&self) -> bool {
-        self.model
-            .input
-            .as_ref()
-            .is_some_and(|input| input.iter().any(|kind| kind == "image"))
+        self.model.accepts_images()
     }
 
     fn openrouter_compat(&self) -> bool {
@@ -1158,6 +1572,8 @@ impl Entry {
 #[derive(Clone)]
 pub(super) struct Operations {
     args: Cli,
+    // The registered Code Mode tool and the runtime share the active chat route.
+    chat_args: Arc<RwLock<Option<Arc<Cli>>>>,
     http: Arc<RwLock<HttpOptions>>,
 }
 
@@ -1174,6 +1590,7 @@ impl Operations {
         let http = Self::http_options(args, Self::http_client(args, true)?)?;
         Ok(Self {
             args: args.clone(),
+            chat_args: Default::default(),
             http: Arc::new(RwLock::new(http)),
         })
     }
@@ -1183,6 +1600,7 @@ impl Operations {
         let http = Self::http_options(&args, client).unwrap();
         Self {
             args,
+            chat_args: Default::default(),
             http: Arc::new(RwLock::new(http)),
         }
     }
@@ -1200,6 +1618,14 @@ impl Operations {
         let http = Self::http_options(args, Self::http_client(args, true)?)?;
         *self.http.write().expect("model operation HTTP options") = http;
         Ok(())
+    }
+
+    pub(super) fn update_chat_model(&self, args: &Cli, provider: &Provider, model: &str) {
+        let mut selected = args.clone();
+        selected.endpoint = args.endpoint_for(provider).to_owned();
+        selected.provider = provider.clone();
+        selected.model = model.to_owned();
+        *self.chat_args.write().expect("model operation chat route") = Some(Arc::new(selected));
     }
 
     fn current_http(&self) -> HttpOptions {
@@ -1278,7 +1704,10 @@ impl Operations {
             let Ok(Some(catalog)) = catalog else {
                 return Vec::new();
             };
-            radius_entries(&catalog, kind)
+            self.args
+                .model_profiles
+                .operations()
+                .radius_entries(&catalog, kind)
         };
         tokio::select! {
             biased;
@@ -1298,7 +1727,11 @@ impl Operations {
         let Some((catalog, token)) = radius.operation_catalog_with_token().await? else {
             return Ok(None);
         };
-        Ok(radius_entries(&catalog, kind)
+        Ok(self
+            .args
+            .model_profiles
+            .operations()
+            .radius_entries(&catalog, kind)
             .into_iter()
             .find(|entry| Some(entry.model.id.as_str()) == model_id)
             .map(|entry| (entry, token, radius.context_headers())))
@@ -1366,14 +1799,15 @@ impl Operations {
         };
         let discovered =
             llama_discovery::catalogue(client.as_ref(), &root, key.as_deref(), cache).await;
-        let configured = &mut self.args.model_profiles.operations_mut().0;
-        for entry in discovered {
-            if !configured.iter().any(|model| {
+        let catalogue = self.args.model_profiles.operations_mut();
+        for mut entry in discovered {
+            if !catalogue.0.iter().any(|model| {
                 model.provider == entry.provider
                     && model.api.kind() == entry.api.kind()
                     && model.model.id == entry.model.id
             }) {
-                configured.push(entry);
+                catalogue.apply_discovered_overrides(&mut entry);
+                catalogue.0.push(entry);
             }
         }
     }
@@ -1720,6 +2154,7 @@ fn radius_entries(catalog: &radius_catalog::Catalog, kind: Kind) -> Vec<Entry> {
             base: base.clone(),
             endpoint: endpoint.clone(),
             api_key: None,
+            bundled_headers: BTreeMap::new(),
             cloudflare_default: false,
             llama_root: None,
         };
@@ -2089,28 +2524,31 @@ impl Operations {
         selected: Option<&str>,
         available: bool,
     ) -> Vec<Value> {
-        let profiles = &self.args.model_profiles;
+        let chat_args = self
+            .chat_args
+            .read()
+            .expect("model operation chat route")
+            .clone();
+        let args = chat_args.as_deref().unwrap_or(&self.args);
+        let profiles = &args.model_profiles;
         let mut entries = Vec::new();
         for candidate in profiles
             .providers()
             .filter(|candidate| provider.is_none_or(|name| name == candidate.id()))
         {
             let mut ids = profiles.model_ids(&candidate);
-            if candidate == self.args.provider
-                && !self.args.model.is_empty()
-                && !ids.contains(&self.args.model)
-            {
-                ids.push(self.args.model.clone());
+            if candidate == args.provider && !args.model.is_empty() && !ids.contains(&args.model) {
+                ids.push(args.model.clone());
             }
             for id in ids
                 .into_iter()
                 .filter(|id| selected.is_none_or(|selected| selected == id))
             {
-                if available && self.args.connect_provider(&candidate, Some(&id)).is_err() {
+                if available && args.connect_provider(&candidate, Some(&id)).is_err() {
                     continue;
                 }
                 let adapter = profiles.model_adapter(&candidate, &id);
-                let metadata = profiles.model(&candidate, &id);
+                let metadata = args.model_metadata(&candidate, &id);
                 let mut detail = pi_rs::ollama::ModelDetails::default();
                 if let Some(metadata) = &metadata {
                     metadata.apply(adapter, &mut detail);
@@ -2312,7 +2750,7 @@ impl Operations {
                 entry.provider
             )));
         }
-        for (name, value) in &entry.model.headers {
+        for (name, value) in entry.configured_headers(&endpoint) {
             let value = resolve_header(value, credential_env).await.ok_or_else(|| {
                 Error::Config(format!("could not resolve operation model header {name}"))
             })?;
@@ -2666,6 +3104,20 @@ mod tests {
     async fn radius_catalog_discovers_and_invokes_account_classifiers() {
         use clap::Parser;
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        async fn assert_cancelled(request: &mut (impl tokio::io::AsyncRead + Unpin)) {
+            // Dropping a response with unread bytes can close the connection
+            // with either a FIN or a reset, depending on the TCP stack.
+            let mut byte = [0; 1];
+            match tokio::time::timeout(Duration::from_secs(8), request.read(&mut byte))
+                .await
+                .expect("cancellation should close the socket")
+            {
+                Ok(0) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                other => panic!("expected the cancelled connection to close, got {other:?}"),
+            }
+        }
+
         const CHILD: &str = "PI_RS_RADIUS_CLASSIFIER_FIXTURE_MODE";
         if let Ok(mode) = std::env::var(CHILD) {
             let mut args = Cli::parse_from(["pi"]);
@@ -2995,17 +3447,7 @@ mod tests {
                     if status == 206 {
                         request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
                         std::fs::write(&catalogue_pending, []).unwrap();
-                        let mut remaining = [0; 1];
-                        assert_eq!(
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
-                                request.read(&mut remaining)
-                            )
-                            .await
-                            .expect("cancelled catalogue should close the socket")
-                            .unwrap(),
-                            0
-                        );
+                        assert_cancelled(&mut request).await;
                         continue;
                     }
                     let result = json!({"baseUrl":config_base,"models":[],"classifiers":[
@@ -3045,17 +3487,7 @@ mod tests {
                     if status == 206 {
                         request.get_mut().write_all(b"HTTP/1.1 200 Fixture\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{").await.unwrap();
                         std::fs::write(&pending, []).unwrap();
-                        let mut remaining = [0; 1];
-                        assert_eq!(
-                            tokio::time::timeout(
-                                Duration::from_secs(8),
-                                request.read(&mut remaining)
-                            )
-                            .await
-                            .expect("cancelled image request should close the socket")
-                            .unwrap(),
-                            0
-                        );
+                        assert_cancelled(&mut request).await;
                         continue;
                     }
                     let body = match status {
@@ -4376,7 +4808,7 @@ mod tests {
             .iter()
             .filter(|entry| entry.provider == "cloudflare-workers-ai")
             .collect();
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         let entry = entries
             .iter()
             .find(|entry| entry.model.id == "typesafe/jev")
@@ -4578,7 +5010,7 @@ mod tests {
                 &keys,
             )
             .await;
-        assert_eq!(entries.len(), 5);
+        assert_eq!(entries.len(), 6);
         let scoped = Keys::parse(
             &json!({"cloudflare-workers-ai":{"type":"api_key","key":"fixture-key","endpoint":"https://api.cloudflare.com/client/v4/accounts/account123/ai/run","env":{"CLOUDFLARE_ACCOUNT_ID":"account123"}}}),
         );
@@ -4593,7 +5025,7 @@ mod tests {
                 )
                 .await
                 .len(),
-            5
+            6
         );
         assert!(
             entries
@@ -4601,6 +5033,252 @@ mod tests {
                 .any(|entry| entry["id"] == "typesafe/jev" && entry["contextWindow"] == 32000)
         );
         assert!(entries.iter().any(|entry| entry["id"] == "@cf/cloudflare/clef" && entry["cost"]["input"] == 0.24));
+        let clef_2 = entries
+            .iter()
+            .find(|entry| entry["id"] == "@cf/cloudflare/clef-2")
+            .unwrap();
+        assert_eq!(clef_2["cost"]["input"], 0.24);
+        assert_eq!(clef_2["contextWindow"], 65_536);
+    }
+
+    #[test]
+    fn builtin_workers_ai_clef_enforces_per_model_image_limits() {
+        let catalogue = Catalogue::parse(&Map::new()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for (id, limit) in [
+            ("@cf/cloudflare/clef-2", 32_usize),
+            ("@cf/cloudflare/clef", 4),
+            ("@cf/cloudflare/clef-flash", 4),
+            ("@cf/cloudflare/clef-omni", 4),
+        ] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id)
+                .unwrap();
+            assert_eq!(
+                entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                json!(limit)
+            );
+            context["images"] = json!(vec![image.clone(); limit]);
+            let (body, opt_in) = classifier_payload(entry, &context).unwrap();
+            assert_eq!(body["model"], id);
+            assert_eq!(body["input"]["state"], context["state"]);
+            assert_eq!(
+                body["input"]["images"],
+                json!(vec!["data:image/png;base64,cG5n"; limit])
+            );
+            assert!(body["input"].get("assets").is_none());
+            assert!(!opt_in);
+
+            context["images"] = json!(vec![image.clone(); limit + 1]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "{id} accepts at most {limit} images, got {}",
+                    limit + 1
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_workers_ai_clef_uses_its_effective_image_limit() {
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for (id, configured_limits, expected) in [
+            ("@cf/cloudflare/clef", None, 4_usize),
+            ("@cf/cloudflare/clef-2", None, 32),
+            (
+                "@cf/cloudflare/clef-flash",
+                Some(r#"{"resize":{"maxWidth":640}}"#),
+                4,
+            ),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2}"#), 2),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2.0}"#), 2),
+            ("@cf/cloudflare/clef-omni", Some(r#"{"maxPerRequest":2e0}"#), 2),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":10}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":1e1}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":0}"#), 0),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":0e0}"#), 0),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":2.5}"#), 4),
+            ("@cf/cloudflare/clef", Some(r#"{"maxPerRequest":-1.0}"#), 4),
+            (
+                "@cf/cloudflare/clef",
+                Some(r#"{"maxPerRequest":18446744073709551616.0}"#),
+                4,
+            ),
+        ] {
+            let mut model = json!({"type":"classifier","id":id,"input":["text","image"],
+                "api":"cloudflare-workers-ai-system-one","name":"Configured Clef"});
+            let mut expected_limits = json!({"images":{"maxPerRequest":expected}});
+            if let Some(images) = configured_limits {
+                let images: Value = serde_json::from_str(images).unwrap();
+                model["inputLimits"] = json!({"maxRequestBytes":4096,"images":images});
+                expected_limits = model["inputLimits"].clone();
+                expected_limits["images"]["maxPerRequest"] = json!(expected);
+            }
+            let config = json!({"cloudflare-workers-ai":{"models":[model]}});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let mut matches = catalogue
+                .0
+                .iter()
+                .filter(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id);
+            let entry = matches.next().unwrap();
+            assert!(matches.next().is_none(), "{id}");
+            let descriptor = entry.descriptor();
+            assert_eq!(descriptor["name"], "Configured Clef");
+            assert_eq!(
+                descriptor["inputLimits"], expected_limits,
+                "{id}, {configured_limits:?}"
+            );
+
+            context["images"] = json!(vec![image.clone(); expected]);
+            let (body, _) = classifier_payload(entry, &context).unwrap();
+            if expected == 0 {
+                assert!(body["input"].get("images").is_none());
+            } else {
+                assert_eq!(body["input"]["images"].as_array().unwrap().len(), expected);
+            }
+
+            context["images"] = json!(vec![image.clone(); expected + 1]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "accepts at most {expected} images, got {}",
+                    expected + 1
+                )),
+                "{id}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_image_request_limit_normalization_is_scoped_to_system_one() {
+        let config: Value = serde_json::from_str(
+            r#"{"relay":{"baseUrl":"http://127.0.0.1:1234/v1","models":[
+                {"type":"classifier","id":"@cf/cloudflare/clef","api":"cloudflare-workers-ai-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2e0}}},
+                {"type":"classifier","id":"jev","api":"typesafe-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":2.0}}},
+                {"type":"classifier","id":"above-local-limit","api":"typesafe-system-one",
+                    "input":["text","image"],"inputLimits":{"images":{"maxPerRequest":40.0}}},
+                {"type":"classifier","id":"implicit-local-limit","api":"typesafe-system-one",
+                    "input":["text","image"]},
+                {"type":"image","id":"paint","api":"openrouter-images",
+                    "inputLimits":{"images":{"maxPerRequest":2.0}}}
+            ]}}"#,
+        )
+        .unwrap();
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let mut context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+        });
+        for (id, limit) in [
+            ("@cf/cloudflare/clef", 2),
+            ("jev", 2),
+            ("above-local-limit", 32),
+            ("implicit-local-limit", 32),
+        ] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "relay" && entry.model.id == id)
+                .unwrap();
+            assert_eq!(
+                entry.descriptor()["inputLimits"]["images"]["maxPerRequest"].as_u64(),
+                Some(limit),
+                "{id}"
+            );
+            context["images"] = json!(vec![image.clone(); limit as usize]);
+            classifier_payload(entry, &context).unwrap();
+
+            context["images"] = json!(vec![image.clone(); (limit + 1) as usize]);
+            let error = classifier_payload(entry, &context).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("accepts at most {limit} images, got {}", limit + 1)),
+                "{error}"
+            );
+        }
+        let image_entry = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "relay" && entry.model.id == "paint")
+            .unwrap();
+        assert_eq!(
+            image_entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+            json!(2.0)
+        );
+    }
+
+    #[test]
+    fn workers_ai_clef_image_caps_are_scoped_to_the_classifier_route() {
+        let clef = "@cf/cloudflare/clef";
+        let custom = "@cf/cloudflare/clef-custom";
+        let workers_api = "cloudflare-workers-ai-system-one";
+        let relay = "http://127.0.0.1:1234/ai";
+        let config = json!({
+            "cloudflare-workers-ai":{"models":[
+                {"type":"classifier","id":custom,"api":workers_api,
+                    "input":["text","image"],"baseUrl":relay},
+                {"type":"classifier","id":clef,"api":"typesafe-system-one",
+                    "input":["text","image"],"baseUrl":relay}
+            ]},
+            "other":{"baseUrl":relay,"models":[
+                {"type":"classifier","id":clef,"api":workers_api,"input":["text","image"]}
+            ]},
+            "account":{"baseUrl":"https://api.cloudflare.com/client/v4/accounts/fixture/ai/run","models":[
+                {"type":"classifier","id":clef,"api":workers_api,"input":["text","image"]}
+            ]}
+        });
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let image = json!({"type":"image","mimeType":"image/png","data":"cG5n"});
+        let context = json!({
+            "state": {"text":"fixture"},
+            "questions": {"ok":{"type":"bool","instructions":"decide",
+                "criteria":{"true":"yes","false":"no"}}},
+            "images": vec![image; 5],
+        });
+        for (provider, id) in [
+            ("cloudflare-workers-ai", custom),
+            ("cloudflare-workers-ai", clef),
+            ("other", clef),
+            ("account", clef),
+        ] {
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == id)
+                .unwrap();
+            if provider == "account" {
+                assert_eq!(
+                    entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                    4
+                );
+                let error = classifier_payload(entry, &context).unwrap_err().to_string();
+                assert!(error.contains("accepts at most 4 images, got 5"), "{error}");
+            } else {
+                assert_eq!(
+                    entry.descriptor()["inputLimits"]["images"]["maxPerRequest"],
+                    wire::MAX_LOCAL_INPUT_IMAGES,
+                    "{provider}/{id}"
+                );
+                classifier_payload(entry, &context).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -4797,6 +5475,51 @@ mod tests {
             .unwrap();
         assert_eq!(mapped["thinkingLevelMap"]["high"], "high");
         assert!(mapped["thinkingLevelMap"]["xhigh"].is_null());
+    }
+
+    #[tokio::test]
+    async fn chat_catalogue_reports_the_active_retired_qwen_relay_model() {
+        use clap::Parser;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const MODEL: &str = "qwen4-max-preview";
+        const RELAY: &str = "https://relay.example/v1";
+
+        for relay in [true, false] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            if relay {
+                args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                    "providers": {(PROVIDER): {"baseUrl": RELAY}}
+                }))
+                .unwrap();
+            }
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.model = MODEL.into();
+            let operation = Operations::new(&args).unwrap();
+            let Outcome::Structured { data, .. } = operation
+                .invoke_operation(
+                    json!({"action":"list","type":"chat","provider":PROVIDER,"id":MODEL}),
+                    &pi_rs::CancellationToken::new(),
+                )
+                .await
+            else {
+                panic!("expected a chat catalogue row");
+            };
+            let row = &data[0];
+            assert_eq!(row["id"], MODEL);
+            if relay {
+                assert_eq!(row["input"], json!(["text", "image"]));
+                assert_eq!(row["reasoning"], true);
+                assert_eq!(row["maxTokens"], 393_216);
+                assert_eq!(row["contextWindow"], 1_000_000);
+                assert_eq!(row["thinkingLevelMap"]["xhigh"], "xhigh");
+            } else {
+                assert_eq!(row["input"], json!(["text"]));
+                assert!(row.get("reasoning").is_none());
+                assert!(row.get("maxTokens").is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -5829,6 +6552,854 @@ mod tests {
                             | "openai/gpt-image-1"
                     ))
         );
+    }
+
+    #[test]
+    fn operation_overrides_follow_model_type_after_definitions() {
+        let config = json!({"providers":{"fixture":{
+            "api":"openai-completions",
+            "baseUrl":"https://fixture.example/v1",
+            "apiKey":"provider-key",
+            "headers":{"X-Provider":"provider-secret","X-Shared":"provider"},
+            "models":[
+                {"id":"shared","name":"Chat definition"},
+                {"type":"image","id":"shared","api":"openrouter-images",
+                 "headers":{"x-shared":"model","x-image":"image-secret"},
+                 "cost":{"input":1,"output":2,"tiers":[{"inputTokensAbove":100,"input":3}]}},
+                {"type":"classifier","id":"shared","api":"typesafe-system-one",
+                 "baseUrl":"https://classifier.example/v2",
+                 "compat":{"imageInput":"assets","sendImageOptInHeader":true},
+                 "headers":{"x-shared":"model","x-classifier":"classifier-secret"}}
+            ],
+            "modelOverrides":{"shared":{"name":"Chat override","headers":{"X-Chat":"chat-secret"}}},
+            "imageModelOverrides":{
+                "shared":{"name":"Image override","input":["image"],"output":["image","text"],
+                          "headers":{"X-Shared":"image-override"}, "contextWindow":5,
+                          "cost":{"input":0,"tiers":[]}},
+                "missing":{"name":"Does not create a model"}
+            },
+            "classifierModelOverrides":{"shared":{
+                "name":"Classifier override","input":["text","image"],"contextWindow":2048,
+                "compat":{"sendImageOptInHeader":false},"output":["image"],
+                "headers":{"X-Shared":"classifier-override"},
+                "api":"pi-decision","baseUrl":"https://ignored.example"
+            }}
+        }}});
+        let profiles = super::super::model_profiles::Profiles::parse(&config).unwrap();
+        let provider = profiles.provider("fixture").unwrap();
+        assert_eq!(
+            profiles.model(&provider, "shared").unwrap().name.as_deref(),
+            Some("Chat override")
+        );
+        let chat_headers = profiles
+            .header_settings(&provider, profiles.endpoint(&provider), Some("shared"))
+            .static_headers(&provider, None)
+            .unwrap();
+        assert_eq!(chat_headers["x-chat"], "chat-secret");
+        for header in ["x-image", "x-classifier"] {
+            assert!(!chat_headers.contains_key(header));
+        }
+
+        let entries: Vec<_> = profiles
+            .operations()
+            .0
+            .iter()
+            .filter(|entry| entry.provider == "fixture")
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let image = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Image)
+            .unwrap();
+        let classifier = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Classifier)
+            .unwrap();
+        let image_meta = image.descriptor();
+        assert_eq!(image_meta["name"], "Image override");
+        assert_eq!(image_meta["input"], json!(["image"]));
+        assert_eq!(image_meta["output"], json!(["image", "text"]));
+        assert!(image_meta.get("contextWindow").is_none());
+        assert_eq!(image.model.cost.input, 0.0);
+        assert_eq!(image.model.cost.output, 2.0);
+        assert!(image.model.cost.tiers.is_empty());
+        assert_eq!(
+            image.endpoint.as_str(),
+            "https://fixture.example/v1/chat/completions"
+        );
+        assert_eq!(image.api_key.as_deref(), Some("provider-key"));
+
+        let classifier_meta = classifier.descriptor();
+        assert_eq!(classifier_meta["name"], "Classifier override");
+        assert_eq!(classifier_meta["input"], json!(["text", "image"]));
+        assert_eq!(classifier_meta["contextWindow"], 2048);
+        assert_eq!(
+            classifier_meta["compat"],
+            json!({
+                "imageInput":"assets","sendImageOptInHeader":false
+            })
+        );
+        assert!(classifier_meta.get("output").is_none());
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            "https://classifier.example/v2/systemone"
+        );
+        assert!(classifier.api_key.is_none());
+
+        let image_headers = image.configured_headers(&image.endpoint);
+        assert_eq!(image_headers["x-shared"], "image-override");
+        assert_eq!(image_headers["x-image"], "image-secret");
+        assert_eq!(image_headers["x-provider"], "provider-secret");
+        let classifier_headers = classifier.configured_headers(&classifier.endpoint);
+        assert_eq!(classifier_headers["x-shared"], "classifier-override");
+        assert_eq!(classifier_headers["x-classifier"], "classifier-secret");
+        for name in ["x-image", "x-provider", "x-chat"] {
+            assert!(!classifier_headers.contains_key(name));
+        }
+        for name in ["x-classifier", "x-chat"] {
+            assert!(!image_headers.contains_key(name));
+        }
+        assert!(image_meta.get("headers").is_none());
+        assert!(classifier_meta.get("headers").is_none());
+    }
+
+    #[test]
+    fn operation_overrides_merge_bundled_prices_and_nested_limits() {
+        let config = json!({
+            "openai":{"classifierModelOverrides":{"gpt-6-luna":{"cost":{"input":0,"output":0.5}}}},
+            "openrouter":{"imageModelOverrides":{"black-forest-labs/flux-3-image":{
+                "cost":{"imageOutput":2},
+                "inputLimits":{"maxRequestBytes":12345,"images":{"resize":{"maxWidth":1000.0}}}
+            }}},
+            "cloudflare-workers-ai":{"classifierModelOverrides":{"@cf/cloudflare/clef":{
+                "inputLimits":{"images":{"maxPerRequest":10000}},
+                "compat":{"sendImageOptInHeader":false}
+            }}}
+        });
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let model = |provider: &str, id: &str| {
+            catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == id)
+                .unwrap()
+        };
+        let decision = model("openai", "gpt-6-luna");
+        let cost = &decision.model.cost;
+        assert_eq!(cost.input, 0.0);
+        assert_eq!(cost.output, 0.5);
+        assert_eq!(cost.cache_read, 0.1);
+        assert_eq!(cost.cache_write, 0.1);
+        assert_eq!(cost.tiers[0].input_tokens_above, 272_000);
+        assert!(matches!(decision.api, Api::OpenAiDecisions));
+
+        let image = model("openrouter", "black-forest-labs/flux-3-image").descriptor();
+        assert_eq!(image["cost"]["imageOutput"], 2.0);
+        assert_eq!(
+            image["inputLimits"],
+            json!({
+                "maxRequestBytes":12345,
+                "images":{"resize":{"maxWidth":1000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}
+            })
+        );
+        let worker = model("cloudflare-workers-ai", "@cf/cloudflare/clef").descriptor();
+        assert_eq!(worker["inputLimits"]["images"]["maxPerRequest"], 4);
+        assert_eq!(
+            worker["compat"],
+            json!({"imageInput":"images","sendImageOptInHeader":false})
+        );
+    }
+
+    #[test]
+    fn operation_definitions_replace_only_the_same_type_and_id() {
+        let config = json!({"openrouter":{
+            "apiKey":"ambiguous-key",
+            "headers":{"X-Provider":"ambiguous-header"},
+            "models":[
+                {"type":"image","id":"black-forest-labs/flux-3-image","name":"Replacement"},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "api":"pi-decision","baseUrl":"https://first.example/v1",
+                 "headers":{"X-First":"discarded"}},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "baseUrl":"https://last.example/v1"},
+                {"type":"classifier","id":"black-forest-labs/flux-3-image",
+                 "headers":{"X-Last":"retained"}}
+            ],
+            "classifierModelOverrides":{"black-forest-labs/flux-3-image":{"name":"Last classifier"}}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entries: Vec<_> = catalogue
+            .0
+            .iter()
+            .filter(|entry| {
+                entry.provider == "openrouter" && entry.model.id == "black-forest-labs/flux-3-image"
+            })
+            .collect();
+        assert_eq!(entries.len(), 2);
+        let image = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Image)
+            .unwrap();
+        assert!(matches!(image.api, Api::OpenRouterImageGeneration));
+        assert_eq!(
+            image.endpoint.as_str(),
+            "https://openrouter.ai/api/v1/images"
+        );
+        assert_eq!(image.descriptor()["name"], "Replacement");
+        assert!(image.api_key.is_none());
+        assert!(!image.configured_headers(&image.endpoint).contains_key("x-provider"));
+        let classifier = entries
+            .iter()
+            .find(|entry| entry.api.kind() == Kind::Classifier)
+            .unwrap();
+        assert!(matches!(classifier.api, Api::PiDecision));
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            "https://last.example/v1/decision"
+        );
+        assert_eq!(classifier.descriptor()["name"], "Last classifier");
+        let headers = classifier.configured_headers(&classifier.endpoint);
+        assert_eq!(headers["x-last"], "retained");
+        assert!(!headers.contains_key("x-first"));
+        assert!(!headers.contains_key("x-provider"));
+        assert!(classifier.api_key.is_none());
+    }
+
+    #[test]
+    fn bundled_replacements_preserve_credentials_on_the_single_configured_route() {
+        let relay_base = "https://relay.example/v1";
+        for (id, bundled_api, default_api, other_default, explicit_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiDecision,
+                Api::PiImage,
+                Api::PiClassifier,
+            ),
+            (
+                "~liquid/d1-latest",
+                Api::SystemOne,
+                Api::PiImage,
+                Api::PiDecision,
+                Api::OpenRouterImages,
+            ),
+        ] {
+            let bundled_kind = bundled_api.kind();
+            let relay_kind = default_api.kind();
+            for (provider_api, provider_base, relay_api) in [
+                (None, None, default_api),
+                (Some(default_api), None, default_api),
+                (Some(other_default), None, default_api),
+                (Some(default_api), Some(relay_base), explicit_api),
+            ] {
+                let config = json!({"openrouter":{
+                    "api":provider_api,
+                    "baseUrl":provider_base,
+                    "apiKey":"fixture-key",
+                    "headers":{"X-Provider":"fixture-header"},
+                    "models":[
+                        {"type":bundled_kind,"id":id,"name":"Earlier bundled label"},
+                        {"type":relay_kind,"id":id,"api":relay_api,"baseUrl":relay_base},
+                        {"type":bundled_kind,"id":id,"name":"Bundled label"},
+                        {"type":relay_kind,"id":id,"name":"Relay label"}
+                    ]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = |kind| {
+                    catalogue
+                        .0
+                        .iter()
+                        .find(|entry| {
+                            entry.provider == "openrouter"
+                                && entry.model.id == id
+                                && entry.api.kind() == kind
+                        })
+                        .unwrap()
+                };
+
+                let bundled = entry(bundled_kind);
+                assert_eq!(bundled.descriptor()["name"], "Bundled label");
+                assert_eq!(bundled.descriptor()["api"], json!(bundled_api));
+                assert_eq!(
+                    bundled.endpoint.as_str(),
+                    format!("https://openrouter.ai/api/v1/{}", bundled_api.route())
+                );
+                assert!(bundled.api_key.is_none());
+                assert!(
+                    !bundled
+                        .configured_headers(&bundled.endpoint)
+                        .contains_key("x-provider")
+                );
+
+                let relay = entry(relay_kind);
+                assert_eq!(relay.descriptor()["name"], "Relay label");
+                assert_eq!(relay.descriptor()["api"], json!(relay_api));
+                assert_eq!(
+                    relay.endpoint.as_str(),
+                    format!("{relay_base}/{}", relay_api.route())
+                );
+                assert_eq!(relay.api_key.as_deref(), Some("fixture-key"));
+                assert_eq!(
+                    relay.configured_headers(&relay.endpoint)["x-provider"],
+                    "fixture-header"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_bundled_operation_keeps_its_api_unless_the_model_specifies_one() {
+        for (id, bundled_api, provider_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiImage,
+            ),
+            ("~liquid/d1-latest", Api::SystemOne, Api::PiDecision),
+        ] {
+            let configured_base = "https://model.example/v2";
+            for (model_api, model_base, expected_base) in [
+                (None, None, "https://openrouter.ai/api/v1"),
+                (None, Some(configured_base), configured_base),
+                (Some(provider_api), Some(configured_base), configured_base),
+            ] {
+                let kind = bundled_api.kind();
+                let config = json!({"openrouter":{
+                    "api":provider_api,
+                    "baseUrl":"https://provider.example/v1",
+                    "apiKey":"fixture-key",
+                    "headers":{"X-Provider":"fixture-header"},
+                    "models":[{"type":kind,"id":id,"api":model_api,"baseUrl":model_base}]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let entry = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == "openrouter"
+                            && entry.model.id == id
+                            && entry.api.kind() == kind
+                    })
+                    .unwrap();
+                let expected_api = model_api.unwrap_or(bundled_api);
+                assert_eq!(entry.descriptor()["api"], json!(expected_api));
+                assert_eq!(
+                    entry.endpoint.as_str(),
+                    format!("{expected_base}/{}", expected_api.route())
+                );
+                assert!(entry.api_key.is_none());
+                assert!(
+                    !entry
+                        .configured_headers(&entry.endpoint)
+                        .contains_key("x-provider")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bundled_replacement_headers_require_a_configured_route() {
+        let relay = "https://relay.invalid/v1";
+        let official = "https://openrouter.ai/api/v1";
+        for (id, bundled_api, provider_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiImage,
+            ),
+            ("~liquid/d1-latest", Api::SystemOne, Api::PiDecision),
+        ] {
+            for (provider_base, model_base) in [
+                (None, None),
+                (Some(relay), None),
+                (Some(relay), Some("https://model.invalid/v2")),
+            ] {
+                let kind = bundled_api.kind();
+                let config = json!({"openrouter": {
+                    "api": provider_api,
+                    "baseUrl": provider_base,
+                    "apiKey": "fixture-key",
+                    "headers": {"X-Provider": "fixture-provider"},
+                    "models": [
+                        {"type": kind, "id": id, "baseUrl": model_base,
+                         "headers": {"X-Model": "fixture-model"}},
+                        {"type": kind, "id": "fixture-relay", "baseUrl": relay}
+                    ]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let lookup = |id| {
+                    catalogue
+                        .0
+                        .iter()
+                        .find(|entry| entry.provider == "openrouter" && entry.model.id == id)
+                        .unwrap()
+                };
+
+                let replacement = lookup(id);
+                assert_eq!(replacement.descriptor()["api"], json!(bundled_api));
+                let base = model_base.or(provider_base).unwrap_or(official);
+                assert_eq!(
+                    replacement.endpoint.as_str(),
+                    format!("{base}/{}", bundled_api.route())
+                );
+                let headers = replacement.configured_headers(&replacement.endpoint);
+                assert_eq!(
+                    headers.get("x-model").map(String::as_str),
+                    (base != official).then_some("fixture-model")
+                );
+                assert_eq!(
+                    headers.get("x-provider").map(String::as_str),
+                    (Some(base) == provider_base).then_some("fixture-provider")
+                );
+                assert_eq!(
+                    replacement.api_key.as_deref(),
+                    (Some(base) == provider_base).then_some("fixture-key")
+                );
+
+                let sibling = lookup("fixture-relay");
+                assert_eq!(
+                    sibling.endpoint.as_str(),
+                    format!("{relay}/{}", provider_api.route())
+                );
+                assert_eq!(sibling.api_key.as_deref(), Some("fixture-key"));
+                let headers = sibling.configured_headers(&sibling.endpoint);
+                assert_eq!(headers["x-provider"], "fixture-provider");
+                assert!(!headers.contains_key("x-model"));
+            }
+        }
+    }
+
+    #[test]
+    fn inherited_bundled_api_binds_provider_auth_to_an_unambiguous_model_url() {
+        let relay = "https://relay.invalid/v1";
+        let with_slash = format!("{relay}/");
+        for (id, bundled_api, provider_api) in [
+            (
+                "black-forest-labs/flux-3-image",
+                Api::OpenRouterImageGeneration,
+                Api::PiImage,
+            ),
+            ("~liquid/d1-latest", Api::SystemOne, Api::PiDecision),
+        ] {
+            let kind = bundled_api.kind();
+            let complete = format!("{relay}/{}", bundled_api.route());
+            let query = format!("{complete}?profile=other");
+            for (earlier_base, last_base, earlier_api, unambiguous) in [
+                (relay, relay, None, true),
+                (with_slash.as_str(), relay, None, true),
+                (with_slash.as_str(), relay, Some(provider_api), false),
+                (complete.as_str(), relay, None, true),
+                (relay, complete.as_str(), None, true),
+                ("https://earlier.invalid/v1", relay, None, false),
+                ("https://relay.invalid/v2", relay, None, false),
+                (query.as_str(), relay, None, false),
+                (relay, complete.as_str(), Some(provider_api), false),
+            ] {
+                let last_api = earlier_api.map(|_| bundled_api);
+                let config = json!({"openrouter": {
+                    "api": provider_api,
+                    "apiKey": "fixture-key",
+                    "headers": {"X-Provider": "fixture-provider"},
+                    "models": [
+                        {"type": kind, "id": id, "api": earlier_api, "baseUrl": earlier_base},
+                        {"type": kind, "id": id, "api": last_api, "baseUrl": last_base},
+                        {"type": kind, "id": id, "headers": {"X-Model": "fixture-model"}}
+                    ]
+                }});
+                let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+                let replacement = catalogue
+                    .0
+                    .iter()
+                    .find(|entry| entry.provider == "openrouter" && entry.model.id == id)
+                    .unwrap();
+                assert_eq!(replacement.descriptor()["api"], json!(bundled_api));
+                assert_eq!(replacement.endpoint.as_str(), complete);
+                assert_eq!(
+                    replacement.api_key.as_deref(),
+                    unambiguous.then_some("fixture-key")
+                );
+                let headers = replacement.configured_headers(&replacement.endpoint);
+                assert_eq!(
+                    headers.get("x-provider").map(String::as_str),
+                    unambiguous.then_some("fixture-provider")
+                );
+                assert_eq!(headers["x-model"], "fixture-model");
+
+                let different_route = Url::parse(&format!("{relay}/other")).unwrap();
+                assert!(replacement.configured_headers(&different_route).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_model_urls_keep_credentials_scoped_to_the_provider_and_kind() {
+        let id = "black-forest-labs/flux-3-image";
+        let relay = "https://relay.invalid/v1";
+        let complete = "https://relay.invalid/v1/images";
+        for (last_image_base, mixed_kinds, provider_base, inherits_auth) in [
+            (complete, false, None, true),
+            (complete, true, None, false),
+            (relay, true, None, true),
+            (complete, true, Some(relay), true),
+        ] {
+            let mut models = vec![
+                json!({"type": "image", "id": id, "baseUrl": relay}),
+                json!({"type": "image", "id": id, "baseUrl": last_image_base}),
+            ];
+            if mixed_kinds {
+                models.push(json!({
+                    "type": "classifier", "id": id, "api": "pi-decision", "baseUrl": relay
+                }));
+            }
+            let config = json!({
+                "openrouter": {
+                    "api": "pi-image",
+                    "baseUrl": provider_base,
+                    "apiKey": "fixture-key",
+                    "headers": {"X-Provider": "fixture-provider"},
+                    "models": models
+                },
+                "fixture": {
+                    "api": "pi-image",
+                    "models": [
+                        {"type": "image", "id": id, "api": "openrouter-image-generation",
+                         "baseUrl": complete}
+                    ]
+                }
+            });
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let lookup = |provider, kind| {
+                catalogue
+                    .0
+                    .iter()
+                    .find(|entry| {
+                        entry.provider == provider
+                            && entry.model.id == id
+                            && entry.api.kind() == kind
+                    })
+                    .unwrap()
+            };
+            let image = lookup("openrouter", Kind::Image);
+            assert_eq!(image.endpoint.as_str(), complete);
+            assert_eq!(
+                image.api_key.as_deref(),
+                inherits_auth.then_some("fixture-key")
+            );
+            assert_eq!(
+                image
+                    .configured_headers(&image.endpoint)
+                    .get("x-provider")
+                    .map(String::as_str),
+                inherits_auth.then_some("fixture-provider")
+            );
+
+            let other = lookup("fixture", Kind::Image);
+            assert_eq!(other.endpoint, image.endpoint);
+            assert!(other.api_key.is_none());
+            assert!(other.configured_headers(&other.endpoint).is_empty());
+
+            if mixed_kinds {
+                let classifier = lookup("openrouter", Kind::Classifier);
+                assert_eq!(classifier.endpoint.as_str(), format!("{relay}/decision"));
+                assert_eq!(
+                    classifier.api_key.as_deref(),
+                    inherits_auth.then_some("fixture-key")
+                );
+                assert_eq!(
+                    classifier
+                        .configured_headers(&classifier.endpoint)
+                        .get("x-provider")
+                        .map(String::as_str),
+                    inherits_auth.then_some("fixture-provider")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cloudflare_template_and_literal_account_do_not_share_inferred_credentials() {
+        let id = "@cf/cloudflare/clef";
+        let config = json!({"cloudflare-workers-ai": {
+            "api": "pi-decision",
+            "apiKey": "fixture-key",
+            "headers": {"X-Provider": "fixture-provider"},
+            "models": [
+                {"type": "classifier", "id": id,
+                 "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai"},
+                {"type": "classifier", "id": id, "baseUrl": CLOUDFLARE_TEMPLATE}
+            ]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let classifier = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "cloudflare-workers-ai" && entry.model.id == id)
+            .unwrap();
+        assert_eq!(
+            classifier.endpoint.as_str(),
+            format!("{CLOUDFLARE_TEMPLATE}/run")
+        );
+        assert!(!classifier.cloudflare_default);
+        assert!(classifier.api_key.is_none());
+        assert!(
+            classifier
+                .configured_headers(&classifier.endpoint)
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_an_operation_definition_keeps_credentials_on_its_inherited_route() {
+        use clap::Parser;
+
+        let operation = Operations::with_client(Cli::parse_from(["pi"]), reqwest::Client::new());
+        let settings = super::super::config::Settings::default();
+        for (provider, api, kind) in [
+            ("fixture-relay", "pi-decision", "classifier"),
+            ("fixture-relay", "pi-image", "image"),
+            ("fixture-relay", "typesafe-system-one", "classifier"),
+            (
+                "cloudflare-workers-ai",
+                "cloudflare-workers-ai-system-one",
+                "classifier",
+            ),
+        ] {
+            let config = json!({(provider):{
+                "apiKey":"fixture-key",
+                "headers":{"X-Provider":"fixture-provider"},
+                "models":[
+                    {"type":kind,"id":"fixture","api":api,
+                     "baseUrl":"http://127.0.0.1:1/v1","headers":{"X-Old":"old"}},
+                    {"type":kind,"id":"fixture","name":"Replacement","headers":{"X-New":"new"}}
+                ]
+            }});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let entry = catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == provider && entry.model.id == "fixture")
+                .unwrap();
+            let (endpoint, headers) = operation
+                .request_target(entry, &Keys::default(), &settings)
+                .await
+                .unwrap();
+            assert_eq!(endpoint.path(), format!("/v1/{}", entry.api.route()));
+            assert_eq!(endpoint.port(), Some(1));
+            assert_eq!(entry.descriptor()["name"], "Replacement");
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            assert_eq!(headers["x-provider"], "fixture-provider");
+            assert_eq!(headers["x-new"], "new");
+            assert!(!headers.contains_key("x-old"));
+        }
+    }
+
+    #[test]
+    fn replacing_a_decision_definition_keeps_ambiguous_credentials_unbound() {
+        let config = json!({"relay":{
+            "api":"pi-decision",
+            "apiKey":"ambiguous-key",
+            "headers":{"X-Private":"ambiguous-header"},
+            "models":[
+                {"type":"classifier","id":"judge","baseUrl":"https://first.example/v1"},
+                {"type":"classifier","id":"judge","baseUrl":"https://last.example/v1"},
+                {"type":"classifier","id":"judge","name":"Replacement"}
+            ]
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = catalogue
+            .0
+            .iter()
+            .find(|entry| entry.provider == "relay" && entry.model.id == "judge")
+            .unwrap();
+        assert_eq!(entry.endpoint.as_str(), "https://last.example/v1/decision");
+        assert!(entry.api_key.is_none());
+        assert!(entry.configured_headers(&entry.endpoint).is_empty());
+    }
+
+    #[tokio::test]
+    async fn available_classifiers_at_the_same_endpoint_respect_provider_key_inheritance() {
+        let initial = json!({
+            "type": "classifier", "id": "judge", "api": "pi-classifier",
+            "baseUrl": "https://relay.invalid/v1/"
+        });
+        let replacement = json!({
+            "type": "classifier", "id": "judge", "api": "pi-decision",
+            "baseUrl": "https://relay.invalid/v1"
+        });
+        let sibling = json!({
+            "type": "classifier", "id": "other", "api": "pi-decision",
+            "baseUrl": "https://relay.invalid/v1"
+        });
+        let keys = Keys::default();
+        for (models, first_id) in [
+            ([&initial, &replacement, &sibling], "judge"),
+            ([&sibling, &initial, &replacement], "other"),
+        ] {
+            let config = json!({"relay": {
+                "api": "pi-decision",
+                "apiKey": "fixture-key",
+                "models": models
+            }});
+            let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+            let all = catalogue
+                .list(Kind::Classifier, Some("relay"), None, false, &keys)
+                .await;
+            assert_eq!(all.len(), 2);
+            assert_eq!(all[0]["id"], first_id);
+
+            let available = catalogue
+                .list(Kind::Classifier, Some("relay"), None, true, &keys)
+                .await;
+            assert_eq!(available.len(), 1, "first model: {first_id}");
+            assert_eq!(available[0]["id"], "other");
+        }
+    }
+
+    #[test]
+    fn decision_profile_override_headers_stay_on_declared_routes() {
+        let config = json!({"openai":{
+            "api":"pi-decision",
+            "baseUrl":"https://decision.example/v2",
+            "apiKey":"decision-key",
+            "headers":{"X-Private":"provider-secret"},
+            "models":[{"type":"classifier","id":"judge"}],
+            "classifierModelOverrides":{
+                "judge":{"headers":{"X-Private":"override-secret"}},
+                "gpt-6-luna":{"name":"Bundled Decision","headers":{"X-Private":"isolated-secret"}}
+            }
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let lookup = |id: &str| {
+            catalogue
+                .0
+                .iter()
+                .find(|entry| entry.provider == "openai" && entry.model.id == id)
+                .unwrap()
+        };
+        let custom = lookup("judge");
+        assert!(matches!(custom.api, Api::PiDecision));
+        assert_eq!(
+            custom.endpoint.as_str(),
+            "https://decision.example/v2/decision"
+        );
+        assert_eq!(custom.api_key.as_deref(), Some("decision-key"));
+        assert_eq!(
+            custom.configured_headers(&custom.endpoint)["x-private"],
+            "override-secret"
+        );
+        let other = Url::parse("https://other.example/v2/decision").unwrap();
+        assert!(custom.configured_headers(&other).is_empty());
+        let bundled = lookup("gpt-6-luna");
+        assert_eq!(bundled.descriptor()["name"], "Bundled Decision");
+        assert_eq!(
+            bundled.endpoint.as_str(),
+            "https://api.openai.com/v1/decisions"
+        );
+        assert!(bundled.api_key.is_none());
+        assert!(
+            !bundled
+                .configured_headers(&bundled.endpoint)
+                .contains_key("x-private")
+        );
+    }
+
+    #[test]
+    fn copilot_subscriber_routing_keeps_bundled_client_headers() {
+        let config = json!({"github-copilot":{
+            "headers":{"X-Private":"provider-secret"},
+            "classifierModelOverrides":{"microsoft-decision-1":{
+                "headers":{"X-Override":"model-secret","User-Agent":"user-agent-override"}
+            }}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let entry = catalogue
+            .0
+            .iter()
+            .find(|entry| {
+                entry.provider == "github-copilot" && entry.model.id == "microsoft-decision-1"
+            })
+            .unwrap();
+        let configured = entry.configured_headers(&entry.endpoint);
+        assert_eq!(configured["x-private"], "provider-secret");
+        assert_eq!(configured["x-override"], "model-secret");
+        assert_eq!(configured["user-agent"], "user-agent-override");
+        let subscriber = Url::parse("https://api.business.githubcopilot.com/v1/systemone").unwrap();
+        let bundled = entry.configured_headers(&subscriber);
+        assert_eq!(bundled["user-agent"], "GitHubCopilotChat/0.35.0");
+        assert!(!bundled.contains_key("x-private"));
+        assert!(!bundled.contains_key("x-override"));
+    }
+
+    #[test]
+    fn radius_discovery_applies_only_typed_metadata() {
+        let config = json!({"radius":{
+            "classifierModelOverrides":{"shared":{
+                "name":"Judge override","contextWindow":16384,"cost":{"input":2},
+                "headers":{"X-Private":"classifier-secret"}
+            }},
+            "imageModelOverrides":{"shared":{
+                "name":"Image override","output":["image","text"],"cost":{"imageOutput":3},
+                "headers":{"X-Private":"image-secret"}
+            }}
+        }});
+        let catalogue = Catalogue::parse(config.as_object().unwrap()).unwrap();
+        let base = Url::parse("https://radius.example/relay/v1").unwrap();
+        let catalog = radius_catalog::Catalog {
+            endpoint: base.clone(),
+            base,
+            models: vec![],
+            classifiers: vec![radius_catalog::Classifier {
+                id: "shared".into(),
+                name: "Judge".into(),
+                input: vec!["text".into()],
+                context_window: 8192,
+                cost: Cost {
+                    output: 4.0,
+                    ..Cost::default()
+                },
+            }],
+            images: vec![radius_catalog::ImageModel {
+                id: "shared".into(),
+                name: "Image".into(),
+                input: vec!["text".into()],
+                output: vec!["image".into()],
+                cost: Cost::default(),
+            }],
+        };
+        let classifiers = catalogue.radius_entries(&catalog, Kind::Classifier);
+        let images = catalogue.radius_entries(&catalog, Kind::Image);
+        let classifier = &classifiers[0];
+        assert_eq!(classifier.descriptor()["name"], "Judge override");
+        assert_eq!(classifier.model.context_window, Some(16384));
+        assert_eq!(classifier.model.cost.input, 2.0);
+        assert_eq!(classifier.model.cost.output, 4.0);
+        assert_eq!(classifier.endpoint.path(), "/relay/v1/decision");
+        let image = &images[0];
+        assert_eq!(image.descriptor()["name"], "Image override");
+        assert_eq!(image.descriptor()["output"], json!(["image", "text"]));
+        assert_eq!(image.model.cost.image_output, Some(3.0));
+        assert_eq!(image.endpoint.path(), "/relay/v1/image");
+        for entry in [classifier, image] {
+            assert!(entry.configured_headers(&entry.endpoint).is_empty());
+            assert!(entry.api_key.is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_operation_overrides_are_reported_without_values() {
+        for invalid in [
+            json!({"imageModelOverrides":[]}),
+            json!({"imageModelOverrides":{"fixture":{"output":["text"]}}}),
+            json!({"classifierModelOverrides":{"fixture":{"contextWindow":0}}}),
+            json!({"classifierModelOverrides":{"fixture":{"cost":{"input":-1}}}}),
+            json!({"classifierModelOverrides":{"fixture":{"inputLimits":{"images":{"resize":{"jpegQuality":101}}}}}}),
+            json!({"classifierModelOverrides":{"fixture":{"headers":{"Host":"private-value"}}}}),
+        ] {
+            let config = json!({"fixture":invalid});
+            assert!(matches!(Catalogue::parse(config.as_object().unwrap()),
+                Err(Error::Config(message)) if message.contains("fixture") && !message.contains("private-value")
+            ));
+        }
     }
 
     #[test]

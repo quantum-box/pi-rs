@@ -11240,6 +11240,8 @@ enum ImageModelSwitch {
     None,
     BeforeAgentStart,
     FollowUp,
+    Interactive,
+    InteractiveDefault,
 }
 
 fn extension_user_input_renders_and_preserves_active_drafts_in_both_modes() {
@@ -11254,11 +11256,22 @@ fn extension_followup_resizes_for_the_live_model_in_both_modes() {
     check_terminal_extension_images(ImageModelSwitch::FollowUp);
 }
 
+fn interactive_steer_rechecks_image_limits_at_live_model_delivery_in_both_modes() {
+    check_terminal_extension_images(ImageModelSwitch::Interactive);
+    check_terminal_extension_images(ImageModelSwitch::InteractiveDefault);
+}
+
 fn check_terminal_extension_images(model_switch: ImageModelSwitch) {
     use base64::Engine;
 
     let switch_initial = model_switch == ImageModelSwitch::BeforeAgentStart;
     let switch_model = model_switch != ImageModelSwitch::None;
+    let default_limits = model_switch == ImageModelSwitch::InteractiveDefault;
+    let (source_width, delivery_model, delivery_width) = if default_limits {
+        (2400, "default-size", 2000)
+    } else {
+        (40, "wide", 24)
+    };
 
     for mode in ["regular", "fullscreen"] {
         let root = tempfile::tempdir().unwrap();
@@ -11270,11 +11283,12 @@ fn check_terminal_extension_images(model_switch: ImageModelSwitch) {
             home.join("models.json"),
             br#"{"providers":{"ollama":{"models":[
                 {"id":"fixture","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":16}}}},
-                {"id":"wide","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":24}}}}
+                {"id":"wide","input":["text","image"],"contextWindow":128000,"inputLimits":{"images":{"resize":{"maxWidth":24}}}},
+                {"id":"default-size","input":["text","image"],"contextWindow":128000}
             ]}}}"#,
         )
         .unwrap();
-        image::RgbImage::new(40, 20)
+        image::RgbImage::new(source_width, if default_limits { 300 } else { 20 })
             .save(root.path().join("fixture.png"))
             .unwrap();
         let extension = write_ui_extension_script(
@@ -11296,7 +11310,7 @@ elif r["type"] == "command_effects":
 elif r["type"] == "input":
     event = r["event"]
     result = {"action":"continue"}
-    if event["source"] == "extension":
+    if event["source"] == "extension" or event["text"] == "keep  two spaces":
         text = "Caption after input hook" if event["text"] == "raw-caption" else event["text"]
         result = {"action":"transform","text":text,
                   "images":[{"mimeType":"image/png","data":base64.b64encode(
@@ -11508,7 +11522,15 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
         let path = "  /tmp/a  b.txt  ";
         let prose = "  indented  text  ";
-        let drafts = [" \u{feff}/ops/followup keep  two spaces  ", path, prose];
+        // An input hook can attach a full-size image after the terminal's
+        // admission check. This follows the ordinary steering path.
+        let interactive = model_switch == ImageModelSwitch::Interactive || default_limits;
+        let first_draft = if interactive {
+            "keep  two spaces"
+        } else {
+            " \u{feff}/ops/followup keep  two spaces  "
+        };
+        let drafts = [first_draft, path, prose];
         let count = if switch_model { 1 } else { drafts.len() };
         for draft in &drafts[..count] {
             write!(master, "\x1b[200~{draft}\x1b[201~\r").unwrap();
@@ -11523,7 +11545,14 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 };
                 let messages = session.queued_inputs();
                 let expected = [
-                    (pi_rs::InputKind::FollowUp, "keep  two spaces"),
+                    (
+                        if interactive {
+                            pi_rs::InputKind::Steer
+                        } else {
+                            pi_rs::InputKind::FollowUp
+                        },
+                        "keep  two spaces",
+                    ),
                     (pi_rs::InputKind::Steer, path),
                     (pi_rs::InputKind::Steer, prose),
                 ];
@@ -11535,7 +11564,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                     return false;
                 }
                 assert_eq!(messages[0].images.len(), if switch_model { 1 } else { 2 });
-                assert_eq!(image_width(&messages[0].images[0].data), 40);
+                assert_eq!(image_width(&messages[0].images[0].data), source_width);
                 assert!(
                     messages[1..]
                         .iter()
@@ -11545,15 +11574,20 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             },
             || "stream is held open by the model fixture".into(),
         );
-        if model_switch == ImageModelSwitch::FollowUp {
-            submit_model_query(&mut master, "ollama/wide");
-            wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
+        if model_switch == ImageModelSwitch::FollowUp || interactive {
+            submit_model_query(&mut master, &format!("ollama/{delivery_model}"));
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                &format!("Model: {delivery_model}"),
+            );
         }
         if switch_model {
             release.send(()).unwrap();
 
             let second = received.recv_timeout(Duration::from_secs(10)).unwrap();
-            assert_request_image(&second, "wide", "keep  two spaces", 24);
+            assert_request_image(&second, delivery_model, "keep  two spaces", delivery_width);
             let initial_user = second["messages"]
                 .as_array()
                 .unwrap()
@@ -11576,7 +11610,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 })
                 .unwrap();
             assert_eq!(delivered.len(), 1);
-            assert_eq!(image_width(&delivered[0].data), 24);
+            assert_eq!(image_width(&delivered[0].data), delivery_width);
             assert!(session.queued_inputs().is_empty());
         }
         drop(release);
@@ -18681,6 +18715,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_user_input_renders_and_preserves_active_drafts_in_both_modes,
         extension_initial_images_use_the_model_selected_during_preflight_in_both_modes,
         extension_followup_resizes_for_the_live_model_in_both_modes,
+        interactive_steer_rechecks_image_limits_at_live_model_delivery_in_both_modes,
         review_keeps_child_prompt_out_of_parent_transcript_in_both_modes,
         padded_slash_prompt_submission_in_both_terminal_modes,
         bom_prefixed_slash_completion_submits_in_both_terminal_modes,

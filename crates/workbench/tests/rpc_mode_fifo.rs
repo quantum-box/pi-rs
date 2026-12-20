@@ -4473,6 +4473,182 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     server.join().unwrap();
 }
 
+#[test]
+fn rpc_queued_attachments_use_the_model_selected_before_delivery() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use image::GenericImageView;
+    use pi_rs::{Event, InputKind, Session};
+    use std::io::Cursor;
+    use std::net::TcpListener;
+
+    const CAPTION: &str = "RPC follow-up with images";
+    const COMPLETION: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("session.jsonl");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[
+                {"id":"initial","input":["text","image"],"contextWindow":128000,
+                 "inputLimits":{"images":{"resize":{"maxWidth":24,"maxHeight":24}}}},
+                {"id":"narrow","input":["text","image"],"contextWindow":128000,
+                 "inputLimits":{"images":{"resize":{"maxWidth":16,"maxHeight":24}}}}
+            ]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let args = [
+        "--offline",
+        "--no-skills",
+        "--no-extensions",
+        "--provider",
+        "fixture",
+        "--model",
+        "initial",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+
+    let images = [(40, 20), (12, 36)].map(|(width, height)| {
+        let rgba = image::RgbaImage::from_pixel(width, height, image::Rgba([10, 20, 30, 128]));
+        let mut png = Cursor::new(Vec::new());
+        rgba.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        json!({"type":"image","mimeType":"image/png","data":STANDARD.encode(png.into_inner())})
+    });
+    let dimensions = |data: &str| {
+        image::load_from_memory(&STANDARD.decode(data).unwrap())
+            .unwrap()
+            .dimensions()
+    };
+
+    let mut rpc = Rpc::start_inner(root, false, &args);
+    rpc.send(json!({"type":"follow_up","id":"attach","message":CAPTION,"images":images}));
+    let reply = rpc.response("attach");
+    assert_eq!(reply["success"], true, "{reply}");
+    assert_eq!(reply["data"]["disposition"], "queued", "{reply}");
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+
+    let admitted = Session::snapshot(&journal).unwrap().queued_inputs();
+    let [queued] = admitted.as_slice() else {
+        panic!("expected a single queued RPC follow-up");
+    };
+    assert_eq!(queued.input.kind, InputKind::FollowUp);
+    assert_eq!(queued.input.content, CAPTION);
+    let [landscape, portrait] = queued.images.as_slice() else {
+        panic!("expected two admitted images");
+    };
+    assert_eq!(dimensions(&landscape.data), (24, 12));
+    assert_eq!(dimensions(&portrait.data), (8, 24));
+
+    // Public RPC model selection requires an idle worker. Reopen the admitted
+    // queue with the terminal-managed worker to exercise its live selection.
+    let mut worker_args = args.to_vec();
+    worker_args.extend(["--terminal-managed-worker", "--stdin-control", "serve"]);
+    let mut worker = Rpc::start_inner(root, false, &worker_args);
+    let (wire, requests) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (first, request) = read_loopback_request(&listener);
+        wire.send(request).unwrap();
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        write_loopback_response(first, "200 OK", "text/event-stream", COMPLETION);
+
+        let (next, request) = read_loopback_request(&listener);
+        wire.send(request).unwrap();
+        write_loopback_response(next, "200 OK", "text/event-stream", COMPLETION);
+    });
+
+    worker.send(json!({"type":"prompt","content":"Start the run on the initial model"}));
+    let first = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(first["model"], "initial", "{first}");
+    assert!(!first["messages"].to_string().contains(CAPTION), "{first}");
+    let selection = uuid::Uuid::new_v4().to_string();
+    worker.send(json!({
+        "type":"select_live_model","id":selection,"provider":"fixture","model":"narrow",
+        "reported_thinking":false
+    }));
+    let selected = worker.response(&selection);
+    assert_eq!(selected["success"], true, "{selected}");
+    release.send(()).unwrap();
+
+    let second = requests.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(second["model"], "narrow", "{second}");
+    let user = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .unwrap();
+    let [caption, first_image, second_image] = user["content"].as_array().unwrap().as_slice()
+    else {
+        panic!("expected a caption and two delivered images: {user}");
+    };
+    assert_eq!(caption["text"], CAPTION);
+    let request_data = [first_image, second_image].map(|part| {
+        part["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("data:image/png;base64,")
+            .unwrap()
+    });
+    assert_eq!(dimensions(request_data[0]), (16, 8));
+    assert_eq!(request_data[1], portrait.data);
+
+    loop {
+        let event = worker.next();
+        assert_ne!(event["type"], "error", "{event}");
+        if event["type"] == "agent_settled" {
+            assert_eq!(event["success"], true, "{event}");
+            break;
+        }
+    }
+    worker.send(json!({"type":"shutdown"}));
+    assert!(worker.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    assert!(session.queued_inputs().is_empty());
+    let delivered: Vec<_> = session
+        .records()
+        .iter()
+        .filter_map(|record| match &record.event {
+            Event::UserWithImages {
+                content,
+                images,
+                input_id: Some(id),
+                ..
+            } if *id == queued.input.id => {
+                assert_eq!(content, CAPTION);
+                Some(images.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    let [images] = delivered.as_slice() else {
+        panic!("expected one delivery of the queued RPC follow-up");
+    };
+    assert_eq!(images.len(), 2);
+    for (image, data) in images.iter().zip(request_data) {
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.data, data);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn rpc_resumed_extension_follow_ups_notify_image_and_text_in_queue_order() {
@@ -7042,6 +7218,8 @@ if "--pi-rs-extension-v1" in sys.argv:
     if request["type"] == "describe":
         result = {"id":"mcp-selection-usage","dependencies":[],"commands":[],"tools":[],
                   "lifecycle_hook":True,"model_selection_hook":True,"lifecycle_host_calls":True}
+    elif request["type"] == "before_tool":
+        result = {"allow":True,"reason":None}
     elif request["type"] in ("context", "before_request"):
         result = request["request"]
     print(json.dumps({"version":1,"response":{"Ok":result}}))
@@ -7101,9 +7279,24 @@ fn rpc_thinking_and_shutdown_during_mcp_discovery() {
         let completes = resume || stalled_recheck;
         // Keep the post-publication listing blocked through the tool turn.
         let read_content = "built-in read during MCP recheck";
-        if stalled_recheck {
+        let probe = if stalled_recheck {
             std::fs::write(dir.path().join("fixture.txt"), read_content).unwrap();
-        }
+            Some((
+                "read",
+                "read-during-recheck",
+                json!({"path":"fixture.txt"}),
+                read_content,
+            ))
+        } else if resume && cfg!(unix) {
+            Some((
+                "bash",
+                "shell-after-discovery",
+                json!({"command":r#"printf '%s/%s/%s' "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL""#}),
+                "fixture/fixture-thinking/high",
+            ))
+        } else {
+            None
+        };
         let model_thread = completes.then(|| std::thread::spawn(move || {
             let (mut socket, input) = read_loopback_request(&model);
             assert_eq!(input["reasoning_effort"], if resume { "high" } else { "low" });
@@ -7120,10 +7313,10 @@ fn rpc_thinking_and_shutdown_during_mcp_discovery() {
                     .any(|tool| tool["function"]["name"] == expected),
                 "missing MCP tool {expected} from model request: {input}"
             );
-            if stalled_recheck {
+            if let Some((tool, id, arguments, expected_output)) = probe {
                 let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
-                    "index":0,"id":"read-during-recheck","type":"function",
-                    "function":{"name":"read","arguments":json!({"path":"fixture.txt"}).to_string()}
+                    "index":0,"id":id,"type":"function",
+                    "function":{"name":tool,"arguments":arguments.to_string()}
                 }]}, "finish_reason":null}]});
                 let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
                 write_loopback_response(
@@ -7136,10 +7329,10 @@ fn rpc_thinking_and_shutdown_during_mcp_discovery() {
                 assert!(
                     next["messages"].as_array().unwrap().iter().any(|message| {
                         message["role"] == "tool"
-                            && message["tool_call_id"] == "read-during-recheck"
-                            && message["content"].to_string().contains(read_content)
+                            && message["tool_call_id"] == id
+                            && message["content"].to_string().contains(expected_output)
                     }),
-                    "missing read result from the next model request: {next}"
+                    "missing {tool} result containing {expected_output:?}: {next}"
                 );
                 socket = next_socket;
             }
@@ -8116,6 +8309,296 @@ else:
 "#).unwrap();
     std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
     extension
+}
+
+#[cfg(unix)]
+const RPC_MODEL_LISTING_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+fn gated_rpc_model_listing() -> (
+    String,
+    mpsc::Receiver<std::net::TcpStream>,
+    std::thread::JoinHandle<()>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let (send_listing, listing_ready) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        loop {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(RPC_MODEL_LISTING_TIMEOUT))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut header = String::new();
+            while reader.read_line(&mut header).unwrap() != 0 && header != "\r\n" {
+                header.clear();
+            }
+            let socket = reader.into_inner();
+            if request.starts_with("GET /v1/models ") {
+                send_listing.send(socket).unwrap();
+                break;
+            }
+            assert!(request.starts_with("GET /api/ps "), "{request}");
+            write_loopback_response(socket, "404 Not Found", "text/plain", "");
+        }
+    });
+    (endpoint, listing_ready, server)
+}
+
+#[cfg(unix)]
+fn ordered_listing_test_reply(rpc: &Rpc, id: &str, deadline: Instant) -> Value {
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|error| panic!("waiting for {id}: {error}"));
+        if event["type"] == "response" {
+            assert_eq!(event["id"], id, "{event}");
+            return event;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn assert_listing_test_shutdown(rpc: &mut Rpc, deadline: Instant) {
+    loop {
+        assert!(Instant::now() < deadline, "RPC did not exit within 5s");
+        if let Some(status) = rpc.child.try_wait().unwrap() {
+            assert!(status.success(), "{status}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_shutdown_queued_behind_mode_write_cancels_switch_waiting_for_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("target.jsonl");
+    pi_rs::Session::open(&target)
+        .unwrap()
+        .set_working_directory(root)
+        .unwrap();
+    let settings_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(root.join("settings.lock"))
+        .unwrap();
+    settings_lock.lock().unwrap();
+    let (endpoint, listing_ready, server) = gated_rpc_model_listing();
+    let mut rpc = Rpc::start_with_args(
+        root,
+        &[
+            "--offline",
+            "--no-extensions",
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "off",
+            "--endpoint",
+            &endpoint,
+        ],
+    );
+    rpc.send(json!({"type":"set_steering_mode","id":"mode","mode":"all"}));
+    rpc.send(json!({"type":"get_state","id":"applied"}));
+    let applied =
+        ordered_listing_test_reply(&rpc, "applied", Instant::now() + RPC_MODEL_LISTING_TIMEOUT);
+    assert_eq!(applied["data"]["steeringMode"], "all", "{applied}");
+
+    rpc.send(json!({"type":"get_available_models","id":"list"}));
+    let listing = listing_ready
+        .recv_timeout(RPC_MODEL_LISTING_TIMEOUT)
+        .unwrap();
+    server.join().unwrap();
+
+    let deadline = Instant::now() + RPC_MODEL_LISTING_TIMEOUT;
+    rpc.send(json!({"type":"switch_session","id":"switch","sessionPath":target}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    rpc.send(json!({"type":"abort_bash","id":"barrier"}));
+    assert_eq!(
+        ordered_listing_test_reply(&rpc, "barrier", deadline)["success"],
+        true
+    );
+    settings_lock.unlock().unwrap();
+
+    assert_eq!(
+        ordered_listing_test_reply(&rpc, "mode", deadline)["success"],
+        true
+    );
+    let switched = ordered_listing_test_reply(&rpc, "switch", deadline);
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["cancelled"], true, "{switched}");
+    assert_eq!(
+        ordered_listing_test_reply(&rpc, "stop", deadline)["success"],
+        true
+    );
+    assert_listing_test_shutdown(&mut rpc, deadline);
+    // Keep the model request and stdin open until explicit shutdown exits.
+    drop(listing);
+}
+
+#[cfg(unix)]
+enum StartupListing {
+    Pending,
+    Completed,
+    CompletedWhileQueryPausesInput,
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_shutdown_queued_at_startup_cancels_switch_waiting_for_models() {
+    check_rpc_shutdown_queued_at_startup("switch_session", StartupListing::Pending);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_shutdown_queued_at_startup_cancels_new_session_when_models_finish() {
+    check_rpc_shutdown_queued_at_startup("new_session", StartupListing::Completed);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_startup_shutdown_cancels_switch_after_listing_replies_during_get_commands() {
+    check_rpc_shutdown_queued_at_startup(
+        "switch_session",
+        StartupListing::CompletedWhileQueryPausesInput,
+    );
+}
+
+#[cfg(unix)]
+fn check_rpc_shutdown_queued_at_startup(command: &str, listing_state: StartupListing) {
+    let command_query = matches!(
+        listing_state,
+        StartupListing::CompletedWhileQueryPausesInput
+    );
+    let finish_listing = !matches!(listing_state, StartupListing::Pending);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = root.join("source.jsonl");
+    let target = root.join("target.jsonl");
+    pi_rs::Session::open(&target)
+        .unwrap()
+        .set_working_directory(root)
+        .unwrap();
+    let extension = startup_gate_extension(root);
+    std::fs::write(root.join("hold"), "export_usage").unwrap();
+
+    let (endpoint, listing_ready, server) = gated_rpc_model_listing();
+
+    let mut rpc = Rpc::start_inner(
+        root,
+        false,
+        &[
+            "--offline",
+            "--session",
+            source.to_str().unwrap(),
+            "--provider",
+            "ollama",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "off",
+            "--endpoint",
+            &endpoint,
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    wait_for_callback_file(root, "startup", "waiting", Duration::from_secs(20));
+    rpc.send(json!({"type":"get_available_models","id":"list"}));
+    let mut listing = listing_ready
+        .recv_timeout(RPC_MODEL_LISTING_TIMEOUT)
+        .unwrap();
+    server.join().unwrap();
+
+    let deadline = Instant::now() + RPC_MODEL_LISTING_TIMEOUT;
+    if command_query {
+        rpc.send(json!({"type":"get_commands","id":"commands"}));
+    }
+    rpc.send(json!({"type":"get_messages","id":"before"}));
+    let mut transition = json!({"type":command,"id":"switch"});
+    if command == "switch_session" {
+        transition["sessionPath"] = json!(target);
+    }
+    rpc.send(transition);
+    rpc.send(json!({"type":"get_entries","id":"between"}));
+    rpc.send(json!({"type":"shutdown","id":"stop"}));
+    let next_reply = |rpc: &Rpc, id| ordered_listing_test_reply(rpc, id, deadline);
+    if command_query {
+        // The resource hook blocks get_commands. Fill more than the stdin
+        // pipe can hold so its reader has accepted shutdown before HTTP completes.
+        // Leave the padding unterminated so it does not become another command.
+        let mut input = rpc.input.take().unwrap();
+        let (send, written) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = input.write_all(&vec![b' '; 256 * 1024]);
+            let _ = send.send((input, result));
+        });
+        let (input, result) = written
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("RPC did not read the startup input");
+        rpc.input = Some(input);
+        result.unwrap();
+    } else {
+        rpc.send(json!({"type":"abort_bash","id":"shutdown-barrier"}));
+        assert_eq!(next_reply(&rpc, "shutdown-barrier")["success"], true);
+    }
+    if finish_listing {
+        let body = r#"{"data":[]}"#;
+        listing
+            .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            .unwrap();
+        write!(
+            listing,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        listing.shutdown(std::net::Shutdown::Write).unwrap();
+        if command_query {
+            assert_eq!(next_reply(&rpc, "list")["success"], true);
+        } else {
+            // Let the listing finish while all three requests still await startup.
+            let quiet_until = deadline.min(Instant::now() + Duration::from_millis(250));
+            while let Ok(event) = rpc
+                .events
+                .recv_timeout(quiet_until.saturating_duration_since(Instant::now()))
+            {
+                assert_ne!(event["type"], "response", "{command}: {event}");
+            }
+        }
+    }
+    std::fs::write(root.join("release"), "").unwrap();
+
+    if command_query {
+        assert_eq!(next_reply(&rpc, "commands")["success"], true);
+    }
+    assert_eq!(next_reply(&rpc, "before")["success"], true);
+    let switched = next_reply(&rpc, "switch");
+    assert_eq!(switched["success"], true, "{switched}");
+    assert_eq!(switched["data"]["cancelled"], true, "{switched}");
+    let between = next_reply(&rpc, "between");
+    assert_eq!(between["success"], false, "{between}");
+    assert_eq!(
+        between["error"], "session transition cancelled",
+        "{between}"
+    );
+    assert_eq!(next_reply(&rpc, "stop")["success"], true);
+    assert_listing_test_shutdown(&mut rpc, deadline);
+    drop(listing);
 }
 
 #[cfg(unix)]

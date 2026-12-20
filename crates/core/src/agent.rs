@@ -841,6 +841,26 @@ tokio::task_local! {
     static AGENT_ACTIVITY_CALLBACK: Box<dyn Fn(AgentRunActivity) + Send + Sync>;
     static BEFORE_SETTLE_ERROR_CALLBACK: Box<dyn Fn(&Error) + Send + Sync>;
     static USER_IMAGE_PREPARER: Arc<ImagePreparer>;
+    static ADMITTED_QUEUE_IMAGE_PREPARER: Arc<ImagePreparer>;
+}
+
+/// Let a host recheck images it already admitted when the delivery model can change.
+/// This leaves the preparation of raw extension images and persisted metadata alone.
+#[doc(hidden)]
+pub async fn with_admitted_queue_image_preparer<F, P>(
+    prepare: impl Fn(String, Vec<crate::ImageContent>) -> P + Send + Sync + 'static,
+    operation: F,
+) -> F::Output
+where
+    F: std::future::Future,
+    P: std::future::Future<Output = Result<PreparedImages>> + Send + 'static,
+{
+    ADMITTED_QUEUE_IMAGE_PREPARER
+        .scope(
+            Arc::new(move |text, images, _| Box::pin(prepare(text, images))),
+            operation,
+        )
+        .await
 }
 
 /// Prepare marked Workbench queue attachments before user message hooks and journaling.
@@ -899,10 +919,8 @@ pub(crate) async fn prepare_starting_images(
     let selection = if let Some(control) = session.live_model.clone() {
         control.commit_pending(session, observer);
         if let Some(next) = control.selection() {
-            if !next.journaled {
-                // Save the route before saving a prompt prepared for it.
-                session.apply_live_model_selection(&next.selection, observer)?;
-            }
+            // Save the route before saving a prompt prepared for it.
+            next.apply(session, observer)?;
             Some(next.selection)
         } else {
             None
@@ -1122,10 +1140,14 @@ impl InitialPrompt {
     }
 }
 
+/// The model used to prepare the images delivered before a Workbench run.
+#[doc(hidden)]
+pub struct QueuedStartModel(Option<Arc<crate::LiveModelSelection>>);
+
 #[derive(Clone, Copy)]
 enum RunOwner<'a> {
     Caller,
-    Workbench,
+    Workbench(Option<&'a QueuedStartModel>),
     Sdk(&'a crate::sdk::RunEventSinks),
 }
 
@@ -1133,7 +1155,7 @@ impl<'a> RunOwner<'a> {
     fn event_sinks(self) -> Option<&'a crate::sdk::RunEventSinks> {
         match self {
             Self::Sdk(events) => Some(events),
-            Self::Caller | Self::Workbench => None,
+            Self::Caller | Self::Workbench(_) => None,
         }
     }
 }
@@ -1152,6 +1174,7 @@ struct DriveStart<'a> {
     settled_previous_pass: bool,
     in_process_continuation: bool,
     check_turn_continuation: bool,
+    queued_start_model: Option<&'a QueuedStartModel>,
 }
 
 #[derive(Default)]
@@ -1675,6 +1698,48 @@ impl<'agent> Agent<'agent> {
             .await
     }
 
+    /// Deliver a terminal worker's first batch before its run, capturing the model
+    /// for the first request when the batch contains images.
+    #[doc(hidden)]
+    pub async fn apply_worker_queued_inputs(
+        &self,
+        session: &mut Session,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> Result<(bool, Option<QueuedStartModel>)> {
+        ensure_queued_inputs_can_apply(session)?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let events: Vec<_> = pending_input_events(session, true, None)
+            .map(|(_, event)| event)
+            .collect();
+        let has_images = events
+            .iter()
+            .any(|event| matches!(event, Ok((Event::UserWithImages { .. }, _))));
+        let queued_start_model = if has_images && let Some(control) = &session.live_model {
+            let selection = control.selection();
+            let limits = selection
+                .as_ref()
+                .map_or(&self.limits, |next| &next.selection.limits);
+            self.limits
+                .request_allowance(limits, 0, self.limits.output_tokens_per_run)?;
+            if let Some(next) = &selection {
+                next.apply(session, observer)?;
+            }
+            Some(QueuedStartModel(selection.map(|next| next.selection)))
+        } else {
+            if crate::extension_boundary::has_activity_queue(session) {
+                self.check_next_request_budget(session, None)?;
+            }
+            None
+        };
+        let delivered = self
+            .deliver_input_events(session, events.into_iter(), cancel, observer)
+            .await?;
+        Ok((delivered, queued_start_model))
+    }
+
     async fn apply_queued_input_batch(
         &self,
         session: &mut Session,
@@ -2010,7 +2075,12 @@ impl<'agent> Agent<'agent> {
                 break;
             }
             let (event, prepare_images) = event?;
-            let event = match (event, USER_IMAGE_PREPARER.try_with(Arc::clone)) {
+            let prepare = if prepare_images {
+                USER_IMAGE_PREPARER.try_with(Arc::clone)
+            } else {
+                ADMITTED_QUEUE_IMAGE_PREPARER.try_with(Arc::clone)
+            };
+            let event = match (event, prepare) {
                 (
                     Event::UserWithImages {
                         content,
@@ -2018,7 +2088,7 @@ impl<'agent> Agent<'agent> {
                         input_id,
                     },
                     Ok(prepare),
-                ) if prepare_images => {
+                ) => {
                     let (content, images) = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
@@ -2215,6 +2285,35 @@ impl<'agent> Agent<'agent> {
         on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
         observer: &mut AgentObserver<'_>,
     ) -> Result<String> {
+        self.run_correlated_for_worker_with_queue(
+            session,
+            run_id,
+            input,
+            original_images,
+            None,
+            followups,
+            cancel,
+            on_started,
+            observer,
+        )
+        .await
+    }
+
+    /// Use the model captured by `apply_worker_queued_inputs` for the first request.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_correlated_for_worker_with_queue<T: Into<AgentInput> + Send>(
+        &self,
+        session: &mut Session,
+        run_id: Uuid,
+        input: Option<(String, Vec<crate::ImageContent>)>,
+        original_images: bool,
+        queued_start_model: Option<QueuedStartModel>,
+        followups: &mut mpsc::Receiver<T>,
+        cancel: &CancellationToken,
+        on_started: &mut (dyn FnMut(Uuid) -> Result<()> + Send),
+        observer: &mut AgentObserver<'_>,
+    ) -> Result<String> {
         let input = if original_images {
             input.map(InitialPrompt::with_original_images)
         } else {
@@ -2229,7 +2328,7 @@ impl<'agent> Agent<'agent> {
             cancel,
             on_started,
             &mut adapter,
-            RunOwner::Workbench,
+            RunOwner::Workbench(queued_start_model.as_ref()),
         )
         .await
     }
@@ -2499,6 +2598,11 @@ impl<'agent> Agent<'agent> {
             succeeded: result.is_ok(),
             error: error.as_deref(),
         });
+        // Only the original run can inherit the model of the pre-delivered batch.
+        let owner = match owner {
+            RunOwner::Workbench(_) => RunOwner::Workbench(None),
+            owner => owner,
+        };
         // A run-wide abort leaves any callback-triggered work queued.
         while handoff_restored
             && !handoff_recovery_pending
@@ -2679,6 +2783,10 @@ impl<'agent> Agent<'agent> {
         };
 
         let tool_call_sink = owner.event_sinks().map(|events| &events.model_tool_calls);
+        let mut queued_start_model = match owner {
+            RunOwner::Workbench(selection) => selection,
+            _ => None,
+        };
         // SDK cancellation during ordinary supplement delivery leaves it uncommitted.
         let retain_interrupted_delivery = !matches!(owner, RunOwner::Sdk(_));
         let recovered_handoff_compaction =
@@ -2893,12 +3001,15 @@ impl<'agent> Agent<'agent> {
                     .and(Err(error))
             } else if prior_result.is_ok() && lifecycle && !continuing_activity {
                 let states = session.extension_states();
+                let model = queued_start_model
+                    .and_then(|start| start.0.as_deref())
+                    .map_or(self.model_name, |selection| selection.model.as_str());
                 self.observe_active_lifecycle_with_inputs(
                     session,
                     crate::LifecycleEvent::AgentStart {
                         session_id: session.session_id(),
                         run_id,
-                        model: self.model_name.into(),
+                        model: model.into(),
                     },
                     &states,
                     cancel,
@@ -2962,6 +3073,7 @@ impl<'agent> Agent<'agent> {
                                 check_turn_continuation: std::mem::take(
                                     &mut check_turn_continuation,
                                 ),
+                                queued_start_model: queued_start_model.take(),
                             },
                             followups,
                             cancel,
@@ -3110,7 +3222,7 @@ impl<'agent> Agent<'agent> {
             let mut ended = false;
             // Owned sessions start a new activity for queued input after abort_retry.
             let settle_boundary = if retry_wait_cancelled && has_activity_queue(session) {
-                matches!(owner, RunOwner::Workbench | RunOwner::Sdk(_))
+                matches!(owner, RunOwner::Workbench(_) | RunOwner::Sdk(_))
             } else {
                 boundary
             };
@@ -3786,6 +3898,7 @@ impl<'agent> Agent<'agent> {
             settled_previous_pass,
             in_process_continuation,
             mut check_turn_continuation,
+            queued_start_model,
         } = start;
         let first_migrated_pass = !*migration_complete;
         let recovery = recover(session, observer);
@@ -4227,7 +4340,8 @@ impl<'agent> Agent<'agent> {
         let lifecycle = crate::lifecycle::enabled(self.registry);
         let mut turn_index = completed_run_turns(session, run_id);
         let mut next_request_index = requests_used;
-        let mut selected = None;
+        let mut use_queued_start_model = queued_start_model.is_some();
+        let mut selected = queued_start_model.and_then(|model| model.0.clone());
         let mut queued_continuation = None;
         // A saved length reply without tool calls can finish the turn without
         // another model request. Keep charging its output against this run.
@@ -4272,19 +4386,18 @@ impl<'agent> Agent<'agent> {
             // Use one adapter and its limits for the entire request and tool
             // dispatch. A selection received during streaming is used only
             // once this turn reaches a new request boundary.
-            if let Some(next) = session
-                .live_model
-                .as_ref()
-                .and_then(crate::LiveModelControl::selection)
+            if !use_queued_start_model
+                && let Some(next) = session
+                    .live_model
+                    .as_ref()
+                    .and_then(crate::LiveModelControl::selection)
                 && selected
                     .as_ref()
                     .is_none_or(|current| !Arc::ptr_eq(current, &next.selection))
                 && pending.is_none()
                 && recovery.as_ref().is_none_or(|recovery| recovery.compacted)
             {
-                if !next.journaled {
-                    session.apply_live_model_selection(&next.selection, observer)?;
-                }
+                next.apply(session, observer)?;
                 selected = Some(next.selection);
             }
             let (model, model_name, limits) = selected.as_ref().map_or_else(
@@ -4702,6 +4815,7 @@ impl<'agent> Agent<'agent> {
                         let settings = control.settings();
                         retry_attempt += 1;
                         record_preparation_retry(session, retry_attempt, observer)?;
+                        use_queued_start_model = false;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
@@ -4785,6 +4899,7 @@ impl<'agent> Agent<'agent> {
                         let settings = control.settings();
                         retry_attempt += 1;
                         record_preparation_retry(session, retry_attempt, observer)?;
+                        use_queued_start_model = false;
                         reported_attempt.set(retry_attempt);
                         let delay_ms = settings.delay_ms(retry_attempt);
                         let retry_wait = control.begin_wait();
@@ -5034,6 +5149,9 @@ impl<'agent> Agent<'agent> {
                         tool_call_sink,
                     ))
                     .await?;
+                // Keep the model through preparation of the first request.
+                // Provider retries and subsequent requests can adopt a live selection.
+                use_queued_start_model = false;
                 failed_route = route.as_ref().and_then(|plan| match &result {
                     Err(Error::Model(message)) => Some(plan.failed(message, ModelFailure::Failed)),
                     Err(Error::RetryableModel(message)) => {
