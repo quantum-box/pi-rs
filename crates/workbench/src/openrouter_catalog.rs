@@ -681,7 +681,10 @@ fn refreshed_choices(args: &mut Cli, catalogs: &mut [Catalog]) -> Vec<ScopedChoi
         let mut relays = prior_matches(args, pattern);
         relays.retain(|choice| keeps_relay_catalog(args, &choice.provider));
         if relays.is_empty() {
-            next.insert(pattern.clone(), scoped_choices([pattern.as_str()], catalogs).0);
+            next.insert(
+                pattern.clone(),
+                scoped_choices([pattern.as_str()], catalogs).0,
+            );
         } else {
             pinned.push((pattern, relays));
         }

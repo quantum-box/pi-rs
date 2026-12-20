@@ -9064,7 +9064,11 @@ mod tests {
         let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
         let openrouter = args.provider.clone();
         assert!(args.model_profiles.has_openrouter_catalog());
-        assert!(!args.model_profiles.has_model_definition(&openrouter, SHARED));
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&openrouter, SHARED)
+        );
 
         let switched = command(
             &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
@@ -9109,7 +9113,11 @@ mod tests {
         assert_eq!(cycled["model"]["id"], SHARED);
         assert_eq!(cycled["isScoped"], true);
         assert!(args.model_profiles.has_openrouter_catalog());
-        assert!(!args.model_profiles.has_model_definition(&openrouter, SHARED));
+        assert!(
+            !args
+                .model_profiles
+                .has_model_definition(&openrouter, SHARED)
+        );
         assert_eq!(
             scope_entries(&args.model_scope),
             [
@@ -9171,7 +9179,12 @@ mod tests {
             let preview = (QWEN, PREVIEW, Some("low"));
             assert_eq!(
                 scope_entries(&args.model_scope),
-                [initial, ("openrouter", SHARED, Some("high")), anchor, preview]
+                [
+                    initial,
+                    ("openrouter", SHARED, Some("high")),
+                    anchor,
+                    preview
+                ]
             );
 
             // Once SHARED is masked, the partial match must preserve PREVIEW's existing slot.

@@ -11800,19 +11800,33 @@ fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
         // Show the session's actual cycle order. Re-resolving display names
         // here can enable a different relay from the one selected by Ctrl+P.
         // Keep unavailable patterns in their original positions as well.
-        let mut remaining = args.model_scope.iter();
+        let available: BTreeSet<_> = models.iter().map(String::as_str).collect();
+        let current: Vec<_> = args
+            .model_scope
+            .iter()
+            .map(ScopedChoice::qualified)
+            .filter(|id| available.contains(id.as_str()))
+            .collect();
+        let mut remaining = current.as_slice();
         for pattern in &args.model_scope_patterns {
-            let Some(matches) = args.model_scope_matches.get(pattern).filter(|m| !m.is_empty()) else {
+            let matches: BTreeSet<_> = args
+                .model_scope_matches
+                .get(pattern)
+                .into_iter()
+                .flatten()
+                .map(ScopedChoice::qualified)
+                .filter(|id| available.contains(id.as_str()))
+                .collect();
+            if matches.is_empty() {
+                // Use the unavailable pattern once, including its thinking
+                // suffix. A retained ID must not add a second enabled row.
                 enabled.push(pattern.clone());
-                continue;
-            };
-            if let Some(last) = remaining.clone().rposition(|entry| {
-                matches.iter().any(|m| m.provider == entry.provider && m.model == entry.model)
-            }) {
-                enabled.extend(remaining.by_ref().take(last + 1).map(ScopedChoice::qualified));
+            } else if let Some(last) = remaining.iter().rposition(|id| matches.contains(id)) {
+                enabled.extend_from_slice(&remaining[..=last]);
+                remaining = &remaining[last + 1..];
             }
         }
-        enabled.extend(remaining.map(ScopedChoice::qualified));
+        enabled.extend_from_slice(remaining);
         enabled.retain(|id| seen.insert(id.clone()));
         return enabled;
     }
@@ -13085,7 +13099,9 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     // Keep the row that was actually checked when saving an unrelated edit.
     for choice in &selected {
         if let Some(matches) = args.model_scope_matches.get_mut(&choice.pattern())
-            && !matches.iter().any(|m| m.provider == choice.provider && m.model == choice.model)
+            && !matches
+                .iter()
+                .any(|m| m.provider == choice.provider && m.model == choice.model)
         {
             matches.push(choice.clone());
         }
@@ -23821,6 +23837,45 @@ exit {exit}
                 assert_eq!(next.qualified(), expected);
             }
         }
+
+        let missing = "anthropic/fixture-missing";
+        let pattern = "anthropic/fixture-missing:low";
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        let picker = view.picker.as_mut().unwrap();
+        let (catalog, enabled) = picker.model_scope().unwrap();
+        assert!(!catalog.iter().any(|id| id == missing));
+        assert_eq!(
+            enabled
+                .iter()
+                .filter(|id| id.starts_with(missing))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [pattern]
+        );
+
+        picker.paste("fixture-missing");
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == pattern));
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        save_model_scope(&mut args, picker, &path);
+        let saved = crate::config::read_object(&path).unwrap();
+        let enabled = saved["enabledModels"].as_array().unwrap();
+        assert!(enabled.iter().any(|id| id == "anthropic/fixture-anchor"));
+        assert!(
+            enabled
+                .iter()
+                .all(|id| !id.as_str().unwrap().starts_with(missing))
+        );
     }
 
     #[test]
@@ -23941,7 +23996,10 @@ exit {exit}
         };
         assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
 
-        view.available_models.push("qwen-token-plan/family:low".into());
+        view.available_models
+            .push("qwen-token-plan/family:low".into());
+        // The qualified fallback saved by an unrelated edit is ambiguous too.
+        view.available_models.push(QWEN_WITH_LEVEL.into());
         args.model_profiles = args
             .model_profiles
             .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
