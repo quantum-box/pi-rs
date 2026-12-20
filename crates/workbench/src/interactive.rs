@@ -12982,21 +12982,39 @@ fn model_scope_patterns(args: &Cli) -> Vec<String> {
 }
 
 fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
+    use super::model_selection::{ScopedChoice, catalogs_from_references, scoped_choices};
+
     let mut patterns = model_scope_patterns(args);
-    // Pi restores an exact ID before trying a thinking suffix. If a new
-    // literal ID would steal this choice on restart, save the selected row
-    // ID as Pi does. Keep the session's thinking level until it ends.
-    if let Some((catalog, enabled)) = picker.model_scope() {
-        for pattern in &mut patterns {
-            if catalog.contains(pattern)
-                && !enabled.contains(pattern)
-                && let Some(choice) = args.model_scope.iter().find(|choice| {
-                    choice.thinking.is_some() && choice.pattern() == *pattern
-                })
-            {
-                *pattern = choice.qualified();
+    // A relay can add a literal ID that shadows a display name or a
+    // thinking suffix. Check the same lookup the next session will use,
+    // including for Ctrl+S without any toggles. Persist Pi's checked row
+    // IDs for a conflicting pattern, keeping unrelated patterns intact.
+    if let Some((catalog, enabled)) = picker.model_scope()
+        && !args.model_scope_matches.is_empty()
+    {
+        let catalogs = catalogs_from_references(args, catalog);
+        let checked: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
+        let mut saved = Vec::new();
+        for pattern in patterns {
+            let bound: BTreeSet<_> = args
+                .model_scope_matches
+                .get(&pattern)
+                .into_iter()
+                .flatten()
+                .map(ScopedChoice::qualified)
+                .filter(|id| checked.contains(id.as_str()))
+                .collect();
+            if !bound.is_empty() && !pattern.contains(['*', '?', '[']) {
+                let reloaded = scoped_choices([pattern.as_str()], &catalogs).0;
+                let ids: BTreeSet<_> = reloaded.iter().map(ScopedChoice::qualified).collect();
+                if !ids.is_empty() && ids != bound {
+                    saved.extend(enabled.iter().filter(|id| bound.contains(*id)).cloned());
+                    continue;
+                }
             }
+            saved.push(pattern);
         }
+        patterns = saved;
     }
     // A refresh can make saved patterns cover the whole current catalog.
     // The session patterns record whether the scope is still restricted.
@@ -24037,6 +24055,27 @@ exit {exit}
         assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == OPENAI));
 
         let keys = Keys::default();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let save = keys.first_binding("app.models.save").unwrap();
+        let read_saved = || {
+            crate::config::Settings::load_from_paths(directory.path(), false, &path)
+                .unwrap()
+                .strings("enabledModels")
+        };
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        let mut reopened = args.clone();
+        reopened.resolve_model_scope(read_saved(), &catalogs);
+        assert_eq!(scope(&reopened), [OPENAI, QWEN]);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+
         let enter = keys.first_binding("tui.select.confirm").unwrap();
         assert!(matches!(
             picker.input(enter, &keys),
@@ -24051,23 +24090,15 @@ exit {exit}
         assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
         assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
 
-        // The next session resolves literal IDs before thinking suffixes.
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        args.settings =
-            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
-        let save = keys.first_binding("app.models.save").unwrap();
+        // After a toggle the qualified fallback can itself be ambiguous.
         assert!(matches!(
             picker.input(save, &keys),
             Input::UpdateModelScope { save: true }
         ));
         save_model_scope(&mut args, picker, &path);
         assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
-        let saved = crate::config::Settings::load_from_paths(directory.path(), false, &path)
-            .unwrap()
-            .strings("enabledModels");
         let catalogs = catalogs_from_references(&args, &view.available_models);
-        args.resolve_model_scope(saved, &catalogs);
+        args.resolve_model_scope(read_saved(), &catalogs);
         assert_eq!(args.model_scope.len(), 1);
         assert_eq!(args.model_scope[0].qualified(), QWEN);
     }

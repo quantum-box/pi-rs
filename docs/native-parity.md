@@ -4518,8 +4518,9 @@ that are still available in the refreshed OpenRouter catalog, even if the
 scope picker was never opened.
 If a relay adds an ID whose spelling matches a selected model plus its
 thinking suffix, the new ID stays unchecked. A missing original model
-appears once as unavailable. On save, a suffix that would select the new
-ID on restart is omitted, following [Pi's row ID persistence](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5816-L5823).
+appears once as unavailable. When a display name or a thinking
+suffix would select a different ID on restart, saving uses the originally
+selected IDs for that pattern, following [Pi's row ID persistence](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5816-L5823).
 The current session keeps its thinking level. Other patterns keep their
 suffixes on disk.
 In a short terminal the search field,
