@@ -1158,6 +1158,11 @@ time.sleep(120)
                 command.arg("--no-mcp").arg("--extension").arg(&program);
             }
             "package" => {
+                // Keep --no-trust and prepare a user package outside the denied
+                // workspace so SIGINT reaches the running Cargo process group.
+                let workspace = root.path().join("workspace");
+                std::fs::create_dir(&workspace).unwrap();
+                command.current_dir(workspace);
                 let project = root.path().join("fixture-package");
                 std::fs::create_dir(&project).unwrap();
                 std::fs::write(
