@@ -1260,7 +1260,7 @@ fn has_trust_requiring_project_resources(workspace: &Path, agent: &Path) -> bool
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .map(|path| path.canonicalize().unwrap_or(path));
-    let mut cargo_config = false;
+    let mut build_config = false;
     for directory in workspace.ancestors() {
         let is_home = home.as_deref().is_some_and(|home| {
             #[cfg(windows)]
@@ -1280,13 +1280,18 @@ fn has_trust_requiring_project_resources(workspace: &Path, agent: &Path) -> bool
         if directory.join(".agents/skills").exists() {
             return true;
         }
-        cargo_config |= [".cargo/config", ".cargo/config.toml"]
-            .iter()
-            .any(|path| directory.join(path).try_exists().unwrap_or(true));
+        build_config |= [
+            ".cargo/config",
+            ".cargo/config.toml",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+        ]
+        .iter()
+        .any(|path| directory.join(path).try_exists().unwrap_or(true));
     }
-    // Even without .pi, Cargo can apply project configuration when preparing
+    // Even without .pi, Cargo and rustup can apply project configuration for
     // user packages. Keep Pi's ordinary no-resource path for other users.
-    cargo_config
+    build_config
         && read_object(&agent.join("settings.json")).map_or(true, |settings| {
             settings["packages"]
                 .as_array()
@@ -2698,12 +2703,16 @@ mod tests {
         std::fs::create_dir(&agent).unwrap();
         std::fs::create_dir_all(&workspace).unwrap();
         let resolve = || super::project_trust_before_preflight(&workspace, &agent).unwrap();
-        for path in [
-            project.join(".cargo/config"),
-            workspace.join(".cargo/config.toml"),
+        let cargo = "[env]\nPI_TEST='user-package'\n";
+        let rustup = "[toolchain]\nchannel='1.89.0'\n";
+        for (path, contents) in [
+            (project.join(".cargo/config"), cargo),
+            (workspace.join(".cargo/config.toml"), cargo),
+            (project.join("rust-toolchain"), "1.89.0\n"),
+            (workspace.join("rust-toolchain.toml"), rustup),
         ] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, "[env]\nPI_TEST='user-package'\n").unwrap();
+            std::fs::write(&path, contents).unwrap();
             let settings = agent.join("settings.json");
             std::fs::write(&settings, r#"{"packages":[]}"#).unwrap();
             assert!(matches!(

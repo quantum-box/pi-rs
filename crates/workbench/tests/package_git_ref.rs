@@ -182,12 +182,14 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     git(&repo, &["commit", "--quiet", "-m", "fixture"]);
     let url = reqwest::Url::from_directory_path(&repo).unwrap();
     let git_source = format!("git:{}#HEAD", url.as_str().trim_end_matches('/'));
+    // A standalone dependency may omit its own test-only fixture.
+    let standalone = directory.path().join("standalone");
     // Only the selected library is part of this build. Its sibling is the
     // workspace default and depends on the denied project, but is unused.
     let libraries = directory.path().join("libraries");
     let dependency = libraries.join("external-dependency");
     let tools = libraries.join("tools");
-    for path in [&dependency, &tools, &workspace] {
+    for path in [&standalone, &dependency, &tools, &workspace] {
         std::fs::create_dir_all(path.join("src")).unwrap();
         std::fs::write(path.join("src/lib.rs"), "pub struct External;").unwrap();
     }
@@ -209,14 +211,20 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     .unwrap();
     std::fs::write(
         dependency.join("Cargo.toml"),
-        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n\
-         [dev-dependencies]\ntest-only = { path = '../../absent-test-fixture' }\n",
+        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        standalone.join("Cargo.toml"),
+        "[package]\nname = 'standalone'\nversion = '0.1.0'\n\
+         [dev-dependencies]\ntest-only = { path = '../absent-test-fixture' }\n",
     )
     .unwrap();
     std::fs::write(
         cargo.join("Cargo.toml"),
         "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n\
-         [dependencies]\nfixture-dependency = { path = '../libraries/external-dependency' }\n",
+         [dependencies]\nfixture-dependency = { path = '../libraries/external-dependency' }\n\
+         standalone = { path = '../standalone' }\n",
     )
     .unwrap();
     std::fs::write(cargo.join("src/lib.rs"), "pub fn fixture() {}").unwrap();

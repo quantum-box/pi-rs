@@ -2074,9 +2074,10 @@ from a denied project to a trusted session resumes deferred preparation
 before the terminal starts its extension worker. After `/resume`, these
 commands run from the admitted destination so Cargo discovers that session's
 configuration even if the CLI originally started in a different directory.
-When user packages are configured, a project or ancestor `.cargo/config`
-or `.cargo/config.toml` also requires a trust decision, even in a project
-without `.pi`. As with `.agents/skills`, the global home is excluded from
+When user packages are configured, a project or ancestor `.cargo/config`,
+`.cargo/config.toml`, [`rust-toolchain` or `rust-toolchain.toml`](https://rust-lang.github.io/rustup/overrides.html#the-toolchain-file)
+also requires a trust decision, even without `.pi`.
+As with `.agents/skills`, the global home is excluded from
 this scan. This extends [Pi's resource check](https://github.com/earendil-works/pi/blob/25340f2f7705d7c2032de3c85ba65dc0d25359f5/packages/coding-agent/src/core/trust-manager.ts)
 to cover automatic native builds.
 
@@ -2086,6 +2087,8 @@ with a private `CARGO_HOME` for the install. This keeps the launch directory,
 its ancestors and the user's Cargo configuration out of
 [Cargo's configuration search](https://doc.rust-lang.org/cargo/reference/config.html#hierarchical-structure).
 If the root contains `.cargo`, metadata and build commands stop.
+A toolchain override file at the root also stops automatic Cargo
+commands, including registry installs.
 [Registry installs](https://doc.rust-lang.org/cargo/commands/cargo-install.html#configuration-discovery)
 use Cargo's user-level configuration lookup in that private home. Offline
 preparation can reuse an external registry index, downloaded crates and Git
@@ -2106,9 +2109,12 @@ build excludes [development dependencies](https://doc.rust-lang.org/cargo/refere
 and test, benchmark and example targets. Inspection does not fetch registry
 crates for other platforms or tests. A local path in this scan resolving
 into the denied project stops preparation before compilation, even for
-optional or platform-specific dependencies. This check does not sandbox
-build scripts from an approved source. Explicit package management and
-the Rust SDK retain their own permission rules.
+optional or platform-specific dependencies. Cargo must be able to read
+metadata for each visited workspace. If a workspace cannot be loaded
+(for example, a member's test fixture is missing), automatic preparation
+stops even if a parent crate could build that library alone. This check
+does not sandbox build scripts from an approved source. Explicit package
+management and the Rust SDK retain their own permission rules.
 
 On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered

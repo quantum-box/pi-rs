@@ -1881,8 +1881,12 @@ fn isolated_cargo(
     admit_user_package_preparation(args, &home)?;
     let root = home.ancestors().last().expect("absolute Cargo home");
     admit_user_package_preparation(args, root)?;
-    if !registry_install {
-        match root.join(".cargo").symlink_metadata() {
+    // rustup chooses a toolchain before Cargo handles even an install.
+    let config_paths = ["rust-toolchain", "rust-toolchain.toml"]
+        .into_iter()
+        .chain((!registry_install).then_some(".cargo"));
+    for name in config_paths {
+        match root.join(name).symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
             Ok(_) => {
