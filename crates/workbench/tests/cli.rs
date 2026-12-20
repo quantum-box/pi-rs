@@ -16005,13 +16005,24 @@ fn qwen_relay_print_request(
 }
 
 fn qwen_relay_print_request_with_command(
-    mut command: Command,
+    command: Command,
     flags: &[&str],
     listener: TcpListener,
     advertised: &[&str],
 ) -> (String, Option<String>, Value) {
-    let models: Vec<_> = advertised.iter().map(|id| json!({"id":id})).collect();
-    let catalog = json!({"data":models}).to_string();
+    qwen_relay_print_request_with_catalog(command, flags, listener, Some(advertised))
+}
+
+fn qwen_relay_print_request_with_catalog(
+    mut command: Command,
+    flags: &[&str],
+    listener: TcpListener,
+    advertised: Option<&[&str]>,
+) -> (String, Option<String>, Value) {
+    let catalog = advertised.map(|ids| {
+        let models: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+        json!({"data":models}).to_string()
+    });
     let server = std::thread::spawn(move || {
         handle_proxy_requests(listener, |mut socket, mut reader, first| {
             let mut length = 0;
@@ -16028,7 +16039,9 @@ fn qwen_relay_print_request_with_command(
                     }
                 }
             }
-            if first.starts_with("GET /v1/models ") {
+            if first.starts_with("GET /v1/models ")
+                && let Some(catalog) = &catalog
+            {
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{catalog}", catalog.len()).unwrap();
                 return None;
             }
@@ -16423,24 +16436,106 @@ fn qwen_token_plan_rpc_new_session_uses_listed_relay_catalog() {
 }
 
 #[test]
-fn qwen_token_plan_rpc_new_session_replaces_removed_implicit_relay_model() {
+fn qwen_token_plan_print_uses_the_confirmed_implicit_relay_default() {
+    let provider = "qwen-token-plan-individual";
+    let preferred = "qwen3.8-max";
+    let alternate = "QWEN3.8-MAX";
+    let replacement = "qwen4-max";
+    for (advertised, separate_auth, expected, max_tokens, effort) in [
+        (Some(&[replacement][..]), false, replacement, 16_384, "high"),
+        (Some(&[alternate][..]), false, alternate, 8192, "xhigh"),
+        (None, false, preferred, 8192, "xhigh"),
+        (Some(&[alternate][..]), true, preferred, 8192, "xhigh"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let mut preferred_override = json!({"maxTokens":8192});
+        let token = if separate_auth {
+            let token = "Bearer fixture-alternate";
+            preferred_override["headers"] = json!({"Authorization":token});
+            token
+        } else {
+            "Bearer fixture"
+        };
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{
+                "baseUrl":base, "apiKey":"fixture",
+                "modelOverrides":{
+                    (preferred):preferred_override,
+                    (replacement):{"maxTokens":16_384}
+                }
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider, "modelThinkingLevels":{
+                (format!("{provider}/{preferred}")):"high",
+                (format!("{provider}/{replacement}")):"high"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let (_, authorization, body) = qwen_relay_print_request_with_catalog(
+            relay_fixture_cli(root.path(), false),
+            &[],
+            listener,
+            advertised,
+        );
+        assert_eq!(authorization.as_deref(), Some(token));
+        assert_eq!(body["model"], expected, "{body}");
+        assert_eq!(body["max_tokens"], max_tokens, "{body}");
+        assert_eq!(body["reasoning_effort"], effort, "{body}");
+    }
+}
+
+#[test]
+fn qwen_token_plan_rpc_new_session_refreshes_the_implicit_relay_model() {
     let provider = "qwen-token-plan-individual";
     let current = "qwen4-max";
-    for (initial, explicit, scope, expected) in [
-        ("qwen3.8-max", false, &["qwen3.8-max", current][..], current),
-        ("relay-only", false, &["relay-only"][..], current),
+    let preferred = "qwen3.8-max";
+    let alternate = "QWEN3.8-MAX";
+    for (initial, explicit, scope, advertised, expected) in [
         (
-            "qwen3.8-max",
-            true,
-            &["qwen3.8-max", current][..],
-            "qwen3.8-max",
+            preferred,
+            false,
+            &[preferred, current][..],
+            current,
+            current,
         ),
+        ("relay-only", false, &["relay-only"][..], current, current),
+        (
+            preferred,
+            true,
+            &[preferred, current][..],
+            current,
+            preferred,
+        ),
+        (preferred, false, &[][..], alternate, alternate),
+        (preferred, true, &[][..], alternate, preferred),
     ] {
         let root = tempfile::tempdir().unwrap();
         let enabled_models: Vec<_> = scope.iter().map(|id| format!("{provider}/{id}")).collect();
         std::fs::write(
             root.path().join("settings.json"),
-            json!({"defaultProvider":provider, "enabledModels":enabled_models}).to_string(),
+            json!({
+                "defaultProvider":provider, "enabledModels":enabled_models,
+                "modelThinkingLevels":{(format!("{provider}/{preferred}")):"high"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("models.json"),
+            json!({"providers":{(provider):{"modelOverrides":{
+                (preferred):{"maxTokens":8192},
+                (alternate):{"contextWindow":900_000}
+            }}}})
+            .to_string(),
         )
         .unwrap();
 
@@ -16449,10 +16544,12 @@ fn qwen_token_plan_rpc_new_session_replaces_removed_implicit_relay_model() {
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let server = qwen_relay_catalog_fixture(
-            listener,
-            vec![Some(vec![initial, current]), Some(vec![current])],
-        );
+        let mut catalogs = Vec::new();
+        if !explicit || !scope.is_empty() {
+            catalogs.push(Some(vec![initial, current]));
+        }
+        catalogs.push(Some(vec![advertised]));
+        let server = qwen_relay_catalog_fixture(listener, catalogs);
         let mut command = relay_fixture_cli(root.path(), false);
         command.args([
             "--mode",
@@ -16500,7 +16597,7 @@ fn qwen_token_plan_rpc_new_session_replaces_removed_implicit_relay_model() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|model| model["provider"] == provider && model["id"] == current),
+                .any(|model| model["provider"] == provider && model["id"] == advertised),
             "{listed}"
         );
         let new = rpc("new", "new_session");
@@ -16508,6 +16605,11 @@ fn qwen_token_plan_rpc_new_session_replaces_removed_implicit_relay_model() {
         let after = rpc("after", "get_state");
         assert_eq!(after["data"]["model"]["provider"], provider, "{after}");
         assert_eq!(after["data"]["model"]["id"], expected, "{after}");
+        if expected == alternate {
+            assert_eq!(after["data"]["model"]["maxTokens"], 8192, "{after}");
+            assert_eq!(after["data"]["model"]["contextWindow"], 900_000, "{after}");
+            assert_eq!(after["data"]["thinkingLevel"], "xhigh", "{after}");
+        }
 
         drop(input);
         let output = child.wait_with_output().unwrap();

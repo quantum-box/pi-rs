@@ -3044,19 +3044,24 @@ impl Cli {
         {
             self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
         }
+        // The confirmed list can replace an implicit startup model or change its request ID.
+        let implicit_relay_default = (configured_model.is_none()
+            && self.cli_selection.is_none()
+            && fallback.provider == provider
+            && fallback.endpoint == self.endpoint_for(&provider)
+            && model_selection::keeps_relay_catalog(self, &provider)
+            && self.advertised_models(&provider).is_some())
+        .then(|| {
+            fallback
+                .relay_model_override
+                .as_ref()
+                .map_or(fallback.model.as_str(), |alias| alias.saved.as_str())
+        });
+        let available_implicit_model = implicit_relay_default
+            .and_then(|model| model_selection::available_catalog_model(self, &provider, model));
         let unavailable_default = configured_model
             .filter(|model| !degraded && self.saved_model_is_missing(&provider, model))
-            .or_else(|| {
-                // The catalog can also invalidate the implicitly selected startup model.
-                (configured_model.is_none()
-                    && self.cli_selection.is_none()
-                    && fallback.provider == provider
-                    && fallback.endpoint == self.endpoint_for(&provider)
-                    && model_selection::is_qwen_token_plan(&provider)
-                    && model_selection::available_catalog_model(self, &provider, &fallback.model)
-                        .is_none())
-                .then_some(fallback.model.as_str())
-            });
+            .or(implicit_relay_default.filter(|_| available_implicit_model.is_none()));
         let (custom_fallback, preferred_fallback) = unavailable_default
             .map_or((None, None), |id| {
                 self.saved_model_fallbacks(&provider, id, &mut catalogs)
@@ -3100,8 +3105,15 @@ impl Cli {
                     || self.explicit_endpoint_for(&provider).is_some())
                 && self.saved_model_route_available(&provider, model)
         });
-        let relay_model_override =
-            verified_model.and_then(|saved| self.qwen_relay_alias(&provider, saved));
+        let relay_model_override = verified_model
+            .and_then(|saved| self.qwen_relay_alias(&provider, saved))
+            .or_else(|| {
+                self.relay_model_override(
+                    &provider,
+                    implicit_relay_default?,
+                    available_implicit_model?,
+                )
+            });
         let advertised_model = relay_model_override
             .as_ref()
             .map(|alias| alias.advertised.as_str());
@@ -3111,7 +3123,13 @@ impl Cli {
         } else {
             verified_model
                 .map(|model| advertised_model.unwrap_or(model).to_owned())
-                .or_else(|| keep_fallback.then(|| fallback.model.clone()))
+                .or_else(|| {
+                    keep_fallback.then(|| {
+                        available_implicit_model
+                            .unwrap_or(&fallback.model)
+                            .to_owned()
+                    })
+                })
                 .or_else(|| {
                     let models = preferred_fallback
                         .as_deref()
@@ -4241,7 +4259,33 @@ async fn execute(
         .filter_map(|catalog| args.complete_catalog(catalog, 0))
         .collect();
     let saved_model = saved_relay_default.as_deref().unwrap_or(&saved_model);
-    let unavailable_default = if retired_default {
+    let implicit_relay_default = if needs_default_model
+        && !args.model_explicit
+        && model_selection::keeps_relay_catalog(&args, &args.provider)
+        && args.advertised_models(&args.provider).is_some()
+    {
+        catalogs
+            .iter()
+            .find(|catalog| catalog.provider == args.provider)
+            .and_then(|catalog| {
+                model_selection::default_for_provider(&args.provider, &catalog.models)
+            })
+            .cloned()
+    } else {
+        None
+    };
+    let implicit_relay_default = implicit_relay_default.as_deref();
+    let implicit_relay_model = implicit_relay_default
+        .and_then(|model| model_selection::available_catalog_model(&args, &args.provider, model));
+    let implicit_relay_alias =
+        implicit_relay_default
+            .zip(implicit_relay_model)
+            .and_then(|(saved, advertised)| {
+                args.relay_model_override(&args.provider, saved, advertised)
+            });
+    let unavailable_default = if implicit_relay_default.is_some() {
+        implicit_relay_model.is_none()
+    } else if retired_default {
         args.saved_model_is_missing(&args.provider, saved_model)
     } else {
         starts_model_session
@@ -4252,7 +4296,11 @@ async fn execute(
             )
     };
     let (custom_fallback, preferred_fallback) = if unavailable_default {
-        args.saved_model_fallbacks(&args.provider, saved_model, &mut catalogs)
+        args.saved_model_fallbacks(
+            &args.provider,
+            implicit_relay_default.unwrap_or(saved_model),
+            &mut catalogs,
+        )
     } else {
         (None, None)
     };
@@ -4385,7 +4433,7 @@ async fn execute(
         .cloned();
         let selected = if selected.is_none()
             && can_select_automatically
-            && (unavailable_default
+            && ((unavailable_default && !needs_default_model)
                 || (args.settings.string("defaultProvider").is_none()
                     && args.settings.string("defaultModel").is_none()))
         {
@@ -4447,6 +4495,14 @@ async fn execute(
         }
     }
 
+    if let Some(alias) = implicit_relay_alias
+        && alias.provider == args.provider.id()
+        && alias.saved == args.model
+    {
+        args.model.clone_from(&alias.advertised);
+        args.model_is_literal = true;
+        args.model_profiles.relay_model_override = Some(alias);
+    }
     args.bind_initial_model_endpoint();
     if !args.thinking_explicit {
         args.apply_model_thinking_defaults();

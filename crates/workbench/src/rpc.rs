@@ -6620,11 +6620,6 @@ mod tests {
         launch.provider = provider.clone();
         launch.endpoint = launch.model_profiles.endpoint(&provider).into();
         launch.model = CURRENT.into();
-        let mut catalog =
-            Catalog::static_models(&launch, provider, vec![CURRENT.into(), ADVERTISED.into()]);
-        catalog.advertised_models = Some(catalog.models.clone());
-        launch.remember_advertised_models(restorable_catalog(&launch, &catalog, 1).unwrap());
-
         let cases = [
             (
                 vec![format!("{PROVIDER}/{ORIGINAL}:low")],
@@ -6657,15 +6652,37 @@ mod tests {
                 393_216,
             ),
         ];
-        for (index, (patterns, recorded, level, max_tokens)) in cases.into_iter().enumerate() {
+        let with_literal_suffix = (
+            vec![
+                format!("{PROVIDER}/{ORIGINAL}:medium"),
+                format!("{PROVIDER}/{ADVERTISED}:low"),
+            ],
+            ORIGINAL,
+            "medium",
+            8192,
+        );
+        let cases = cases.into_iter().map(|case| (case, false))
+            .chain([(with_literal_suffix, true)]);
+        for (index, ((patterns, recorded, level, max_tokens), literal_suffix)) in cases.enumerate() {
             let mut args = launch.clone();
             args.session = root.path().join(format!("first-listing-{index}.jsonl"));
+            let mut listed = vec![CURRENT.into(), ADVERTISED.into()];
+            if literal_suffix {
+                listed.push(format!("{ADVERTISED}:low"));
+            }
+            let mut catalog = Catalog::static_models(&args, provider.clone(), listed);
+            catalog.advertised_models = Some(catalog.models.clone());
+            args.remember_advertised_models(restorable_catalog(&args, &catalog, 1).unwrap());
             let patterns = std::iter::once(format!("{PROVIDER}/{CURRENT}"))
                 .chain(patterns)
                 .collect();
             let warnings = args.resolve_model_scope(patterns, std::slice::from_ref(&catalog));
             assert!(warnings.is_empty(), "{warnings:?}");
             assert_eq!(args.model_scope[1].model, ADVERTISED);
+            if literal_suffix {
+                assert_eq!(args.model_scope[2].model, format!("{ADVERTISED}:low"));
+                assert!(args.model_scope[2].thinking.is_none());
+            }
 
             let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
                 .unwrap()

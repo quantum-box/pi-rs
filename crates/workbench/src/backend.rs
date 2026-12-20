@@ -3123,8 +3123,7 @@ async fn run_worker(
         if let Some((selected, adapter, reported_thinking)) = adopted {
             args = selected;
             model_reports_thinking = reported_thinking;
-            runtime.refresh_read_image_policy(&args);
-            runtime.provider = adapter;
+            runtime.adopt_model(&args, adapter);
         }
         for execution in completed_shells {
             let recorded = match run_session.as_mut() {
@@ -5258,6 +5257,169 @@ fn initialize_queue_modes_from_settings(
 mod relay_live_model_tests {
     use super::*;
     use clap::Parser;
+
+    #[tokio::test]
+    async fn codemode_finds_the_retired_qwen_model_after_a_live_switch() {
+        use pi_rs::{Message, Model, ModelEvent, ModelRequest, ModelStream, ToolCall};
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const RETIRED: &str = "qwen4-max-preview";
+
+        struct LookupModel {
+            first_request: AtomicBool,
+            call_id: &'static str,
+            expected: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl Model for LookupModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let mut events = Vec::new();
+                let calls = if self.first_request.swap(false, Ordering::SeqCst) {
+                    assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+                    let provider = json!(PROVIDER);
+                    let id = json!(RETIRED);
+                    let code = format!(
+                        "const m = await models.getModelOfType('chat', {provider}, {id}); \
+                         text(m ? [m.id, m.input.join(','), m.maxTokens].join(':') : 'missing');"
+                    );
+                    vec![ToolCall {
+                        id: self.call_id.into(),
+                        name: "codemode".into(),
+                        arguments: json!({"code": code}).to_string(),
+                    }]
+                } else {
+                    assert!(
+                        request
+                            .messages
+                            .iter()
+                            .rev()
+                            .find_map(|message| match message {
+                                Message::Tool { content, .. } => Some(content),
+                                _ => None,
+                            })
+                            .is_some_and(|content| content.contains(self.expected)),
+                        "{:?}",
+                        request.messages
+                    );
+                    events.push(Ok(ModelEvent::Text("done".into())));
+                    vec![]
+                };
+                events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        async fn lookup(
+            runtime: &runtime::Runtime,
+            args: &Cli,
+            session: &mut Session,
+            call_id: &'static str,
+            expected: &'static str,
+        ) {
+            let model = LookupModel {
+                first_request: AtomicBool::new(true),
+                call_id,
+                expected,
+            };
+            let agent = pi_rs::Agent {
+                model: &model,
+                ..runtime.agent(args, session)
+            };
+            let (_tx, mut inputs) = mpsc::channel(1);
+            let answer = agent
+                .run(
+                    session,
+                    Some("look up the retired model".into()),
+                    &mut inputs,
+                    &CancellationToken::new(),
+                    &mut |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(answer, "done");
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from([
+            "pi",
+            "--offline",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-context-files",
+            "--extension",
+            "builtin:codemode",
+            "--tools",
+            "codemode",
+        ]);
+        args.workspace = workspace.path().to_owned();
+        args.model_profiles = super::super::model_profiles::Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": "http://127.0.0.1:1/v1",
+                "apiKey": "fixture-key"
+            }}
+        }))
+        .unwrap();
+        args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.model = "qwen4-max".into();
+        args.remember_initial_selection();
+        args.remember_advertised_models(super::super::CompleteCatalog {
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+            ollama_scope: None,
+            qwen_configuration: Some(args.qwen_catalog_configuration()),
+            models: Some(vec![args.model.clone(), RETIRED.into()]),
+            generation: 0,
+        });
+
+        let mut runtime = runtime::configure(&args, false).await.unwrap();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        args.record_automatic_model_selection(&mut session).unwrap();
+        lookup(&runtime, &args, &mut session, "before-switch", "missing").await;
+
+        let selected = args
+            .prepare_model_change(
+                args.provider.clone(),
+                RETIRED.into(),
+                Some("low".into()),
+                pi_rs::ModelSelectSource::Cycle,
+                super::super::ModelChangeMode::Live,
+            )
+            .unwrap();
+        let live = LiveModelRun::new(&args, false, session.session_id(), None);
+        let run_id = live.id;
+        let state = Mutex::new(ControlState {
+            live_model: Some(live),
+            ..Default::default()
+        });
+        let request = terminal_live_model_request(Uuid::new_v4(), &selected);
+        let Request::SelectLiveModel(request) = serde_json::from_value(request).unwrap() else {
+            panic!("expected live model request");
+        };
+        assert!(
+            select_live_model(&state, run_id, request, None)
+                .await
+                .unwrap()
+        );
+        let live = state.into_inner().unwrap().live_model.unwrap();
+        let snapshot = Mutex::new(SessionSnapshot::from_session(&session, false));
+        let (selected, adapter, _) =
+            settle_live_model(live, &args, &snapshot, Some(&mut session)).unwrap();
+        assert_eq!(selected.model, RETIRED);
+        runtime.adopt_model(&selected, adapter);
+
+        lookup(
+            &runtime,
+            &selected,
+            &mut session,
+            "after-switch",
+            "qwen4-max-preview:text,image:393216",
+        )
+        .await;
+    }
 
     #[tokio::test]
     async fn qwen_live_thinking_preserves_history_and_request_settings_in_both_modes() {

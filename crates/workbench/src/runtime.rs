@@ -419,8 +419,12 @@ impl Runtime {
             limits: effective_limits(args),
         }
     }
-    pub(super) fn refresh_read_image_policy(&self, args: &Cli) {
+    pub(super) fn adopt_model(&mut self, args: &Cli, provider: super::image_policy::WorkbenchModel) {
+        self.provider = provider;
         set_read_image_policy(&self.read_image_model, args, &args.provider, &args.model);
+        if let Some(operations) = &self.operation_models {
+            operations.update_chat_model(args, &args.provider, &args.model);
+        }
     }
 
     pub(super) fn live_tool_model_context(
@@ -430,11 +434,15 @@ impl Runtime {
     ) -> impl FnMut(&Cli, &str, &str, Option<&str>) + use<> {
         let shell = self.shell.clone();
         let policy = self.read_image_model.clone();
+        let operations = self.operation_models.clone();
         let mut context = shell_session_context(args, session);
         let external_id = session.external_session_id();
         move |args, provider, model, thinking| {
             if let Some(provider) = args.model_profiles.provider(provider) {
                 set_read_image_policy(&policy, args, &provider, model);
+                if let Some(operations) = &operations {
+                    operations.update_chat_model(args, &provider, model);
+                }
             }
             context.provider = provider.into();
             context.model = model.into();
@@ -888,9 +896,9 @@ impl Runtime {
     }
 
     pub fn configure_model_options(&mut self, args: &Cli, reported: bool) -> Result<()> {
-        self.provider = model_client(args, reported, true)?;
-        self.provider.mcp_catalog = Some(self.catalog.clone());
-        self.refresh_read_image_policy(args);
+        let mut provider = model_client(args, reported, true)?;
+        provider.mcp_catalog = Some(self.catalog.clone());
+        self.adopt_model(args, provider);
         Ok(())
     }
     async fn session_lifecycle_failed(

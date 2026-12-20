@@ -1572,6 +1572,8 @@ impl Entry {
 #[derive(Clone)]
 pub(super) struct Operations {
     args: Cli,
+    // The registered Code Mode tool and the runtime share the active chat route.
+    chat_args: Arc<RwLock<Option<Arc<Cli>>>>,
     http: Arc<RwLock<HttpOptions>>,
 }
 
@@ -1588,6 +1590,7 @@ impl Operations {
         let http = Self::http_options(args, Self::http_client(args, true)?)?;
         Ok(Self {
             args: args.clone(),
+            chat_args: Default::default(),
             http: Arc::new(RwLock::new(http)),
         })
     }
@@ -1597,6 +1600,7 @@ impl Operations {
         let http = Self::http_options(&args, client).unwrap();
         Self {
             args,
+            chat_args: Default::default(),
             http: Arc::new(RwLock::new(http)),
         }
     }
@@ -1614,6 +1618,14 @@ impl Operations {
         let http = Self::http_options(args, Self::http_client(args, true)?)?;
         *self.http.write().expect("model operation HTTP options") = http;
         Ok(())
+    }
+
+    pub(super) fn update_chat_model(&self, args: &Cli, provider: &Provider, model: &str) {
+        let mut selected = args.clone();
+        selected.endpoint = args.endpoint_for(provider).to_owned();
+        selected.provider = provider.clone();
+        selected.model = model.to_owned();
+        *self.chat_args.write().expect("model operation chat route") = Some(Arc::new(selected));
     }
 
     fn current_http(&self) -> HttpOptions {
@@ -2512,28 +2524,31 @@ impl Operations {
         selected: Option<&str>,
         available: bool,
     ) -> Vec<Value> {
-        let profiles = &self.args.model_profiles;
+        let chat_args = self
+            .chat_args
+            .read()
+            .expect("model operation chat route")
+            .clone();
+        let args = chat_args.as_deref().unwrap_or(&self.args);
+        let profiles = &args.model_profiles;
         let mut entries = Vec::new();
         for candidate in profiles
             .providers()
             .filter(|candidate| provider.is_none_or(|name| name == candidate.id()))
         {
             let mut ids = profiles.model_ids(&candidate);
-            if candidate == self.args.provider
-                && !self.args.model.is_empty()
-                && !ids.contains(&self.args.model)
-            {
-                ids.push(self.args.model.clone());
+            if candidate == args.provider && !args.model.is_empty() && !ids.contains(&args.model) {
+                ids.push(args.model.clone());
             }
             for id in ids
                 .into_iter()
                 .filter(|id| selected.is_none_or(|selected| selected == id))
             {
-                if available && self.args.connect_provider(&candidate, Some(&id)).is_err() {
+                if available && args.connect_provider(&candidate, Some(&id)).is_err() {
                     continue;
                 }
                 let adapter = profiles.model_adapter(&candidate, &id);
-                let metadata = self.args.model_metadata(&candidate, &id);
+                let metadata = args.model_metadata(&candidate, &id);
                 let mut detail = pi_rs::ollama::ModelDetails::default();
                 if let Some(metadata) = &metadata {
                     metadata.apply(adapter, &mut detail);

@@ -588,10 +588,14 @@ the history has no recorded thinking level, restoration can use the saved
 model's configured level. Explicit RPC
 selection uses the advertised ID's
 own settings. A scope that excludes the saved model can select another model.
-When a confirmed Qwen relay listing drops the implicit startup choice,
-RPC `new_session` selects an available model from the scope. An explicit
-`--model` keeps its selection. Code Mode reports the selected relay model's
-input types and limits using the same route as inference.
+When a confirmed Qwen relay listing drops the implicit provider default,
+startup and RPC `new_session` select an available scoped model or fall back
+to the provider's relay catalog. If the listing supplies a single spelling of
+the implicit default on the same route, requests use that spelling and retain
+the original model's settings as a fallback. Before a list is confirmed, startup
+can still use the bundled default. An explicit `--model` keeps its selection.
+Code Mode reports the selected relay model's input types and limits using
+the same route as inference, including after a live model switch.
 RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace, endpoint, and model,
@@ -608,7 +612,9 @@ list, cycling uses the scope resolved from configured and bundled models.
 Cycling in either direction follows scope order and stays on the current
 model when it is the sole candidate. If a Qwen relay lists one matching ID
 with different casing, cycling uses that spelling when both IDs share the
-listing's route. The scope position and thinking suffix still apply. The advertised ID's settings
+listing's route. The scope position and thinking suffix still apply. An exact
+model ID ending in `:low` remains distinct from a thinking suffix on a
+different choice. The advertised ID's settings
 take precedence, with the original ID's settings as a fallback. When a live
 selection takes effect, image reads and queued images use that selection's
 resize limits during the same run. An explicit selection clears the alias.

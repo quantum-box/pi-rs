@@ -1770,28 +1770,29 @@ fn retired_scope_alias(
         return None;
     }
 
-    let patterns = &args.model_scope_patterns;
-    let references = patterns.iter().map(|pattern| {
-        let reference = unqualified(pattern, provider.id());
-        thinking_suffix(reference).map_or(reference, |(id, _)| id)
-    });
-    // The relay's exact spelling owns its settings when explicitly in scope.
-    if references.clone().any(|id| id == model)
-        || !references.clone().any(|id| id.eq_ignore_ascii_case(model))
-    {
-        return None;
-    }
-
-    // The first catalog can already have normalized the literal scope ID.
-    // Recover it only if its pattern actually contributed this choice.
+    // Resolve the full pattern before interpreting any thinking suffix.
+    // Another model can have a literal ID such as "model:low".
     let catalogs = catalogs.get_or_insert_with(|| cached_catalogs(args));
-    let (_, saved) = patterns.iter().zip(references).find(|(pattern, _)| {
-        scoped_choices([pattern.as_str()], catalogs)
+    let mut references = args.model_scope_patterns.iter().filter_map(|pattern| {
+        let pattern = pattern.trim();
+        let applies = scoped_choices([pattern], catalogs)
             .0
             .iter()
-            .any(|candidate| candidate.provider == *provider && candidate.model == *model)
-    })?;
-    if !saved.eq_ignore_ascii_case(model) {
+            .any(|candidate| candidate.provider == *provider && candidate.model == *model);
+        if !applies {
+            return None;
+        }
+        let id = unqualified(pattern, provider.id());
+        Some(if id.eq_ignore_ascii_case(model) {
+            id
+        } else {
+            thinking_suffix(id).map_or(id, |(base, _)| base)
+        })
+    });
+    // The first match owns the scope position. A separate exact reference
+    // still gives the advertised spelling priority over a folded alias.
+    let saved = references.next()?;
+    if !saved.eq_ignore_ascii_case(model) || saved == model || references.any(|id| id == model) {
         return None;
     }
     args.qwen_relay_alias(provider, saved)
