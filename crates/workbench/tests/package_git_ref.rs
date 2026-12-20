@@ -182,19 +182,41 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     git(&repo, &["commit", "--quiet", "-m", "fixture"]);
     let url = reqwest::Url::from_directory_path(&repo).unwrap();
     let git_source = format!("git:{}#HEAD", url.as_str().trim_end_matches('/'));
-    let dependency = directory.path().join("external-dependency");
-    std::fs::create_dir_all(dependency.join("src")).unwrap();
+    // Only the selected library is part of this build. Its sibling is the
+    // workspace default and depends on the denied project, but is unused.
+    let libraries = directory.path().join("libraries");
+    let dependency = libraries.join("external-dependency");
+    let tools = libraries.join("tools");
+    for path in [&dependency, &tools, &workspace] {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/lib.rs"), "pub struct External;").unwrap();
+    }
+    std::fs::write(
+        libraries.join("Cargo.toml"),
+        "[workspace]\nmembers = ['external-dependency', 'tools']\ndefault-members = ['tools']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = 'denied'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tools.join("Cargo.toml"),
+        "[package]\nname = 'tools'\nversion = '0.1.0'\n\
+         [dependencies]\ndenied = { path = '../../workspace' }\n",
+    )
+    .unwrap();
     std::fs::write(
         dependency.join("Cargo.toml"),
         "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n\
-         [dev-dependencies]\ntest-only = { path = '../absent-test-fixture' }\n",
+         [dev-dependencies]\ntest-only = { path = '../../absent-test-fixture' }\n",
     )
     .unwrap();
-    std::fs::write(dependency.join("src/lib.rs"), "pub struct External;").unwrap();
     std::fs::write(
         cargo.join("Cargo.toml"),
         "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n\
-         [dependencies]\nfixture-dependency = { path = '../external-dependency' }\n",
+         [dependencies]\nfixture-dependency = { path = '../libraries/external-dependency' }\n",
     )
     .unwrap();
     std::fs::write(cargo.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
@@ -256,6 +278,7 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
 #[test]
 fn denied_rpc_workspace_rejects_transitive_cargo_path_dependency() {
     assert_denied_rpc_cargo_source("[dependencies]\nbridge = { path = '../bridge' }\n");
+    assert_denied_rpc_cargo_source("[build-dependencies]\nbridge = { path = '../bridge' }\n");
 }
 
 #[test]

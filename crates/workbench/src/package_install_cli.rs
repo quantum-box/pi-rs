@@ -262,6 +262,7 @@ fn local_overrides(workspace: &Path) -> Result<Vec<PathBuf>> {
 fn collect_cargo_paths(
     policy: &dyn CliPreparation,
     data: &Value,
+    requested: Option<&Path>,
     seen: &mut HashSet<PathBuf>,
     pending: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -269,34 +270,54 @@ fn collect_cargo_paths(
     let workspace = cargo_path(&data["workspace_root"])?;
     policy.check_root(workspace)?;
     policy.check_root(&workspace.join("Cargo.toml"))?;
-    let primary_workspace = seen.is_empty();
-    if primary_workspace {
+    if requested.is_none() {
         pending.extend(local_overrides(workspace)?);
     }
-    for package in data["packages"]
+    // Metadata lists every workspace member. Start with Cargo's selection
+    // for the build, then enter only the packages named by local dependencies.
+    let defaults = data["workspace_default_members"]
         .as_array()
-        .filter(|packages| !packages.is_empty())
-        .ok_or_else(invalid)?
-    {
+        .ok_or_else(invalid)?;
+    let mut matched = false;
+    for package in data["packages"].as_array().ok_or_else(invalid)? {
         let manifest = cargo_path(&package["manifest_path"])?;
-        policy.check_root(manifest)?;
         let directory = manifest.parent().ok_or_else(invalid)?;
+        let selected = match requested {
+            Some(member) => {
+                directory == member || directory.canonicalize().is_ok_and(|p| p == member)
+            }
+            None => defaults.contains(&package["id"]),
+        };
+        if !selected {
+            continue;
+        }
+        matched = true;
+        policy.check_root(manifest)?;
         if !seen.insert(directory.canonicalize()?) {
             continue;
         }
         for target in package["targets"].as_array().ok_or_else(invalid)? {
+            let kinds = target["kind"].as_array().ok_or_else(invalid)?;
+            if kinds.iter().any(|kind| {
+                matches!(kind.as_str(), Some("example" | "test" | "bench"))
+                    || (requested.is_some() && kind == "bin")
+            }) {
+                continue;
+            }
             policy.check_root(cargo_path(&target["src_path"])?)?;
         }
         for dependency in package["dependencies"].as_array().ok_or_else(invalid)? {
-            // A library's dev-dependencies are not inherited by its users.
-            // The package may be distributed without those test fixtures.
-            if !primary_workspace && dependency["kind"] == "dev" {
+            // The normal release build does not build test dependencies.
+            if dependency["kind"] == "dev" {
                 continue;
             }
             if let Some(path) = dependency.get("path").filter(|path| !path.is_null()) {
                 pending.push(cargo_path(path)?.to_owned());
             }
         }
+    }
+    if !matched {
+        return Err(invalid());
     }
     Ok(())
 }
@@ -311,19 +332,20 @@ async fn check_cargo_sources(
 ) -> Result<()> {
     let mut pending = Vec::new();
     let mut seen = HashSet::new();
-    collect_cargo_paths(policy, metadata, &mut seen, &mut pending)?;
+    collect_cargo_paths(policy, metadata, None, &mut seen, &mut pending)?;
     while let Some(directory) = pending.pop() {
         policy.check_root(&directory)?;
         let manifest = directory.join("Cargo.toml");
         policy.check_root(&manifest)?;
-        if seen.contains(&directory.canonicalize()?) {
+        let member = directory.canonicalize()?;
+        if seen.contains(&member) {
             continue;
         }
         let mut command = policy.cargo(false, generation)?;
         cargo_metadata(&mut command, &manifest);
         command.arg("--offline");
         let data: Value = serde_json::from_slice(&runner.run(command).await?)?;
-        collect_cargo_paths(policy, &data, &mut seen, &mut pending)?;
+        collect_cargo_paths(policy, &data, Some(&member), &mut seen, &mut pending)?;
     }
     Ok(())
 }

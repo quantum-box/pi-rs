@@ -2098,15 +2098,17 @@ Before automatically building external user packages from local or Git
 sources for an untrusted project, the CLI checks the workspace root, local
 manifests and target source paths reported by
 [`cargo metadata --no-deps`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html).
-It follows declared local paths transitively, including workspace patch
-and replacement paths. As in [Cargo's dependency rules](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies),
-development dependencies of libraries outside this workspace are not
-inherited. Inspection does not fetch registry crates for other platforms
-or tests. A local path in this scan resolving into the denied project
-stops preparation before compilation, even if that dependency is optional.
-This check does not sandbox build scripts
-from an approved source. Explicit package management and the Rust SDK
-retain their own permission rules.
+Starting with [Cargo's selected packages](https://doc.rust-lang.org/cargo/commands/cargo-build.html#package-selection),
+the CLI follows declared normal and build path dependencies, including
+top-level workspace patch and replacement paths. A dependency on one
+member of another workspace does not select its siblings. The release
+build excludes [development dependencies](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies)
+and test, benchmark and example targets. Inspection does not fetch registry
+crates for other platforms or tests. A local path in this scan resolving
+into the denied project stops preparation before compilation, even for
+optional or platform-specific dependencies. This check does not sandbox
+build scripts from an approved source. Explicit package management and
+the Rust SDK retain their own permission rules.
 
 On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered
