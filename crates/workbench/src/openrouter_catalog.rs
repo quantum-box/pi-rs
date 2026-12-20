@@ -530,8 +530,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
         return;
     }
 
-    let mut catalogs = cached_catalogs(args);
-    let pinned = preserve_resolved_relay_choices(args, &mut catalogs);
+    let pinned = has_scoped_relay(args, &args.model_scope);
     let same_model = |left: &ScopedChoice, right: &ScopedChoice| {
         left.provider == right.provider && left.model == right.model
     };
@@ -541,7 +540,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     let mut patterns_at = vec![Vec::new(); original.len() + 1];
     let mut cursor = 0;
     for pattern in &args.model_scope_patterns {
-        let (resolved, _) = scoped_choices([pattern.as_str()], &catalogs);
+        let resolved = prior_matches(args, pattern);
         let mut slot = None;
         let mut end = cursor;
         for (index, choice) in original.as_slice().iter().enumerate() {
@@ -560,9 +559,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
 
     // Resolve replacements from the full destination catalog. A separate
     // relay pattern may have selected only a partial match for this one.
-    if pinned {
-        catalogs = cached_catalogs(args);
-    }
+    let mut catalogs = cached_catalogs(args);
     let mut models = target.model_profiles.model_ids(&provider);
     models.retain(|model| uses_catalog(&mut target, model));
     let catalog = Catalog::static_models(&target, provider.clone(), models);
@@ -658,57 +655,65 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     true
 }
 
-fn preserve_resolved_relay_choices(args: &Cli, catalogs: &mut [Catalog]) -> bool {
-    if !has_scoped_relay(args, &args.model_scope) {
-        return false;
-    }
-    for catalog in catalogs {
-        if !keeps_relay_catalog(args, &catalog.provider) {
-            continue;
-        }
-        // Only the OpenRouter account changed. Match the original relay IDs
-        // to recover their positions, even when a tag now looks like a level
-        // or vice versa. Cycling checks availability against the live listing.
-        let ids: Vec<_> = args
-            .model_scope
-            .iter()
-            .filter(|choice| choice.provider == catalog.provider)
-            .map(|choice| choice.model.clone())
-            .collect();
-        // A relay without a prior slot must not change which pattern
-        // selected another relay. Unbound patterns use the live listing.
-        *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
-    }
-    true
+fn prior_matches(args: &Cli, pattern: &str) -> Vec<ScopedChoice> {
+    // A workspace or credential change can remove a previously resolved ID.
+    args.model_scope_matches
+        .get(pattern)
+        .into_iter()
+        .flatten()
+        .filter(|prior| {
+            args.model_scope.iter().any(|active| {
+                active.provider == prior.provider && active.model == prior.model
+            })
+        })
+        .cloned()
+        .collect()
 }
 
-fn refreshed_choices(args: &Cli, catalogs: &mut [Catalog]) -> Vec<ScopedChoice> {
-    use super::model_selection::{catalogs_from_references, scoped_choices};
+fn refreshed_choices(args: &mut Cli, catalogs: &mut [Catalog]) -> Vec<ScopedChoice> {
+    use super::model_selection::scoped_choices;
 
-    let patterns = args.model_scope_patterns.iter().map(String::as_str);
-    if !has_scoped_relay(args, &args.model_scope) {
-        return scoped_choices(patterns, catalogs).0;
+    // Use the actual matches, not another lookup by display name. The new
+    // account can change both the model metadata and the provider order.
+    let mut next = std::collections::BTreeMap::new();
+    let mut pinned = Vec::new();
+    for pattern in &args.model_scope_patterns {
+        let mut relays = prior_matches(args, pattern);
+        relays.retain(|choice| keeps_relay_catalog(args, &choice.provider));
+        if relays.is_empty() {
+            next.insert(pattern.clone(), scoped_choices([pattern.as_str()], catalogs).0);
+        } else {
+            pinned.push((pattern, relays));
+        }
     }
 
-    // Identify each pattern's original providers before applying the new
-    // OpenRouter listing. A different pattern can still pick up a new relay
-    // model, even when the two patterns share a partial match.
-    let ids: Vec<_> = args.model_scope.iter().map(ScopedChoice::qualified).collect();
-    let previous = catalogs_from_references(args, &ids);
-    let live: Vec<_> = patterns
-        .clone()
-        .map(|pattern| {
-            let prior = scoped_choices([pattern], &previous).0;
-            (!has_scoped_relay(args, &prior)).then(|| scoped_choices([pattern], catalogs).0)
-        })
-        .collect();
-
-    preserve_resolved_relay_choices(args, catalogs);
-    patterns
-        .zip(live)
-        .flat_map(|(pattern, matches)| {
-            matches.unwrap_or_else(|| scoped_choices([pattern], catalogs).0)
-        })
+    // Resolve unrelated patterns first, while all providers are available.
+    // For a bound pattern only its own relay IDs may match a second time.
+    for (pattern, relays) in pinned {
+        for catalog in catalogs.iter_mut() {
+            if keeps_relay_catalog(args, &catalog.provider) {
+                let ids = relays
+                    .iter()
+                    .filter(|choice| choice.provider == catalog.provider)
+                    .map(|choice| choice.model.clone())
+                    .collect();
+                *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
+            }
+        }
+        let mut matches = scoped_choices([pattern.as_str()], catalogs).0;
+        for choice in relays {
+            if !matches.iter().any(|entry| {
+                entry.provider == choice.provider && entry.model == choice.model
+            }) {
+                matches.push(choice);
+            }
+        }
+        next.insert(pattern.clone(), matches);
+    }
+    args.model_scope_matches = next;
+    args.model_scope_patterns
+        .iter()
+        .flat_map(|pattern| args.model_scope_matches[pattern].iter().cloned())
         .collect()
 }
 

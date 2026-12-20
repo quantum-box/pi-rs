@@ -171,6 +171,9 @@ struct Cli {
     model_scope: Vec<model_selection::ScopedChoice>,
     #[arg(skip)]
     model_scope_patterns: Vec<String>,
+    // Before deduplication, several patterns can own the same cycle slot.
+    #[arg(skip)]
+    model_scope_matches: std::collections::BTreeMap<String, Vec<model_selection::ScopedChoice>>,
     #[arg(skip)]
     selection_events: Vec<pi_rs::LifecycleEvent>,
     #[arg(skip)]
@@ -1402,12 +1405,34 @@ impl Cli {
         patterns: Vec<String>,
         catalogs: &[model_selection::Catalog],
     ) -> Vec<String> {
-        let (scope, warnings) =
-            model_selection::scoped_choices(patterns.iter().map(String::as_str), catalogs);
-        self.model_scope = scope;
+        let warnings = self.set_scope_patterns(patterns, catalogs);
+        self.model_scope.clear();
+        for pattern in &self.model_scope_patterns {
+            for choice in &self.model_scope_matches[pattern] {
+                if !self.model_scope.iter().any(|prior| {
+                    prior.provider == choice.provider && prior.model == choice.model
+                }) {
+                    self.model_scope.push(choice.clone());
+                }
+            }
+        }
+        warnings
+    }
+
+    fn set_scope_patterns(
+        &mut self,
+        mut patterns: Vec<String>,
+        catalogs: &[model_selection::Catalog],
+    ) -> Vec<String> {
+        patterns.retain(|pattern| !pattern.trim().is_empty());
+        let mut warnings = Vec::new();
+        self.model_scope_matches.clear();
+        for pattern in &patterns {
+            let (choices, messages) = model_selection::scoped_choices([pattern.as_str()], catalogs);
+            self.model_scope_matches.insert(pattern.clone(), choices);
+            warnings.extend(messages);
+        }
         self.model_scope_patterns = patterns;
-        self.model_scope_patterns
-            .retain(|pattern| !pattern.trim().is_empty());
         warnings
     }
 
@@ -2677,6 +2702,7 @@ impl Cli {
         if workspace_changed {
             self.discovered_models.clear();
             self.model_scope.clear();
+            self.model_scope_matches.clear();
         } else if proxy_changed || discarded_ollama_catalog {
             let stale_provider = |provider: &Provider| {
                 *provider == Provider::Ollama

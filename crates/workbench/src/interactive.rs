@@ -2259,11 +2259,7 @@ impl View {
             if updated_provider == Some("openrouter") {
                 openrouter_catalog::refresh_model_scope(args, &mut catalogs);
             } else {
-                args.model_scope = super::model_selection::scoped_choices(
-                    args.model_scope_patterns.iter().map(String::as_str),
-                    &catalogs,
-                )
-                .0;
+                args.resolve_model_scope(args.model_scope_patterns.clone(), &catalogs);
             }
         }
         let Some(picker) = &self.picker else {
@@ -4631,6 +4627,9 @@ impl View {
         let mut selected = self.model_choice(args).clone();
         selected.settings = args.settings.clone();
         selected.model_scope.clone_from(&args.model_scope);
+        selected
+            .model_scope_matches
+            .clone_from(&args.model_scope_matches);
         selected
             .complete_catalogs
             .clone_from(&args.complete_catalogs);
@@ -12128,15 +12127,19 @@ fn save_default_model(
     }
     args.settings.set_user_values(&values)?;
     if add_to_scope {
-        if !args.model_scope_patterns.is_empty() && !args.model_scope_patterns.contains(&qualified)
-        {
-            args.model_scope_patterns.push(qualified);
-        }
-        args.model_scope.push(super::model_selection::ScopedChoice {
+        let choice = super::model_selection::ScopedChoice {
             provider: provider.clone(),
             model: model.into(),
             thinking: None,
-        });
+        };
+        if !args.model_scope_patterns.is_empty() {
+            if !args.model_scope_patterns.contains(&qualified) {
+                args.model_scope_patterns.push(qualified.clone());
+            }
+            args.model_scope_matches
+                .insert(qualified, vec![choice.clone()]);
+        }
+        args.model_scope.push(choice);
     }
     Ok(())
 }
@@ -12964,6 +12967,7 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     };
     if enabled.is_empty() {
         args.model_scope_patterns.clear();
+        args.model_scope_matches.clear();
         args.model_scope.clear();
         return;
     }
@@ -13056,7 +13060,7 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         edited.clear();
         selected.clear();
     }
-    args.model_scope_patterns = edited;
+    args.set_scope_patterns(edited, &catalogs);
     args.model_scope = selected;
 }
 
@@ -23854,6 +23858,70 @@ exit {exit}
         assert_eq!(scope(&args), [first, fallback]);
         let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
         assert_eq!(next.qualified(), fallback);
+    }
+
+    #[test]
+    fn terminal_scope_refresh_preserves_the_original_provider_for_a_shared_display_name() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        const OPENAI: &str = "openai/gpt-6.2-sol";
+        const QWEN: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        const QWEN_WITH_LEVEL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openai": {"modelOverrides": {"gpt-6.2-sol": {"name": "family"}}},
+                "qwen-token-plan-individual": {
+                    "baseUrl": "https://relay.example/v1",
+                    "modelOverrides": {"qwen3.6-flash": {"name": "family"}}
+                },
+                "qwen-token-plan": {"baseUrl": "https://other-relay.example/v1"}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(
+            &json!({"openai/gpt-6.2-sol": {}, "qwen/qwen3.6-flash": {}}),
+        ))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openai").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "gpt-6.2-sol".into();
+        let mut view = View {
+            available_models: [
+                QWEN,
+                OPENAI,
+                "openrouter/openai/gpt-6.2-sol",
+                "openrouter/qwen/qwen3.6-flash",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+
+        // The relay comes first in the catalog, but OpenAI comes first in the scope.
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(vec![OPENAI.into(), "family:low".into()], &catalogs);
+        let scope = |args: &Cli| {
+            args.model_scope
+                .iter()
+                .map(ScopedChoice::pattern)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+
+        view.available_models.push("qwen-token-plan/family:low".into());
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
+        assert_eq!(next.pattern(), QWEN_WITH_LEVEL);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
     }
 
     #[test]
