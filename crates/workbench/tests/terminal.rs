@@ -1518,6 +1518,476 @@ fn radius_intro_scopes_runtime_key_to_the_radius_route() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn terminal_project_trust_dispatch_reuses_the_sandboxed_registration() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    for (vote, explicit, saved, fallback, trusted, malformed_native) in [
+        ("yes", None, false, false, true, false),
+        ("no", None, false, false, false, false),
+        ("undecided", None, false, true, false, false),
+        ("error", None, false, true, false, false),
+        ("yes", Some("--no-trust"), false, false, false, false),
+        ("yes", None, true, false, false, false),
+        ("yes", None, false, true, false, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let workspace = root.path().join("workspace");
+        let local = workspace.join(".pi");
+        let log = root.path().join("launches");
+        let session = root.path().join("session.jsonl");
+        let private = root.path().join("private-session-probe");
+        let user_extensions = agent.join("extensions");
+        std::fs::create_dir_all(&user_extensions).unwrap();
+        for directory in [&agent, &user_extensions] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::create_dir_all(local.join("extensions")).unwrap();
+        std::fs::write(&log, "").unwrap();
+        std::fs::write(&private, "private session data\n").unwrap();
+        std::fs::write(local.join("input"), "workspace file\n").unwrap();
+        let canonical = workspace.canonicalize().unwrap();
+        let trust_path = agent.join("trust.json");
+        let native_trust = agent.join("native-project-trust.json");
+        if malformed_native {
+            std::fs::write(&native_trust, b"{").unwrap();
+        }
+        if saved {
+            std::fs::write(
+                &trust_path,
+                json!({(canonical.to_string_lossy()): false}).to_string(),
+            )
+            .unwrap();
+        }
+        let voter = agent.join("extensions/voter");
+        let voter_description = json!({
+            "id":"voter", "dependencies":[], "commands":["confirm"], "tools":[]
+        });
+        let mut vote_response = voter_description.clone();
+        if vote == "error" {
+            vote_response["project_trust_error"] = json!("fixture runtime error");
+        } else {
+            vote_response["project_trust"] =
+                json!({"trusted":vote, "remember":vote == "no" || malformed_native});
+        }
+        let envelope = |value| json!({"version":1, "response":{"Ok":value}});
+        let bytes = format!(
+            r#"#!/bin/bash
+IFS= read -r request || :
+case "$request" in
+  *'"project_trust":{{'*)
+    [[ -z "$PI_TEST_TRUST_LOG" ]] || exit 10
+    case "$request" in *'"session"'*) exit 11 ;; esac
+    case "$request" in *'{workspace}'*) ;; *) exit 12 ;; esac
+    if IFS= read -r _ < '{private}'; then exit 13; fi
+    if IFS= read -r _ < '{input}'; then exit 14; fi
+    if IFS= read -r _ <&9; then exit 15; fi
+    printf '%s\n' '{vote_response}' ;;
+  *'"type":"describe"'*)
+    printf 'voter-describe\n' >> "$PI_TEST_TRUST_LOG"
+    printf '%s\n' '{description}' ;;
+  *'"type":"command"'*)
+    printf 'worker-command\n' >> "$PI_TEST_TRUST_LOG"
+    case "$0" in /private/tmp/pi-trust-*/voter)
+      printf 'worker-staged\n' >> "$PI_TEST_TRUST_LOG" ;;
+    esac
+    printf '%s\n' '{{"version":1,"response":{{"Err":"fixture registration reached worker"}}}}' ;;
+  *) printf '%s\n' '{{"version":1,"response":{{"Ok":null}}}}' ;;
+esac
+"#,
+            workspace = canonical.display(),
+            private = private.display(),
+            input = local.join("input").display(),
+            vote_response = envelope(vote_response),
+            description = envelope(voter_description),
+        );
+        let digest = format!("{:x}", Sha256::digest(bytes.as_bytes()));
+        std::fs::write(&voter, bytes).unwrap();
+        std::fs::set_permissions(&voter, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let project = local.join("extensions/project");
+        let project_description =
+            json!({"id":"project", "dependencies":[], "commands":[], "tools":[]});
+        let mut project_vote = project_description.clone();
+        project_vote["project_trust"] = json!({"trusted":"yes", "remember":true});
+        let project_bytes = format!(
+            r#"#!/bin/bash
+IFS= read -r request || :
+case "$request" in
+  *'"project_trust":{{'*) printf '%s\n' '{project_vote}' ;;
+  *'"type":"describe"'*)
+    printf 'project-describe\n' >> "$PI_TEST_TRUST_LOG"
+    printf '%s\n' '{project_description}' ;;
+  *) printf '%s\n' '{{"version":1,"response":{{"Ok":null}}}}' ;;
+esac
+"#,
+            project_vote = envelope(project_vote),
+            project_description = envelope(project_description),
+        );
+        let project_digest = format!("{:x}", Sha256::digest(project_bytes.as_bytes()));
+        std::fs::write(&project, project_bytes).unwrap();
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&project, agent.join("extensions/workspace-alias")).unwrap();
+        let mcp = local.join("mcp");
+        std::fs::write(
+            &mcp,
+            "#!/bin/bash\nprintf 'project-mcp\\n' >> \"$PI_TEST_TRUST_LOG\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mcp, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(
+            local.join("mcp.json"),
+            json!({"mcpServers":{"fixture":{"command":mcp}}}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            local.join("settings.json"),
+            json!({"packages":[voter]}).to_string(),
+        )
+        .unwrap();
+        let settings_path = agent.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            json!({
+                "extensions":["extensions/workspace-alias", "extensions/voter"],
+                "projectTrustExtensions":[
+                    {"path":"extensions/voter","id":"voter","sha256":digest},
+                    {"path":"extensions/workspace-alias","id":"project","sha256":project_digest}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let inherited = File::open(&private).unwrap();
+        let inherited_fd = inherited.as_raw_fd();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        unsafe {
+            command.pre_exec(move || {
+                if libc::dup2(inherited_fd, 9) < 0 || libc::fcntl(9, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &agent)
+            .env("PI_TEST_TRUST_LOG", &log)
+            .env("TERM", "xterm-256color")
+            .args(["--offline", "--tui-mode", "fullscreen", "--session"])
+            .arg(&session)
+            .args(explicit);
+        let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+        output_until(&mut master, |text| {
+            if fallback {
+                text.contains("Load project configuration?")
+                    && (vote != "error" || text.contains("fixture runtime error"))
+                    && (!malformed_native
+                        || text.contains("Cannot remember native project trust vote:"))
+            } else {
+                assert!(
+                    !text.contains("Load project configuration?"),
+                    "unexpected fallback for {vote}: {text}"
+                );
+                text.contains("Enter to send")
+            }
+        });
+        if fallback {
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
+            assert!(!trust_path.exists());
+            master.write_all(b"\x1b[B\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("Project configuration skipped")
+            });
+        }
+        master.write_all(b"/extension voter confirm\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("fixture registration reached worker")
+                && (!trusted
+                    || std::fs::read_to_string(&log)
+                        .is_ok_and(|record| record.contains("project-mcp")))
+        });
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            log.matches("voter-describe").count(),
+            usize::from(saved || explicit.is_some()),
+            "{vote}: {log}"
+        );
+        assert_eq!(
+            log.matches("project-describe").count(),
+            usize::from(trusted),
+            "{vote}: {log}"
+        );
+        assert_eq!(
+            log.matches("project-mcp").count(),
+            usize::from(trusted),
+            "{vote}: {log}"
+        );
+        assert_eq!(log.matches("worker-command").count(), 1, "{vote}: {log}");
+        assert_eq!(
+            log.matches("worker-staged").count(),
+            usize::from(!saved && explicit.is_none()),
+            "{vote}: {log}"
+        );
+        assert_eq!(agent.join("packages/index.json").exists(), trusted);
+        let remembered = vote == "no" && !saved && !fallback;
+        if remembered {
+            let decisions: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&native_trust).unwrap()).unwrap();
+            let decision = &decisions[canonical.to_string_lossy().as_ref()];
+            assert_eq!(decision["trusted"], false);
+            assert_eq!(decision["workspace"]["path"].as_str(), canonical.to_str());
+            assert!(!trust_path.exists());
+        } else if saved || fallback {
+            let decisions: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&trust_path).unwrap()).unwrap();
+            assert_eq!(decisions[canonical.to_string_lossy().as_ref()], false);
+        } else {
+            assert!(!trust_path.exists());
+        }
+        if malformed_native {
+            assert_eq!(std::fs::read(&native_trust).unwrap(), b"{");
+        } else if !remembered {
+            assert!(!native_trust.exists());
+        }
+        if trusted {
+            let rpc_log = root.path().join("rpc-launches");
+            let mut rpc = Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(&workspace)
+                .env("PI_RS_HOME", &agent)
+                .env("PI_TEST_TRUST_LOG", &rpc_log)
+                .args(["--offline", "--no-session", "--mode", "rpc"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(
+                rpc.stdin.take().unwrap(),
+                "{}",
+                json!({"id":"fixture","type":"get_commands"})
+            )
+            .unwrap();
+            let rpc = rpc.wait_with_output().unwrap();
+            assert!(
+                rpc.status.success(),
+                "{}",
+                String::from_utf8_lossy(&rpc.stderr)
+            );
+            assert!(String::from_utf8_lossy(&rpc.stdout).contains(r#""id":"fixture""#));
+            assert_eq!(
+                std::fs::read_to_string(rpc_log).unwrap(),
+                "voter-describe\n"
+            );
+            assert!(!trust_path.exists());
+        }
+    }
+}
+
+fn terminal_project_trust_prepares_deferred_packages_on_manual_approval() {
+    assert_deferred_package_activation(PackageApproval::Initial);
+}
+
+fn terminal_project_trust_prepares_deferred_packages_on_trusted_resume() {
+    assert_deferred_package_activation(PackageApproval::Saved);
+}
+
+fn terminal_project_trust_defers_cargo_only_resume_until_approval() {
+    assert_deferred_package_activation(PackageApproval::OnResume);
+}
+
+enum PackageApproval {
+    Initial,
+    Saved,
+    OnResume,
+}
+
+fn assert_deferred_package_activation(approval: PackageApproval) {
+    let resume = !matches!(approval, PackageApproval::Initial);
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    let workspace = root.path().join("project");
+    let package = root.path().join("user-package");
+    std::fs::create_dir(&agent).unwrap();
+    std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+    std::fs::write(workspace.join(".pi/settings.json"), b"{}").unwrap();
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::create_dir_all(package.join("prompts")).unwrap();
+    std::fs::write(package.join("prompts/approved-now.md"), "Activated").unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'manual-approval'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    std::fs::write(package.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        serde_json::json!({"packages":[package]}).to_string(),
+    )
+    .unwrap();
+    let destination = root.path().join("destination");
+    let journal = root.path().join("destination.jsonl");
+    let build_context = root.path().join("package-build-context");
+    if resume {
+        // No .pi directory exists here. The worker must validate the snapshot
+        // against the admitted directory even when the session uses an alias.
+        let alias = root.path().join("alias");
+        std::fs::create_dir(&destination).unwrap();
+        std::os::unix::fs::symlink(&destination, &alias).unwrap();
+        for (directory, context) in [(&workspace, "startup"), (&destination, "destination")] {
+            let cargo = directory.join(".cargo");
+            std::fs::create_dir(&cargo).unwrap();
+            std::fs::write(
+                cargo.join("config.toml"),
+                format!("[env]\nPI_TEST_PACKAGE_BUILD_CONTEXT = '{context}'\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            package.join("build.rs"),
+            r#"fn main() {
+    let path = std::env::var_os("PI_TEST_PACKAGE_BUILD_CONTEXT_FILE").unwrap();
+    let context = std::env::var("PI_TEST_PACKAGE_BUILD_CONTEXT")
+        .unwrap_or_else(|_| "<unset>".into());
+    std::fs::write(path, context).unwrap();
+}
+"#,
+        )
+        .unwrap();
+        let mut session = pi_rs::Session::open(&journal).unwrap();
+        session.set_working_directory(&alias).unwrap();
+        session
+            .append_user_with_images("resume-ready".into(), vec![], None)
+            .unwrap();
+        if matches!(approval, PackageApproval::Saved) {
+            std::fs::write(
+                agent.join("trust.json"),
+                serde_json::json!({(destination.canonicalize().unwrap().to_str().unwrap()): true})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+    }
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", &agent)
+        .env("TERM", "xterm-256color")
+        .args(["--offline", "--tui-mode", "fullscreen", "--session"])
+        .arg(root.path().join("session.jsonl"));
+    if resume {
+        command
+            .env("PI_TEST_PACKAGE_BUILD_CONTEXT_FILE", &build_context)
+            .env_remove("PI_TEST_PACKAGE_BUILD_CONTEXT");
+    }
+    let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+    output_until(&mut master, |text| {
+        text.contains("Load project configuration?")
+    });
+    let index = agent.join("packages/index.json");
+    assert!(!index.exists());
+    let ready = if resume {
+        master.write_all(b"\x1b[B\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("Project configuration skipped")
+        });
+        assert!(!index.exists());
+        assert!(!build_context.exists());
+        write!(master, "/resume {}\r", journal.display()).unwrap();
+        if matches!(approval, PackageApproval::OnResume) {
+            output_until(&mut master, |text| {
+                text.contains("Load project configuration?") || index.exists()
+            });
+            assert!(!index.exists());
+            assert!(!build_context.exists());
+            master.write_all(b"\r").unwrap();
+            "Project configuration trusted"
+        } else {
+            "resume-ready"
+        }
+    } else {
+        master.write_all(b"\r").unwrap();
+        "Project configuration trusted"
+    };
+    output_until_with_timeout(&mut master, Duration::from_secs(60), |text| {
+        text.contains(ready) && index.is_file()
+    });
+    if resume {
+        // The index is published after the build script has recorded Cargo's config.
+        assert_eq!(
+            std::fs::read_to_string(&build_context).unwrap(),
+            "destination",
+            "deferred package build after /resume must use the destination Cargo configuration"
+        );
+    }
+    master.write_all(b"/prompts\r").unwrap();
+    output_until(&mut master, |text| text.contains("/approved-now"));
+    if resume {
+        master.write_all(b"/mcp\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("No MCP servers configured.")
+        });
+    }
+}
+
+fn terminal_project_trust_routes_around_a_malformed_native_store() {
+    for default in [None, Some("never")] {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let workspace = root.path().join("workspace");
+        let native = agent.join("native-project-trust.json");
+        let legacy = agent.join("trust.json");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::create_dir_all(workspace.join(".pi")).unwrap();
+        std::fs::write(workspace.join(".pi/settings.json"), b"{}").unwrap();
+        std::fs::write(&native, b"{").unwrap();
+        if let Some(default) = default {
+            std::fs::write(
+                agent.join("settings.json"),
+                serde_json::json!({"defaultProjectTrust":default}).to_string(),
+            )
+            .unwrap();
+        }
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(&workspace)
+            .env("PI_RS_HOME", &agent)
+            .env("TERM", "xterm-256color")
+            .args(["--offline", "--tui-mode", "fullscreen", "--session"])
+            .arg(root.path().join("session.jsonl"));
+        let (mut master, _slave, _process) = spawn_child_pty(&mut command);
+        if default.is_none() {
+            output_until(&mut master, |text| {
+                text.contains("Load project configuration?")
+            });
+            assert!(!legacy.exists());
+            master.write_all(b"\x1b[B\r").unwrap();
+            output_until(&mut master, |text| {
+                text.contains("Project configuration skipped")
+            });
+            let decisions: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&legacy).unwrap()).unwrap();
+            assert_eq!(
+                decisions[workspace.canonicalize().unwrap().to_str().unwrap()],
+                false
+            );
+        } else {
+            output_until(&mut master, |text| {
+                assert!(!text.contains("Load project configuration?"), "{text}");
+                text.contains("Enter to send")
+            });
+            assert!(!legacy.exists());
+        }
+        assert_eq!(std::fs::read(&native).unwrap(), b"{");
+    }
+}
+
 fn package_config_picker_saves_only_the_selected_scope() {
     let temp = tempfile::tempdir().unwrap();
     let agent = temp.path().join("agent");
@@ -7340,10 +7810,15 @@ fn terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload(
     }
 }
 
-fn start_blocked_image_reload(root: &std::path::Path, master: &mut File) {
+fn start_blocked_image_reload(
+    root: &std::path::Path,
+    package_root: &std::path::Path,
+    master: &mut File,
+) {
     use std::os::unix::fs::PermissionsExt;
 
-    let package = root.join("reload-package.sh");
+    // A user-configured package must be outside the untrusted workspace.
+    let package = package_root.join("reload-package.sh");
     std::fs::write(
         &package,
         r#"#!/bin/sh
@@ -7429,12 +7904,13 @@ fn external_editor_replays_saved_images_once_on_the_main_screen() {
 
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
     let root = tempfile::tempdir().unwrap();
+    let package_root = tempfile::tempdir().unwrap();
     let (mut master, _slave, process, _) =
         spawn_image_terminal(root.path(), "fullscreen", "iterm2", true);
     output_until(&mut master, |text| {
         text.contains(ITERM_IMAGE) && text.contains("Enter to send")
     });
-    start_blocked_image_reload(root.path(), &mut master);
+    start_blocked_image_reload(root.path(), package_root.path(), &mut master);
     let home = root.path().join("home");
     output_until(&mut master, |_| home.join("probe-started").exists());
     assert_eq!(
@@ -7453,6 +7929,7 @@ fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
 
 fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     let root = tempfile::tempdir().unwrap();
+    let package_root = tempfile::tempdir().unwrap();
     let (mut master, slave, mut process, _) =
         spawn_image_terminal(root.path(), "regular", "iterm2", true);
     output_until(&mut master, |text| {
@@ -7471,7 +7948,7 @@ fn terminal_image_interrupt_during_reload_keeps_regular_transcript() {
     let cooked_flags = libc::ICANON | libc::ECHO;
     assert_eq!(terminal_flags() & cooked_flags, 0);
 
-    start_blocked_image_reload(root.path(), &mut master);
+    start_blocked_image_reload(root.path(), package_root.path(), &mut master);
     let home = root.path().join("home");
     let erased = std::cell::Cell::new(false);
     let record_erase = |text: &str| {
@@ -13768,6 +14245,8 @@ enum SuspendTrigger {
 fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
     const TOKEN: &str = "test-suspend-resume-token";
     let root = tempfile::tempdir().unwrap();
+    let workspace = root.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
     let report_resume = osc_test_mount_supported(&root.path().canonicalize().unwrap());
     let home = root.path().join("home");
     let mut master_fd = -1;
@@ -13823,7 +14302,7 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
         command
             .args([
                 "--workspace",
-                root.path().to_str().unwrap(),
+                workspace.to_str().unwrap(),
                 "--no-trust",
                 "--no-mcp",
                 "--no-extensions",
@@ -13860,6 +14339,7 @@ fn exercise_terminal_suspend(mode: &str, trigger: SuspendTrigger) {
     }
     if trigger == SuspendTrigger::Reload {
         use std::os::unix::fs::PermissionsExt;
+        // The user-configured probe must be outside the untrusted workspace.
         let package = root.path().join("slow-package.sh");
         std::fs::write(
             &package,
@@ -18599,6 +19079,12 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         radius_intro_yields_to_a_draft_typed_during_startup,
         radius_intro_can_be_dismissed_with_settings_locked,
         radius_intro_scopes_runtime_key_to_the_radius_route,
+        #[cfg(target_os = "macos")]
+        terminal_project_trust_dispatch_reuses_the_sandboxed_registration,
+        terminal_project_trust_prepares_deferred_packages_on_manual_approval,
+        terminal_project_trust_prepares_deferred_packages_on_trusted_resume,
+        terminal_project_trust_defers_cargo_only_resume_until_approval,
+        terminal_project_trust_routes_around_a_malformed_native_store,
         regular_scrollback_streams_text_and_repairs_reclassified_markdown,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,
         agent_start_fixture_process,

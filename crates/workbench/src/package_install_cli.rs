@@ -198,6 +198,166 @@ pub async fn prepare(
     offline: bool,
     runner: &Runner<'_>,
 ) -> Result<PreparedPackage> {
+    prepare_with_policy(source, directory, generation, offline, runner, None).await
+}
+
+/// The CLI owns workspace trust. The SDK keeps its host-granted runner and
+/// never supplies this extra activation policy.
+pub trait CliPreparation: Send {
+    fn check_root(&self, root: &Path) -> Result<()>;
+    fn requires_dependency_check(&self) -> bool {
+        false
+    }
+    fn cargo(
+        &mut self,
+        registry_install: bool,
+        generation: &Path,
+    ) -> Result<tokio::process::Command>;
+}
+
+fn cargo_metadata(command: &mut tokio::process::Command, manifest: &Path) {
+    command
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest);
+}
+
+fn cargo_path(value: &Value) -> Result<&Path> {
+    value
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::Config("missing Cargo source path".into()))
+}
+
+// Cargo only applies overrides from the top-level workspace. They are not
+// dependency declarations and do not appear in metadata with --no-deps.
+fn local_overrides(workspace: &Path) -> Result<Vec<PathBuf>> {
+    let bytes = read_optional_manifest(workspace, "Cargo.toml")?
+        .ok_or_else(|| Error::Config("missing Cargo workspace manifest".into()))?;
+    let manifest: toml::Table = toml::from_str(
+        std::str::from_utf8(&bytes)
+            .map_err(|error| Error::Config(format!("invalid Cargo manifest: {error}")))?,
+    )
+    .map_err(|error| Error::Config(format!("invalid Cargo manifest: {error}")))?;
+    let overrides = manifest
+        .get("patch")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|registries| registries.values())
+        .chain(manifest.get("replace"));
+    Ok(overrides
+        .filter_map(toml::Value::as_table)
+        .flat_map(|entries| entries.values())
+        .filter_map(|entry| entry.get("path")?.as_str())
+        .map(|path| workspace.join(path))
+        .collect())
+}
+
+fn collect_cargo_paths(
+    policy: &dyn CliPreparation,
+    data: &Value,
+    requested: Option<&Path>,
+    seen: &mut HashSet<PathBuf>,
+    pending: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let invalid = || Error::Config("missing Cargo source information".into());
+    let workspace = cargo_path(&data["workspace_root"])?;
+    policy.check_root(workspace)?;
+    policy.check_root(&workspace.join("Cargo.toml"))?;
+    if requested.is_none() {
+        pending.extend(local_overrides(workspace)?);
+    }
+    // Metadata lists every workspace member. Start with Cargo's selection
+    // for the build, then enter only the packages named by local dependencies.
+    let defaults = data["workspace_default_members"]
+        .as_array()
+        .ok_or_else(invalid)?;
+    let mut matched = false;
+    for package in data["packages"].as_array().ok_or_else(invalid)? {
+        let manifest = cargo_path(&package["manifest_path"])?;
+        let directory = manifest.parent().ok_or_else(invalid)?;
+        let selected = match requested {
+            Some(member) => {
+                directory == member || directory.canonicalize().is_ok_and(|p| p == member)
+            }
+            None => defaults.contains(&package["id"]),
+        };
+        if !selected {
+            continue;
+        }
+        matched = true;
+        policy.check_root(manifest)?;
+        if !seen.insert(directory.canonicalize()?) {
+            continue;
+        }
+        for target in package["targets"].as_array().ok_or_else(invalid)? {
+            let kinds = target["kind"].as_array().ok_or_else(invalid)?;
+            if kinds.iter().any(|kind| {
+                matches!(kind.as_str(), Some("example" | "test" | "bench"))
+                    || (requested.is_some() && kind == "bin")
+            }) {
+                continue;
+            }
+            policy.check_root(cargo_path(&target["src_path"])?)?;
+        }
+        for dependency in package["dependencies"].as_array().ok_or_else(invalid)? {
+            // The normal release build does not build test dependencies.
+            if dependency["kind"] == "dev" {
+                continue;
+            }
+            if let Some(path) = dependency.get("path").filter(|path| !path.is_null()) {
+                pending.push(cargo_path(path)?.to_owned());
+            }
+        }
+    }
+    if !matched {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+// Walk only local edges. Full resolution fetches crates even for other
+// platforms and dev dependencies that a normal offline build does not need.
+async fn check_cargo_sources(
+    policy: &mut dyn CliPreparation,
+    generation: &Path,
+    runner: &Runner<'_>,
+    metadata: &Value,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    collect_cargo_paths(policy, metadata, None, &mut seen, &mut pending)?;
+    while let Some(directory) = pending.pop() {
+        policy.check_root(&directory)?;
+        let manifest = directory.join("Cargo.toml");
+        policy.check_root(&manifest)?;
+        let member = directory.canonicalize()?;
+        if seen.contains(&member) {
+            continue;
+        }
+        let mut command = policy.cargo(false, generation)?;
+        cargo_metadata(&mut command, &manifest);
+        command.arg("--offline");
+        let data: Value = serde_json::from_slice(&runner.run(command).await?)?;
+        collect_cargo_paths(policy, &data, Some(&member), &mut seen, &mut pending)?;
+    }
+    Ok(())
+}
+
+pub async fn prepare_with_policy(
+    source: InstallSource<'_>,
+    directory: &Path,
+    generation: &Path,
+    offline: bool,
+    runner: &Runner<'_>,
+    mut policy: Option<&mut dyn CliPreparation>,
+) -> Result<PreparedPackage> {
     let mut root;
     let mut commit = None;
     let registry_install = matches!(source, InstallSource::Registry { .. });
@@ -205,7 +365,10 @@ pub async fn prepare(
     match source {
         InstallSource::Local(path) => root = path.to_path_buf(),
         InstallSource::Registry { name, version } => {
-            let mut command = tokio::process::Command::new("cargo");
+            let mut command = match policy.as_deref_mut() {
+                Some(policy) => policy.cargo(true, generation)?,
+                None => tokio::process::Command::new("cargo"),
+            };
             command
                 .args([
                     "install",
@@ -215,7 +378,7 @@ pub async fn prepare(
                     "--message-format=json",
                     "--root",
                 ])
-                .arg(generation.join("cargo"));
+                .arg(std::path::absolute(generation.join("cargo"))?);
             if let Some(version) = version {
                 command.args(["--version", version]);
             }
@@ -309,6 +472,9 @@ pub async fn prepare(
         installed_binaries.push(root.clone());
         root = root.parent().unwrap_or(Path::new(".")).into();
     }
+    if let Some(policy) = policy.as_deref() {
+        policy.check_root(&root)?;
+    }
     // Registry installation has already built the crate to obtain its source.
     // Local and Git manifests are parsed before any Cargo commands.
     let scoped_root = runner
@@ -334,24 +500,30 @@ pub async fn prepare(
         if let Runner::Sdk { permissions, .. } = runner {
             check_cargo_ancestors(&root, &permissions.cargo_ancestor_configs)?;
         }
-        let mut metadata = tokio::process::Command::new("cargo");
-        metadata
-            .args([
-                "metadata",
-                "--no-deps",
-                "--format-version",
-                "1",
-                "--manifest-path",
-            ])
-            .arg(root.join("Cargo.toml"));
+        let manifest_path = std::path::absolute(root.join("Cargo.toml"))?;
+        let mut metadata = match policy.as_deref_mut() {
+            Some(policy) => {
+                let command = policy.cargo(false, generation)?;
+                policy.check_root(&manifest_path)?;
+                command
+            }
+            None => tokio::process::Command::new("cargo"),
+        };
+        cargo_metadata(&mut metadata, &manifest_path);
         if runner.is_sdk() {
             metadata.arg("--locked");
-            if offline {
-                metadata.arg("--offline");
-            }
+        }
+        if offline && (runner.is_sdk() || policy.is_some()) {
+            metadata.arg("--offline");
         }
         let metadata: Value = serde_json::from_slice(&runner.run(metadata).await?)?;
-        let expected_manifest = root.join("Cargo.toml").canonicalize()?;
+        if !registry_install
+            && let Some(policy) = policy.as_deref_mut()
+            && policy.requires_dependency_check()
+        {
+            check_cargo_sources(policy, generation, runner, &metadata).await?;
+        }
+        let expected_manifest = manifest_path.canonicalize()?;
         if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
             packages.iter().find(|package| {
                 package["manifest_path"].as_str().is_some_and(|path| {
@@ -377,7 +549,10 @@ pub async fn prepare(
                 Runner::Sdk { work, .. } => work.join("target"),
                 Runner::Cli { .. } => directory.join("target"),
             };
-            let mut build = tokio::process::Command::new("cargo");
+            let mut build = match policy {
+                Some(policy) => policy.cargo(false, generation)?,
+                None => tokio::process::Command::new("cargo"),
+            };
             build
                 .args([
                     "build",
@@ -385,9 +560,9 @@ pub async fn prepare(
                     "--message-format=json",
                     "--manifest-path",
                 ])
-                .arg(root.join("Cargo.toml"))
+                .arg(&manifest_path)
                 .arg("--target-dir")
-                .arg(&target);
+                .arg(std::path::absolute(&target)?);
             if offline {
                 build.arg("--offline");
             }

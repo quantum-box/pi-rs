@@ -166,6 +166,124 @@ pub fn builtin_enabled(args: &Cli, name: &str) -> Result<bool> {
     Ok(enabled)
 }
 
+// A candidate declared in user settings for the project trust preflight.
+#[cfg(target_os = "macos")]
+pub(super) struct UserTrustExtension {
+    pub path: PathBuf,
+    pub id: String,
+    pub sha256: String,
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn user_trust_root(agent: &Path, workspace: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+
+    let agent = agent.canonicalize().ok()?;
+    let metadata = agent.metadata().ok()?;
+    if !metadata.is_dir()
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != unsafe { libc::geteuid() }
+    {
+        return None;
+    }
+    let agent_key = (metadata.dev(), metadata.ino());
+    let workspace_metadata = workspace.metadata().ok()?;
+    let workspace_key = (workspace_metadata.dev(), workspace_metadata.ino());
+    let disjoint = |path: &Path, target| {
+        path.ancestors().all(|ancestor| {
+            ancestor
+                .metadata()
+                .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) != target)
+        })
+    };
+    (disjoint(workspace, agent_key) && disjoint(&agent, workspace_key)).then_some(agent)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn user_trust_extensions(
+    agent: &Path,
+    settings: &serde_json::Value,
+    disabled: &[String],
+) -> Result<Vec<UserTrustExtension>> {
+    #[derive(serde::Deserialize)]
+    struct Admission {
+        path: String,
+        id: String,
+        sha256: String,
+    }
+    let Some(admissions) = settings.get("projectTrustExtensions") else {
+        return Ok(Vec::new());
+    };
+    use std::os::unix::fs::MetadataExt;
+    let extension_dir = agent.join("extensions");
+    if !extension_dir.symlink_metadata().is_ok_and(|metadata| {
+        metadata.is_dir()
+            && metadata.mode() & 0o022 == 0
+            && metadata.uid() == unsafe { libc::geteuid() }
+    }) {
+        return Ok(Vec::new());
+    }
+    let admissions: Vec<Admission> = serde_json::from_value(admissions.clone())?;
+    if admissions.len() > 8 {
+        return Err(Error::Config(
+            "projectTrustExtensions allows at most eight voters".into(),
+        ));
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
+    if admissions
+        .iter()
+        .any(|admission| !paths.insert(&admission.path) || !ids.insert(&admission.id))
+    {
+        return Err(Error::Config(
+            "duplicate projectTrustExtensions path or ID".into(),
+        ));
+    }
+    let extensions: Vec<String> = settings
+        .get("extensions")
+        .map(|entries| serde_json::from_value(entries.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    let extensions: Vec<_> = extensions
+        .into_iter()
+        .filter(|entry| !named_extension(entry.trim_start_matches(['+', '-', '!'])))
+        .collect();
+    packages::validate_patterns(&extensions)?;
+    let (entries, patterns): (Vec<_>, Vec<_>) = extensions
+        .into_iter()
+        .partition(|entry| !entry.starts_with(['+', '-', '!']));
+    let mut candidates: Vec<UserTrustExtension> = Vec::new();
+    // Match the settings spelling before any path normalization or expansion.
+    for entry in entries {
+        let Some(name) = entry.strip_prefix("extensions/") else {
+            continue;
+        };
+        if name.is_empty()
+            || name.starts_with('.')
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            continue;
+        }
+        let path = extension_dir.join(name);
+        if !patterns.is_empty() && !packages::selected(&path, agent, &patterns) {
+            continue;
+        }
+        if let Some(admission) = admissions.iter().find(|admission| admission.path == entry)
+            && !disabled.contains(&admission.id)
+            && !candidates.iter().any(|candidate| candidate.path == path)
+        {
+            candidates.push(UserTrustExtension {
+                path,
+                id: admission.id.clone(),
+                sha256: admission.sha256.clone(),
+            });
+        }
+    }
+    Ok(candidates)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct TopLevelExtensionOrigin {
     pub source: &'static str,
@@ -348,6 +466,7 @@ pub(super) fn resolve_with_package_selection(
     } else {
         Vec::new()
     };
+    let restrict_extensions = kind == Kind::Extension && !args.trusted;
     let mut top_level_extensions = TopLevelExtensions::default();
     let mut layers = args.settings.resource_layers(kind.key())?;
     let project = workspace.join(".pi");
@@ -441,6 +560,9 @@ pub(super) fn resolve_with_package_selection(
         } else if kind != Kind::Theme && !patterns.is_empty() {
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
+        if restrict_extensions {
+            configured = outside_workspace(args, configured)?;
+        }
         let scope = if layer_index == 0 { "user" } else { "project" };
         if kind == Kind::Extension {
             top_level_extensions.record(
@@ -468,17 +590,15 @@ pub(super) fn resolve_with_package_selection(
             }
         }
         let mut overrides = vec!["**".to_owned()];
-        overrides.extend(
-            entries
-                .iter()
-                .filter(|entry| entry.starts_with(['+', '-', '!']))
-                .cloned(),
-        );
+        overrides.extend(patterns);
         for (root, filter_base) in roots {
             let mut discovered = match kind {
                 Kind::Prompt | Kind::Theme => auto_resources(&root, kind, warnings)?,
                 _ => collect(&root, kind, false, warnings)?,
             };
+            if restrict_extensions {
+                discovered = outside_workspace(args, discovered)?;
+            }
             let spelling_roots = spelling_base
                 .as_ref()
                 .map(|base| (root.clone(), base.join(kind.key())));
@@ -508,10 +628,18 @@ pub(super) fn resolve_with_package_selection(
             }
         }
     }
-    let package_spellings = package_origins
+    let packaged = packaged.iter().filter(|path| path.is_file()).cloned();
+    let packaged = if restrict_extensions {
+        outside_workspace(args, packaged)?
+    } else {
+        packaged.collect()
+    };
+    let package_spellings = packaged
         .iter()
-        .filter(|(path, _)| path.is_file())
-        .map(|(path, entry)| (path_key(path), dunce::simplified(&entry.spelling)))
+        .filter_map(|path| {
+            let entry = package_origins.get(path)?;
+            Some((path_key(path), dunce::simplified(&entry.spelling)))
+        })
         .collect();
     let top_level_winners = top_level_extensions.append_winners(&mut paths, &package_spellings);
 
@@ -520,11 +648,8 @@ pub(super) fn resolve_with_package_selection(
     append_with_selection(
         &mut paths,
         packaged
-            .iter()
-            .filter(|path| {
-                path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
-            })
-            .cloned(),
+            .into_iter()
+            .filter(|path| kind != Kind::Theme || !seen_themes.contains(&path_key(path))),
         |load_path, package_path| {
             let package_spelling = package_origins
                 .get(package_path)
@@ -546,6 +671,7 @@ pub(super) fn resolve_with_package_selection(
         },
     );
     append(&mut paths, additional_prompts);
+    args.verify_project_workspace()?;
     Ok(paths)
 }
 
@@ -563,6 +689,16 @@ pub(super) fn resolve_themes(
         .chain(transient.into_iter().map(ExplicitPath::Resolved))
         .collect();
     resolve(args, Kind::Theme, packaged, &explicit, warnings)
+}
+
+fn outside_workspace(args: &Cli, paths: impl IntoIterator<Item = PathBuf>) -> Result<Vec<PathBuf>> {
+    let mut allowed = Vec::new();
+    for path in paths {
+        if super::project_trust::outside_untrusted_workspace(args, &path)? {
+            allowed.push(path);
+        }
+    }
+    Ok(allowed)
 }
 
 pub(super) fn project_agent_skills(workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
@@ -1331,6 +1467,119 @@ pub(super) fn skill_files(root: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod glob_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn denied_workspace_excludes_implicit_extensions_and_keeps_explicit_paths() {
+        use clap::Parser;
+        use pi_rs::{ExtensionPackageOrigin, ExtensionPackageScope};
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let agent = root.join("agent");
+        let extension_dir = agent.join("extensions");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&extension_dir).unwrap();
+        std::fs::create_dir(&workspace).unwrap();
+
+        let configured = workspace.join("configured");
+        let automatic = workspace.join("automatic");
+        let packaged = workspace.join("packaged");
+        let global = extension_dir.join("global");
+        for path in [&configured, &automatic, &packaged, &global] {
+            std::fs::write(path, "fixture").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        symlink(&configured, agent.join("configured-alias")).unwrap();
+        symlink(&automatic, extension_dir.join("automatic-alias")).unwrap();
+        let package_alias = agent.join("package-alias");
+        symlink(&packaged, &package_alias).unwrap();
+
+        let user_settings = agent.join("settings.json");
+        std::fs::write(&user_settings, r#"{"extensions":["configured-alias"]}"#).unwrap();
+        let mut args = Cli::try_parse_from(["pi"]).unwrap();
+        args.settings =
+            super::super::config::Settings::load_from_paths(&workspace, false, &user_settings)
+                .unwrap();
+        args.workspace = workspace;
+        args.trusted = false;
+
+        let package_origins = BTreeMap::from([(
+            package_alias.clone(),
+            packages::PackageCommandOrigin {
+                spelling: package_alias.clone(),
+                origin: ExtensionPackageOrigin {
+                    source: "./package-alias".into(),
+                    scope: ExtensionPackageScope::User,
+                },
+            },
+        )]);
+        let mut selected_packages = Vec::new();
+        let paths = resolve_with_package_selection(
+            &args,
+            Kind::Extension,
+            (std::slice::from_ref(&package_alias), &package_origins),
+            &[ExplicitPath::Cli(packaged.clone())],
+            &mut Vec::new(),
+            |_, path, _| selected_packages.push(path.to_owned()),
+        )
+        .unwrap();
+        assert_eq!(paths, [packaged, global]);
+        assert!(selected_packages.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trust_candidates_require_the_literal_user_entry_and_keep_settings_order() {
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+
+        let agent = tempfile::tempdir().unwrap();
+        let extension_dir = agent.path().join("extensions");
+        std::fs::create_dir(&extension_dir).unwrap();
+        std::fs::set_permissions(&extension_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let voters = [
+            "first",
+            "second",
+            "filtered",
+            "disabled",
+            "alias",
+            "glob-only",
+            "auto-only",
+        ];
+        let admissions: Vec<_> = voters
+            .iter()
+            .map(|id| {
+                let path = extension_dir.join(id);
+                std::fs::write(&path, "fixture").unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+                json!({"path": format!("extensions/{id}"), "id": id, "sha256": "0".repeat(64)})
+            })
+            .collect();
+        let settings = json!({
+            "extensions": [
+                "extensions/second", "extensions/first", "extensions/first",
+                "extensions/filtered", "-extensions/filtered", "extensions/disabled",
+                "extensions/./alias", " extensions/alias ", "extensions/glob-*",
+                "+extensions/auto-only"
+            ],
+            "projectTrustExtensions": admissions,
+        });
+        let candidates =
+            user_trust_extensions(agent.path(), &settings, &["disabled".into()]).unwrap();
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .map(|candidate| (candidate.path, candidate.id))
+            .collect();
+        assert_eq!(
+            candidates,
+            [
+                (extension_dir.join("second"), "second".to_owned()),
+                (extension_dir.join("first"), "first".to_owned()),
+            ],
+        );
+    }
 
     #[test]
     fn settings_paths_trim_outer_ecmascript_whitespace_in_each_scope() {

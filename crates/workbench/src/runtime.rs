@@ -13,6 +13,7 @@ use pi_rs_workbench::mcp::{McpExtension, McpToolNameOwners};
 use pi_rs_workbench::{CommandPolicy, ProjectInstructions, Tools, WorkbenchContext};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -2956,7 +2957,19 @@ async fn load_configured_extensions(
                 )));
             }
             _ => {
-                let mut extension = pi_rs_extensions::ExecutableExtension::load_async(name).await?;
+                args.verify_project_workspace()?;
+                let mut extension = match args.trust_registrations.load(
+                    Path::new(name),
+                    args.trusted.then_some(args.workspace.as_path()),
+                ) {
+                    Some(Ok(Some(extension))) => extension,
+                    Some(Ok(None)) => continue,
+                    Some(Err(error)) => {
+                        eprintln!("Warning: could not reuse project_trust registration: {error}");
+                        continue;
+                    }
+                    None => pi_rs_extensions::ExecutableExtension::load_async(name).await?,
+                };
                 if let Some(origin) = resources
                     .extension_command_origins
                     .get(std::path::Path::new(name))

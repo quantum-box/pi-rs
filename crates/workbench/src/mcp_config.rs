@@ -221,8 +221,8 @@ fn configurations_with_project_scope_at(
     let mut project_definitions = BTreeSet::new();
     let mut project_overrides = BTreeSet::new();
     if args.trusted {
-        let project_path = args.workspace.join(".pi/mcp.json");
-        let project = match config::read_object(&project_path) {
+        let project_path = args.project_directory().join(".pi/mcp.json");
+        let project = match config::read_project_mcp(args) {
             Ok(project) => project,
             Err(_) if validate_shape => {
                 configuration_errors.push(format!(
@@ -529,12 +529,10 @@ fn valid_inherited_oauth(value: &Value) -> bool {
 
 pub fn auto_enable_codemode(args: &Cli) -> Result<bool> {
     let mut value = true;
-    let mut paths = vec![config::agent_dir().join("mcp.json")];
-    if args.trusted {
-        paths.push(args.workspace.join(".pi/mcp.json"));
-    }
-    for path in paths {
-        if let Some(setting) = config::read_object(&path)?.get("autoEnableCodemode") {
+    let user = config::read_object(&config::agent_dir().join("mcp.json"))?;
+    let project = args.trusted.then(|| config::read_project_mcp(args)).transpose()?;
+    for document in std::iter::once(user).chain(project) {
+        if let Some(setting) = document.get("autoEnableCodemode") {
             value = setting
                 .as_bool()
                 .ok_or_else(|| Error::Config("autoEnableCodemode must be a boolean".into()))?;
@@ -1742,7 +1740,7 @@ pub(super) async fn edit_manager_config(
         ));
     }
     let user_path = config::agent_dir().join("mcp.json");
-    let project_path = args.trusted.then(|| args.workspace.join(".pi/mcp.json"));
+    let project_path = args.trusted.then(|| args.project_directory().join(".pi/mcp.json"));
     let scope = if in_project {
         InspectionScope::Override
     } else {
@@ -2664,7 +2662,7 @@ async fn update_cli_config(
 
 fn path(args: &Cli, local: bool) -> PathBuf {
     if local {
-        args.workspace.join(".pi/mcp.json")
+        args.project_directory().join(".pi/mcp.json")
     } else {
         config::agent_dir().join("mcp.json")
     }

@@ -163,6 +163,358 @@ fn unavailable_transient_git_package_warns_and_keeps_rpc_available() {
 }
 
 #[test]
+fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    let home = directory.path().join("agent");
+    let repo = directory.path().join("repo");
+    let cargo = directory.path().join("cargo-package");
+    for path in [&workspace, &home, &repo, &cargo.join("src")] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    git(&repo, &["init", "--quiet"]);
+    std::fs::create_dir(repo.join("prompts")).unwrap();
+    std::fs::write(repo.join("prompts/hello.md"), "Hello").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "--quiet", "-m", "fixture"]);
+    let url = reqwest::Url::from_directory_path(&repo).unwrap();
+    let git_source = format!("git:{}#HEAD", url.as_str().trim_end_matches('/'));
+    // A standalone dependency may omit its own test-only fixture.
+    let standalone = directory.path().join("standalone");
+    // Only the selected library is part of this build. Its sibling is the
+    // workspace default and depends on the denied project, but is unused.
+    let libraries = directory.path().join("libraries");
+    let dependency = libraries.join("external-dependency");
+    let tools = libraries.join("tools");
+    for path in [&standalone, &dependency, &tools, &workspace] {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(path.join("src/lib.rs"), "pub struct External;").unwrap();
+    }
+    std::fs::write(
+        libraries.join("Cargo.toml"),
+        "[workspace]\nmembers = ['external-dependency', 'tools']\ndefault-members = ['tools']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        "[package]\nname = 'denied'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tools.join("Cargo.toml"),
+        "[package]\nname = 'tools'\nversion = '0.1.0'\n\
+         [dependencies]\ndenied = { path = '../../workspace' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        standalone.join("Cargo.toml"),
+        "[package]\nname = 'standalone'\nversion = '0.1.0'\n\
+         [dev-dependencies]\ntest-only = { path = '../absent-test-fixture' }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cargo.join("Cargo.toml"),
+        "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n\
+         [dependencies]\nfixture-dependency = { path = '../libraries/external-dependency' }\n\
+         standalone = { path = '../standalone' }\n",
+    )
+    .unwrap();
+    std::fs::write(cargo.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages":[git_source, cargo]}).to_string(),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", &home)
+        .env_remove("PI_OFFLINE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", directory.path().join("gitconfig"))
+        .args(["--no-trust", "--no-mcp", "--no-session", "--mode", "rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        r#"{{"id":"user-packages","type":"get_commands"}}"#
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.lines().any(|line| {
+            let response: serde_json::Value = serde_json::from_str(line).unwrap();
+            response["id"] == "user-packages" && response["success"] == true
+        }),
+        "{stdout}\n{stderr}"
+    );
+    let index: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(home.join("packages/index.json"))
+            .unwrap_or_else(|error| panic!("{error}\n{stderr}")),
+    )
+    .unwrap();
+    let packages = index.as_object().unwrap();
+    assert!(
+        packages
+            .values()
+            .any(|package| package["source"] == git_source),
+        "{index}\n{stderr}"
+    );
+    assert!(
+        packages.values().any(|package| {
+            package["root"].as_str().is_some_and(|root| {
+                Path::new(root).canonicalize().ok() == cargo.canonicalize().ok()
+            }) && package["version"] == "0.1.0"
+        }),
+        "{index}\n{stderr}"
+    );
+}
+
+#[test]
+fn denied_rpc_workspace_rejects_transitive_cargo_path_dependency() {
+    assert_denied_rpc_cargo_source("[dependencies]\nbridge = { path = '../bridge' }\n");
+    assert_denied_rpc_cargo_source("[build-dependencies]\nbridge = { path = '../bridge' }\n");
+}
+
+#[test]
+fn denied_rpc_workspace_rejects_cargo_patch_and_build_target() {
+    assert_denied_rpc_cargo_source(
+        "[dependencies]\nworkspace-package = '0.1'\n\
+         [patch.crates-io]\nworkspace-package = { path = '../workspace/workspace-package' }\n",
+    );
+    assert_denied_rpc_cargo_source("[lib]\npath = '../workspace/workspace-package/src/lib.rs'\n");
+}
+
+fn assert_denied_rpc_cargo_source(user_manifest: &str) {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let home = root.join("agent");
+    let user_package = root.join("user-package");
+    let bridge = root.join("bridge");
+    let workspace_package = workspace.join("workspace-package");
+    for (path, name, dependencies) in [
+        (&user_package, "user-package", user_manifest),
+        (
+            &bridge,
+            "bridge",
+            "[dependencies]\nworkspace-package = { path = '../workspace/workspace-package' }\n",
+        ),
+        (&workspace_package, "workspace-package", ""),
+    ] {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(
+            path.join("Cargo.toml"),
+            format!(
+                "[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n{dependencies}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(path.join("src/lib.rs"), "pub struct Fixture;\n").unwrap();
+    }
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages":[user_package]}).to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", &home)
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .args([
+            "--no-trust",
+            "--offline",
+            "--no-mcp",
+            "--no-session",
+            "--mode",
+            "rpc",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        r#"{{"id":"transitive-dependency","type":"get_commands"}}"#
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+
+    let mut responded = false;
+    let diagnostic = "package preparation requires a trusted source";
+    let mut rejected = stderr.contains(diagnostic);
+    for line in stdout.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        responded |= event["id"] == "transitive-dependency"
+            && event["command"] == "get_commands"
+            && event["success"] == true;
+        rejected |= event["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(diagnostic));
+    }
+    assert!(rejected, "missing trust diagnostic\n{stdout}\n{stderr}");
+    assert!(
+        responded,
+        "missing successful RPC response\n{stdout}\n{stderr}"
+    );
+
+    let cache = home.join("packages");
+    let index_path = cache.join("index.json");
+    if index_path.try_exists().unwrap() {
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(index_path).unwrap()).unwrap();
+        assert!(index.as_object().unwrap().is_empty(), "{index}");
+    }
+    // CLI Cargo builds use a target directory inside the per-source cache.
+    if cache.try_exists().unwrap() {
+        for entry in std::fs::read_dir(cache).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let target = path.join("target");
+                assert!(
+                    !target.try_exists().unwrap(),
+                    "unexpected build output at {target:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn denied_rpc_workspace_does_not_use_ambient_cargo_settings() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let external = root.join("launch");
+    let package = root.join("package");
+    let linked_home = root.join("linked-home");
+    for path in [
+        workspace.join(".cargo"),
+        external.join(".cargo"),
+        root.join(".cargo"),
+        package.join("src"),
+        linked_home.clone(),
+    ] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    // These are just data. The test crate will compile only when the settings
+    // are absent, without running build scripts or configuring a compiler.
+    let denied = workspace.join(".cargo/config.toml");
+    std::fs::write(&denied, "[env]\nPI_TRUST_PROJECT_MARKER = 'project'\n").unwrap();
+    symlink(&denied, linked_home.join("config.toml")).unwrap();
+    std::fs::write(
+        external.join(".cargo/config.toml"),
+        format!("include = [{denied:?}]\n[env]\nPI_TRUST_LAUNCH_MARKER = 'launch'\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join(".cargo/config.toml"),
+        "[env]\nPI_TRUST_ANCESTOR_MARKER = 'ancestor'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("Cargo.toml"),
+        "[package]\nname = 'external-fixture'\nversion = '0.1.0'\nedition = '2021'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("src/lib.rs"),
+        r#"
+        const _: () = {
+            assert!(option_env!("PI_TRUST_PROJECT_MARKER").is_none());
+            assert!(option_env!("PI_TRUST_LAUNCH_MARKER").is_none());
+            assert!(option_env!("PI_TRUST_ANCESTOR_MARKER").is_none());
+        };
+    "#,
+    )
+    .unwrap();
+
+    for (name, cwd, home) in [
+        ("separate", &external, &linked_home),
+        ("inside", &workspace, &workspace.join(".cargo")),
+    ] {
+        let agent = root.join(name);
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            serde_json::json!({"packages":[package]}).to_string(),
+        )
+        .unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(cwd)
+            .env("PI_RS_HOME", &agent)
+            .env("CARGO_HOME", home)
+            .env_remove("PI_TRUST_PROJECT_MARKER")
+            .env_remove("PI_TRUST_LAUNCH_MARKER")
+            .env_remove("PI_TRUST_ANCESTOR_MARKER")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-session",
+                "--mode",
+                "rpc",
+                "--workspace",
+            ])
+            .arg(&workspace)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(
+            child.stdin.take().unwrap(),
+            r#"{{"id":"isolation","type":"get_commands"}}"#
+        )
+        .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        let index: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(agent.join("packages/index.json"))
+                .unwrap_or_else(|error| panic!("{name}: {error}\n{stderr}")),
+        )
+        .unwrap();
+        assert!(
+            index
+                .as_object()
+                .unwrap()
+                .values()
+                .any(|entry| entry["version"] == "0.1.0"
+                    && entry["root"] == package.to_str().unwrap()),
+            "{name}: {index} {stderr}"
+        );
+    }
+}
+
+#[test]
 fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
     let directory = tempfile::tempdir().unwrap();
     let repo = directory.path().join("org@team/repo");
@@ -259,6 +611,28 @@ fn installs_explicit_ref_and_preserves_legacy_at_sign_repository() {
     );
 }
 
+fn package_startup(workspace: &Path, home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    // Use print-mode startup with an empty prompt and an explicit local model.
+    // This reaches package preparation without model discovery or inference.
+    command
+        .current_dir(workspace)
+        .env("PI_RS_HOME", home)
+        .env_remove("PI_OFFLINE")
+        .args([
+            "--no-mcp",
+            "--no-session",
+            "--provider",
+            "ollama",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--model",
+            "package-fixture",
+            "--print",
+        ]);
+    command
+}
+
 #[test]
 fn configured_git_userinfo_is_not_exposed_in_logs_or_list() {
     let directory = tempfile::tempdir().unwrap();
@@ -270,31 +644,26 @@ fn configured_git_userinfo_is_not_exposed_in_logs_or_list() {
         serde_json::json!({"packages":[source]}).to_string(),
     )
     .unwrap();
-    for offline in [false, true] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
-        command
-            .current_dir(directory.path())
-            .env("PI_RS_HOME", &agent)
-            .env_remove("PI_OFFLINE")
-            .env_remove("GEMINI_API_KEY")
-            .env_remove("GOOGLE_API_KEY")
-            .env_remove("PI_RS_MODEL_TOKEN")
-            .args([
-                "--no-trust",
-                "--no-mcp",
-                "--no-extensions",
-                "--no-skills",
-                "--no-context-files",
-                "--provider",
-                "google",
-                "--model",
-                "gemini-2.5-flash",
-            ]);
+    // Print mode still prepares external user packages in a denied project.
+    // The package layer rejects the synthetic userinfo before invoking Git.
+    for (offline, trust) in [
+        (false, "--no-trust"),
+        (false, "--trust"),
+        (true, "--no-trust"),
+    ] {
+        let mut command = package_startup(directory.path(), &agent);
+        command.args([
+            trust,
+            "--no-extensions",
+            "--no-skills",
+            "--no-context-files",
+        ]);
         if offline {
             command.arg("--offline");
         }
-        let output = command.args(["--print", "hello"]).output().unwrap();
+        let output = command.output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
         assert!(
             stderr.contains(if offline {
                 "skipped in offline mode"
@@ -312,7 +681,11 @@ fn configured_git_userinfo_is_not_exposed_in_logs_or_list() {
                 && !stderr.contains(source),
             "{stderr}"
         );
-        assert!(!String::from_utf8_lossy(&output.stdout).contains("topsecret"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("private-user") && !stdout.contains("topsecret"),
+            "{stdout}"
+        );
     }
     let output = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(directory.path())
@@ -359,6 +732,8 @@ fn configured_git_userinfo_is_not_exposed_in_logs_or_list() {
 #[test]
 fn malformed_remote_package_filter_is_reported_during_startup() {
     let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
     let repo = directory.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "--quiet"]);
@@ -370,7 +745,7 @@ fn malformed_remote_package_filter_is_reported_during_startup() {
     let url = reqwest::Url::from_directory_path(&repo).unwrap();
     let source = format!("git:{}", url.as_str().trim_end_matches('/'));
     let install = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
+        .current_dir(&workspace)
         .env("PI_RS_HOME", &home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env_remove("PI_OFFLINE")
@@ -390,11 +765,8 @@ fn malformed_remote_package_filter_is_reported_during_startup() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
-        .env("PI_RS_HOME", &home)
-        .env("PI_OFFLINE", "1")
-        .args(["--no-trust", "--no-mcp", "--print", "hello"])
+    let output = package_startup(&workspace, &home)
+        .args(["--no-trust", "--offline"])
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -408,6 +780,8 @@ fn malformed_remote_package_filter_is_reported_during_startup() {
 #[test]
 fn invalid_remote_filters_follow_package_settings_order() {
     let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
     let home = directory.path().join("agent");
     let mut sources = Vec::new();
     for name in ["z", "a"] {
@@ -421,7 +795,7 @@ fn invalid_remote_filters_follow_package_settings_order() {
         let url = reqwest::Url::from_directory_path(&repo).unwrap();
         let source = format!("git:{}", url.as_str().trim_end_matches('/'));
         let install = Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(directory.path())
+            .current_dir(&workspace)
             .env("PI_RS_HOME", &home)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("PI_OFFLINE")
@@ -436,7 +810,7 @@ fn invalid_remote_filters_follow_package_settings_order() {
         sources.push(source);
     }
     let listed = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
+        .current_dir(&workspace)
         .env("PI_RS_HOME", &home)
         .args([
             "--no-trust",
@@ -472,11 +846,8 @@ fn invalid_remote_filters_follow_package_settings_order() {
             serde_json::json!({"packages": packages}).to_string(),
         )
         .unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-            .current_dir(directory.path())
-            .env("PI_RS_HOME", &home)
-            .env("PI_OFFLINE", "1")
-            .args(["--no-trust", "--no-mcp", "--print", "hello"])
+        let output = package_startup(&workspace, &home)
+            .args(["--no-trust", "--offline"])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -496,17 +867,14 @@ fn invalid_remote_filters_follow_package_settings_order() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
-        .env("PI_RS_HOME", &home)
-        .env("PI_OFFLINE", "1")
-        .args(["--no-trust", "--no-mcp", "--print", "hello"])
+    let output = package_startup(&workspace, &home)
+        .args(["--no-trust", "--offline"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("encoded"), "{stderr}");
-    let project = directory.path().join(".pi");
+    let project = workspace.join(".pi");
     std::fs::create_dir(&project).unwrap();
     std::fs::write(
         home.join("settings.json"),
@@ -521,7 +889,7 @@ fn invalid_remote_filters_follow_package_settings_order() {
     )
     .unwrap();
     let listed = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
+        .current_dir(&workspace)
         .env("PI_RS_HOME", &home)
         .args(["--trust", "list"])
         .output()
@@ -550,11 +918,8 @@ fn invalid_remote_filters_follow_package_settings_order() {
             .collect::<Vec<_>>(),
         vec!["user", "project"]
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
-        .env("PI_RS_HOME", &home)
-        .env("PI_OFFLINE", "1")
-        .args(["--trust", "--no-mcp", "--print", "hello"])
+    let output = package_startup(&workspace, &home)
+        .args(["--trust", "--offline"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -570,11 +935,8 @@ fn invalid_remote_filters_follow_package_settings_order() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
-        .current_dir(directory.path())
-        .env("PI_RS_HOME", &home)
-        .env("PI_OFFLINE", "1")
-        .args(["--trust", "--no-mcp", "--print", "hello"])
+    let output = package_startup(&workspace, &home)
+        .args(["--trust", "--offline"])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);

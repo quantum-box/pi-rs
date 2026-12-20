@@ -231,6 +231,7 @@ impl Resources {
     }
 
     fn load_inner(args: &Cli, load: ResourceLoad) -> Result<Self> {
+        args.verify_project_workspace()?;
         let startup = load == ResourceLoad::Startup;
         let mut resources = Self {
             packages: super::packages::resources(args)?,

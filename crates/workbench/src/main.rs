@@ -60,6 +60,7 @@ mod packages;
 mod pi_messages;
 mod process;
 mod program_resume;
+mod project_trust;
 mod providers;
 mod vertex_auth;
 #[cfg(windows)]
@@ -133,6 +134,10 @@ struct Cli {
     session_transition: Option<pi_rs::SessionStartReason>,
     #[arg(skip)]
     settings: config::Settings,
+    #[arg(skip)]
+    trust_registrations: project_trust::Registrations,
+    #[arg(skip)]
+    project_workspace: Option<project_trust::WorkspaceIdentity>,
     #[arg(skip)]
     model_profiles: model_profiles::Profiles,
     #[arg(skip)]
@@ -472,6 +477,31 @@ enum ModelChangeMode {
 }
 
 impl Cli {
+    // Preserve the original session spelling for terminal links, but resolve
+    // project-relative settings from the directory admitted by the host.
+    fn project_directory(&self) -> &std::path::Path {
+        self.project_workspace
+            .as_ref()
+            .map_or(self.workspace.as_path(), project_trust::WorkspaceIdentity::path)
+    }
+
+    fn verify_project_workspace(&self) -> Result<()> {
+        if let Some(identity) = &self.project_workspace {
+            identity.verify(&self.workspace)?;
+        }
+        Ok(())
+    }
+
+    fn explicit_project_trust(&self) -> Option<bool> {
+        if self.no_trust {
+            Some(false)
+        } else if self.trust || self.project.is_some() {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     fn resume_requires_existing(&self) -> bool {
         self.bound_resume_paths(&self.session).is_some()
     }
@@ -518,16 +548,11 @@ impl Cli {
     }
 
     fn project_trust(&self) -> Result<Option<bool>> {
-        let decision = config::project_trust(
-            &self.workspace,
-            if self.no_trust {
-                Some(false)
-            } else if self.trust || self.project.is_some() {
-                Some(true)
-            } else {
-                None
-            },
-        )?;
+        let decision = config::project_trust(&self.workspace, self.explicit_project_trust())?;
+        self.check_resume_project_approval(decision)
+    }
+
+    fn check_resume_project_approval(&self, decision: Option<bool>) -> Result<Option<bool>> {
         if decision == Some(true) && program_resume::needs_fresh_approval(self) {
             if self.terminal_resume_worker {
                 return Err(Error::Config(
@@ -3659,7 +3684,12 @@ async fn run_cli(
                 .await
                 .map_err(|_| Error::Config("package configuration picker stopped".into()))?;
         }
-        let decision = args.project_trust()?;
+        let decision = if cfg!(target_os = "macos") && args.terminal_resume {
+            project_trust::resolve_terminal(&mut args, false)?
+        } else {
+            args.project_trust()?
+        };
+        args.verify_project_workspace()?;
         args.trusted = decision.unwrap_or(false);
         args.trust_pending = decision.is_none();
         let mut worker_catalog = None;
@@ -3667,13 +3697,24 @@ async fn run_cli(
             && args.stdin_control
             && args.worker_settings_stdin
         {
-            let mut frame = process::read_settings_bootstrap()?;
-            frame.settings.validate_worker_snapshot(&args.workspace, args.trusted)?;
-            worker_catalog = frame.openrouter_catalog;
-            frame.settings
+            let mut bootstrap = process::read_settings_bootstrap()?;
+            if let Some(identity) = bootstrap.project_workspace {
+                args.project_workspace = Some(identity.reopen(&args.workspace)?);
+            } else if !bootstrap.trust_registrations.is_empty() {
+                return Err(Error::Config("missing worker project workspace identity".into()));
+            }
+            bootstrap.settings.validate_worker_snapshot(args.project_directory(), args.trusted)?;
+            args.trust_registrations = bootstrap.trust_registrations;
+            worker_catalog = bootstrap.openrouter_catalog;
+            bootstrap.settings
         } else {
-            config::Settings::load(&args.workspace, args.trusted)?
+            config::Settings::load_scoped(
+                &args.workspace,
+                args.trusted,
+                args.project_workspace.as_ref(),
+            )?
         };
+        args.verify_project_workspace()?;
         if !matches!(args.command, Some(Command::Serve)) || !args.worker_settings_stdin {
             for warning in args.settings.diagnostics() {
                 eprintln!("{warning}");

@@ -805,6 +805,37 @@ pi -e ./target/debug/examples/parallel_read
 The `parallel_read` tool accepts a `paths` array and reads those files through
 the host's registered `read` tool.
 
+## Vote on project trust at terminal startup
+
+On macOS, a user can admit a specific executable to answer a terminal's
+initial project trust prompt. Follow the [admission and digest instructions](native-parity.md#native-project-trust-on-macos)
+in the user settings. The host considers the hook only if the project needs
+trust and the user's flags, saved decisions and default policy leave it open.
+
+Call `project_trust::serve` in place of `serve_extension` with your usual
+`Arc<dyn Extension>`. The callback receives the canonical `event.cwd` and
+`event.mode` (`"interactive"`). This example leaves the decision to the next
+hook or the user.
+
+```rust
+use pi_rs_extensions::project_trust::{self, Decision, Vote};
+
+project_trust::serve(extension, |_event| {
+    Ok(Vote { trusted: Decision::Undecided, remember: false })
+})?;
+```
+
+Return `Decision::Yes` or `Decision::No` for a decision. Set `remember` to
+`true` to request persistence for that directory. Startup runs a verified
+copy in the macOS sandbox with a cleared environment. The hook has no
+session, tool host or workspace file access. Keep ordinary callbacks
+compatible with a relocated executable, and renew the digest after rebuilding.
+
+The [company policy example](../crates/extensions/examples/project_trust.rs)
+declines configuration in a directory named `incoming` and abstains elsewhere.
+Build it with `cargo build -p pi-rs-extensions --example project_trust` and
+use `company-policy` for its registered ID.
+
 ## Register tools at runtime
 
 Opt in with `supports_tool_registration_on_start` and call
