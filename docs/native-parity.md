@@ -4521,8 +4521,9 @@ thinking suffix, the new ID stays unchecked. A missing original model
 appears once as unavailable. When a display name or a thinking
 suffix would select a different ID on restart, saving uses the originally
 selected IDs for that pattern, following [Pi's row ID persistence](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5816-L5823).
-The current session keeps its thinking level. Other patterns keep their
-suffixes on disk.
+The current session keeps its thinking level. If both rows share one
+pattern key, saving uses the checked IDs in picker order so the original
+cycle survives a restart. Otherwise unrelated patterns keep their suffixes.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble
