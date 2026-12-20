@@ -645,10 +645,49 @@ the validated execution arguments. The native write and edit tools provide their
 path. The object is retained with the child outcome and restored in the
 Code Mode call's `details.calls[].subject` when the journal is replayed.
 A replay-safe child that returns an execution error after input validation
-retains its subject with the failed task.
+retains its subject with the failed task. A child also retains its subject if
+the executor rejects its park after execution. For a replay-safe conversation
+child with selected hooks, an invalid direct-child wait or registry wait
+commits an after checkpoint with an `invalid_park` error. Both `All` and `Any`
+reject missing tasks and tasks owned elsewhere, matching the
+[upstream tool wait ownership check](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L977-L983).
+Storage and task decoding errors take the host failure path. The invalid park
+checkpoint retains the latest reported details and diagnostics from committed
+parks and the rejected attempt. A wake starts with the parked metadata, and a
+silent repark preserves it. Each attempt's replacement report retains the
+existing 32 KiB and 30-diagnostic limits. When saving the combined metadata, the
+harness keeps the latest details and drops whole diagnostics from the oldest
+end until the snapshot fits those same limits. The remaining diagnostics keep
+their original order. The error result has room for a `truncated` warning and
+the required `invalid_park` error within the existing 32-diagnostic result cap.
+The selected `afterTool` chain receives that ordered result, including after
+recovery.
+
+For older parks without saved metadata, recovery follows the attempt IDs
+recorded in wake intents. Each step requires the same task's original park
+result, committed with the task before the next wake intent. For a v1
+checkpoint without an attempt ID, recovery requires the tracked park, wake,
+and reservation writes immediately preceding that task's wake intent. The
+park commit must identify a single result. The execution intent and result
+must match the saved arguments and checkpoint. A report must have committed
+between its own intent and park result. A silent repark can carry an earlier
+report across an upgrade while that chain is available. Missing or ambiguous
+records, including additional task writes that obscure the v1 sequence, stop
+recovery at that link and preserve the metadata already verified.
+See [upstream wake initialization](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L752-L777)
+and [upstream result assembly](https://github.com/earendil-works/pi/blob/1c88a8545beda4954377402c36668d3ecfdd6ef9/packages/durable/src/harness/tool.ts#L1152-L1173).
+The parent receives the rich result from the hooks with the subject derived
+from the validated execution arguments. pi-rs commits the hook result with a
+held task failure so recovery can drain owned work, including foreground
+subagents, without rerunning the Tool or its hooks. The parent can read the
+rich error once the child reaches its failed terminal state. On reopen, a
+previously held completion with a checked executed `invalid_park` result
+enters the same failure drain using the saved hook result.
+An invalid park from a replay-unsafe child still requires outcome
+reconciliation.
 A successful script retains that metadata separately from its model-facing
 output, within the result byte budget. Compact
-JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/38bfd276228478dde9785172f14e4322711550c9/packages/durable/docs/spec.md#L4125-L4148).
+JSON is limited to 1,024 UTF-16 code units, as in [upstream's subject contract](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4184-L4216).
 An oversized subject or callback error produces a `subject_dropped` warning
 in the call details. When subject metadata is present, call rows that exceed
 the progress byte budget are omitted whole and count toward `omittedCalls`. Existing task records
@@ -668,9 +707,112 @@ terminal commit from a saved receipt.
 The cancellation commits any subject warning with the terminal task. The
 extension report subscription indexes the saved warning on its next read,
 including after reopening. The terminal transaction stores the warning
-independently of the observer's index. Subject handling remains open for
-cancellation during ordinary execution, interruption without verified after
-evidence, and settlement at the restart limit.
+independently of the observer's index. Ordinary cancellation similarly retains
+the subject of an owned child whose exact execution attempt recorded validated
+final arguments, including while its parent drains children after failure or
+cancels them on successful completion. In the after phase, a conversation
+child's subject comes from the original execution reservation. For a replay-safe
+child, the dispatch must match the validated argument record and the result
+that committed the after transition. An executed invalid park saves its
+host-generated after checkpoint as that result evidence. A missing or replaced
+record leaves the subject absent on ordinary completion and on cancellation.
+If a replay-safe child is interrupted during its initial execution, recovery binds
+the verified argument record before releasing the execution reservation.
+Cancellation can use that record while the child is ready or has a new
+reservation. A newer verified execution caught by cancellation takes
+precedence. The terminal transaction checks the versions along the ownership
+chain. A busy terminal
+write reuses the subject from the same settling attempt after rechecking
+the execution and ownership evidence. This also applies to live woken
+cleanup when the subject comes from the confirmed wake intent.
+If the writer is busy when recording the final arguments, the child retries
+without holding the task gate between attempts. Cancellation can stop the
+retry before the tool runs.
+An owned replay-safe child cancelled while parked or after wake retains
+its subject if the committed wait, execution arguments and park result belong
+to the same attempt. This includes the time between reserving the next
+attempt and recording its execution arguments. If an interrupted wake has
+already replaced the park's argument record, cancellation can use the wake's
+validated arguments when its saved intent identifies the same committed park
+and checkpoint. Waiting at an admission gate does not establish execution
+intent. Recovery preserves the original attempt through parked descendants.
+A nested tool retains the full cleanup budget only when the saved dispatch
+and arguments prove that the reservation caught by the abort mark ran. The
+evidence remains valid if the original registration is no longer loaded.
+A reservation interrupted before dispatch consumes a retry, even when an
+earlier dispatch or park supplies the subject arguments. Ordinary tasks
+count each interrupted running reservation, including one running when
+the abort was marked.
+After a wake, an interrupted call can retain a subject from the confirmed
+wake intent even if no after result was saved. An interrupted first execution
+of a non-replay-safe child can also retain its subject when the original
+arguments, execution attempt, and ownership are all verified. If the tool
+already returned, the original receipt must also be linked to those arguments.
+A receipt written before this link was added still provides evidence for
+reconciliation. Neither interruption is a successful tool result. Restoring
+a subject never retries the tool. Recovery records each subject attempt before
+calling it, including recovery from an interrupted nested woken claim. It
+records the original evidence checks with that reservation for later recovery.
+A recovery counter written by an older version lacks those checks and cannot
+authorize another evaluation. When the subject budget is exhausted or the
+original evidence changes, the child settles for reconciliation without a
+subject and retains its original receipt.
+On the [last abort attempt](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L322-L338)
+the subject callback is skipped, including when the restart limit is one.
+For opted-in at-most-once cancellation, the final attempt skips the selected
+after hook for both parked and interrupted woken calls. With selected hooks,
+a confirmed parked callback records the host-generated abort result. Without
+selected hooks, final parked cancellation settles from the callback-only
+version 1 receipt and commits separate terminal evidence for a nested child.
+A confirmed woken callback records its completion and leaves the Tool outcome
+uncertain. If SQLite's writer is busy on the final woken abort attempt, the
+driver retains the callback-only receipt and retries the checked write for
+registrations with and without selected hooks. The retry requires the original
+claim, lease and graph evidence. During recovery of an interrupted
+nested woken claim, writer contention or a conflict on a graph-wide prefix
+retains the subject evaluation in memory. A retry reuses the reserved
+evaluation when the claim, tool registration, and evidence still match. A
+change to the saved evidence prevents both reuse and reevaluation. Live woken
+settlement also reserves its subject evaluation with the original checks before
+calling the tool's subject callback, so reopening can verify the same evidence.
+With selected hooks, a checked reservation records that the cleanup attempt
+reached subject evaluation after `afterTool` returned. If the writer is busy
+before the reservation commits, the live attempt retains the selected result
+and retries the reservation against the original evidence. A process stop after
+reservation and before the after receipt commits spends that attempt's subject
+evaluation and leaves the interrupted Tool outcome pending reconciliation.
+Publishing the selected after result still requires its committed receipt.
+With legacy graph tracking, changes under the fenced graph prefixes after
+receipt preparation require reconciliation.
+Older executions without evidence of the final arguments have no subject
+on cancellation.
+At the restart limit, pi-rs gives a replay-safe conversation child one
+chance to save its subject from verified execution arguments. An undispatched
+retry can use the argument record that recovery verified before returning the
+initial execution to Ready. After wake, the saved park attempt must match the
+committed park result and its arguments, or the verified wake dispatch from that
+same park. An interruption in the after phase uses the same execution
+evidence as cancellation. A child interrupted before its first verified
+dispatch has no subject. An interrupted subject callback consumes the chance.
+If the callback returns and settlement encounters a busy SQLite writer or an
+unrelated write under the graph prefixes, recovery can retry settlement with the
+same subject and reserved attempt. The retry checks the registration and the
+original execution and ownership evidence. The Tool does not execute again at
+the limit. pi-rs conversation registrations keep restart-limit `afterTool` disabled.
+[Upstream runs `afterTool` and derives the subject at the limit](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/durable/src/harness/tool.ts#L429-L456).
+A standalone nested tool also retains its subject at the restart limit
+when cleanup runs and a verified execution intent has matching validated
+arguments. If the final reservation stopped before recording intent, recovery
+can use the versioned intent it retained from an earlier attempt in the same
+restart sequence. A changed checkpoint, committed wait, or definition
+migration clears that reference. When the first wake reservation ends before
+writing an intent, recovery can use the park's recorded attempt to check
+the intent, result, and commit that put the call to sleep. Older waits
+without an attempt ID require a verified dispatch after wake.
+Settlement uses the saved
+cleanup receipt, including any warning. Reopening a completed cleanup does not
+recompute the subject. Model-issued calls, calls without a verified intent, and
+attempts beyond the limit that skip cleanup do not acquire a subject.
 
 [Native Code Mode](../crates/extensions/src/codemode.rs) asks a replay-safe
 checkpointable host for the saved startup snapshot before starting QuickJS.
@@ -719,6 +861,10 @@ wakes the parked task. The scheduler preserves the wake reason through recovery
 and exposes it through `DurableTaskHost::registry_wake`. The wait releases the
 worker before the registry is replaced. A tool that parks again can carry the
 original deadline forward in its checkpoint.
+A task-owned replay-safe tool that returns a nil registry publication UUID or a
+negative deadline records a terminal failure with its available subject. The
+waiting parent receives `AsyncTaskResult::Failed`, following [upstream's
+invalid park settlement rule](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/docs/spec.md#L4270-L4282).
 
 A host can authorize a replay-safe checkpointable parent for a catalog of registered
 namespace children with `Registry::set_child_namespace`. The Rust tool
@@ -877,7 +1023,14 @@ process loss, children of the interrupted parent cannot resume under that
 lease, even if the children themselves are replay-safe. Standalone
 checkpointable tools use the same lease check and require standalone
 registrations for both tools. An interrupted unsafe parent without a receipt
-remains subject to reconciliation.
+remains subject to reconciliation. When an interrupted conversation parent
+fails, its failure cascade marks a replay-safe child while the child's
+execution attempt is still recorded, including during execution after a wake.
+Cancellation retains the subject only from verified execution arguments and
+records a `subject_dropped` warning if subject extraction fails. This also
+applies to an ordinary parent using the checkpointable adapter. Upstream
+likewise [abandons unfinished nested calls](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/test/harness-nested-tools-restart.test.ts#L82-L156)
+and [uses recorded execution arguments during abort settlement](https://github.com/earendil-works/pi/blob/aead7d24d1c61579e705b3dc4f12aaada9735e2c/packages/durable/src/harness/tool.ts#L307-L338).
 
 Replay-safe conversation checkpointable tools can also call
 `start_foreground_subagent` and `wait_foreground_subagent`. The live parent lease

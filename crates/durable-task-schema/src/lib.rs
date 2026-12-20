@@ -138,6 +138,14 @@ macro_rules! declare_task_schema {
             }
         }
 
+        /// Versioned execution intent established during restart recovery.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub(crate) struct RestartSubjectIntent {
+            pub(crate) attempt: Uuid,
+            pub(crate) version: u64,
+        }
+
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         pub struct Task {
             id: Uuid,
@@ -155,6 +163,9 @@ macro_rules! declare_task_schema {
             /// Presentation metadata retained atomically with a nested tool result.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             nested_tool_subject: Option<Result<serde_json::Map<String, Value>, String>>,
+            /// Hook-processed result retained through the nested tool's failure drain.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            nested_tool_failure_result: Option<Value>,
             /// Metadata from a proven cancellation, separate from held success.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             nested_cancel_subject: Option<Result<serde_json::Map<String, Value>, String>>,
@@ -162,9 +173,21 @@ macro_rules! declare_task_schema {
             /// This is storage evidence only, not proof that detached work has stopped.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             retired_attempt_id: Option<Uuid>,
+            /// The park reservation carried by a replay-safe nested tool after wake.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            waking_park_attempt: Option<Uuid>,
+            /// The reservation that committed the wait from which abort was requested.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            aborted_park_attempt: Option<Uuid>,
             /// Consecutive recoveries since the last changed checkpoint.
             restarts: u32,
             restart_limit: u32,
+            /// Last verified dispatch within the current restart sequence.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            recovered_restart_subject_intent: Option<RestartSubjectIntent>,
+            /// Argument record verified when recovering a nested tool before its first park.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            recovered_initial_subject_arguments_version: Option<u64>,
             #[serde(default)]
             delivered_signal: Option<Uuid>,
             #[serde(default)]
@@ -195,6 +218,9 @@ macro_rules! declare_task_schema {
             /// Durable cancellation intent; retained on terminal records.
             #[serde(default)]
             abort_requested: bool,
+            /// An execution reservation still running when the first abort was marked.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            aborted_execution_attempt: Option<Uuid>,
             /// Conversation-owned background tasks form an ordinary abort boundary.
             #[serde(default)]
             background: bool,

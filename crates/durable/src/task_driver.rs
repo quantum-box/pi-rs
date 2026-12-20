@@ -1987,10 +1987,7 @@ impl Shared {
             }
         }
         if pending.completed().is_some_and(|value| {
-            value.known_cancel_state().is_some_and(|state| {
-                !cfg!(feature = "experimental-graph-scope")
-                    || state != task_scheduler::KnownCancelCommitState::Busy
-            })
+            value.known_cancel_state().is_some() && !value.can_retry_known_cancel()
         }) {
             self.pending
                 .lock()

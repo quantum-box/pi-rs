@@ -5462,6 +5462,13 @@ fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
     format!("runtime/display-fork-origin/{child}").into_bytes()
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointableAncestors<'a> {
+    Live,
+    Terminal(&'a std::collections::HashSet<Uuid>),
+    CancellationDrain,
+}
+
 pub struct Harness {
     pub(crate) owner: Arc<OwnedStore>,
     merged_source: Option<Arc<MergedSourceLease>>,
@@ -17771,7 +17778,7 @@ impl Harness {
             false,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -17802,7 +17809,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17842,7 +17849,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             Some((*conversation, edge.version)),
         )?);
         let root = tasks
@@ -17859,7 +17866,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17880,7 +17887,23 @@ impl Harness {
             registry,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
+        )
+    }
+
+    /// Versioned ownership evidence for an ordinary cancellation subject.
+    /// Allows completing ancestors that are draining cancelled children.
+    pub(crate) fn checkpointable_nested_cutoff_conversation_checks(
+        &self,
+        task: &crate::task::Task,
+        registry: &crate::task_scheduler::Registry,
+    ) -> Result<(Uuid, Vec<Check>), Error> {
+        self.checkpointable_nested_cancel_checks_inner(
+            task,
+            registry,
+            false,
+            false,
+            CheckpointableAncestors::CancellationDrain,
         )
     }
 
@@ -17897,7 +17920,7 @@ impl Harness {
             registry,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17914,13 +17937,13 @@ impl Harness {
             registry,
             true,
             false,
-            authenticated_ancestors,
+            CheckpointableAncestors::Terminal(authenticated_ancestors),
         )
     }
 
     /// Provisional binding for an interrupted running child before abort is marked.
-    /// The caller must atomically fence the original wake proof and graph abort.
-    pub(crate) fn checkpointable_nested_woken_candidate_checks(
+    /// Commit these checks with the original execution evidence and the recovery transition.
+    pub(crate) fn checkpointable_nested_running_conversation_checks(
         &self,
         task: &crate::task::Task,
         registry: &crate::task_scheduler::Registry,
@@ -17930,7 +17953,7 @@ impl Harness {
             registry,
             false,
             true,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17940,7 +17963,7 @@ impl Harness {
         registry: &crate::task_scheduler::Registry,
         terminal: bool,
         candidate: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
     ) -> Result<(Uuid, Vec<Check>), Error> {
         if task.abort_requested() == candidate
             || task.state()
@@ -17979,13 +18002,7 @@ impl Harness {
         let mut checks = self.checkpointable_cancel_root_capability_checks(conversation)?;
         checks.extend(ancestry_checks);
         checks.extend(self.checkpointable_conversation_checks_inner(
-            task,
-            registry,
-            !candidate,
-            false,
-            terminal,
-            authenticated_ancestors,
-            None,
+            task, registry, !candidate, false, terminal, ancestors, None,
         )?);
         Ok((conversation, checks))
     }
@@ -18041,7 +18058,7 @@ impl Harness {
             true,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -18054,7 +18071,7 @@ impl Harness {
         cleanup: bool,
         allow_failed_root: bool,
         allow_cancelled_child: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
         allowed_owned_edge: Option<(Uuid, u64)>,
     ) -> Result<Vec<Check>, Error> {
         let store = self.owner.store();
@@ -18062,6 +18079,7 @@ impl Harness {
         let mut next = task.id();
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::new();
+        let mut aborted_tool_child = false;
         loop {
             if !seen.insert(next) {
                 return Err(Error::Invalid("checkpointable ownership cycle".into()));
@@ -18070,6 +18088,19 @@ impl Harness {
                 .load(next)
                 .map_err(|e| Error::Invalid(format!("task load: {e}")))?
                 .ok_or_else(|| Error::Invalid("checkpointable owner missing".into()))?;
+            let draining_ancestor = next != task.id()
+                && matches!(ancestors, CheckpointableAncestors::CancellationDrain)
+                && match stored.task.state() {
+                    crate::task::TaskState::CompletingFailed(_) => stored.task.abort_requested(),
+                    crate::task::TaskState::Completing(_) => {
+                        aborted_tool_child
+                            && stored.task.is_task_tool()
+                            && !stored.task.retains_task_children_on_success()
+                    }
+                    _ => false,
+                };
+            let authenticated_terminal =
+                matches!(ancestors, CheckpointableAncestors::Terminal(ids) if ids.contains(&next));
             if (next == task.id() && stored.task != *task)
                 || (!stored.task.replay_safe()
                     && !registry.is_conversation_checkpointable_task(&stored.task))
@@ -18085,10 +18116,11 @@ impl Harness {
                             stored.task.state(),
                             crate::task::TaskState::Cancelled | crate::task::TaskState::Failed(_)
                         )
-                        && authenticated_ancestors.contains(&next)))
+                        && authenticated_terminal))
                 || (stored.task.is_completing()
                     && !(stored.task.retains_task_children_on_success()
-                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_))))
+                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_)))
+                    && !draining_ancestor)
                 || stored.task.is_background()
             {
                 return Err(Error::Invalid("checkpointable owner unavailable".into()));
@@ -18101,6 +18133,7 @@ impl Harness {
                 store,
                 &crate::task::TaskOwner::Task(next),
             )?);
+            aborted_tool_child = stored.task.is_task_tool() && stored.task.abort_requested();
             match stored.task.owner() {
                 crate::task::TaskOwner::Task(parent) => next = *parent,
                 crate::task::TaskOwner::Conversation(id) => {
@@ -23728,7 +23761,7 @@ impl Harness {
         }
         if matches!(expected.task.owner(), crate::task::TaskOwner::Task(_)) {
             let (conversation, ancestry_checks) =
-                self.checkpointable_nested_woken_candidate_checks(&expected.task, registry)?;
+                self.checkpointable_nested_running_conversation_checks(&expected.task, registry)?;
             // The nested binding traverses the ancestor task chain and reads
             // its conversation. Callers must fence that conversation alongside
             // the owned descendants before this graph mark may commit.
@@ -25190,12 +25223,13 @@ impl Harness {
                     serde_json::from_slice(&entry.value)?;
                 crate::task_scheduler::validate_conversation_cancel_receipt(&receipt, &claim)
                     .map_err(Error::Invalid)?;
-                if receipt.version != 2 {
+                if !receipt.matches_hook_selection(&child.task, true) {
                     return Err(Error::Invalid("cancel after result missing".into()));
                 }
                 let value = receipt
                     .after_result
-                    .ok_or_else(|| Error::Invalid("cancel after result missing".into()))?;
+                    .or(receipt.abort_result)
+                    .ok_or_else(|| Error::Invalid("cancel result missing".into()))?;
                 let crate::async_task_tool::DurableTaskResult::Rich {
                     task_content_v1: result,
                 } = serde_json::from_value(value)
@@ -47399,12 +47433,12 @@ mod scheduler_tests {
                     )
                     .unwrap();
                 let (candidate_conversation, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 assert_eq!(candidate_conversation, id);
                 h.owner.store().commit(&candidate_checks, &[]).unwrap();
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(
+                    h.checkpointable_nested_running_conversation_checks(
                         &candidate,
                         &Registry::default()
                     )
@@ -47430,7 +47464,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 let (_, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 running.task.request_abort().unwrap();
                 tasks
@@ -47442,7 +47476,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    h.checkpointable_nested_running_conversation_checks(&candidate, &registry)
                         .is_err()
                 );
                 assert!(
