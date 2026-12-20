@@ -639,19 +639,6 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     if profiles.revision() == args.model_profiles.revision() {
         return false;
     }
-    if profiles.has_openrouter_catalog()
-        && !args.model_scope_patterns.is_empty()
-        && has_scoped_relay(args, &args.model_scope)
-    {
-        // Resolve masked slots while the old OpenRouter IDs still identify
-        // their patterns. Pin the replacements as well as the original relay
-        // choices so the next cycle starts from the selected model.
-        let mut target = args.clone();
-        target.model_profiles = profiles.clone();
-        let mut scope = args.model_scope.clone();
-        filter_cycle_candidates_for_catalog(args, target, &mut scope);
-        args.model_scope = scope;
-    }
     args.model_profiles = profiles;
     args.thinking_profile = None;
     if !args.model_scope_patterns.is_empty() {
@@ -689,20 +676,44 @@ fn preserve_resolved_relay_choices(args: &Cli, catalogs: &mut [Catalog]) -> bool
             .map(|choice| choice.model.clone())
             .collect();
         // A relay without a prior slot must not change which pattern
-        // selected another relay. New slots use the full destination above.
+        // selected another relay. Unbound patterns use the live listing.
         *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
     }
     true
 }
 
-pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {
-    use super::model_selection::scoped_choices;
+fn refreshed_choices(args: &Cli, catalogs: &mut [Catalog]) -> Vec<ScopedChoice> {
+    use super::model_selection::{catalogs_from_references, scoped_choices};
+
+    let patterns = args.model_scope_patterns.iter().map(String::as_str);
+    if !has_scoped_relay(args, &args.model_scope) {
+        return scoped_choices(patterns, catalogs).0;
+    }
+
+    // Identify each pattern's original providers before applying the new
+    // OpenRouter listing. A different pattern can still pick up a new relay
+    // model, even when the two patterns share a partial match.
+    let ids: Vec<_> = args.model_scope.iter().map(ScopedChoice::qualified).collect();
+    let previous = catalogs_from_references(args, &ids);
+    let live: Vec<_> = patterns
+        .clone()
+        .map(|pattern| {
+            let prior = scoped_choices([pattern], &previous).0;
+            (!has_scoped_relay(args, &prior)).then(|| scoped_choices([pattern], catalogs).0)
+        })
+        .collect();
 
     preserve_resolved_relay_choices(args, catalogs);
-    let (resolved, _) = scoped_choices(
-        args.model_scope_patterns.iter().map(String::as_str),
-        catalogs,
-    );
+    patterns
+        .zip(live)
+        .flat_map(|(pattern, matches)| {
+            matches.unwrap_or_else(|| scoped_choices([pattern], catalogs).0)
+        })
+        .collect()
+}
+
+pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {
+    let resolved = refreshed_choices(args, catalogs);
     let mut retained = args
         .model_scope
         .iter()

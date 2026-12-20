@@ -9496,9 +9496,10 @@ its original scope pattern with the destination OpenRouter catalog and the
 other providers' current catalogs before advancing. An unqualified pattern can
 select a model from another provider. A pattern that already selected a Qwen
 relay model keeps that choice when the account changes, even if another
-relay has since advertised the same pattern as a literal ID. A relay entry
-from a different pattern does not block a new exact match from the latest
-listing.
+relay has since advertised the same pattern as a literal ID. When an
+account changes or the terminal refreshes OpenRouter, patterns without
+a prior relay selection can use the latest listing for an exact or partial
+match from any relay.
 If the replacement resolves to a relay model already in scope, that model
 keeps its own position and thinking level. New matches enter the refreshed
 scope in pattern order, so subsequent RPC and terminal cycles continue

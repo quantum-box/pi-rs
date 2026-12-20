@@ -23791,6 +23791,72 @@ exit {exit}
     }
 
     #[test]
+    fn terminal_scope_refresh_keeps_selected_qwen_and_finds_another_relay_fallback() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"},
+                "qwen-token-plan": {"baseUrl": "https://other-relay.example/v1"}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(
+            &json!({"openai/gpt-6.2-sol": {}, "qwen/qwen3.6-flash": {}}),
+        ))
+        .unwrap();
+        args.provider = args
+            .model_profiles
+            .provider("qwen-token-plan-individual")
+            .unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "fixture/anchor".into();
+        let mut view = View {
+            available_models: [
+                "openrouter/openai/gpt-6.2-sol",
+                "openrouter/qwen/qwen3.6-flash",
+                "qwen-token-plan-individual/fixture/anchor",
+                "qwen-token-plan/qwen/qwen3.6-flash-preview",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..View::default()
+        };
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(
+            ["fixture/anchor:low", "qwen/qwen3.6-flash"]
+                .map(str::to_owned)
+                .to_vec(),
+            &catalogs,
+        );
+        let scope = |args: &Cli| {
+            args.model_scope
+                .iter()
+                .map(ScopedChoice::pattern)
+                .collect::<Vec<_>>()
+        };
+        let first = "qwen-token-plan-individual/fixture/anchor:low";
+        assert_eq!(scope(&args), [first, "openrouter/qwen/qwen3.6-flash"]);
+
+        // A newly advertised literal must not take over the first pattern.
+        view.available_models
+            .push("qwen-token-plan/fixture/anchor:low".into());
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let fallback = "qwen-token-plan/qwen/qwen3.6-flash-preview";
+        assert_eq!(scope(&args), [first, fallback]);
+        let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
+        assert_eq!(next.qualified(), fallback);
+    }
+
+    #[test]
     fn saving_an_account_scope_keeps_patterns_when_no_rows_are_available() {
         use super::*;
         use clap::Parser;
