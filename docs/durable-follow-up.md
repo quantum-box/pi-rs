@@ -4,7 +4,7 @@
 
 ## 統合状況と残作業
 
-2026年12月21日（日本時間）に [main `6437dae40`](https://github.com/quantum-box/pi-rs/commit/6437dae4026ce7764f46ce7052da8728e3387d7f) で隔離環境の検証を追加した。運用先での受け入れと、手元で再現できた障害を分けて記載する。
+2026年12月21日（日本時間）に [main `6437dae40`](https://github.com/quantum-box/pi-rs/commit/6437dae4026ce7764f46ce7052da8728e3387d7f) を基準として隔離環境で検証した。運用先での受け入れと、手元で再現できた障害を分けて記載する。
 
 ### 専用環境で確認する項目
 
@@ -51,7 +51,7 @@
 
 ### 検証できた範囲
 
-- [#1138 の `b004ceb84`](https://github.com/quantum-box/pi-rs/commit/b004ceb84c7e0ab8957655b0d5edb17e61f70804) にローカルで検証用テストを加え、Code Mode の再開を確認した。親モデルはテスト用の実装。上記の main を照合した時点では [#1118](https://github.com/quantum-box/pi-rs/pull/1118) と [#1138](https://github.com/quantum-box/pi-rs/pull/1138) は統合前だった。
+- [#1138 の `b004ceb84`](https://github.com/quantum-box/pi-rs/commit/b004ceb84c7e0ab8957655b0d5edb17e61f70804) にローカルで検証用テストを加え、Code Mode の再開を確認した。親モデルはテスト用の実装。当時の [main `b0bb2d74c8`](https://github.com/quantum-box/pi-rs/commit/b0bb2d74c8995814152d8bb6a5603c79ea2bcb8a) を照合した時点では [#1118](https://github.com/quantum-box/pi-rs/pull/1118) と [#1138](https://github.com/quantum-box/pi-rs/pull/1138) は統合前だった。
   - 接続待ちだった名前空間に検証用ホストが [Microsoft Learn MCP](https://learn.microsoft.com/api/mcp) の検索ツールを手動で登録した。`What is .NET?` の検索結果を保存した後に中断し、再開後も URL とツール結果が一致した。検索は合計1回。通常の MCP 自動登録経路はこの試験の対象外。
   - ローカルの Ollama `qwen3.5:4b` に `19 + 23 = 42` の正誤を判定させた。分類結果を保存し、会話にツール結果が記録される前の待機中に停止した。再開して待機を解除すると、保存された `TRUE` を再利用してツール結果が確定した。分類のための HTTP 要求は合計1回だった。
 公開 CI の結果と、ローカルで先に実施した検証を分けて記録する。
