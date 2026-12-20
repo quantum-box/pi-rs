@@ -531,7 +531,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     }
 
     let mut catalogs = cached_catalogs(args);
-    preserve_qwen_scope_suffixes(args, &mut catalogs);
+    let pinned = preserve_resolved_relay_choices(args, &mut catalogs);
     let same_model = |left: &ScopedChoice, right: &ScopedChoice| {
         left.provider == right.provider && left.model == right.model
     };
@@ -558,6 +558,11 @@ pub(super) fn filter_cycle_candidates_for_catalog(
         cursor = end;
     }
 
+    // Unqualified replacements for masked OpenRouter slots can still come
+    // from any current provider, including another model on a scoped relay.
+    if pinned {
+        catalogs = cached_catalogs(args);
+    }
     let mut models = target.model_profiles.model_ids(&provider);
     models.retain(|model| uses_catalog(&mut target, model));
     let catalog = Catalog::static_models(&target, provider.clone(), models);
@@ -625,39 +630,33 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     true
 }
 
-fn preserve_qwen_scope_suffixes(args: &Cli, catalogs: &mut [Catalog]) {
-    for catalog in catalogs.iter_mut() {
-        let provider = catalog.provider.clone();
-        if !keeps_relay_catalog(args, &provider) {
+fn preserve_resolved_relay_choices(args: &Cli, catalogs: &mut [Catalog]) -> bool {
+    let mut pinned = false;
+    for catalog in catalogs {
+        if !keeps_relay_catalog(args, &catalog.provider) {
             continue;
         }
-
-        let scoped = args
+        // Only the OpenRouter account changed. Match the original relay IDs
+        // to recover their positions, even when a tag now looks like a level
+        // or vice versa. Cycling checks availability against the live listing.
+        let ids: Vec<_> = args
             .model_scope
             .iter()
-            .filter(|choice| choice.provider == provider);
-        catalog.retain_scope_models(|id| {
-            let Some((base, suffix)) = id.rsplit_once(':') else {
-                return true;
-            };
-            // Keep literal IDs already in the scope. A later listing can only
-            // supply a spelling of the model whose thinking suffix was resolved.
-            scoped.clone().any(|choice| choice.model == id)
-                || !scoped.clone().any(|choice| {
-                    choice.model.eq_ignore_ascii_case(base)
-                        && choice
-                            .thinking
-                            .as_deref()
-                            .is_some_and(|level| level.eq_ignore_ascii_case(suffix))
-                })
-        });
+            .filter(|choice| choice.provider == catalog.provider)
+            .map(|choice| choice.model.clone())
+            .collect();
+        if !ids.is_empty() {
+            pinned = true;
+            *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
+        }
     }
+    pinned
 }
 
 pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {
     use super::model_selection::scoped_choices;
 
-    preserve_qwen_scope_suffixes(args, catalogs);
+    preserve_resolved_relay_choices(args, catalogs);
     let (resolved, _) = scoped_choices(
         args.model_scope_patterns.iter().map(String::as_str),
         catalogs,

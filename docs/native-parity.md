@@ -9484,11 +9484,13 @@ candidate. Startup leaves credential commands to the usual request or catalog
 refresh paths. On a model change, the workbench rechecks the catalog URL and
 authorization. A model-specific route or authorization can suspend the account
 filter. The resulting scope update refreshes OpenRouter choices and preserves
-the existing choices and thinking levels for other providers. If a Qwen relay
-later lists an ID ending in a suffix already resolved as a thinking level on
-that model, the OpenRouter scope update keeps the original model and level.
-Literal IDs already in the scope remain eligible. Returning to
-the original account can restore its matching snapshot from memory or disk.
+the existing choices and thinking levels for other providers. For an already
+scoped Qwen relay, the update uses the resolved model IDs to recover their
+positions. A later listing cannot turn a literal tag into a thinking level
+or turn a thinking level into a new model ID. Cycling checks the current
+listing and skips missing IDs. A separately scoped base ID keeps its own
+level. Returning to the original account can restore its matching snapshot
+from memory or disk.
 When that snapshot excludes a scoped cycle candidate, the workbench resolves
 its original scope pattern with the destination OpenRouter catalog and the
 other providers' current catalogs before advancing. An unqualified pattern can

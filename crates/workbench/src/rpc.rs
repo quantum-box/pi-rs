@@ -8903,7 +8903,40 @@ mod tests {
 
     #[test]
     fn rpc_openrouter_account_change_preserves_resolved_qwen_scope_suffixes() {
-        use crate::model_selection::{Catalog, cached_catalogs};
+        for literal_on_startup in [false, true] {
+            assert_openrouter_account_change_qwen_scope(
+                literal_on_startup,
+                Some("qwen4-max:low"),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_keeps_qwen_thinking_when_a_prefixed_tag_appears() {
+        assert_openrouter_account_change_qwen_scope(
+            false,
+            Some("qwen-token-plan-individual/qwen4-max:low"),
+            false,
+        );
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_skips_an_unlisted_qwen_literal() {
+        assert_openrouter_account_change_qwen_scope(true, None, false);
+    }
+
+    #[test]
+    fn rpc_openrouter_account_change_keeps_a_separately_scoped_qwen_base() {
+        assert_openrouter_account_change_qwen_scope(true, None, true);
+    }
+
+    fn assert_openrouter_account_change_qwen_scope(
+        literal_on_startup: bool,
+        updated_tag: Option<&str>,
+        include_base_pattern: bool,
+    ) {
+        use crate::model_selection::{Catalog, ScopedChoice, cached_catalogs};
         use crate::openrouter_catalog::{SessionCatalog, account};
 
         const INITIAL: &str = "openai/gpt-6.2-sol";
@@ -8914,8 +8947,9 @@ mod tests {
         const TAG: &str = "qwen4-max:low";
 
         let directory = tempfile::tempdir().unwrap();
-        let mut initial = Cli::try_parse_from(["pi", "--offline"]).unwrap();
-        initial.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
             "providers": {
                 "openrouter": {
                     "apiKey": "fixture-a",
@@ -8927,17 +8961,17 @@ mod tests {
         .unwrap()
         .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
         .unwrap();
-        initial.provider = initial.model_profiles.provider("openrouter").unwrap();
-        initial.endpoint = initial.model_profiles.endpoint(&initial.provider).into();
-        initial.initial_connection = Some((initial.provider.clone(), initial.endpoint.clone()));
-        initial.model = INITIAL.into();
-        initial.model_is_literal = true;
-        initial.openrouter_session_catalog = SessionCatalog::from_profiles(
-            account(&initial, &initial.model_profiles).unwrap(),
-            &initial.model_profiles,
-            initial.model_keys.openrouter_revision(),
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = INITIAL.into();
+        args.model_is_literal = true;
+        args.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&args, &args.model_profiles).unwrap(),
+            &args.model_profiles,
+            args.model_keys.openrouter_revision(),
         );
-        let qwen = initial.model_profiles.provider(QWEN).unwrap();
+        let qwen = args.model_profiles.provider(QWEN).unwrap();
         let publish_listing = |args: &mut Cli, ids: &[&str]| {
             let models: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
             let mut catalog = Catalog::static_models(args, qwen.clone(), models.clone());
@@ -8955,71 +8989,101 @@ mod tests {
             .list_response(args)
         };
 
-        for literal_on_startup in [false, true] {
-            let mut args = initial.clone();
-            args.session = directory
-                .path()
-                .join(format!("session-{literal_on_startup}.jsonl"));
-            let initial_ids: &[&str] = if literal_on_startup {
-                &[BASE, TAG]
-            } else {
-                &[BASE]
-            };
-            publish_listing(&mut args, initial_ids);
-            let catalogs = cached_catalogs(&args);
-            args.resolve_model_scope(
-                vec![
-                    format!("{QWEN}/{TAG}"),
-                    format!("openrouter/{MASKED}"),
-                    format!("{QWEN}/qwen4-m[a]x:low"),
-                ],
-                &catalogs,
-            );
-            let first_id = if literal_on_startup { TAG } else { BASE };
-            let first_thinking = (!literal_on_startup).then_some("low");
-            assert_eq!(args.model_scope[0].model, first_id);
-            assert_eq!(args.model_scope[0].thinking.as_deref(), first_thinking);
+        fn scope_entries(choices: &[ScopedChoice]) -> Vec<(&str, &str, Option<&str>)> {
+            choices
+                .iter()
+                .map(|choice| {
+                    (
+                        choice.provider.id(),
+                        choice.model.as_str(),
+                        choice.thinking.as_deref(),
+                    )
+                })
+                .collect()
+        }
 
-            // Publish the relay result using the get_available_models response path.
-            let listing = publish_listing(&mut args, &[BASE, TAG]);
-            assert_eq!(listing["models"][1]["id"], TAG);
-            let switched = command(
-                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
-                &mut args,
-                &mut None,
-            )
+        let (first_id, first_thinking) = if literal_on_startup {
+            publish_listing(&mut args, &[BASE, TAG]);
+            (TAG, None)
+        } else {
+            publish_listing(&mut args, &[BASE]);
+            (BASE, Some("low"))
+        };
+        let mut patterns = vec![format!("{QWEN}/{TAG}"), format!("openrouter/{MASKED}")];
+        if include_base_pattern {
+            // A different level distinguishes this match from interpreting TAG as a suffix.
+            patterns.push(format!("{QWEN}/qwen4-m[a]x:high"));
+        }
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(patterns, &catalogs);
+        let first_choice = (QWEN, first_id, first_thinking);
+        let base_choice = (QWEN, BASE, Some("high"));
+        let mut initial_scope = vec![first_choice];
+        if literal_on_startup && include_base_pattern {
+            initial_scope.push(base_choice);
+        }
+        assert_eq!(scope_entries(&args.model_scope), initial_scope);
+
+        // Publish the relay result using the get_available_models response path.
+        let mut updated_ids = vec![BASE];
+        updated_ids.extend(updated_tag);
+        let listing = publish_listing(&mut args, &updated_ids);
+        let listed_ids: Vec<_> = listing["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed_ids, updated_ids);
+        let advertised_ids: Vec<_> = args
+            .advertised_models(&qwen)
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(advertised_ids, updated_ids);
+        assert_eq!(scope_entries(&args.model_scope), initial_scope);
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        // The alternate route makes MASKED available without changing the resolved Qwen slots.
+        let mut expected_scope = initial_scope;
+        expected_scope.insert(1, ("openrouter", MASKED, None));
+        assert_eq!(scope_entries(&args.model_scope), expected_scope);
+
+        // Keep the scope identity and filter the cycle candidates against the new listing.
+        let mut expected_candidates = expected_scope;
+        if !updated_ids.contains(&first_id) {
+            expected_candidates.remove(0);
+        }
+        let candidates = available_models(&args, false).unwrap().choices;
+        assert_eq!(scope_entries(&candidates), expected_candidates);
+
+        // Cycling also checks OpenRouter's destination account, which still masks MASKED.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
             .unwrap()
             .unwrap();
-            assert_eq!(switched["id"], ALTERNATE);
-            assert!(!args.model_profiles.has_openrouter_catalog());
-
-            let mut expected_scope =
-                vec![(QWEN, first_id, first_thinking), ("openrouter", MASKED, None)];
-            if literal_on_startup {
-                expected_scope.push((QWEN, BASE, Some("low")));
-            }
-            assert_eq!(
-                args.model_scope
-                    .iter()
-                    .map(|choice| {
-                        (
-                            choice.provider.id(),
-                            choice.model.as_str(),
-                            choice.thinking.as_deref(),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-                expected_scope
-            );
-            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
-                .unwrap()
-                .unwrap();
+        if let Some(&(_, model, thinking)) = expected_candidates
+            .iter()
+            .find(|(provider, _, _)| *provider == QWEN)
+        {
             assert_eq!(cycled["model"]["provider"], QWEN);
-            assert_eq!(cycled["model"]["id"], first_id);
+            assert_eq!(cycled["model"]["id"], model);
             assert_eq!(cycled["isScoped"], true);
-            if let Some(level) = first_thinking {
+            if let Some(level) = thinking {
                 assert_eq!(cycled["thinkingLevel"], level);
             }
+        } else {
+            assert!(cycled.is_null(), "{cycled}");
+            assert_eq!(args.model, ALTERNATE);
         }
     }
 
