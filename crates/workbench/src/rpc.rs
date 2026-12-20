@@ -8931,20 +8931,67 @@ mod tests {
         assert_openrouter_account_change_qwen_scope(true, None, true);
     }
 
-    fn assert_openrouter_account_change_qwen_scope(
-        literal_on_startup: bool,
-        updated_tag: Option<&str>,
-        include_base_pattern: bool,
-    ) {
-        use crate::model_selection::{Catalog, ScopedChoice, cached_catalogs};
+    #[test]
+    fn rpc_cycle_model_keeps_resolved_qwen_thinking_when_openrouter_shares_the_id() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+        let tag = format!("{SHARED}:low");
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![format!("openrouter/{ALTERNATE}"), tag.clone()],
+            &catalogs,
+        );
+        let alternate = ("openrouter", ALTERNATE, None);
+        let resolved_qwen = (QWEN, SHARED, Some("low"));
+        assert_eq!(scope_entries(&args.model_scope), [alternate, resolved_qwen]);
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED, tag.as_str()]);
+        assert!(args.advertised_models(&qwen).unwrap().contains(&tag));
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [
+                alternate,
+                ("openrouter", SHARED, Some("low")),
+                resolved_qwen
+            ]
+        );
+
+        // The destination account masks the OpenRouter copy. The same bare pattern
+        // already supplied the Qwen slot, whose ID and thinking level still apply.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["thinkingLevel"], "low");
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert_eq!(scope_entries(&args.model_scope), [alternate, resolved_qwen]);
+    }
+
+    fn openrouter_qwen_scope_fixture(
+        qwen_id: &str,
+        alternate: &str,
+    ) -> (tempfile::TempDir, Cli, Provider) {
         use crate::openrouter_catalog::{SessionCatalog, account};
 
         const INITIAL: &str = "openai/gpt-6.2-sol";
-        const MASKED: &str = "anthropic/claude-fable-5.2";
-        const ALTERNATE: &str = "fixture/alternate";
-        const QWEN: &str = "qwen-token-plan-individual";
-        const BASE: &str = "qwen4-max";
-        const TAG: &str = "qwen4-max:low";
 
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
@@ -8953,9 +9000,9 @@ mod tests {
             "providers": {
                 "openrouter": {
                     "apiKey": "fixture-a",
-                    "models": [{"id": ALTERNATE, "headers": {"Authorization": "Bearer fixture-b"}}]
+                    "models": [{"id": alternate, "headers": {"Authorization": "Bearer fixture-b"}}]
                 },
-                (QWEN): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
+                (qwen_id): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
             }
         }))
         .unwrap()
@@ -8971,42 +9018,64 @@ mod tests {
             &args.model_profiles,
             args.model_keys.openrouter_revision(),
         );
-        let qwen = args.model_profiles.provider(QWEN).unwrap();
-        let publish_listing = |args: &mut Cli, ids: &[&str]| {
-            let models: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
-            let mut catalog = Catalog::static_models(args, qwen.clone(), models.clone());
-            catalog.advertised_models = Some(models);
-            AvailableModels {
-                rows: ids
-                    .iter()
-                    .map(|id| model_value_without_cache(args, &qwen, id))
-                    .collect(),
-                restore_catalogs: vec![
-                    restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
-                ],
-                ..Default::default()
-            }
-            .list_response(args)
-        };
+        let qwen = args.model_profiles.provider(qwen_id).unwrap();
+        (directory, args, qwen)
+    }
 
-        fn scope_entries(choices: &[ScopedChoice]) -> Vec<(&str, &str, Option<&str>)> {
-            choices
+    fn publish_qwen_scope_listing(args: &mut Cli, qwen: &Provider, ids: &[&str]) -> Value {
+        use crate::model_selection::Catalog;
+
+        let models: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+        let mut catalog = Catalog::static_models(args, qwen.clone(), models.clone());
+        catalog.advertised_models = Some(models);
+        AvailableModels {
+            rows: ids
                 .iter()
-                .map(|choice| {
-                    (
-                        choice.provider.id(),
-                        choice.model.as_str(),
-                        choice.thinking.as_deref(),
-                    )
-                })
-                .collect()
+                .map(|id| model_value_without_cache(args, qwen, id))
+                .collect(),
+            restore_catalogs: vec![
+                restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+            ],
+            ..Default::default()
         }
+        .list_response(args)
+    }
+
+    fn scope_entries(
+        choices: &[crate::model_selection::ScopedChoice],
+    ) -> Vec<(&str, &str, Option<&str>)> {
+        choices
+            .iter()
+            .map(|choice| {
+                (
+                    choice.provider.id(),
+                    choice.model.as_str(),
+                    choice.thinking.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_openrouter_account_change_qwen_scope(
+        literal_on_startup: bool,
+        updated_tag: Option<&str>,
+        include_base_pattern: bool,
+    ) {
+        use crate::model_selection::cached_catalogs;
+
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const BASE: &str = "qwen4-max";
+        const TAG: &str = "qwen4-max:low";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
 
         let (first_id, first_thinking) = if literal_on_startup {
-            publish_listing(&mut args, &[BASE, TAG]);
+            publish_qwen_scope_listing(&mut args, &qwen, &[BASE, TAG]);
             (TAG, None)
         } else {
-            publish_listing(&mut args, &[BASE]);
+            publish_qwen_scope_listing(&mut args, &qwen, &[BASE]);
             (BASE, Some("low"))
         };
         let mut patterns = vec![format!("{QWEN}/{TAG}"), format!("openrouter/{MASKED}")];
@@ -9027,7 +9096,7 @@ mod tests {
         // Publish the relay result using the get_available_models response path.
         let mut updated_ids = vec![BASE];
         updated_ids.extend(updated_tag);
-        let listing = publish_listing(&mut args, &updated_ids);
+        let listing = publish_qwen_scope_listing(&mut args, &qwen, &updated_ids);
         let listed_ids: Vec<_> = listing["models"]
             .as_array()
             .unwrap()

@@ -9494,7 +9494,9 @@ from memory or disk.
 When that snapshot excludes a scoped cycle candidate, the workbench resolves
 its original scope pattern with the destination OpenRouter catalog and the
 other providers' current catalogs before advancing. An unqualified pattern can
-select a model from another provider. The refreshed scope includes that
+select a model from another provider. A pattern that already selected a Qwen
+relay model keeps that choice when the account changes. Other patterns can
+use the latest relay listing for replacements. The refreshed scope includes that
 replacement in pattern order with its thinking level, so subsequent RPC and
 terminal cycles continue from it.
 
