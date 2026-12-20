@@ -8902,6 +8902,128 @@ mod tests {
     }
 
     #[test]
+    fn rpc_openrouter_account_change_preserves_resolved_qwen_scope_suffixes() {
+        use crate::model_selection::{Catalog, cached_catalogs};
+        use crate::openrouter_catalog::{SessionCatalog, account};
+
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        const QWEN: &str = "qwen-token-plan-individual";
+        const BASE: &str = "qwen4-max";
+        const TAG: &str = "qwen4-max:low";
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut initial = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        initial.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "openrouter": {
+                    "apiKey": "fixture-a",
+                    "models": [{"id": ALTERNATE, "headers": {"Authorization": "Bearer fixture-b"}}]
+                },
+                (QWEN): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
+            }
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
+        .unwrap();
+        initial.provider = initial.model_profiles.provider("openrouter").unwrap();
+        initial.endpoint = initial.model_profiles.endpoint(&initial.provider).into();
+        initial.initial_connection = Some((initial.provider.clone(), initial.endpoint.clone()));
+        initial.model = INITIAL.into();
+        initial.model_is_literal = true;
+        initial.openrouter_session_catalog = SessionCatalog::from_profiles(
+            account(&initial, &initial.model_profiles).unwrap(),
+            &initial.model_profiles,
+            initial.model_keys.openrouter_revision(),
+        );
+        let qwen = initial.model_profiles.provider(QWEN).unwrap();
+        let publish_listing = |args: &mut Cli, ids: &[&str]| {
+            let models: Vec<_> = ids.iter().map(|id| (*id).to_owned()).collect();
+            let mut catalog = Catalog::static_models(args, qwen.clone(), models.clone());
+            catalog.advertised_models = Some(models);
+            AvailableModels {
+                rows: ids
+                    .iter()
+                    .map(|id| model_value_without_cache(args, &qwen, id))
+                    .collect(),
+                restore_catalogs: vec![
+                    restorable_catalog(args, &catalog, next_model_generation(args)).unwrap(),
+                ],
+                ..Default::default()
+            }
+            .list_response(args)
+        };
+
+        for literal_on_startup in [false, true] {
+            let mut args = initial.clone();
+            args.session = directory
+                .path()
+                .join(format!("session-{literal_on_startup}.jsonl"));
+            let initial_ids: &[&str] = if literal_on_startup {
+                &[BASE, TAG]
+            } else {
+                &[BASE]
+            };
+            publish_listing(&mut args, initial_ids);
+            let catalogs = cached_catalogs(&args);
+            args.resolve_model_scope(
+                vec![
+                    format!("{QWEN}/{TAG}"),
+                    format!("openrouter/{MASKED}"),
+                    format!("{QWEN}/qwen4-m[a]x:low"),
+                ],
+                &catalogs,
+            );
+            let first_id = if literal_on_startup { TAG } else { BASE };
+            let first_thinking = (!literal_on_startup).then_some("low");
+            assert_eq!(args.model_scope[0].model, first_id);
+            assert_eq!(args.model_scope[0].thinking.as_deref(), first_thinking);
+
+            // Publish the relay result using the get_available_models response path.
+            let listing = publish_listing(&mut args, &[BASE, TAG]);
+            assert_eq!(listing["models"][1]["id"], TAG);
+            let switched = command(
+                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(switched["id"], ALTERNATE);
+            assert!(!args.model_profiles.has_openrouter_catalog());
+
+            let mut expected_scope =
+                vec![(QWEN, first_id, first_thinking), ("openrouter", MASKED, None)];
+            if literal_on_startup {
+                expected_scope.push((QWEN, BASE, Some("low")));
+            }
+            assert_eq!(
+                args.model_scope
+                    .iter()
+                    .map(|choice| {
+                        (
+                            choice.provider.id(),
+                            choice.model.as_str(),
+                            choice.thinking.as_deref(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                expected_scope
+            );
+            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cycled["model"]["provider"], QWEN);
+            assert_eq!(cycled["model"]["id"], first_id);
+            assert_eq!(cycled["isScoped"], true);
+            if let Some(level) = first_thinking {
+                assert_eq!(cycled["thinkingLevel"], level);
+            }
+        }
+    }
+
+    #[test]
     fn rpc_set_model_checks_the_confirmed_destination_openrouter_catalog_without_probing() {
         use crate::openrouter_catalog::{SessionCatalog, account};
         use std::net::TcpListener;

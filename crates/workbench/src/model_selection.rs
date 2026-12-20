@@ -461,6 +461,14 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub(super) fn retain_scope_models(&mut self, keep: impl Fn(&str) -> bool) {
+        self.models.retain(|id| keep(id));
+        self.scope_literal_models.retain(|id| keep(id));
+        self.scope_exact_relay_models.retain(|id| keep(id));
+        self.aliases.retain(|(id, _)| keep(id));
+        self.ranks.retain(|id, _| keep(id));
+    }
+
     pub(super) fn static_models(args: &Cli, provider: Provider, models: Vec<String>) -> Self {
         let aliases = aliases(&args.model_profiles, &provider, &models);
         let ranks = catalog_ranks(&args.model_profiles, &provider, &models);

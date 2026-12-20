@@ -2257,7 +2257,7 @@ impl View {
                 }
             }
             if updated_provider == Some("openrouter") {
-                openrouter_catalog::refresh_model_scope(args, &catalogs);
+                openrouter_catalog::refresh_model_scope(args, &mut catalogs);
             } else {
                 args.model_scope = super::model_selection::scoped_choices(
                     args.model_scope_patterns.iter().map(String::as_str),

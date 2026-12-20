@@ -9,7 +9,10 @@ use reqwest::{StatusCode, Url};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Cli, config, http_proxy, model_auth, model_profiles, model_selection::ScopedChoice};
+use super::{
+    Cli, config, http_proxy, model_auth, model_profiles,
+    model_selection::{Catalog, ScopedChoice, keeps_relay_catalog},
+};
 use model_profiles::{Profiles, normalize_openrouter_catalog};
 
 const MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -484,7 +487,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     mut target: Cli,
     choices: &mut Vec<ScopedChoice>,
 ) {
-    use super::model_selection::{Catalog, cached_catalogs, scoped_choices};
+    use super::model_selection::{cached_catalogs, scoped_choices};
 
     if !target.model_profiles.has_openrouter_catalog() {
         return;
@@ -528,6 +531,7 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     }
 
     let mut catalogs = cached_catalogs(args);
+    preserve_qwen_scope_suffixes(args, &mut catalogs);
     let same_model = |left: &ScopedChoice, right: &ScopedChoice| {
         left.provider == right.provider && left.model == right.model
     };
@@ -616,14 +620,44 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
                 );
             }
         }
-        refresh_model_scope(args, &catalogs);
+        refresh_model_scope(args, &mut catalogs);
     }
     true
 }
 
-pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &[super::model_selection::Catalog]) {
+fn preserve_qwen_scope_suffixes(args: &Cli, catalogs: &mut [Catalog]) {
+    for catalog in catalogs.iter_mut() {
+        let provider = catalog.provider.clone();
+        if !keeps_relay_catalog(args, &provider) {
+            continue;
+        }
+
+        let scoped = args
+            .model_scope
+            .iter()
+            .filter(|choice| choice.provider == provider);
+        catalog.retain_scope_models(|id| {
+            let Some((base, suffix)) = id.rsplit_once(':') else {
+                return true;
+            };
+            // Keep literal IDs already in the scope. A later listing can only
+            // supply a spelling of the model whose thinking suffix was resolved.
+            scoped.clone().any(|choice| choice.model == id)
+                || !scoped.clone().any(|choice| {
+                    choice.model.eq_ignore_ascii_case(base)
+                        && choice
+                            .thinking
+                            .as_deref()
+                            .is_some_and(|level| level.eq_ignore_ascii_case(suffix))
+                })
+        });
+    }
+}
+
+pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {
     use super::model_selection::scoped_choices;
 
+    preserve_qwen_scope_suffixes(args, catalogs);
     let (resolved, _) = scoped_choices(
         args.model_scope_patterns.iter().map(String::as_str),
         catalogs,
