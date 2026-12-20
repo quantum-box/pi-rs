@@ -198,6 +198,28 @@ pub async fn prepare(
     offline: bool,
     runner: &Runner<'_>,
 ) -> Result<PreparedPackage> {
+    prepare_with_policy(source, directory, generation, offline, runner, None).await
+}
+
+/// The CLI owns workspace trust. The SDK keeps its host-granted runner and
+/// never supplies this extra activation policy.
+pub trait CliPreparation: Send {
+    fn check_root(&self, root: &Path) -> Result<()>;
+    fn cargo(
+        &mut self,
+        registry_install: bool,
+        generation: &Path,
+    ) -> Result<tokio::process::Command>;
+}
+
+pub async fn prepare_with_policy(
+    source: InstallSource<'_>,
+    directory: &Path,
+    generation: &Path,
+    offline: bool,
+    runner: &Runner<'_>,
+    mut policy: Option<&mut dyn CliPreparation>,
+) -> Result<PreparedPackage> {
     let mut root;
     let mut commit = None;
     let registry_install = matches!(source, InstallSource::Registry { .. });
@@ -205,7 +227,10 @@ pub async fn prepare(
     match source {
         InstallSource::Local(path) => root = path.to_path_buf(),
         InstallSource::Registry { name, version } => {
-            let mut command = tokio::process::Command::new("cargo");
+            let mut command = match policy.as_deref_mut() {
+                Some(policy) => policy.cargo(true, generation)?,
+                None => tokio::process::Command::new("cargo"),
+            };
             command
                 .args([
                     "install",
@@ -215,7 +240,7 @@ pub async fn prepare(
                     "--message-format=json",
                     "--root",
                 ])
-                .arg(generation.join("cargo"));
+                .arg(std::path::absolute(generation.join("cargo"))?);
             if let Some(version) = version {
                 command.args(["--version", version]);
             }
@@ -309,6 +334,9 @@ pub async fn prepare(
         installed_binaries.push(root.clone());
         root = root.parent().unwrap_or(Path::new(".")).into();
     }
+    if let Some(policy) = policy.as_deref() {
+        policy.check_root(&root)?;
+    }
     // Registry installation has already built the crate to obtain its source.
     // Local and Git manifests are parsed before any Cargo commands.
     let scoped_root = runner
@@ -334,7 +362,11 @@ pub async fn prepare(
         if let Runner::Sdk { permissions, .. } = runner {
             check_cargo_ancestors(&root, &permissions.cargo_ancestor_configs)?;
         }
-        let mut metadata = tokio::process::Command::new("cargo");
+        let manifest_path = std::path::absolute(root.join("Cargo.toml"))?;
+        let mut metadata = match policy.as_deref_mut() {
+            Some(policy) => policy.cargo(false, generation)?,
+            None => tokio::process::Command::new("cargo"),
+        };
         metadata
             .args([
                 "metadata",
@@ -343,15 +375,15 @@ pub async fn prepare(
                 "1",
                 "--manifest-path",
             ])
-            .arg(root.join("Cargo.toml"));
+            .arg(&manifest_path);
         if runner.is_sdk() {
             metadata.arg("--locked");
-            if offline {
-                metadata.arg("--offline");
-            }
+        }
+        if offline && (runner.is_sdk() || policy.is_some()) {
+            metadata.arg("--offline");
         }
         let metadata: Value = serde_json::from_slice(&runner.run(metadata).await?)?;
-        let expected_manifest = root.join("Cargo.toml").canonicalize()?;
+        let expected_manifest = manifest_path.canonicalize()?;
         if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
             packages.iter().find(|package| {
                 package["manifest_path"].as_str().is_some_and(|path| {
@@ -377,7 +409,10 @@ pub async fn prepare(
                 Runner::Sdk { work, .. } => work.join("target"),
                 Runner::Cli { .. } => directory.join("target"),
             };
-            let mut build = tokio::process::Command::new("cargo");
+            let mut build = match policy {
+                Some(policy) => policy.cargo(false, generation)?,
+                None => tokio::process::Command::new("cargo"),
+            };
             build
                 .args([
                     "build",
@@ -385,9 +420,9 @@ pub async fn prepare(
                     "--message-format=json",
                     "--manifest-path",
                 ])
-                .arg(root.join("Cargo.toml"))
+                .arg(&manifest_path)
                 .arg("--target-dir")
-                .arg(&target);
+                .arg(std::path::absolute(&target)?);
             if offline {
                 build.arg("--offline");
             }

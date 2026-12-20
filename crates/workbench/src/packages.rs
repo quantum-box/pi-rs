@@ -173,7 +173,7 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
             let source = normalize(&source, &args.workspace)?;
             install(&source, args.offline, None).await?;
             let settings = if local {
-                args.workspace.join(".pi/settings.json")
+                args.project_directory().join(".pi/settings.json")
             } else {
                 config::agent_dir().join("settings.json")
             };
@@ -219,7 +219,7 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
         PackageCommand::Remove { source, local } => {
             let target = normalize(&source, &args.workspace)?;
             let settings = if local {
-                args.workspace.join(".pi/settings.json")
+                args.project_directory().join(".pi/settings.json")
             } else {
                 config::agent_dir().join("settings.json")
             };
@@ -294,14 +294,40 @@ pub async fn command(args: &Cli, command: PackageCommand) -> Result<()> {
 }
 
 pub async fn prepare(args: &Cli) -> Result<()> {
-    prepare_with_cleanup(args, None).await
+    prepare_packages(args, None, Preparation::Terminal).await
 }
 
 pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>) -> Result<()> {
+    let mode = if args.terminal_managed_worker {
+        Preparation::Terminal
+    } else {
+        Preparation::NonInteractive
+    };
+    prepare_packages(args, cleanup, mode).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Preparation {
+    Terminal,
+    NonInteractive,
+    TrustGranted,
+}
+
+pub(super) async fn prepare_packages(
+    args: &Cli,
+    cleanup: Option<&Children>,
+    mode: Preparation,
+) -> Result<()> {
+    args.verify_project_workspace()?;
     let mut installed = index()?;
     let mut plan = resource_declarations(args, false)?;
-    plan.extend(resource_declarations(args, true)?);
+    // A transition to a trusted project releases configured packages.
+    // Explicit -e inputs were already prepared and must not be installed twice.
+    if mode != Preparation::TrustGranted {
+        plan.extend(resource_declarations(args, true)?);
+    }
     for declaration in plan {
+        args.verify_project_workspace()?;
         let is_remote = remote(&declaration.source);
         let cached = if is_remote {
             installed.contains_key(&key(&declaration.source))
@@ -331,13 +357,36 @@ pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>)
             continue;
         }
         if declaration.transient || !cached {
+            let restricted = declaration.scope_order == 1 && !args.trusted;
+            let restrict_builds = restricted && mode != Preparation::NonInteractive;
+            // Cargo can read ambient workspace config and transitively build
+            // local dependencies. The terminal trust gate defers automatic builds.
+            if is_remote && restrict_builds {
+                continue;
+            }
             eprintln!(
                 "Preparing native package {}",
                 display_source(&declaration.source)
             );
-            match install(&declaration.source, args.offline, cleanup).await {
-                Ok(package) => {
+            match install_with_registrations(
+                &declaration.source,
+                args.offline,
+                cleanup,
+                Some(args),
+                restricted,
+                restrict_builds,
+            )
+            .await
+            {
+                Ok(Some(package)) => {
                     installed.insert(key(&declaration.source), serde_json::to_value(package)?);
+                }
+                Ok(None) => {
+                    let error = deferred_preflight_package();
+                    if cleanup.is_some() {
+                        return Err(error);
+                    }
+                    eprintln!("Package {}: {error}", display_source(&declaration.source));
                 }
                 // Standalone share requires a complete runtime. Keep strict
                 // validation for explicitly requested native files and directories.
@@ -350,6 +399,7 @@ pub(super) async fn prepare_with_cleanup(args: &Cli, cleanup: Option<&Children>)
             }
         }
     }
+    args.verify_project_workspace()?;
     Ok(())
 }
 
@@ -434,6 +484,15 @@ fn resolve_package_resources(
     let mut prompts = ResourceSelections::default();
     let mut themes = ResourceSelections::default();
     for declaration in resource_declarations(args, transient)? {
+        if declaration.scope_order == 1
+            && !args.trusted
+            && let Some(value) = installed.get(&key(&declaration.source))
+        {
+            let package: Installed = serde_json::from_value(value.clone())?;
+            if !super::project_trust::outside_untrusted_workspace(args, &package.root)? {
+                continue;
+            }
+        }
         let package = if startup {
             startup_package(&declaration, &installed)?
         } else {
@@ -585,7 +644,7 @@ fn resolve_package_resources(
             let scope = declaration.scope_order;
             // Project installations can resolve different versions of the same
             // source in different workspaces.
-            let project = (scope == 0).then_some(&args.workspace);
+            let project = (scope == 0).then_some(args.project_directory());
             let package_key = key(&format!("{scope}:{project:?}:{identity}"));
             extension_packages.push((
                 selected_executables,
@@ -1124,8 +1183,8 @@ fn configured_update_sources(args: &Cli) -> Result<Vec<String>> {
     )];
     if args.trusted {
         files.push((
-            args.workspace.join(".pi/settings.json"),
-            args.workspace.join(".pi"),
+            args.project_directory().join(".pi/settings.json"),
+            args.project_directory().join(".pi"),
             true,
         ));
     }
@@ -1179,8 +1238,8 @@ fn configured_packages(args: &Cli) -> Result<Vec<(Declaration, bool)>> {
     )];
     if args.trusted {
         files.push((
-            args.workspace.join(".pi/settings.json"),
-            args.workspace.join(".pi"),
+            args.project_directory().join(".pi/settings.json"),
+            args.project_directory().join(".pi"),
             0,
         ));
     }
@@ -1229,8 +1288,8 @@ fn declarations_with_extensions(args: &Cli, extensions: &[String]) -> Result<Vec
     )];
     if args.trusted {
         files.push((
-            args.workspace.join(".pi/settings.json"),
-            args.workspace.join(".pi"),
+            args.project_directory().join(".pi/settings.json"),
+            args.project_directory().join(".pi"),
             true,
         ));
     }
@@ -1337,7 +1396,22 @@ fn resource_declarations(args: &Cli, transient: bool) -> Result<Vec<Declaration>
             .and_then(revalidate_cached_package)
             .is_some()
     };
-    configured_resource_declarations(args, args.trusted, &transient_identities, available)
+    let plan =
+        configured_resource_declarations(args, args.trusted, &transient_identities, available)?;
+    if args.trusted {
+        return Ok(plan);
+    }
+    // The config picker still needs to show the original declarations. Only
+    // activation filters user packages that resolve into the current project.
+    let mut admitted = Vec::new();
+    for entry in plan {
+        if remote(&entry.source)
+            || super::project_trust::outside_untrusted_workspace(args, Path::new(&entry.source))?
+        {
+            admitted.push(entry);
+        }
+    }
+    Ok(admitted)
 }
 
 fn configured_resource_declarations(
@@ -1347,7 +1421,7 @@ fn configured_resource_declarations(
     available: impl Fn(&str) -> bool,
 ) -> Result<Vec<Declaration>> {
     let agent = config::agent_dir();
-    let project = args.workspace.join(".pi");
+    let project = args.project_directory().join(".pi");
     let read = |base: &Path| -> Result<Vec<Declaration>> {
         let settings = match args.settings.stored_layer(base) {
             Some(snapshot) => snapshot.clone(),
@@ -1657,6 +1731,181 @@ fn package_cache_directory(source: &str) -> PathBuf {
 }
 
 async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Result<Installed> {
+    install_with_registrations(source, offline, cleanup, None, false, false)
+        .await?
+        .ok_or_else(deferred_preflight_package)
+}
+
+fn deferred_preflight_package() -> Error {
+    Error::Config(
+        "native package deferred for this launch after project_trust preflight failed".into(),
+    )
+}
+
+async fn validate_package_executable(
+    executable: &Path,
+    activation: Option<&Cli>,
+    restricted: bool,
+) -> Result<bool> {
+    if let Some(args) = activation {
+        args.verify_project_workspace()?;
+        if restricted && !super::project_trust::outside_untrusted_workspace(args, executable)? {
+            return Err(Error::Config(
+                "package executable is inside the untrusted workspace".into(),
+            ));
+        }
+    }
+    if let Some(registration) = activation.and_then(|args| {
+        args.trust_registrations
+            .load(executable, args.trusted.then_some(args.workspace.as_path()))
+    }) {
+        Ok(registration?.is_some())
+    } else {
+        pi_rs_extensions::ExecutableExtension::load_async(executable).await?;
+        Ok(true)
+    }
+}
+
+fn admit_user_package_preparation(args: &Cli, path: &Path) -> Result<()> {
+    if !super::project_trust::outside_untrusted_workspace(args, path)? {
+        return Err(Error::Config(
+            "package preparation requires a trusted source".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct Activation<'a> {
+    args: &'a Cli,
+    restricted: bool,
+    restrict_builds: bool,
+    cargo_home: Option<tempfile::TempDir>,
+}
+
+impl package_install::CliPreparation for Activation<'_> {
+    fn check_root(&self, root: &Path) -> Result<()> {
+        self.args.verify_project_workspace()?;
+        if self.restricted {
+            admit_user_package_preparation(self.args, root)?;
+        }
+        Ok(())
+    }
+
+    fn cargo(
+        &mut self,
+        registry_install: bool,
+        generation: &Path,
+    ) -> Result<tokio::process::Command> {
+        self.args.verify_project_workspace()?;
+        if self.restrict_builds {
+            return Err(Error::Config(
+                "automatic Cargo preparation requires project trust".into(),
+            ));
+        }
+        let mut command = tokio::process::Command::new("cargo");
+        if !self.args.trusted {
+            if self.cargo_home.is_none() {
+                admit_user_package_preparation(self.args, generation)?;
+                let home = tempfile::Builder::new()
+                    .prefix("cargo-home-")
+                    .tempdir_in(generation)?;
+                if self.args.offline {
+                    let cache = std::env::var_os("CARGO_HOME")
+                        .filter(|path| !path.is_empty())
+                        .map(PathBuf::from)
+                        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")));
+                    if let Some(cache) = cache {
+                        offline_cargo_cache(self.args, &cache, home.path())?;
+                    }
+                }
+                self.cargo_home = Some(home);
+            }
+            let home = self.cargo_home.as_ref().expect("temporary Cargo home");
+            isolated_cargo(&mut command, self.args, home.path(), registry_install)?;
+        }
+        Ok(command)
+    }
+}
+
+// Only reuse downloaded inputs, never the ambient Cargo home, its config,
+// credentials, extracted sources or build output. Cargo unpacks dependencies
+// in the private home. Do not share these directories with online fetches.
+fn offline_cargo_cache(args: &Cli, cache: &Path, home: &Path) -> Result<()> {
+    if !super::project_trust::outside_untrusted_workspace(args, cache)? {
+        return Ok(());
+    }
+    for (group, entry) in [("registry", "index"), ("registry", "cache"), ("git", "db")] {
+        let source = cache.join(group).join(entry);
+        let Ok(source) = dunce::canonicalize(source) else {
+            continue;
+        };
+        if !source.is_dir() || !super::project_trust::outside_untrusted_workspace(args, &source)? {
+            continue;
+        }
+        let destination = home.join(group);
+        std::fs::create_dir_all(&destination)?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(source, destination.join(entry))?;
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(&source, destination.join(entry)) {
+            // Directory symlinks may require a privilege unavailable to
+            // ordinary Windows users. A local NTFS junction works without it.
+            use windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD;
+            if error.raw_os_error() != Some(ERROR_PRIVILEGE_NOT_HELD as i32) {
+                return Err(error.into());
+            }
+            junction::create(source, destination.join(entry))?;
+        }
+    }
+    Ok(())
+}
+
+// Never ask Cargo to reopen a config that was inspected by the trust gate.
+// Use an empty, private Cargo home shared by the commands of this install.
+// The filesystem root has no launch/project ancestors. Registry installs
+// ignore local configuration; metadata and builds must also exclude /.cargo.
+fn isolated_cargo(
+    command: &mut tokio::process::Command,
+    args: &Cli,
+    home: &Path,
+    registry_install: bool,
+) -> Result<()> {
+    let home = dunce::canonicalize(home)?;
+    admit_user_package_preparation(args, &home)?;
+    let root = home.ancestors().last().expect("absolute Cargo home");
+    admit_user_package_preparation(args, root)?;
+    if !registry_install {
+        match root.join(".cargo").symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(Error::Config(
+                    "automatic Cargo preparation requires a configuration-free filesystem root"
+                        .into(),
+                ));
+            }
+        }
+    }
+    command.current_dir(root).env("CARGO_HOME", &home);
+    Ok(())
+}
+
+async fn install_with_registrations(
+    source: &str,
+    offline: bool,
+    cleanup: Option<&Children>,
+    activation: Option<&Cli>,
+    restricted: bool,
+    restrict_builds: bool,
+) -> Result<Option<Installed>> {
+    let check_workspace = || activation.map_or(Ok(()), Cli::verify_project_workspace);
+    check_workspace()?;
+    if restricted && !remote(source) {
+        admit_user_package_preparation(
+            activation.expect("automatic preparation"),
+            Path::new(source),
+        )?;
+    }
     if offline && remote(source) {
         return Err(Error::Config(format!(
             "cannot install package in offline mode: {}",
@@ -1670,9 +1919,12 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
     }
     let directory = package_cache_directory(source);
     let _lock = package_install::lock_source(&directory).await?;
+    check_workspace()?;
     if !remote(source) && Path::new(source).is_file() {
         let executable = PathBuf::from(source);
-        pi_rs_extensions::ExecutableExtension::load_async(&executable).await?;
+        if !validate_package_executable(&executable, activation, restricted).await? {
+            return Ok(None);
+        }
         let root = executable.parent().unwrap_or(Path::new(".")).to_path_buf();
         let package = Installed {
             source: source.into(),
@@ -1687,7 +1939,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
             index.insert(key(source), serde_json::to_value(&package)?);
             Ok(())
         })?;
-        return Ok(package);
+        return Ok(Some(package));
     }
     let generation = package_install::new_generation(&directory)?;
     let install_source = if let Some(specification) = source.strip_prefix("cargo:") {
@@ -1698,6 +1950,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
             });
         InstallSource::Registry { name, version }
     } else if let Some(specification) = source.strip_prefix("git:") {
+        check_workspace()?;
         if ambiguous_git_reference(specification) {
             eprintln!(
                 "Ambiguous Git package source: using the last @ as the ref separator for compatibility; use #ref to disambiguate"
@@ -1708,25 +1961,39 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
     } else {
         InstallSource::Local(Path::new(source))
     };
+    let mut policy = activation.map(|args| Activation {
+        args,
+        restricted,
+        restrict_builds,
+        cargo_home: None,
+    });
     let PreparedPackage {
         root,
         version,
         manifest,
         installed_binaries,
         ..
-    } = package_install::prepare(
+    } = package_install::prepare_with_policy(
         install_source,
         &directory,
         generation.path(),
         offline,
         &Runner::Cli { source, cleanup },
+        policy
+            .as_mut()
+            .map(|p| p as &mut dyn package_install::CliPreparation),
     )
     .await?;
+    check_workspace()?;
     let pi = manifest_pi(&manifest)?;
     let resources = collect_package_resources(&root, pi, installed_binaries)?;
     for executable in &resources.extensions {
-        pi_rs_extensions::ExecutableExtension::load_async(executable).await?;
+        if !validate_package_executable(executable, activation, restricted).await? {
+            // Every executable must pass validation before this package is cached.
+            return Ok(None);
+        }
     }
+    check_workspace()?;
     let retain_generation = root.starts_with(generation.path())
         || resources
             .extensions
@@ -1745,7 +2012,7 @@ async fn install(source: &str, offline: bool, cleanup: Option<&Children>) -> Res
         index.insert(key(source), serde_json::to_value(&package)?);
         Ok(())
     })?;
-    Ok(package)
+    Ok(Some(package))
 }
 
 fn collect_package_resources(
@@ -2308,6 +2575,114 @@ fn scaffold(path: &Path, dev_path: Option<&Path>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn project_trust_keeps_cargo_invocations_independent_of_changed_config() {
+        use clap::Parser;
+        use package_install::CliPreparation;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("project");
+        let generation = root.path().join("installation");
+        let configs = workspace.join(".cargo");
+        std::fs::create_dir_all(&configs).unwrap();
+        std::fs::create_dir(&generation).unwrap();
+        let mut args = Cli::parse_from(["pi", "--no-trust"]);
+        args.workspace = workspace;
+        let mut policy = Activation {
+            args: &args,
+            restricted: true,
+            restrict_builds: false,
+            cargo_home: None,
+        };
+        let install = policy.cargo(true, &generation).unwrap();
+        std::fs::write(
+            configs.join("config.toml"),
+            "[env]\nPI_TRUST_TEST='later'\n",
+        )
+        .unwrap();
+        let metadata = policy.cargo(false, &generation).unwrap();
+        let build = policy.cargo(false, &generation).unwrap();
+        let home = policy
+            .cargo_home
+            .as_ref()
+            .unwrap()
+            .path()
+            .canonicalize()
+            .unwrap();
+        assert!(home.starts_with(generation.canonicalize().unwrap()));
+        for command in [install, metadata, build] {
+            let command = command.as_std();
+            assert_eq!(command.get_current_dir(), Some(Path::new("/")));
+            assert_eq!(
+                command
+                    .get_envs()
+                    .find(|(k, _)| *k == "CARGO_HOME")
+                    .unwrap()
+                    .1,
+                Some(home.as_os_str())
+            );
+        }
+        assert_eq!(std::fs::read_dir(&home).unwrap().count(), 0);
+        drop(policy);
+        assert!(!home.exists());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn project_trust_offline_cache_reuses_only_external_dependency_inputs() {
+        use clap::Parser;
+        let root = tempfile::tempdir().unwrap();
+        let mut args = Cli::parse_from(["pi", "--offline", "--no-trust"]);
+        args.workspace = root.path().join("workspace");
+        let cache = root.path().join("cache");
+        let home = root.path().join("private");
+        for dir in ["registry/index", "registry/cache", "registry/src", "git"] {
+            std::fs::create_dir_all(cache.join(dir)).unwrap();
+        }
+        std::fs::create_dir_all(args.workspace.join("git/db")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(cache.join("config.toml"), "[env]\nPI_TEST_MARKER = 'cache'").unwrap();
+        std::fs::write(cache.join("registry/cache/example.crate"), "cached").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(args.workspace.join("git/db"), cache.join("git/db")).unwrap();
+        #[cfg(windows)]
+        junction::create(args.workspace.join("git/db"), cache.join("git/db")).unwrap();
+        offline_cargo_cache(&args, &cache, &home).unwrap();
+        assert_eq!(std::fs::read(home.join("registry/cache/example.crate")).unwrap(), b"cached");
+        assert!(home.join("registry/index").is_dir());
+        for dir in ["config.toml", "registry/src", "git/db"] {
+            assert!(!home.join(dir).exists(), "{dir}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(std::fs::read(cache.join("registry/cache/example.crate")).unwrap(), b"cached");
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        offline_cargo_cache(&args, &args.workspace, &other).unwrap();
+        assert_eq!(std::fs::read_dir(other).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_trust_rejects_workspace_package_aliases_before_preparation() {
+        use clap::Parser;
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        let user_packages = root.path().join("user-packages");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::create_dir(&user_packages).unwrap();
+        let manifest = workspace.join("package");
+        std::fs::create_dir(&manifest).unwrap();
+        let alias = user_packages.join("alias");
+        std::os::unix::fs::symlink(&manifest, &alias).unwrap();
+        let mut args = Cli::parse_from(["pi", "--no-trust"]);
+        args.workspace = workspace;
+        args.project_workspace =
+            Some(super::super::project_trust::WorkspaceIdentity::capture(&args.workspace).unwrap());
+        assert!(admit_user_package_preparation(&args, &alias).is_err());
+        assert!(admit_user_package_preparation(&args, &user_packages).is_ok());
+    }
+
     #[test]
     fn package_update_notice_keeps_configured_source_shadowed_by_transient_pin() {
         use clap::Parser;
@@ -2444,7 +2819,10 @@ mod tests {
         ]});
         std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
         let mut args = Cli::parse_from(["pi", "--no-trust"]);
-        args.workspace = directory.clone();
+        // Exercise user-package filters with eligible sources outside the workspace.
+        args.workspace = directory.join("workspace");
+        std::fs::create_dir(&args.workspace).unwrap();
+        let project_settings = args.project_directory().join(".pi/settings.json");
         // Before package preparation, theme discovery still honors earlier failures.
         let themes = startup_themes(&args, false).unwrap();
         assert_eq!(themes.len(), 1);
@@ -2584,9 +2962,9 @@ mod tests {
         assert_eq!(startup_themes(&args, false).unwrap().len(), 2);
         // Project deltas run before separate user declarations and reserve
         // explicitly disabled paths while leaving others to user defaults.
-        std::fs::create_dir_all(directory.join(".pi")).unwrap();
+        std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
         std::fs::write(
-            directory.join(".pi/settings.json"),
+            &project_settings,
             json!({"packages":[
                 {"source":sources[0],"autoload":false,"prompts":["-prompts/demo.md"]}
             ]})
@@ -2606,7 +2984,7 @@ mod tests {
         assert_eq!(startup_themes(&args, false).unwrap().len(), 2);
         // An error stops only the project declaration. The user declaration
         // still contributes prompts and themes, after prior project skills.
-        std::fs::write(directory.join(".pi/settings.json"), json!({"packages":[
+        std::fs::write(&project_settings, json!({"packages":[
             {"source":sources[0],"autoload":false,"skills":["+skills/demo"],"prompts":["file:///bad%2Fpath"]}
         ]}).to_string()).unwrap();
         let resources = resources_for(&args, false).unwrap();
@@ -2617,7 +2995,7 @@ mod tests {
         // Both user declarations survive a project delta. The first user
         // decision, including an explicit disable, takes precedence.
         std::fs::write(
-            directory.join(".pi/settings.json"),
+            &project_settings,
             json!({"packages":[
                 {"source":sources[0],"autoload":false}
             ]})
@@ -2649,7 +3027,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            directory.join(".pi/settings.json"),
+            &project_settings,
             json!({"packages":[{
                 "source":ordered,
                 "autoload":false,
@@ -2669,7 +3047,7 @@ mod tests {
         // A project delta resolves against the first user source even when
         // its own revision differs.
         std::fs::write(
-            directory.join(".pi/settings.json"),
+            &project_settings,
             json!({"packages":[
                 {"source":"git:https://example.com/org/repo#project","autoload":false}
             ]})
@@ -2717,7 +3095,7 @@ mod tests {
             Value::Object(revision_index).to_string(),
         )
         .unwrap();
-        std::fs::write(directory.join(".pi/settings.json"), json!({"packages":[
+        std::fs::write(&project_settings, json!({"packages":[
             {"source":"git:https://example.com/org/repo#project","autoload":false,"prompts":["-prompts/demo.md"]}
         ]}).to_string()).unwrap();
         assert!(resources_for(&args, false).unwrap().prompts.is_empty());
@@ -2907,6 +3285,86 @@ mod tests {
         assert!(!local_source_matches_cache(&package));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn project_trust_failed_voter_defers_explicit_local_package() {
+        const CHILD: &str = "PI_RS_TEST_DEFERRED_PREFLIGHT_PACKAGE";
+        let Some(directory) = std::env::var_os(CHILD) else {
+            let temporary = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "packages::tests::project_trust_failed_voter_defers_explicit_local_package",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, temporary.path())
+                .env("HOME", temporary.path())
+                .env("PI_RS_HOME", temporary.path().join("agent"))
+                .env("TMPDIR", temporary.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("native package deferred for this launch")
+            );
+            return;
+        };
+
+        use clap::Parser;
+        let directory = PathBuf::from(directory).canonicalize().unwrap();
+        let workspace = directory.join("workspace");
+        std::fs::create_dir_all(workspace.join(".pi/extensions")).unwrap();
+        let package = config::agent_dir();
+        let voter = package.join("extensions/voter");
+        std::fs::create_dir_all(voter.parent().unwrap()).unwrap();
+        // A manifest can select a regular file. This fixture has no executable code.
+        std::fs::write(&voter, "inert fixture").unwrap();
+        std::fs::write(
+            package.join("pi-package.json"),
+            json!({"pi":{"extensions":["extensions/voter"]}}).to_string(),
+        )
+        .unwrap();
+
+        let mut args = Cli::parse_from([
+            "pi",
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--extension",
+            package.to_str().unwrap(),
+            "--offline",
+        ]);
+        args.trust_pending = config::project_trust(&workspace, None).unwrap().is_none();
+        assert!(args.trust_pending);
+        args.trust_registrations = serde_json::from_value(json!({
+            (voter.to_str().unwrap()): {
+                "sha256": "0".repeat(64),
+                "identity": null,
+                "description": null
+            }
+        }))
+        .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(prepare(&args)).unwrap();
+        assert!(args.trust_pending);
+        assert!(matches!(
+            args.trust_registrations.load(&voter, None),
+            Some(Ok(None))
+        ));
+        assert!(index().unwrap().is_empty());
+        assert!(transient_resources(&args).unwrap().extensions.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn single_file_install_ignores_parent_manifests_and_resources() {
@@ -2972,7 +3430,9 @@ printf '%s\n' '{"version":1,"response":{"Ok":{"id":"single","dependencies":[],"c
         )
         .unwrap();
         let mut args = Cli::parse_from(["pi", "--no-trust"]);
-        args.workspace = directory.clone();
+        // Keep the user package outside the untrusted project workspace.
+        args.workspace = directory.join("workspace");
+        std::fs::create_dir(&args.workspace).unwrap();
         std::fs::remove_file(config::agent_dir().join("validated")).unwrap();
         config::update_object(&config::agent_dir().join("packages/index.json"), |index| {
             index.insert(key(&source), serde_json::to_value(old_cache).unwrap());

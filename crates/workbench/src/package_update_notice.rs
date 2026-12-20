@@ -422,6 +422,9 @@ mod tests {
         let mut args = Cli::parse_from(["pi"]);
         args.trusted = true;
         args.workspace = home.join("project");
+        // The untrusted case below checks the cache against the actual
+        // workspace directory, just as it does during a terminal launch.
+        std::fs::create_dir(&args.workspace).unwrap();
         let source = "git:https://example.invalid/team/repo.git";
         let pin = format!("{source}#v1");
         let user = json!([pin, source, source]);
