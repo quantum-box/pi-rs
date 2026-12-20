@@ -11788,6 +11788,15 @@ fn model_scope_picker(args: &Cli, models: Vec<String>) -> Picker {
     Picker::scoped_models(args.provider.id(), models, enabled, presentation)
 }
 
+fn scope_has_literal_tag(choice: &super::model_selection::ScopedChoice, models: &[String]) -> bool {
+    if choice.thinking.is_none() {
+        return false;
+    }
+    // A relay may advertise the same spelling with different casing.
+    let pattern = choice.pattern();
+    models.iter().any(|id| id.eq_ignore_ascii_case(&pattern))
+}
+
 fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
     use super::model_selection::{ScopedChoice, catalogs_from_references, scoped_choices};
 
@@ -11805,8 +11814,7 @@ fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
         // show the original ID even if its row is no longer available.
         let row = |choice: &ScopedChoice| {
             let id = choice.qualified();
-            (available.contains(id.as_str()) || available.contains(choice.pattern().as_str()))
-                .then_some(id)
+            (available.contains(id.as_str()) || scope_has_literal_tag(choice, models)).then_some(id)
         };
         let current: Vec<_> = args.model_scope.iter().filter_map(row).collect();
         let mut remaining = current.as_slice();
@@ -12988,10 +12996,11 @@ fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
         let catalogs = catalogs_from_references(args, catalog);
         let checked: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
         let mut saved = Vec::new();
-        for pattern in patterns {
+        let mut written = BTreeSet::new();
+        for (index, pattern) in patterns.iter().enumerate() {
             let bound: BTreeSet<_> = args
                 .model_scope_matches
-                .get(&pattern)
+                .get(pattern)
                 .into_iter()
                 .flatten()
                 .map(ScopedChoice::qualified)
@@ -13001,18 +13010,22 @@ fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
                 let reloaded = scoped_choices([pattern.as_str()], &catalogs).0;
                 let ids: BTreeSet<_> = reloaded.iter().map(ScopedChoice::qualified).collect();
                 if !ids.is_empty() && ids != bound {
-                    // A literal and a leveled choice can share the same
-                    // pattern key at nonadjacent positions. Only the picker
-                    // knows their individual positions in the cycle.
-                    if bound.len() > 1 {
-                        saved = enabled.to_vec();
-                        break;
+                    // A literal and a leveled choice can share a key at
+                    // nonadjacent positions. Reserve later rows for later
+                    // occurrences and leave unrelated globs in place.
+                    let repeats = patterns[index + 1..].contains(pattern);
+                    for id in enabled {
+                        if bound.contains(id) && written.insert(id) {
+                            saved.push(id.clone());
+                            if repeats {
+                                break;
+                            }
+                        }
                     }
-                    saved.extend(bound);
                     continue;
                 }
             }
-            saved.push(pattern);
+            saved.push(pattern.clone());
         }
         patterns = saved;
     }
@@ -13082,7 +13095,7 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
             remaining.push((id.clone(), choice.pattern()));
             selected.push(choice);
         } else if let Some(choice) = args.model_scope.iter().find(|choice| {
-            choice.qualified() == *id && available.contains(choice.pattern().as_str())
+            choice.qualified() == *id && scope_has_literal_tag(choice, catalog)
         }) {
             // The unavailable row still represents this scoped model.
             // Pin it through unrelated edits and subsequent account refreshes.
@@ -23997,6 +24010,9 @@ exit {exit}
         use clap::Parser;
 
         const OPENAI: &str = "openai/gpt-6.2-sol";
+        const OTHER: &str = "openrouter/openai/gpt-5.6-sol";
+        const OTHER_SCOPE: &str = "openrouter/openai/gpt-5.6-*:low";
+        const OTHER_WITH_LEVEL: &str = "openrouter/openai/gpt-5.6-sol:low";
         const QWEN: &str = "qwen-token-plan-individual/qwen3.6-flash";
         const QWEN_WITH_LEVEL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
 
@@ -24013,7 +24029,7 @@ exit {exit}
         }))
         .unwrap()
         .with_openrouter_catalog(Some(
-            &json!({"openai/gpt-6.2-sol": {}, "qwen/qwen3.6-flash": {}}),
+            &json!({"openai/gpt-6.2-sol": {}, "openai/gpt-5.6-sol": {}, "qwen/qwen3.6-flash": {}}),
         ))
         .unwrap();
         args.provider = args.model_profiles.provider("openai").unwrap();
@@ -24023,6 +24039,7 @@ exit {exit}
             available_models: [
                 QWEN,
                 OPENAI,
+                OTHER,
                 "openrouter/openai/gpt-6.2-sol",
                 "openrouter/qwen/qwen3.6-flash",
             ]
@@ -24033,14 +24050,17 @@ exit {exit}
 
         // The relay comes first in the catalog, but OpenAI comes first in the scope.
         let catalogs = catalogs_from_references(&args, &view.available_models);
-        args.resolve_model_scope(vec![OPENAI.into(), "family:low".into()], &catalogs);
+        args.resolve_model_scope(
+            vec![OPENAI.into(), "family:low".into(), OTHER_SCOPE.into()],
+            &catalogs,
+        );
         let scope = |args: &Cli| {
             args.model_scope
                 .iter()
                 .map(ScopedChoice::pattern)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
 
         view.available_models
             .push("qwen-token-plan/family:low".into());
@@ -24048,17 +24068,19 @@ exit {exit}
         view.available_models.push(QWEN_WITH_LEVEL.into());
         args.model_profiles = args
             .model_profiles
-            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .with_openrouter_catalog(Some(
+                &json!({"openai/gpt-6.2-sol": {}, "openai/gpt-5.6-sol": {}}),
+            ))
             .unwrap();
         view.adopt_openrouter_catalog(&mut args);
 
         let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
         assert_eq!(next.pattern(), QWEN_WITH_LEVEL);
-        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
 
         view.open_cached_model_picker(&args, &ModelListIntent::Scope);
         let picker = view.picker.as_mut().unwrap();
-        assert_eq!(picker.model_scope().unwrap().1, [OPENAI, QWEN]);
+        assert_eq!(picker.model_scope().unwrap().1, [OPENAI, QWEN, OTHER]);
         assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == OPENAI));
 
         let keys = Keys::default();
@@ -24080,8 +24102,8 @@ exit {exit}
         let catalogs = catalogs_from_references(&args, &view.available_models);
         let mut reopened = args.clone();
         reopened.resolve_model_scope(read_saved(), &catalogs);
-        assert_eq!(scope(&reopened), [OPENAI, QWEN]);
-        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+        assert_eq!(scope(&reopened), [OPENAI, QWEN, OTHER_WITH_LEVEL]);
+        assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
 
         let enter = keys.first_binding("tui.select.confirm").unwrap();
         assert!(matches!(
@@ -24089,13 +24111,13 @@ exit {exit}
             Input::UpdateModelScope { save: false }
         ));
         update_model_scope(&mut args, picker);
-        assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
-        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN, OTHER]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
 
         view.adopt_openrouter_catalog(&mut args);
         let picker = view.picker.as_mut().unwrap();
-        assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
-        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN, OTHER]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
 
         // After a toggle the qualified fallback can itself be ambiguous.
         assert!(matches!(
@@ -24103,10 +24125,10 @@ exit {exit}
             Input::UpdateModelScope { save: true }
         ));
         save_model_scope(&mut args, picker, &path);
-        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL, OTHER_WITH_LEVEL]);
         let catalogs = catalogs_from_references(&args, &view.available_models);
         reopened.resolve_model_scope(read_saved(), &catalogs);
-        assert_eq!(reopened.model_scope.len(), 1);
+        assert_eq!(scope(&reopened), [QWEN, OTHER_WITH_LEVEL]);
         assert_eq!(reopened.model_scope[0].qualified(), QWEN);
 
         // Keep the two colliding IDs on either side of OpenAI in the picker.
@@ -24123,7 +24145,7 @@ exit {exit}
             Input::UpdateModelScope { save: false }
         ));
         update_model_scope(&mut args, picker);
-        let expected = [QWEN, OPENAI, QWEN_WITH_LEVEL];
+        let expected = [QWEN, OTHER, OPENAI, QWEN_WITH_LEVEL];
         assert_eq!(picker.model_scope().unwrap().1, expected);
         assert!(!picker.model_scope_all_enabled());
         assert!(matches!(
@@ -24131,6 +24153,7 @@ exit {exit}
             Input::UpdateModelScope { save: true }
         ));
         save_model_scope(&mut args, picker, &path);
+        assert_eq!(read_saved(), [QWEN, OTHER_SCOPE, OPENAI, QWEN_WITH_LEVEL]);
         reopened.resolve_model_scope(read_saved(), &catalogs);
         assert_eq!(
             reopened
@@ -24150,88 +24173,91 @@ exit {exit}
 
         const ANCHOR: &str = "openai/gpt-6.2-sol";
         const BASE: &str = "qwen-token-plan-individual/qwen3.6-flash";
-        const LITERAL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
-
-        let mut args = Cli::parse_from(["pi", "--offline"]);
-        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
-            "providers": {
-                "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"}
-            }
-        }))
-        .unwrap();
-        let mut view = View {
-            available_models: [ANCHOR, BASE].map(str::to_owned).to_vec(),
-            ..View::default()
-        };
-        let catalogs = catalogs_from_references(&args, &view.available_models);
-        args.resolve_model_scope(vec![ANCHOR.into(), LITERAL.into()], &catalogs);
-        assert_eq!(args.model_scope[1].qualified(), BASE);
-        assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
-        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
-
-        view.available_models.retain(|id| id != BASE);
-        view.available_models.push(LITERAL.into());
-        args.model_profiles = args
-            .model_profiles
-            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+        for literal in [
+            "qwen-token-plan-individual/qwen3.6-flash:low",
+            "qwen-token-plan-individual/Qwen3.6-flash:low",
+        ] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                "providers": {
+                    "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"}
+                }
+            }))
             .unwrap();
-        view.adopt_openrouter_catalog(&mut args);
+            let mut view = View {
+                available_models: [ANCHOR, BASE].map(str::to_owned).to_vec(),
+                ..View::default()
+            };
+            let catalogs = catalogs_from_references(&args, &view.available_models);
+            args.resolve_model_scope(vec![ANCHOR.into(), literal.into()], &catalogs);
+            assert_eq!(args.model_scope[1].qualified(), BASE);
+            assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+            view.open_cached_model_picker(&args, &ModelListIntent::Scope);
 
-        let picker = view.picker.as_mut().unwrap();
-        let (catalog, _) = picker.model_scope().unwrap();
-        assert!(!catalog.iter().any(|id| id == BASE));
-        assert!(catalog.iter().any(|id| id == LITERAL));
+            view.available_models.retain(|id| id != BASE);
+            view.available_models.push(literal.into());
+            args.model_profiles = args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+                .unwrap();
+            view.adopt_openrouter_catalog(&mut args);
 
-        let keys = Keys::default();
-        let lines = picker.render(&Theme::system(), 100, 20, &keys);
-        assert_eq!(
-            lines
-                .iter()
-                .flat_map(|line| &line.spans)
-                .filter(|span| span.strikethrough && span.text == BASE)
-                .count(),
-            1,
-            "the missing choice should have one unavailable row"
-        );
-        let literal = lines
-            .iter()
-            .find(|line| {
-                line.spans
+            let picker = view.picker.as_mut().unwrap();
+            let (catalog, _) = picker.model_scope().unwrap();
+            assert!(!catalog.iter().any(|id| id == BASE));
+            assert!(catalog.iter().any(|id| id == literal));
+
+            let keys = Keys::default();
+            let lines = picker.render(&Theme::system(), 100, 20, &keys);
+            assert_eq!(
+                lines
                     .iter()
-                    .any(|span| !span.strikethrough && span.text == "qwen3.6-flash:low")
-            })
-            .expect("the advertised literal should have its own row");
-        assert!(!literal.spans.iter().any(|span| span.text == "✓ "));
-
-        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == ANCHOR));
-        let enter = keys.first_binding("tui.select.confirm").unwrap();
-        assert!(matches!(
-            picker.input(enter, &keys),
-            Input::UpdateModelScope { save: false }
-        ));
-        update_model_scope(&mut args, picker);
-        assert!(
-            args.model_scope
+                    .flat_map(|line| &line.spans)
+                    .filter(|span| span.strikethrough && span.text == BASE)
+                    .count(),
+                1,
+                "the missing choice should have one unavailable row"
+            );
+            let advertised = lines
                 .iter()
-                .all(|choice| !matches!(choice.qualified().as_str(), ANCHOR | LITERAL)),
-            "disabling the anchor must not select the literal model"
-        );
+                .find(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| !span.strikethrough && span.text == literal.split_once('/').unwrap().1)
+                })
+                .expect("the advertised literal should have its own row");
+            assert!(!advertised.spans.iter().any(|span| span.text == "✓ "));
 
-        assert_eq!(picker.model_scope().unwrap().1, [BASE]);
-        args.model_profiles = args
-            .model_profiles
-            .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
-            .unwrap();
-        view.adopt_openrouter_catalog(&mut args);
-        let (catalog, enabled) = view.picker.as_ref().unwrap().model_scope().unwrap();
-        assert!(!catalog.iter().any(|id| id == BASE));
-        assert!(catalog.iter().any(|id| id == LITERAL));
-        assert_eq!(enabled, [BASE]);
-        assert!(
-            args.model_scope
-                .iter()
-                .all(|choice| choice.qualified() != LITERAL)
-        );
+            assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == ANCHOR));
+            let enter = keys.first_binding("tui.select.confirm").unwrap();
+            assert!(matches!(
+                picker.input(enter, &keys),
+                Input::UpdateModelScope { save: false }
+            ));
+            update_model_scope(&mut args, picker);
+            assert!(
+                args.model_scope
+                    .iter()
+                    .all(|choice| choice.qualified() != ANCHOR && choice.qualified() != literal),
+                "disabling the anchor must not select the literal model"
+            );
+
+            assert_eq!(picker.model_scope().unwrap().1, [BASE]);
+            args.model_profiles = args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({"openai/gpt-5.6-sol": {}})))
+                .unwrap();
+            view.adopt_openrouter_catalog(&mut args);
+            let (catalog, enabled) = view.picker.as_ref().unwrap().model_scope().unwrap();
+            assert!(!catalog.iter().any(|id| id == BASE));
+            assert!(catalog.iter().any(|id| id == literal));
+            assert_eq!(enabled, [BASE]);
+            assert!(
+                args.model_scope
+                    .iter()
+                    .all(|choice| choice.qualified() != literal)
+            );
+        }
     }
 
     #[test]
