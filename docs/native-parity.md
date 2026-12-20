@@ -2099,10 +2099,12 @@ sources for an untrusted project, the CLI checks the workspace root, local
 manifests and target source paths reported by
 [`cargo metadata --no-deps`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html).
 It follows declared local paths transitively, including workspace patch
-and replacement paths. This avoids fetching registry dependencies for
-other platforms or tests just to inspect local paths. A declared local
-path resolving into the denied project stops preparation before compilation,
-even if that dependency is optional. This check does not sandbox build scripts
+and replacement paths. As in [Cargo's dependency rules](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies),
+development dependencies of libraries outside this workspace are not
+inherited. Inspection does not fetch registry crates for other platforms
+or tests. A local path in this scan resolving into the denied project
+stops preparation before compilation, even if that dependency is optional.
+This check does not sandbox build scripts
 from an approved source. Explicit package management and the Rust SDK
 retain their own permission rules.
 

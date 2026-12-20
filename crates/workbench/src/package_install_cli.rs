@@ -269,7 +269,8 @@ fn collect_cargo_paths(
     let workspace = cargo_path(&data["workspace_root"])?;
     policy.check_root(workspace)?;
     policy.check_root(&workspace.join("Cargo.toml"))?;
-    if seen.is_empty() {
+    let primary_workspace = seen.is_empty();
+    if primary_workspace {
         pending.extend(local_overrides(workspace)?);
     }
     for package in data["packages"]
@@ -287,6 +288,11 @@ fn collect_cargo_paths(
             policy.check_root(cargo_path(&target["src_path"])?)?;
         }
         for dependency in package["dependencies"].as_array().ok_or_else(invalid)? {
+            // A library's dev-dependencies are not inherited by its users.
+            // The package may be distributed without those test fixtures.
+            if !primary_workspace && dependency["kind"] == "dev" {
+                continue;
+            }
             if let Some(path) = dependency.get("path").filter(|path| !path.is_null()) {
                 pending.push(cargo_path(path)?.to_owned());
             }

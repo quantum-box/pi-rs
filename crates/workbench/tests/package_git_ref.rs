@@ -186,7 +186,8 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     std::fs::create_dir_all(dependency.join("src")).unwrap();
     std::fs::write(
         dependency.join("Cargo.toml"),
-        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n",
+        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n\
+         [dev-dependencies]\ntest-only = { path = '../absent-test-fixture' }\n",
     )
     .unwrap();
     std::fs::write(dependency.join("src/lib.rs"), "pub struct External;").unwrap();
