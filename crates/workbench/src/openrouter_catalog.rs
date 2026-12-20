@@ -558,22 +558,22 @@ pub(super) fn filter_cycle_candidates_for_catalog(
         cursor = end;
     }
 
+    // Resolve replacements from the full destination catalog. A separate
+    // relay pattern may have selected only a partial match for this one.
+    if pinned {
+        catalogs = cached_catalogs(args);
+    }
     let mut models = target.model_profiles.model_ids(&provider);
     models.retain(|model| uses_catalog(&mut target, model));
-    let install_destination = |catalogs: &mut Vec<Catalog>, models| {
-        let destination = Catalog::static_models(&target, provider.clone(), models);
-        if let Some(source) = catalogs.iter_mut().find(|source| source.provider == provider) {
-            *source = destination;
-        } else {
-            catalogs.push(destination);
-        }
-    };
-    let live_catalogs = pinned.then(|| {
-        let mut live = cached_catalogs(args);
-        install_destination(&mut live, models.clone());
-        live
-    });
-    install_destination(&mut catalogs, models);
+    let catalog = Catalog::static_models(&target, provider.clone(), models);
+    if let Some(source) = catalogs
+        .iter_mut()
+        .find(|source| source.provider == provider)
+    {
+        *source = catalog;
+    } else {
+        catalogs.push(catalog);
+    }
 
     let mut push_unique = |choice: ScopedChoice| {
         if !choices.iter().any(|prior| same_model(prior, &choice)) {
@@ -583,22 +583,16 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     let mut retained = original.zip(excluded);
     for patterns in patterns_at {
         for (pattern, source) in patterns {
-            let (mut replacements, _) = scoped_choices([pattern], &catalogs);
-            // Preserve an existing relay match on either side of the account
-            // switch. Only unrelated patterns can discover a new relay ID.
-            if let Some(live) = &live_catalogs
-                && !source
-                    .iter()
-                    .chain(&replacements)
-                    .any(|choice| keeps_relay_catalog(args, &choice.provider))
-            {
-                replacements = scoped_choices([pattern], live).0;
-            }
-            // An unqualified pattern can now match a different provider.
-            for choice in replacements
-                .into_iter()
-                .filter(|choice| !source.iter().any(|prior| same_model(prior, choice)))
-            {
+            let (replacements, _) = scoped_choices([pattern], &catalogs);
+            for choice in replacements {
+                // Only a relay match from this pattern owns a slot. A fuzzy
+                // destination match from another pattern must not claim it.
+                let bound_relay = pinned && keeps_relay_catalog(args, &choice.provider);
+                if source.iter().any(|prior| {
+                    prior.provider == choice.provider && (prior.model == choice.model || bound_relay)
+                }) {
+                    continue;
+                }
                 push_unique(choice);
             }
         }

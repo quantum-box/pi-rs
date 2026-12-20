@@ -8985,6 +8985,66 @@ mod tests {
         assert_eq!(scope_entries(&args.model_scope), [alternate, resolved_qwen]);
     }
 
+    #[test]
+    fn rpc_cycle_model_uses_new_exact_qwen_match_for_masked_openrouter_model() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const PREVIEW: &str = "qwen/qwen3.6-flash-preview";
+
+        let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+        let openrouter = args.provider.clone();
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert!(!args.model_profiles.has_model_definition(&openrouter, SHARED));
+
+        let switched = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(switched["provider"], "openrouter");
+        assert_eq!(switched["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[PREVIEW]);
+        assert_eq!(args.advertised_models(&qwen).unwrap(), [PREVIEW]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                SHARED.into(),
+                format!("{QWEN}/{PREVIEW}"),
+            ],
+            &catalogs,
+        );
+        let original_scope = [
+            ("openrouter", ALTERNATE, None),
+            ("openrouter", SHARED, None),
+            (QWEN, PREVIEW, None),
+        ];
+        assert_eq!(scope_entries(&args.model_scope), original_scope);
+
+        publish_qwen_scope_listing(&mut args, &qwen, &[PREVIEW, SHARED]);
+        assert_eq!(args.advertised_models(&qwen).unwrap(), [PREVIEW, SHARED]);
+        assert_eq!(scope_entries(&args.model_scope), original_scope);
+        assert_eq!(args.model, ALTERNATE);
+
+        // Once OpenRouter masks SHARED, its bare pattern can use the newly
+        // advertised exact Qwen ID. PREVIEW came from a separate pattern.
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert!(!args.model_profiles.has_model_definition(&openrouter, SHARED));
+    }
+
     fn openrouter_qwen_scope_fixture(
         qwen_id: &str,
         alternate: &str,
