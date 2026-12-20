@@ -35,9 +35,9 @@
 
 ### 検証できた範囲
 
-- [#1138 の `b004ceb84`](https://github.com/quantum-box/pi-rs/commit/b004ceb84c7e0ab8957655b0d5edb17e61f70804) に検証用テストを追加し、Code Mode の子ツールの結果を保存してから会話を再開した。親モデルにはテスト用の実装を使った。
-  - 接続待ちだった名前空間に検証用ホストが [Microsoft Learn MCP](https://learn.microsoft.com/api/mcp) の検索ツールを登録した。`What is .NET?` の検索は1回で、再開後も保存した URL とツール結果が一致した。
-  - ローカルの Ollama `qwen3.5:4b` に式の正誤を判定させた。再開後も分類結果は `TRUE` で、分類のためのリクエストは合計1回だった。
+- [#1138 の `b004ceb84`](https://github.com/quantum-box/pi-rs/commit/b004ceb84c7e0ab8957655b0d5edb17e61f70804) にローカルで検証用テストを加え、Code Mode の再開を確認した。親モデルはテスト用の実装。上記の main を照合した時点では [#1118](https://github.com/quantum-box/pi-rs/pull/1118) と [#1138](https://github.com/quantum-box/pi-rs/pull/1138) は統合前だった。
+  - 接続待ちだった名前空間に検証用ホストが [Microsoft Learn MCP](https://learn.microsoft.com/api/mcp) の検索ツールを手動で登録した。`What is .NET?` の検索結果を保存した後に中断し、再開後も URL とツール結果が一致した。検索は合計1回。通常の MCP 自動登録経路はこの試験の対象外。
+  - ローカルの Ollama `qwen3.5:4b` に `19 + 23 = 42` の正誤を判定させた。分類結果を保存し、会話にツール結果が記録される前の待機中に停止した。再開して待機を解除すると、保存された `TRUE` を再利用してツール結果が確定した。分類のための HTTP 要求は合計1回だった。
 公開 CI の結果と、ローカルで先に実施した検証を分けて記録する。
 
 - [main `6d026285a`](https://github.com/quantum-box/pi-rs/commit/6d026285a4e4c904d15f0461b046507122d73397) で Ollama の `qwen3.5:4b` と SQLite を使用。掛け算の結果を記録した直後に終了し、同じリクエスト ID で再開して `42` を受け取った。4プロセスのモデル要求は順に1件、1件、0件、0件。再開後と再読時の会話、回答、操作の ID と結果が一致した。終了位置は記録の確定後であり、外部で処理が完了してから手元に記録するまでの中断はこの試験の対象外。
@@ -185,7 +185,7 @@ Unix ではスケジューラーとその他の書き込み元を停止してか
 
 ### PR の公開 CI
 
-- #842 の公開ヘッド `c2c7c022de` は Ubuntu のネイティブ受け入れと実端末フォークに成功した。SDK ホスト例で90分のジョブ上限に達しキャンセルされた。Ubuntu は公開ジョブの再検証が必要。[Ubuntu ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/49576837260/job/152657418945)
+- [#842](https://github.com/quantum-box/pi-rs/pull/842) の旧版 `c2c7c022de` は [Ubuntu の SDK ホスト例で時間切れ](https://github.com/quantum-box/pi-rs/actions/runs/49576837260/job/152657418945)になった。マージ時の `c2aa5afd8` は [Ubuntu](https://github.com/quantum-box/pi-rs/actions/runs/49809095839/job/153461050589) を含め公開 CI 12件に成功した。
 - #730 の再検証では Linux と Windows が成功した。macOS の競合テストでは、SQLite が競合を返す前に固定時間でロックを解放していた。[修正前の macOS ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/45551181860/job/138992569329)
 - #803 の公開ヘッド `5da965c047` は Ubuntu のネイティブ検査に成功した。空のリセット後の履歴、同時に確定したリセット間の書き込み、継承位置からの参照、待機中の子の強制終了後の再開が通った。[Ubuntu ジョブ](https://github.com/quantum-box/pi-rs/actions/runs/49121407775/job/151103331408)
 - #1074 の公開ヘッド `bf023896a2` は CI 11件に成功した。子の完了後の予約時に待機リスト順を固定し、再待機した親と期限の予約が強制終了後も復旧することを確認した。[公開 CI](https://github.com/quantum-box/pi-rs/actions/runs/49098008222)
