@@ -9043,6 +9043,22 @@ mod tests {
         assert_eq!(cycled["isScoped"], true);
         assert!(args.model_profiles.has_openrouter_catalog());
         assert!(!args.model_profiles.has_model_definition(&openrouter, SHARED));
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [
+                ("openrouter", ALTERNATE, None),
+                (QWEN, SHARED, None),
+                (QWEN, PREVIEW, None),
+            ]
+        );
+        for (provider, model) in [(QWEN, PREVIEW), ("openrouter", ALTERNATE), (QWEN, SHARED)] {
+            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cycled["model"]["provider"], provider);
+            assert_eq!(cycled["model"]["id"], model);
+            assert_eq!(cycled["isScoped"], true);
+        }
     }
 
     fn openrouter_qwen_scope_fixture(

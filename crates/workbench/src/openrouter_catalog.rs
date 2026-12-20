@@ -615,6 +615,22 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     if profiles.revision() == args.model_profiles.revision() {
         return false;
     }
+    if profiles.has_openrouter_catalog()
+        && !args.model_scope_patterns.is_empty()
+        && args
+            .model_scope
+            .iter()
+            .any(|choice| keeps_relay_catalog(args, &choice.provider))
+    {
+        // Resolve masked slots while the old OpenRouter IDs still identify
+        // their patterns. Pin the replacements as well as the original relay
+        // choices so the next cycle starts from the selected model.
+        let mut target = args.clone();
+        target.model_profiles = profiles.clone();
+        let mut scope = args.model_scope.clone();
+        filter_cycle_candidates_for_catalog(args, target, &mut scope);
+        args.model_scope = scope;
+    }
     args.model_profiles = profiles;
     args.thinking_profile = None;
     if !args.model_scope_patterns.is_empty() {
