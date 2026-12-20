@@ -593,6 +593,11 @@ pub(super) fn filter_cycle_candidates_for_catalog(
                 }) {
                     continue;
                 }
+                // A replacement can also match a later relay slot. Leave its
+                // position and thinking level to the pattern that selected it.
+                if bound_relay && already_scoped_relay(args, &choice) {
+                    continue;
+                }
                 push_unique(choice);
             }
         }
@@ -600,6 +605,18 @@ pub(super) fn filter_cycle_candidates_for_catalog(
             push_unique(choice);
         }
     }
+}
+
+fn already_scoped_relay(args: &Cli, choice: &ScopedChoice) -> bool {
+    use super::model_selection::available_catalog_model;
+
+    let advertised = available_catalog_model(args, &choice.provider, &choice.model);
+    args.model_scope.iter().any(|prior| {
+        prior.provider == choice.provider
+            && (prior.model == choice.model
+                || advertised.is_some()
+                    && advertised == available_catalog_model(args, &prior.provider, &prior.model))
+    })
 }
 
 pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool {

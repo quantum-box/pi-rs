@@ -9496,10 +9496,11 @@ its original scope pattern with the destination OpenRouter catalog and the
 other providers' current catalogs before advancing. An unqualified pattern can
 select a model from another provider. A pattern that already selected a Qwen
 relay model keeps that choice when the account changes. A relay entry from a
-different pattern does not block a replacement from the latest listing,
-even when it is a partial match. The refreshed scope includes that
-replacement in pattern order with its thinking level, so subsequent RPC and
-terminal cycles continue from it.
+different pattern does not block a new exact match from the latest listing.
+If the replacement resolves to a relay model already in scope, that model
+keeps its own position and thinking level. New matches enter the refreshed
+scope in pattern order, so subsequent RPC and terminal cycles continue
+from the selected model.
 
 A missing key or an HTTP 401, 403 or 404 restores the bundled list. Relays
 can still supply models through ordinary `/models` discovery. An HTTP 404 from

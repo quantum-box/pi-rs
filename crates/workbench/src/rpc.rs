@@ -9061,6 +9061,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rpc_return_to_openrouter_preserves_existing_qwen_scope_order_and_thinking() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const ANCHOR: &str = "fixture/anchor";
+        const PREVIEW: &str = "qwen/qwen3.6-flash-preview";
+
+        for return_request in [
+            json!({"type":"set_model", "provider":"openrouter", "modelId":INITIAL}),
+            json!({"type":"cycle_model"}),
+        ] {
+            let (_directory, mut args, qwen) = openrouter_qwen_scope_fixture(QWEN, ALTERNATE);
+            command(
+                &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+                &mut args,
+                &mut None,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(args.model, ALTERNATE);
+            assert!(!args.model_profiles.has_openrouter_catalog());
+
+            publish_qwen_scope_listing(&mut args, &qwen, &[ANCHOR, PREVIEW]);
+            assert_eq!(args.advertised_models(&qwen).unwrap(), [ANCHOR, PREVIEW]);
+            let catalogs = cached_catalogs(&args);
+            args.resolve_model_scope(
+                vec![
+                    format!("openrouter/{INITIAL}"),
+                    format!("{SHARED}:high"),
+                    format!("{QWEN}/{ANCHOR}"),
+                    format!("{QWEN}/{PREVIEW}:low"),
+                ],
+                &catalogs,
+            );
+            let initial = ("openrouter", INITIAL, None);
+            let anchor = (QWEN, ANCHOR, None);
+            let preview = (QWEN, PREVIEW, Some("low"));
+            assert_eq!(
+                scope_entries(&args.model_scope),
+                [initial, ("openrouter", SHARED, Some("high")), anchor, preview]
+            );
+
+            // Once SHARED is masked, the partial match must preserve PREVIEW's existing slot.
+            command(&return_request, &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(args.model, INITIAL, "{return_request}");
+            assert!(args.model_profiles.has_openrouter_catalog());
+            assert_eq!(
+                scope_entries(&args.model_scope),
+                [initial, anchor, preview],
+                "{return_request}"
+            );
+
+            let next = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next["model"]["provider"], QWEN, "{return_request}");
+            assert_eq!(next["model"]["id"], ANCHOR, "{return_request}");
+            assert_eq!(next["isScoped"], true);
+        }
+    }
+
     fn openrouter_qwen_scope_fixture(
         qwen_id: &str,
         alternate: &str,
