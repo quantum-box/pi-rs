@@ -584,18 +584,19 @@ pub(super) fn filter_cycle_candidates_for_catalog(
     for patterns in patterns_at {
         for (pattern, source) in patterns {
             let (replacements, _) = scoped_choices([pattern], &catalogs);
+            // The pattern owns its relay selection, even if a different relay
+            // has since advertised a literal ID matching its thinking suffix.
+            let selected_relay = pinned && has_scoped_relay(args, &source);
             for choice in replacements {
-                // Only a relay match from this pattern owns a slot. A fuzzy
-                // destination match from another pattern must not claim it.
-                let bound_relay = pinned && keeps_relay_catalog(args, &choice.provider);
-                if source.iter().any(|prior| {
-                    prior.provider == choice.provider && (prior.model == choice.model || bound_relay)
-                }) {
+                if source.iter().any(|prior| same_model(prior, &choice)) {
                     continue;
                 }
                 // A replacement can also match a later relay slot. Leave its
                 // position and thinking level to the pattern that selected it.
-                if bound_relay && already_scoped_relay(args, &choice) {
+                if pinned
+                    && keeps_relay_catalog(args, &choice.provider)
+                    && (selected_relay || already_scoped_relay(args, &choice))
+                {
                     continue;
                 }
                 push_unique(choice);
@@ -605,6 +606,12 @@ pub(super) fn filter_cycle_candidates_for_catalog(
             push_unique(choice);
         }
     }
+}
+
+fn has_scoped_relay(args: &Cli, scope: &[ScopedChoice]) -> bool {
+    scope
+        .iter()
+        .any(|choice| keeps_relay_catalog(args, &choice.provider))
 }
 
 fn already_scoped_relay(args: &Cli, choice: &ScopedChoice) -> bool {
@@ -634,10 +641,7 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
     }
     if profiles.has_openrouter_catalog()
         && !args.model_scope_patterns.is_empty()
-        && args
-            .model_scope
-            .iter()
-            .any(|choice| keeps_relay_catalog(args, &choice.provider))
+        && has_scoped_relay(args, &args.model_scope)
     {
         // Resolve masked slots while the old OpenRouter IDs still identify
         // their patterns. Pin the replacements as well as the original relay
@@ -668,7 +672,9 @@ pub(super) fn reconcile_route(args: &mut Cli, previous: Option<Account>) -> bool
 }
 
 fn preserve_resolved_relay_choices(args: &Cli, catalogs: &mut [Catalog]) -> bool {
-    let mut pinned = false;
+    if !has_scoped_relay(args, &args.model_scope) {
+        return false;
+    }
     for catalog in catalogs {
         if !keeps_relay_catalog(args, &catalog.provider) {
             continue;
@@ -682,12 +688,11 @@ fn preserve_resolved_relay_choices(args: &Cli, catalogs: &mut [Catalog]) -> bool
             .filter(|choice| choice.provider == catalog.provider)
             .map(|choice| choice.model.clone())
             .collect();
-        if !ids.is_empty() {
-            pinned = true;
-            *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
-        }
+        // A relay without a prior slot must not change which pattern
+        // selected another relay. New slots use the full destination above.
+        *catalog = Catalog::static_models(args, catalog.provider.clone(), ids);
     }
-    pinned
+    true
 }
 
 pub(super) fn refresh_model_scope(args: &mut Cli, catalogs: &mut [Catalog]) {

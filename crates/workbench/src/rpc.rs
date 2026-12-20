@@ -8986,6 +8986,73 @@ mod tests {
     }
 
     #[test]
+    fn rpc_cycle_model_keeps_resolved_qwen_when_another_relay_adds_a_literal_tag() {
+        use crate::model_selection::cached_catalogs;
+
+        const QWEN: &str = "qwen-token-plan-individual";
+        const OTHER_QWEN: &str = "qwen-token-plan";
+        const ALTERNATE: &str = "fixture/alternate";
+        const SHARED: &str = "qwen/qwen3.6-flash";
+        const ANCHOR: &str = "fixture/anchor";
+
+        let (_directory, mut args, qwen) =
+            openrouter_qwen_scope_fixture_with_relay(QWEN, ALTERNATE, Some(OTHER_QWEN));
+        let other = args.model_profiles.provider(OTHER_QWEN).unwrap();
+        command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        let tag = format!("{SHARED}:low");
+        publish_qwen_scope_listing(&mut args, &qwen, &[SHARED]);
+        publish_qwen_scope_listing(&mut args, &other, &[ANCHOR]);
+        let catalogs = cached_catalogs(&args);
+        args.resolve_model_scope(
+            vec![
+                format!("openrouter/{ALTERNATE}"),
+                tag.clone(),
+                format!("{OTHER_QWEN}/{ANCHOR}"),
+            ],
+            &catalogs,
+        );
+        let alternate = ("openrouter", ALTERNATE, None);
+        let resolved_qwen = (QWEN, SHARED, Some("low"));
+        let anchor = (OTHER_QWEN, ANCHOR, None);
+        let unmasked = [
+            alternate,
+            ("openrouter", SHARED, Some("low")),
+            resolved_qwen,
+            anchor,
+        ];
+        assert_eq!(scope_entries(&args.model_scope), unmasked);
+
+        // ANCHOR pins the second relay's source catalog to its own resolved ID.
+        publish_qwen_scope_listing(&mut args, &other, &[ANCHOR, tag.as_str()]);
+        assert_eq!(
+            args.advertised_models(&other).unwrap(),
+            [ANCHOR, tag.as_str()]
+        );
+        assert_eq!(scope_entries(&args.model_scope), unmasked);
+
+        let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cycled["model"]["provider"], QWEN);
+        assert_eq!(cycled["model"]["id"], SHARED);
+        assert_eq!(cycled["thinkingLevel"], "low");
+        assert_eq!(cycled["isScoped"], true);
+        assert!(args.model_profiles.has_openrouter_catalog());
+        assert_eq!(
+            scope_entries(&args.model_scope),
+            [alternate, resolved_qwen, anchor]
+        );
+    }
+
+    #[test]
     fn rpc_cycle_model_uses_new_exact_qwen_match_for_masked_openrouter_model() {
         use crate::model_selection::cached_catalogs;
 
@@ -9132,6 +9199,14 @@ mod tests {
         qwen_id: &str,
         alternate: &str,
     ) -> (tempfile::TempDir, Cli, Provider) {
+        openrouter_qwen_scope_fixture_with_relay(qwen_id, alternate, None)
+    }
+
+    fn openrouter_qwen_scope_fixture_with_relay(
+        qwen_id: &str,
+        alternate: &str,
+        other_relay: Option<&str>,
+    ) -> (tempfile::TempDir, Cli, Provider) {
         use crate::openrouter_catalog::{SessionCatalog, account};
 
         const INITIAL: &str = "openai/gpt-6.2-sol";
@@ -9139,14 +9214,19 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
         args.session = directory.path().join("session.jsonl");
+        let mut providers = json!({
+            "openrouter": {
+                "apiKey": "fixture-a",
+                "models": [{"id": alternate, "headers": {"Authorization": "Bearer fixture-b"}}]
+            },
+            (qwen_id): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
+        });
+        if let Some(other_relay) = other_relay {
+            providers[other_relay] =
+                json!({"baseUrl": "https://other-relay.example/v1", "apiKey": "fixture-other"});
+        }
         args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
-            "providers": {
-                "openrouter": {
-                    "apiKey": "fixture-a",
-                    "models": [{"id": alternate, "headers": {"Authorization": "Bearer fixture-b"}}]
-                },
-                (qwen_id): {"baseUrl": "https://relay.example/v1", "apiKey": "fixture-qwen"}
-            }
+            "providers": providers
         }))
         .unwrap()
         .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
