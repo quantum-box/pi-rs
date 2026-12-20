@@ -215,30 +215,109 @@ pub trait CliPreparation: Send {
     ) -> Result<tokio::process::Command>;
 }
 
-// The root can be external while a transitive path dependency, a workspace
-// member or an explicit build target lives in the denied project.
-fn check_cargo_sources(policy: &dyn CliPreparation, metadata: &Value) -> Result<()> {
+fn cargo_metadata(command: &mut tokio::process::Command, manifest: &Path) {
+    command
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(manifest);
+}
+
+fn cargo_path(value: &Value) -> Result<&Path> {
+    value
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Error::Config("missing Cargo source path".into()))
+}
+
+// Cargo only applies overrides from the top-level workspace. They are not
+// dependency declarations and do not appear in metadata with --no-deps.
+fn local_overrides(workspace: &Path) -> Result<Vec<PathBuf>> {
+    let bytes = read_optional_manifest(workspace, "Cargo.toml")?
+        .ok_or_else(|| Error::Config("missing Cargo workspace manifest".into()))?;
+    let manifest: toml::Table = toml::from_str(
+        std::str::from_utf8(&bytes)
+            .map_err(|error| Error::Config(format!("invalid Cargo manifest: {error}")))?,
+    )
+    .map_err(|error| Error::Config(format!("invalid Cargo manifest: {error}")))?;
+    let overrides = manifest
+        .get("patch")
+        .and_then(toml::Value::as_table)
+        .into_iter()
+        .flat_map(|registries| registries.values())
+        .chain(manifest.get("replace"));
+    Ok(overrides
+        .filter_map(toml::Value::as_table)
+        .flat_map(|entries| entries.values())
+        .filter_map(|entry| entry.get("path")?.as_str())
+        .map(|path| workspace.join(path))
+        .collect())
+}
+
+fn collect_cargo_paths(
+    policy: &dyn CliPreparation,
+    data: &Value,
+    seen: &mut HashSet<PathBuf>,
+    pending: &mut Vec<PathBuf>,
+) -> Result<()> {
     let invalid = || Error::Config("missing Cargo source information".into());
-    let check = |value: &Value| {
-        let path = Path::new(value.as_str().ok_or_else(invalid)?);
-        if !path.is_absolute() {
-            return Err(invalid());
-        }
-        policy.check_root(path)
-    };
-    check(&metadata["workspace_root"])?;
-    let packages = metadata["packages"]
+    let workspace = cargo_path(&data["workspace_root"])?;
+    policy.check_root(workspace)?;
+    policy.check_root(&workspace.join("Cargo.toml"))?;
+    if seen.is_empty() {
+        pending.extend(local_overrides(workspace)?);
+    }
+    for package in data["packages"]
         .as_array()
         .filter(|packages| !packages.is_empty())
-        .ok_or_else(invalid)?;
-    for package in packages {
-        // Cargo reports a null source for local packages and path dependencies.
-        if package["source"].is_null() {
-            check(&package["manifest_path"])?;
-            for target in package["targets"].as_array().ok_or_else(invalid)? {
-                check(&target["src_path"])?;
+        .ok_or_else(invalid)?
+    {
+        let manifest = cargo_path(&package["manifest_path"])?;
+        policy.check_root(manifest)?;
+        let directory = manifest.parent().ok_or_else(invalid)?;
+        if !seen.insert(directory.canonicalize()?) {
+            continue;
+        }
+        for target in package["targets"].as_array().ok_or_else(invalid)? {
+            policy.check_root(cargo_path(&target["src_path"])?)?;
+        }
+        for dependency in package["dependencies"].as_array().ok_or_else(invalid)? {
+            if let Some(path) = dependency.get("path").filter(|path| !path.is_null()) {
+                pending.push(cargo_path(path)?.to_owned());
             }
         }
+    }
+    Ok(())
+}
+
+// Walk only local edges. Full resolution fetches crates even for other
+// platforms and dev dependencies that a normal offline build does not need.
+async fn check_cargo_sources(
+    policy: &mut dyn CliPreparation,
+    generation: &Path,
+    runner: &Runner<'_>,
+    metadata: &Value,
+) -> Result<()> {
+    let mut pending = Vec::new();
+    let mut seen = HashSet::new();
+    collect_cargo_paths(policy, metadata, &mut seen, &mut pending)?;
+    while let Some(directory) = pending.pop() {
+        policy.check_root(&directory)?;
+        let manifest = directory.join("Cargo.toml");
+        policy.check_root(&manifest)?;
+        if seen.contains(&directory.canonicalize()?) {
+            continue;
+        }
+        let mut command = policy.cargo(false, generation)?;
+        cargo_metadata(&mut command, &manifest);
+        command.arg("--offline");
+        let data: Value = serde_json::from_slice(&runner.run(command).await?)?;
+        collect_cargo_paths(policy, &data, &mut seen, &mut pending)?;
     }
     Ok(())
 }
@@ -395,22 +474,14 @@ pub async fn prepare_with_policy(
         }
         let manifest_path = std::path::absolute(root.join("Cargo.toml"))?;
         let mut metadata = match policy.as_deref_mut() {
-            Some(policy) => policy.cargo(false, generation)?,
+            Some(policy) => {
+                let command = policy.cargo(false, generation)?;
+                policy.check_root(&manifest_path)?;
+                command
+            }
             None => tokio::process::Command::new("cargo"),
         };
-        metadata.arg("metadata");
-        let check_sources = !registry_install
-            && policy
-                .as_deref()
-                .is_some_and(CliPreparation::requires_dependency_check);
-        if let Some(policy) = policy.as_deref().filter(|_| check_sources) {
-            policy.check_root(&manifest_path)?;
-        } else {
-            metadata.arg("--no-deps");
-        }
-        metadata
-            .args(["--format-version", "1", "--manifest-path"])
-            .arg(&manifest_path);
+        cargo_metadata(&mut metadata, &manifest_path);
         if runner.is_sdk() {
             metadata.arg("--locked");
         }
@@ -418,8 +489,11 @@ pub async fn prepare_with_policy(
             metadata.arg("--offline");
         }
         let metadata: Value = serde_json::from_slice(&runner.run(metadata).await?)?;
-        if let Some(policy) = policy.as_deref().filter(|_| check_sources) {
-            check_cargo_sources(policy, &metadata)?;
+        if !registry_install
+            && let Some(policy) = policy.as_deref_mut()
+            && policy.requires_dependency_check()
+        {
+            check_cargo_sources(policy, generation, runner, &metadata).await?;
         }
         let expected_manifest = manifest_path.canonicalize()?;
         if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
@@ -464,8 +538,7 @@ pub async fn prepare_with_policy(
             if offline {
                 build.arg("--offline");
             }
-            // Use the dependency resolution just inspected by the CLI policy.
-            if runner.is_sdk() || check_sources {
+            if runner.is_sdk() {
                 build.arg("--locked");
             }
             let artifacts = runner.run(build).await?;

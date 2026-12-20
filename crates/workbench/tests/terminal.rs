@@ -1790,14 +1790,25 @@ esac
 }
 
 fn terminal_project_trust_prepares_deferred_packages_on_manual_approval() {
-    assert_deferred_package_activation(false);
+    assert_deferred_package_activation(PackageApproval::Initial);
 }
 
 fn terminal_project_trust_prepares_deferred_packages_on_trusted_resume() {
-    assert_deferred_package_activation(true);
+    assert_deferred_package_activation(PackageApproval::Saved);
 }
 
-fn assert_deferred_package_activation(resume: bool) {
+fn terminal_project_trust_defers_cargo_only_resume_until_approval() {
+    assert_deferred_package_activation(PackageApproval::OnResume);
+}
+
+enum PackageApproval {
+    Initial,
+    Saved,
+    OnResume,
+}
+
+fn assert_deferred_package_activation(approval: PackageApproval) {
+    let resume = !matches!(approval, PackageApproval::Initial);
     let root = tempfile::tempdir().unwrap();
     let agent = root.path().join("agent");
     let workspace = root.path().join("project");
@@ -1853,12 +1864,14 @@ fn assert_deferred_package_activation(resume: bool) {
         session
             .append_user_with_images("resume-ready".into(), vec![], None)
             .unwrap();
-        std::fs::write(
-            agent.join("trust.json"),
-            serde_json::json!({(destination.canonicalize().unwrap().to_str().unwrap()): true})
-                .to_string(),
-        )
-        .unwrap();
+        if matches!(approval, PackageApproval::Saved) {
+            std::fs::write(
+                agent.join("trust.json"),
+                serde_json::json!({(destination.canonicalize().unwrap().to_str().unwrap()): true})
+                    .to_string(),
+            )
+            .unwrap();
+        }
     }
     let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
     command
@@ -1886,7 +1899,17 @@ fn assert_deferred_package_activation(resume: bool) {
         assert!(!index.exists());
         assert!(!build_context.exists());
         write!(master, "/resume {}\r", journal.display()).unwrap();
-        "resume-ready"
+        if matches!(approval, PackageApproval::OnResume) {
+            output_until(&mut master, |text| {
+                text.contains("Load project configuration?") || index.exists()
+            });
+            assert!(!index.exists());
+            assert!(!build_context.exists());
+            master.write_all(b"\r").unwrap();
+            "Project configuration trusted"
+        } else {
+            "resume-ready"
+        }
     } else {
         master.write_all(b"\r").unwrap();
         "Project configuration trusted"
@@ -19060,6 +19083,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_project_trust_dispatch_reuses_the_sandboxed_registration,
         terminal_project_trust_prepares_deferred_packages_on_manual_approval,
         terminal_project_trust_prepares_deferred_packages_on_trusted_resume,
+        terminal_project_trust_defers_cargo_only_resume_until_approval,
         terminal_project_trust_routes_around_a_malformed_native_store,
         regular_scrollback_streams_text_and_repairs_reclassified_markdown,
         rpc_prestart_abort_during_agent_start_hook_reports_no_agent_lifecycle,

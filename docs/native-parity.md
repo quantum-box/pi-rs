@@ -2074,6 +2074,11 @@ from a denied project to a trusted session resumes deferred preparation
 before the terminal starts its extension worker. After `/resume`, these
 commands run from the admitted destination so Cargo discovers that session's
 configuration even if the CLI originally started in a different directory.
+When user packages are configured, a project or ancestor `.cargo/config`
+or `.cargo/config.toml` also requires a trust decision, even in a project
+without `.pi`. As with `.agents/skills`, the global home is excluded from
+this scan. This extends [Pi's resource check](https://github.com/earendil-works/pi/blob/25340f2f7705d7c2032de3c85ba65dc0d25359f5/packages/coding-agent/src/core/trust-manager.ts)
+to cover automatic native builds.
 
 Print and RPC retain user-package preparation for external sources. For an
 untrusted project, automatic Cargo commands run from the filesystem root
@@ -2092,10 +2097,12 @@ install or a trusted project.
 Before automatically building external user packages from local or Git
 sources for an untrusted project, the CLI checks the workspace root, local
 manifests and target source paths reported by
-[`cargo metadata`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html),
-including transitive path dependencies. A path resolving into the denied
-project stops preparation before compilation. The build uses `--locked`
-with that dependency resolution. This check does not sandbox build scripts
+[`cargo metadata --no-deps`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html).
+It follows declared local paths transitively, including workspace patch
+and replacement paths. This avoids fetching registry dependencies for
+other platforms or tests just to inspect local paths. A declared local
+path resolving into the denied project stops preparation before compilation,
+even if that dependency is optional. This check does not sandbox build scripts
 from an approved source. Explicit package management and the Rust SDK
 retain their own permission rules.
 

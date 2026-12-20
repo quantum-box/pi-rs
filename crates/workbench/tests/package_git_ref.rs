@@ -254,6 +254,19 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
 
 #[test]
 fn denied_rpc_workspace_rejects_transitive_cargo_path_dependency() {
+    assert_denied_rpc_cargo_source("[dependencies]\nbridge = { path = '../bridge' }\n");
+}
+
+#[test]
+fn denied_rpc_workspace_rejects_cargo_patch_and_build_target() {
+    assert_denied_rpc_cargo_source(
+        "[dependencies]\nworkspace-package = '0.1'\n\
+         [patch.crates-io]\nworkspace-package = { path = '../workspace/workspace-package' }\n",
+    );
+    assert_denied_rpc_cargo_source("[lib]\npath = '../workspace/workspace-package/src/lib.rs'\n");
+}
+
+fn assert_denied_rpc_cargo_source(user_manifest: &str) {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -265,11 +278,7 @@ fn denied_rpc_workspace_rejects_transitive_cargo_path_dependency() {
     let bridge = root.join("bridge");
     let workspace_package = workspace.join("workspace-package");
     for (path, name, dependencies) in [
-        (
-            &user_package,
-            "user-package",
-            "[dependencies]\nbridge = { path = '../bridge' }\n",
-        ),
+        (&user_package, "user-package", user_manifest),
         (
             &bridge,
             "bridge",

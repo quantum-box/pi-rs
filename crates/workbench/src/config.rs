@@ -1178,7 +1178,7 @@ pub(super) fn project_trust_before_preflight(
     agent: &Path,
 ) -> Result<Option<ResolvedProjectTrust>> {
     Ok(existing_project_trust(workspace, agent)?.or_else(|| {
-        (!has_trust_requiring_project_resources(workspace))
+        (!has_trust_requiring_project_resources(workspace, agent))
             .then_some(ResolvedProjectTrust::NoProjectResources)
     }))
 }
@@ -1240,7 +1240,7 @@ fn default_project_trust(agent: &Path) -> Option<bool> {
 
 // Match Pi's trust gate for ancestor .agents/skills, while keeping the
 // user's global ~/.agents/skills available without project approval.
-fn has_trust_requiring_project_resources(workspace: &Path) -> bool {
+fn has_trust_requiring_project_resources(workspace: &Path, agent: &Path) -> bool {
     if [
         "settings.json",
         "mcp.json",
@@ -1260,6 +1260,7 @@ fn has_trust_requiring_project_resources(workspace: &Path) -> bool {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .map(|path| path.canonicalize().unwrap_or(path));
+    let mut cargo_config = false;
     for directory in workspace.ancestors() {
         let is_home = home.as_deref().is_some_and(|home| {
             #[cfg(windows)]
@@ -1273,11 +1274,24 @@ fn has_trust_requiring_project_resources(workspace: &Path) -> bool {
                 directory == home
             }
         });
-        if !is_home && directory.join(".agents/skills").exists() {
+        if is_home {
+            continue;
+        }
+        if directory.join(".agents/skills").exists() {
             return true;
         }
+        cargo_config |= [".cargo/config", ".cargo/config.toml"]
+            .iter()
+            .any(|path| directory.join(path).try_exists().unwrap_or(true));
     }
-    false
+    // Even without .pi, Cargo can apply project configuration when preparing
+    // user packages. Keep Pi's ordinary no-resource path for other users.
+    cargo_config
+        && read_object(&agent.join("settings.json")).map_or(true, |settings| {
+            settings["packages"]
+                .as_array()
+                .is_some_and(|packages| !packages.is_empty())
+        })
 }
 
 pub(super) fn save_trust_guarded(
@@ -2673,6 +2687,37 @@ mod tests {
             if error.to_string() == "injected JSON write failure"));
         assert_eq!(std::fs::read(&native_path).unwrap(), b"{}");
         assert!(!agent.join("trust.json").exists());
+    }
+
+    #[test]
+    fn project_trust_checks_cargo_config_for_configured_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        let project = root.path().join("project");
+        let workspace = project.join("child");
+        std::fs::create_dir(&agent).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        let resolve = || super::project_trust_before_preflight(&workspace, &agent).unwrap();
+        for path in [
+            project.join(".cargo/config"),
+            workspace.join(".cargo/config.toml"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "[env]\nPI_TEST='user-package'\n").unwrap();
+            let settings = agent.join("settings.json");
+            std::fs::write(&settings, r#"{"packages":[]}"#).unwrap();
+            assert!(matches!(
+                resolve(),
+                Some(super::ResolvedProjectTrust::NoProjectResources)
+            ));
+            std::fs::write(&settings, r#"{"packages":["../user-package"]}"#).unwrap();
+            assert!(resolve().is_none());
+            std::fs::remove_file(&path).unwrap();
+            assert!(matches!(
+                resolve(),
+                Some(super::ResolvedProjectTrust::NoProjectResources)
+            ));
+        }
     }
 
     #[test]
