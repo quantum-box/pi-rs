@@ -439,8 +439,9 @@ struct LiveModelRun {
     mcp_catalog: Option<Arc<super::runtime::LiveMcpCatalog>>,
     id: Uuid,
     session_id: Uuid,
-    args: Cli,
+    args: Arc<Cli>,
     control: pi_rs::LiveModelControl,
+    chat_operations: Option<Arc<super::operation_models::Operations>>,
     // An applied selection can explicitly have no resize profile.
     applied_image_profile: Arc<Mutex<Option<Option<ImageResizeProfile>>>>,
     rpc_adopted: Option<Arc<Mutex<Option<AdoptedModel>>>>,
@@ -456,14 +457,19 @@ impl LiveModelRun {
         args: &Cli,
         rpc: bool,
         session_id: Uuid,
-        mcp_catalog: Option<Arc<super::runtime::LiveMcpCatalog>>,
+        runtime: Option<&runtime::Runtime>,
     ) -> Self {
         Self {
-            mcp_catalog,
+            mcp_catalog: runtime.and_then(|runtime| runtime.provider.mcp_catalog.clone()),
             id: Uuid::new_v4(),
             session_id,
-            args: args.clone(),
+            args: Arc::new(args.clone()),
             control: pi_rs::LiveModelControl::default(),
+            chat_operations: runtime
+                .filter(|_| !rpc)
+                .and_then(runtime::Runtime::model_operations)
+                .cloned()
+                .map(Arc::new),
             applied_image_profile: Default::default(),
             rpc_adopted: rpc.then(|| Arc::new(Mutex::new(None))),
             latest: None,
@@ -477,14 +483,26 @@ impl LiveModelRun {
         adapter: super::image_policy::WorkbenchModel,
         reported_thinking: bool,
     ) {
+        let args = Arc::new(args);
         let image_profile = args.model_image_resize();
         let applied = self.applied_image_profile.clone();
-        // Only the journal owner adopts a selection. Later selections cannot
-        // change the image limits of the request currently delivering a batch.
+        let chat_operations = self.chat_operations.clone();
+        let applied_args = args.clone();
+        // Publish the settings captured by this selection only after the
+        // journal owner applies it, even when its model ID has not changed.
         self.control.select_for_model_on_apply(
             selection.clone(),
             args.saved_relay_model().map(str::to_owned),
-            move || *applied.lock().expect("live image profile") = Some(image_profile),
+            move || {
+                *applied.lock().expect("live image profile") = Some(image_profile);
+                if let Some(operations) = &chat_operations {
+                    operations.update_chat_model(
+                        &applied_args,
+                        &applied_args.provider,
+                        &applied_args.model,
+                    );
+                }
+            },
         );
         self.latest = Some((selection, adapter, reported_thinking));
         self.args = args;
@@ -2223,14 +2241,7 @@ async fn run_worker(
             }
             state.live_model = (rpc_agent
                 || (args.terminal_managed_worker && matches!(&request, Request::Prompt { .. })))
-            .then(|| {
-                LiveModelRun::new(
-                    &args,
-                    rpc_agent,
-                    session_id,
-                    runtime.provider.mcp_catalog.clone(),
-                )
-            });
+            .then(|| LiveModelRun::new(&args, rpc_agent, session_id, Some(&runtime)));
             if scheduled {
                 state.queued = state.queued.saturating_sub(1);
             }
@@ -2421,7 +2432,16 @@ async fn run_worker(
                                     },
                                 );
                             if let Some(update) = tool_model_context.as_mut() {
-                                update(profile_args, provider, model, thinking);
+                                // Terminal selections publish their captured chat catalog in
+                                // the apply callback. Keep the notification path for RPC.
+                                let update_chat_catalog = selection.is_none() || rpc_agent;
+                                update(
+                                    profile_args,
+                                    provider,
+                                    model,
+                                    thinking,
+                                    update_chat_catalog,
+                                );
                             }
                         }
                     }
@@ -4813,7 +4833,7 @@ fn settle_live_model(
         },
         persist,
     ) {
-        Ok(()) => Some((live.args, adapter, reported_thinking)),
+        Ok(()) => Some((Arc::unwrap_or_clone(live.args), adapter, reported_thinking)),
         Err(error) => {
             output(json!({"type":"live_model_reverted","error":error.to_string()}));
             None
@@ -4850,7 +4870,7 @@ async fn select_live_model(
         let Some(live) = state.live_model.as_ref().filter(|live| live.id == run_id) else {
             return Ok(false);
         };
-        let mut args = live.args.clone();
+        let mut args = live.args.as_ref().clone();
         if let Some(adopted) = &live.rpc_adopted
             && let Some((accepted, _, _)) = adopted.lock().expect("adopted RPC model").as_ref()
         {
@@ -4927,7 +4947,7 @@ async fn select_live_model(
             .lock()
             .expect("adopted RPC model")
             .as_ref()
-            .map_or(&live.args, |(args, _, _)| args)
+            .map_or(live.args.as_ref(), |(args, _, _)| args)
             .thinking
             .as_deref()
             .unwrap_or("off")
@@ -4985,9 +5005,9 @@ mod live_model_tests {
     use super::*;
     use clap::Parser;
 
-    #[tokio::test]
-    async fn terminal_live_switch_uses_parent_openrouter_limits_after_bootstrap() {
-        let target = "openai/gpt-6.2-sol";
+    const OPENROUTER_TARGET: &str = "openai/gpt-6.2-sol";
+
+    fn openrouter_live_fixture() -> (Cli, Cli) {
         let mut worker = Cli::parse_from([
             "pi",
             "--offline",
@@ -4997,6 +5017,15 @@ mod live_model_tests {
             "fixture-openrouter-key",
             "--max-output-tokens",
             "4096",
+            "--no-trust",
+            "--no-mcp",
+            "--no-extensions",
+            "--no-skills",
+            "--no-context-files",
+            "--extension",
+            "builtin:codemode",
+            "--tools",
+            "codemode",
         ]);
         let bundled = crate::model_profiles::Profiles::default();
         worker.provider = bundled.provider("openrouter").unwrap();
@@ -5004,23 +5033,29 @@ mod live_model_tests {
         worker.model = "~openai/gpt-sol-latest".into();
         worker.model_profiles = bundled
             .with_openrouter_catalog(Some(&json!({
-                (target): {"contextWindow": 32000, "maxTokens": 4096}
+                (OPENROUTER_TARGET): {"contextWindow": 32000, "maxTokens": 4096}
             })))
             .unwrap();
+        let mut selected = worker.clone();
+        selected.model = OPENROUTER_TARGET.into();
+        selected.model_profiles = bundled
+            .with_openrouter_catalog(Some(&json!({
+                (OPENROUTER_TARGET): {"contextWindow": 12000, "maxTokens": 768}
+            })))
+            .unwrap();
+        (worker, selected)
+    }
+
+    #[tokio::test]
+    async fn terminal_live_switch_uses_parent_openrouter_limits_after_bootstrap() {
+        let (worker, mut selected) = openrouter_live_fixture();
         let run = LiveModelRun::new(&worker, false, Uuid::new_v4(), None);
         let run_id = run.id;
         let active = Mutex::new(ControlState {
             live_model: Some(run),
             ..Default::default()
         });
-
-        let mut selected = worker.clone();
-        selected.model = target.into();
-        selected.model_profiles = bundled
-            .with_openrouter_catalog(Some(&json!({
-                (target): {"contextWindow": 12000, "maxTokens": 768}
-            })))
-            .unwrap();
+        let bundled = worker.model_profiles.without_openrouter_catalog();
         assert_eq!(selected.effective_context_window(), Some(12000));
         assert_eq!(selected.effective_max_output_tokens(), 768);
 
@@ -5040,7 +5075,7 @@ mod live_model_tests {
             let state = active.lock().unwrap();
             let live = state.live_model.as_ref().unwrap();
             let limits = &live.latest.as_ref().unwrap().0.limits;
-            assert_eq!(live.args.model, target);
+            assert_eq!(live.args.model, OPENROUTER_TARGET);
             assert_eq!(
                 live.args.model_profiles.revision(),
                 selected.model_profiles.revision()
@@ -5051,6 +5086,119 @@ mod live_model_tests {
                 selected.effective_max_output_tokens()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn codemode_uses_openrouter_limits_at_the_live_request_boundary() {
+        use pi_rs::{
+            Event, Message, Model, ModelEvent, ModelRequest, ModelStream, Notification, ToolCall,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        struct LookupModel(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl Model for LookupModel {
+            async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+                let lookup = |id: &str| {
+                    assert!(request.tools.iter().any(|tool| tool.name == "codemode"));
+                    let code = format!(
+                        "const m = await models.getModelOfType('chat', 'openrouter', {}); \
+                         text('limits=' + m.maxTokens + '/' + m.contextWindow);",
+                        json!(OPENROUTER_TARGET),
+                    );
+                    vec![ToolCall {
+                        id: id.into(),
+                        name: "codemode".into(),
+                        arguments: json!({"code": code}).to_string(),
+                    }]
+                };
+                let assert_latest_lookup = |expected: &str| {
+                    let result = request
+                        .messages
+                        .iter()
+                        .rev()
+                        .find_map(|message| match message {
+                            Message::Tool { content, .. } => Some(content),
+                            _ => None,
+                        });
+                    assert!(
+                        result.is_some_and(|content| content.contains(expected)),
+                        "expected {expected}, got {result:?}",
+                    );
+                };
+                let mut events = Vec::new();
+                let calls = match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        assert_eq!(request.model, "~openai/gpt-sol-latest");
+                        lookup("before-apply")
+                    }
+                    1 => {
+                        assert_eq!(request.model, OPENROUTER_TARGET);
+                        assert_eq!(request.max_output_tokens, 768);
+                        assert_latest_lookup("limits=4096/32000");
+                        lookup("after-apply")
+                    }
+                    2 => {
+                        assert_eq!(request.model, OPENROUTER_TARGET);
+                        assert_latest_lookup("limits=768/12000");
+                        events.push(Ok(ModelEvent::Text("done".into())));
+                        Vec::new()
+                    }
+                    step => panic!("unexpected model request {step}"),
+                };
+                events.push(Ok(ModelEvent::Complete { calls, usage: None }));
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let (mut worker, mut selected) = openrouter_live_fixture();
+        worker.workspace = workspace.path().to_owned();
+        selected.workspace.clone_from(&worker.workspace);
+        let runtime = runtime::configure(&worker, false).await.unwrap();
+        let mut session = Session::with_store(pi_rs::MemoryStore::default()).unwrap();
+        worker
+            .record_automatic_model_selection(&mut session)
+            .unwrap();
+
+        let model = Arc::new(LookupModel(AtomicUsize::new(0)));
+        let selection = Arc::new(pi_rs::LiveModelSelection {
+            adapter: model.clone(),
+            provider: selected.recorded_provider().map(str::to_owned),
+            request_provider: selected.provider.id().into(),
+            model: selected.model.clone(),
+            thinking: selected.thinking.clone(),
+            limits: runtime::effective_limits(&selected),
+        });
+        let adapter = runtime::model_client(&selected, false, true).unwrap();
+        let mut live = LiveModelRun::new(&worker, false, session.session_id(), Some(&runtime));
+        session.set_live_model_control(live.control.clone());
+        let mut staged = Some((selected, selection, adapter));
+        let agent = pi_rs::Agent {
+            model: model.as_ref(),
+            ..runtime.agent(&worker, &session)
+        };
+        let (_tx, mut inputs) = mpsc::channel(1);
+        let answer = agent
+            .run(
+                &mut session,
+                Some("look up the catalog limits".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |event| {
+                    if let Notification::Committed(record) = event
+                        && matches!(record.event, Event::ModelRequested { .. })
+                        && let Some((selected, selection, adapter)) = staged.take()
+                    {
+                        live.stage_selection(selected, selection, adapter, false);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer, "done");
+        assert_eq!(model.0.load(Ordering::SeqCst), 3);
     }
 }
 

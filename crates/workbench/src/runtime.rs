@@ -427,20 +427,24 @@ impl Runtime {
         }
     }
 
+    pub(super) fn model_operations(&self) -> Option<&super::operation_models::Operations> {
+        self.operation_models.as_ref()
+    }
+
     pub(super) fn live_tool_model_context(
         &self,
         args: &Cli,
         session: &Session,
-    ) -> impl FnMut(&Cli, &str, &str, Option<&str>) + use<> {
+    ) -> impl FnMut(&Cli, &str, &str, Option<&str>, bool) + use<> {
         let shell = self.shell.clone();
         let policy = self.read_image_model.clone();
         let operations = self.operation_models.clone();
         let mut context = shell_session_context(args, session);
         let external_id = session.external_session_id();
-        move |args, provider, model, thinking| {
+        move |args, provider, model, thinking, update_chat_catalog| {
             if let Some(provider) = args.model_profiles.provider(provider) {
                 set_read_image_policy(&policy, args, &provider, model);
-                if let Some(operations) = &operations {
+                if update_chat_catalog && let Some(operations) = &operations {
                     operations.update_chat_model(args, &provider, model);
                 }
             }

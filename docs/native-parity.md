@@ -595,7 +595,9 @@ the implicit default on the same route, requests use that spelling and retain
 the original model's settings as a fallback. Before a list is confirmed, startup
 can still use the bundled default. An explicit `--model` keeps its selection.
 Code Mode reports the selected relay model's input types and limits using
-the same route as inference, including after a live model switch.
+the same route as inference, including after a live model switch. When the
+terminal switches to a model with updated OpenRouter limits, Code Mode uses
+the captured limits once the worker applies the selection.
 RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace, endpoint, and model,
@@ -614,7 +616,10 @@ model when it is the sole candidate. If a Qwen relay lists one matching ID
 with different casing, cycling uses that spelling when both IDs share the
 listing's route. The scope position and thinking suffix still apply. An exact
 model ID ending in `:low` remains distinct from a thinking suffix on a
-different choice. The advertised ID's settings
+different choice. As in [Pi's scoped cycling](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/core/agent-session.ts#L2820-L2832),
+refreshing the list filters the resolved scope. A suffix that was resolved
+as a thinking level does not become part of a different model's ID when
+that ID appears in a later listing. The advertised ID's settings
 take precedence, with the original ID's settings as a fallback. When a live
 selection takes effect, image reads and queued images use that selection's
 resize limits during the same run. An explicit selection clears the alias.

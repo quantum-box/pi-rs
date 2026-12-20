@@ -6567,6 +6567,17 @@ mod tests {
             assert_eq!(cycle(&mut args)["model"]["id"], ORIGINAL);
             assert_eq!(cycle(&mut args)["model"]["id"], CURRENT);
 
+            // The scope already resolved ":low" as a thinking level. A new
+            // literal ID with that suffix must not replace the selected model.
+            if !separate_route {
+                let literal = format!("{ORIGINAL}:low");
+                let refreshed = listing(&mut args, &[CURRENT, &literal]);
+                assert_eq!(refreshed["models"][1]["id"], literal);
+                assert_eq!(cycle(&mut args), Value::Null);
+                assert_eq!(args.model_scope[1].model, ORIGINAL);
+                assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+            }
+
             // Publish the refreshed get_available_models catalog through its RPC response path.
             let response = listing(&mut args, &[CURRENT, ADVERTISED]);
             assert_eq!(response["models"][1]["id"], ADVERTISED);
