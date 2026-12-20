@@ -4234,10 +4234,15 @@ impl<'agent> Agent<'agent> {
         {
             let request_index = next_request_index;
             next_request_index = next_request_index.saturating_add(1);
-            let update = session.wait_with_live_model(observer, async { tokio::select! {
+            let update = session.wait_for_tool_catalog(observer, async { tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                update = platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+                update = async {
+                    runtime_registry.wait_for_model(self.limits.model_timeout).await;
+                    platform_time::timeout(self.limits.model_timeout, runtime_registry.refreshed())
+                        .await
+                        .unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into())))
+                } => update,
             } }).await?;
             if let Some(update) = update {
                 runtime_registry = update.registry;
@@ -5187,15 +5192,20 @@ impl<'agent> Agent<'agent> {
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
             } else {
-                session.wait_with_live_model(observer, async {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => Err(Error::Cancelled),
-                    update = platform_time::timeout(active.limits.model_timeout, active.registry.refreshed_for_dispatch()) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
-                }
-                }).await
+                session
+                    .wait_for_tool_catalog(observer, async {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => Err(Error::Cancelled),
+                            update = platform_time::timeout(
+                                active.limits.model_timeout,
+                                active.registry.refreshed_for_dispatch(),
+                            ) => update.unwrap_or_else(|_| Err(Error::Config("tool catalog refresh timed out".into()))),
+                        }
+                    })
+                    .await
             };
-            let dispatch_update = match dispatch_update {
+            let mut dispatch_update = match dispatch_update {
                 Ok(update) => update.map(|mut update| {
                     update.registry.isolate_tool_runtime();
                     update
@@ -5225,6 +5235,7 @@ impl<'agent> Agent<'agent> {
                 dispatcher
                     .reject_truncated_tools(session, &invocations, &states, cancel, observer)
                     .await
+                    .map(|()| None)
             } else {
                 dispatcher
                     .dispatch_turn(
@@ -5242,10 +5253,23 @@ impl<'agent> Agent<'agent> {
                     )
                     .await
             };
-            if let Err(err) = dispatched {
-                recover_unstarted(session, observer)?;
-                return Err(err);
+            match dispatched {
+                Ok(Some(update)) => dispatch_update = Some(update),
+                Ok(None) => {}
+                Err(err) => {
+                    recover_unstarted(session, observer)?;
+                    return Err(err);
+                }
             }
+            let dispatcher = Agent {
+                registry: dispatch_update
+                    .as_ref()
+                    .map_or(active.registry, |update| &update.registry),
+                system_prompt: active.system_prompt,
+                model: active.model,
+                model_name: active.model_name,
+                limits: active.limits.clone(),
+            };
 
             refresh_extension_states(session, &mut state_record_count, &mut states);
             let turn_messages =
@@ -7829,12 +7853,13 @@ impl<'agent> Agent<'agent> {
         cancel: &CancellationToken,
     ) -> Result<Option<crate::InputEvent>> {
         let states = session.extension_states();
-        let prepared = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
-            prepared = self.registry.prepare_input(event, &states) => prepared,
-        }?;
-        Self::validate_extension_user_input(prepared)
+            prepared = self.registry.prepare_input(event, &states) => {
+                Self::validate_extension_user_input(prepared?)
+            }
+        }
     }
 
     /// Run extension-origin input through hooks that can append session records.
@@ -13384,6 +13409,27 @@ impl AgentInput {
         run: &CancellationToken,
         callback: Option<&CancellationToken>,
     ) -> crate::ExtensionResult<()> {
+        Self::request_usage_with(record, session_id, run, callback, |input| async move {
+            inputs
+                .send(input)
+                .await
+                .map_err(|_| "session is closed".to_owned())
+        })
+        .await
+    }
+
+    /// Submit a usage request through a host-provided route to the journal owner.
+    #[doc(hidden)]
+    pub async fn request_usage_with<Fut>(
+        record: crate::UsageRecord,
+        session_id: Option<Uuid>,
+        run: &CancellationToken,
+        callback: Option<&CancellationToken>,
+        send: impl FnOnce(Self) -> Fut,
+    ) -> crate::ExtensionResult<()>
+    where
+        Fut: std::future::Future<Output = crate::ExtensionResult<()>>,
+    {
         let ended = async {
             tokio::select! {
                 _ = run.cancelled() => {}
@@ -13408,7 +13454,7 @@ impl AgentInput {
         tokio::select! {
             biased;
             _ = &mut ended => return Err("extension callback has ended".into()),
-            sent = inputs.send(input) => sent.map_err(|_| "session is closed".to_owned())?,
+            sent = send(input) => sent?,
         }
         tokio::select! {
             biased;

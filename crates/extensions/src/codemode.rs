@@ -1964,6 +1964,7 @@ fn tool_value(outcome: Outcome) -> Value {
     }
 }
 fn tool_namespace(name: &str) -> String {
+    // Hosts without registration metadata provide only a flat tool name.
     if let Some(suffix) = name.trim_end().strip_prefix("mcp__") {
         let server = suffix.split_once("__").map_or(suffix, |(server, _)| server);
         format!("mcp__{}", server.replace('-', "_"))
@@ -6880,6 +6881,20 @@ mod tests {
         }
         .invoke_transaction(
             json!({ "code": r#"
+                const v2 = await describeNamespace("mcp__docs__v2");
+                if (v2?.name !== "mcp__docs__v2" ||
+                    v2.tools.map(tool => tool.name).sort().join(",") !== "mcp__docs__v2__search,mcp__docs__v2__update")
+                    throw new Error("wrong namespace membership " + JSON.stringify(v2));
+                const parent = await describeNamespace("docs");
+                if (!parent.tools.some(tool => tool.name === "mcp__docs__v2__up_date") ||
+                    parent.tools.some(tool => tool.name === "mcp__docs__v2__search"))
+                    throw new Error("nested tool ownership was inferred from its name");
+                const hits = await searchTools("search", {namespace: "docs__v2"});
+                if (hits.length !== 1 || hits[0].name !== "mcp__docs__v2__search" ||
+                    (await searchTools("search", {namespace: "mcp__docs"})).some(tool => tool.name === hits[0].name))
+                    throw new Error("search crossed namespaces " + JSON.stringify(hits));
+                if (await describeNamespace("docs__missing") !== undefined)
+                    throw new Error("missing namespace resolved to its parent");
                 for (const read of [
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,

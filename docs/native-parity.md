@@ -1039,10 +1039,9 @@ and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
 commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
 requests the same grace period, including during `session_start` and while
-waiting for mode application. Shutdown
-interrupts an outstanding MCP catalog
-refresh during prompt preparation so queued inputs can reach the journal owner
-during that grace period. A pending input hook can still acknowledge a handled
+waiting for mode application. Shutdown interrupts a pending direct MCP
+discovery wait or catalog preparation so queued inputs can reach the journal
+owner during that grace period. A pending input hook can still acknowledge a handled
 prompt. Shutdown during preparation cancels the prompt before RPC acknowledges
 it as started or emits `agent_start`. For image prompts, message hooks finalize the
 text before the initial run checkpoint. Pi edits the message during the run.
@@ -1050,6 +1049,11 @@ Native needs the edited text earlier to avoid persisting the original in the
 recovery journal. Preflight and recovery use this edited prompt with its original
 attachments. A run interrupted before its first model request can resume from
 this checkpoint even without a saved preflight plan or compaction record.
+With `--no-extensions` and no explicit extension, an RPC connection that only
+sends `get_messages` leaves the pending preflight dormant. Like Pi,
+`get_messages` reads the conversation without starting generation. The saved
+text and images appear in history once the user message commits. A `prompt`
+starts the worker, which resumes the checkpoint before processing the new input.
 Resuming the checkpoint skips the completed edit. RPC acknowledges
 a prepared image prompt before the `agent_start` hook and emits the initial
 message after the `agent_start` notification. The edited image prompt stays in
@@ -1982,14 +1986,20 @@ MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
 the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
-keep existing scripts working. Across servers discovered during startup, literal
-short names take priority over generated aliases. If two servers produce the
-same literal name, the first in startup registration order keeps it. After
-startup, previously assigned owners keep their names across refreshes and
-reconnects, including when a newly connected server offers a conflicting short
-name. Conflicting tools use the server and tool hash, retrying with a counter
-if necessary.
+keep existing scripts working. When catalogs are published together, literal
+short names take priority over generated aliases for newly registered tools.
+If two new tools produce the same literal name, the first in registration order
+keeps it. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary. Once published, each name stays bound to its server and remote
+tool for the life of the runtime, including across catalog updates, withdrawal
+and reconnection. A background connection uses an alias when its preferred
+name is already reserved or belongs to an existing extension. A resource or
+prompt helper and a server tool with the same spelling have separate reservations.
 The registered script namespace keeps the full normalized server name.
+Codemode uses that owner for `api`, `describeNamespace`, and scoped
+`searchTools` calls. A server named `docs__v2` stays separate from a
+`v2__search` tool on `docs`, even when the names share a prefix.
+[Pi MCP tool ownership](https://github.com/earendil-works/pi/blob/db59616a6ff116e36e8d43dd711b887f04769428/packages/coding-agent/src/extensions/mcp/index.ts#L412-L451).
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
@@ -2015,6 +2025,68 @@ stdio and streamable HTTP. It exposes namespaced server tools and resource
 listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
+For agent runs, MCP servers connect in the background and enable their
+discovery tools from configuration. Direct tools, including per-tool direct
+overrides and servers registered while the first prompt starts, share a
+deadline capped by ten seconds and the model timeout. The deadline starts when
+a prompt will run the model, after command dispatch and input hooks.
+Before waiting, native reconciles the current registrations. It cancels
+withdrawn or superseded attempts. A replacement starts after cleanup of the
+previous connection. If registrations change during the wait, completed
+connections for unchanged servers remain available for publication. Current
+attempts share the same deadline, including time spent waiting for cleanup.
+If worker prompt preparation starts a declared connection that fails, its
+automatic retry is deferred to a later prompt.
+Once a server publishes tools, model requests and tool dispatch use the last successful
+catalog while automatic `tools/list` rechecks run in the background. Each server
+has at most one outstanding recheck, bounded by its request timeout and ten
+seconds. A completed successful recheck can update the catalog at the next model
+or dispatch boundary. A failed recheck leaves the catalog available for retry at
+a later boundary. A list-change notification makes the catalog eligible for a
+recheck. For a dropped transport, a call to that server or an explicit refresh
+can reconnect. An explicit refresh waits for the resulting list. Signing out
+cancels the server's outstanding recheck and closes its connection before
+reporting success.
+The MCP manager is available during startup. Late tools appear on subsequent
+requests.
+Native extension dependencies, explicit CLI diagnostics, and Radius share
+preparation retain foreground discovery.
+Model prompts and the open MCP manager reflect connecting and failed attempts.
+The manager retains the current screen and selection through discovery updates.
+Failure details identify the connection stage or local I/O issue without
+including transport URLs, credentials, or server-provided error bodies.
+Enable and Reconnect start connections in the background. A replacement
+connection waits for cleanup of the same server's previous session, including
+the bounded HTTP DELETE attempt after pending replies drain. If the manager's
+wait expires, it reports the delay and a later reconnect can wait for the
+same cleanup. The manager shows a background HTTP tool discovery failure
+after session cleanup. Users can manage other servers during the wait and
+connection. The
+manager shows the connection progress and the latest failure. Exposure
+changes saved in the manager apply to the pending connection. The catalog checks the current
+configuration before adopting the connection. Disabling a pending server
+cancels its connection attempt and removes it from the model's catalog.
+For stdio, cancelling a handshake joins the child before cleanup completes.
+Closing a stdio connection gives the server stdin EOF and drains stdout
+during its shutdown grace period. Native then terminates any remaining
+members of its process group or job and waits for the direct child. The
+same cleanup runs before respawning after a protocol rejection. On
+Unix, the adopting process reaps orphaned descendants. Runtime configuration
+errors and worker startup resource reload errors cancel pending discovery and
+wait for cleanup before returning. Cleanup includes a bounded DELETE for an
+assigned HTTP session.
+
+In model tool order, native gives the outstanding catalog up to
+ten seconds (capped by the model timeout) after argument preparation and
+authorization for Codemode or `tool_search`. Blank search queries skip this
+wait, using the query after extension changes.
+Earlier calls settle before this wait, and following calls run after the
+discovery call. The call uses the catalog available when it starts. Upstream Codemode can wait
+for individual namespaces inside a script. Reconnect, reload, and shutdown
+discard superseded attempts. After initial discovery settles, the terminal
+reports sign-in requirements from the initial attempts once and points to
+`/mcp`. The MCP manager reports sign-in requirements from reconnects. The
+manager and the worker's next sign-in check can use the challenge.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the
@@ -2033,9 +2105,18 @@ retain precedence. Extension-registered servers retain their extension scope
 and their extension controls their enabled state and exposure. The manager offers Sign in for a server requiring OAuth
 and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
-server. Sign-in can validate a read-only trusted project without creating
-a project lock file there. Sign-out clears the selected server's stored credentials and removes
-its live tools. The sign-in panel shows the authorization URL and can accept
+server. If HTTP tool discovery fails after sign-in, the manager waits for
+session cleanup before reporting the failure.
+If a legacy HTTP `initialize` response supplies a session ID in its JSON
+response headers and the body is cut short, native attempts to close that
+session before returning the initialization error. Cancelling the initial
+OAuth challenge probe leaves its session cleanup tracked, so a reconnect
+waits for that cleanup too.
+Sign-in can validate a read-only trusted project without creating
+a project lock file there. Sign-out cancels pending tool discovery, removes the
+server's live tools, and closes its connection before clearing its stored OAuth
+credentials. A credential-store error leaves the server disconnected.
+The sign-in panel shows the authorization URL and can accept
 a pasted redirect URL if the browser cannot reach the loopback callback.
 Both routes validate the callback origin, path and OAuth state. Loopback
 tests covered nonstandard metadata discovery, browser and pasted callbacks,
@@ -2103,7 +2184,9 @@ discovery reuses the client and its proxy and authentication configuration
 with a fresh MCP transport and no legacy session ID. For stdio, discovery
 first uses the same process. If that attempt fails with a rejection or
 connection loss, an omitted protocol setting permits one fresh process.
-Explicit `"auto"` and a discovery timeout suppress this restart. Each
+Before restarting, native closes the previous process's stdin and gives it
+a bounded grace period, then terminates its group or job and waits for the
+direct child. Explicit `"auto"` and a discovery timeout suppress this restart. Each
 discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
 lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
 the implicit stdio restart. A successful discovery response listing only
@@ -3994,10 +4077,11 @@ string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
-a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. An in-flight model request and its response metadata keep the
-original level. The next model
-request, including a follow-up within the same run, uses the new selection.
+a tool, initial MCP discovery, or a turn-end hook. The extension hook starts
+asynchronously. The session records usage from this hook while the first prompt
+waits for direct MCP discovery. An in-flight model request and its
+response metadata keep the original level. The next model request, including
+a follow-up within the same run, uses the new selection.
 For a live llama.cpp router selection, the response reports the worker's
 effective level in `data.level`. The change event and state use that same
 level, even if the router's capabilities changed during selection.
@@ -5416,7 +5500,10 @@ starts discovery, dynamic client registration and a browser-based PKCE flow
 with a loopback callback. `--client-id` selects a pre-registered public client,
 and repeated `--scope` options select scopes. Pass `--local` to log in to a
 project-scoped definition.
-`pi mcp logout NAME` removes the saved credentials.
+`pi mcp logout NAME` removes the saved credentials. In the interactive MCP
+manager, sign-out attempts HTTP session deletion with the last token sent on
+that connection and clears the saved grant only if its generation still matches
+the connection.
 
 Login publishes a single credential file using a synced temporary file and
 atomic replacement inside the user agent directory. A process interrupted
@@ -7259,8 +7346,18 @@ When a configured OAuth server requires sign-in, the terminal or RPC frontend
 can confirm browser authorization before the first prompt uses that server.
 The terminal also offers sign-in through `/mcp`. Accepted credentials use
 the existing private store, and the tool catalog is available to the current
-turn after authorization. Declining continues without the server. Print mode
-and `pi mcp list` keep their noninteractive behavior.
+turn after authorization. Declining continues without the server. If the
+first prompt is interrupted while the HTTP initialized notification awaits
+a response, the pending request is cancelled. An interrupted, failed, or
+timed-out HTTP handshake gets a bounded close attempt for a session ID
+reported by the transport. If cancellation interrupts the JSON
+`initialize` body, pi-rs can also close the session using the valid ID from
+the HTTP 200 response headers. This early DELETE uses the configured
+endpoint and authentication. The negotiated protocol version is unavailable
+until the response body has been decoded.
+`/mcp` Reconnect waits for cleanup after interruption or failure in the
+handshake, tool discovery, or configuration validation.
+Print mode and `pi mcp list` keep their noninteractive behavior.
 
 Loopback checks covered rejection without a browser launch, initial consent
 through both terminal and RPC, tool execution during the same turn, and
@@ -7942,8 +8039,12 @@ order. An executable negotiates this access through
 `mcp_registry_host_calls` and the duplex capability advertisement. SDK forks
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
-preparing the next model request. It reconnects changed definitions and
-retires the connections and tools for removed ones. A model reply keeps
+preparing the next model request. Workbench waits for the previous connection's
+cleanup before starting a replacement for a changed definition. This also
+applies after withdrawal and re-registration with a spelling that shares the
+same normalized namespace, such as `docs-v2` and `docs_v2`. A manager reconnect
+uses the current declaration while the previous connection closes. Workbench
+retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.
 MCP inspection shows
@@ -11265,7 +11366,8 @@ Executable extensions that do not advertise support for usage entries receive
 a source-entry placeholder in tree and compaction hooks, with the journal IDs
 and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
-selection or session shutdown. The native footer and `/session` include totals
+selection or session shutdown. RPC selection hooks can commit usage while MCP
+catalog discovery holds the prompt. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive native and
 imported `cache_warm` entries with the same note share a dim, inset notice with a

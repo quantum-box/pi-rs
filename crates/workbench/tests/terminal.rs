@@ -17386,7 +17386,7 @@ for line in sys.stdin:
     std::fs::write(&tool_name, "fail").unwrap();
     master.write_all(b"r").unwrap();
     output_until(&mut master, |text| {
-        text.contains("Status · disconnected") && text.contains("Tools · 0")
+        text.contains("Status · failed") && text.contains("Tools · 0")
     });
     std::fs::write(&tool_name, "fixture_tool").unwrap();
     master.write_all(b"r").unwrap();
@@ -17451,11 +17451,32 @@ for line in sys.stdin:
 }
 
 fn mcp_manager_handles_loopback_oauth_sign_in_and_sign_out() {
+    run_mcp_manager_oauth_fixture(&[]);
+}
+
+fn mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup() {
+    run_mcp_manager_oauth_fixture(&["interrupt-first-prompt"]);
+}
+
+fn mcp_reconnect_waits_for_interrupted_initialized_notification() {
+    run_mcp_manager_oauth_fixture(&["interrupt-initialized"]);
+}
+
+fn mcp_reconnect_waits_for_initialized_cleanup_with_short_timeout() {
+    run_mcp_manager_oauth_fixture(&["interrupt-initialized-short-timeout"]);
+}
+
+fn mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup() {
+    run_mcp_manager_oauth_fixture(&["interrupt-rejected-connection"]);
+}
+
+fn run_mcp_manager_oauth_fixture(args: &[&str]) {
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/mcp_manager_oauth.py");
     let output = Command::new("python3")
         .arg(fixture)
         .arg(env!("CARGO_BIN_EXE_pi"))
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -18718,6 +18739,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         extension_editor_timeout_disconnects_reparented_terminal_reader,
         mcp_inspector_lists_servers_and_announced_tool_exposure,
         mcp_manager_handles_loopback_oauth_sign_in_and_sign_out,
+        mcp_reconnect_waits_for_interrupted_first_prompt_sign_in_cleanup,
+        mcp_reconnect_waits_for_interrupted_initialized_notification,
+        mcp_reconnect_waits_for_initialized_cleanup_with_short_timeout,
+        mcp_reconnect_waits_for_interrupted_rejected_connection_cleanup,
         fast_edit_previews_render_in_regular_and_restored_fullscreen,
         edit_preview_preserves_eof_and_rewritten_patches_in_both_modes,
         large_edit_keeps_both_sides_before_and_after_execution_in_both_modes,

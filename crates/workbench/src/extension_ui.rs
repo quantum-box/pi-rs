@@ -193,6 +193,12 @@ impl Drop for Pending {
         }
     }
 }
+pub(super) struct LiveManagerDialog {
+    pending: Pending,
+    response: oneshot::Receiver<UiResponse>,
+    last_request: Option<serde_json::Value>,
+}
+
 impl Broker {
     pub fn new(terminal_managed: bool) -> Self {
         Self {
@@ -521,6 +527,81 @@ impl Broker {
         None
     }
 
+    fn register_response(
+        &self,
+        id: Uuid,
+        theme_claim: Option<ThemeClaim>,
+    ) -> ExtensionResult<oneshot::Receiver<UiResponse>> {
+        let (sender, receiver) = oneshot::channel();
+        let mut requests = self.pending.lock().expect("extension UI requests");
+        if requests.len() >= 16 {
+            return Err("too many pending extension UI requests".into());
+        }
+        requests.insert(
+            id,
+            PendingResponse {
+                sender,
+                theme_claim,
+            },
+        );
+        Ok(receiver)
+    }
+
+    pub(super) async fn manager_dialog(
+        &self,
+        dialog: &mut Option<LiveManagerDialog>,
+        request: UiRequest,
+        option_keys: &[String],
+        cancellation: &CancellationToken,
+    ) -> ExtensionResult<UiResponse> {
+        request.validate()?;
+        if cancellation.is_cancelled() {
+            return Err("extension UI cancelled".into());
+        }
+        if dialog.is_none() {
+            let id = Uuid::new_v4();
+            let response = self.register_response(id, None)?;
+            *dialog = Some(LiveManagerDialog {
+                pending: Pending {
+                    id,
+                    requests: self.pending.clone(),
+                    completed: false,
+                },
+                response,
+                last_request: None,
+            });
+        }
+        let open = dialog.as_mut().expect("MCP manager dialog");
+        let mut event = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        event["type"] = json!("extension_ui_request");
+        event["id"] = json!(open.pending.id);
+        event["mcp_option_keys"] = json!(option_keys);
+        if open.last_request.as_ref() != Some(&event) {
+            let mut display = event.clone();
+            display["update"] = json!(open.last_request.is_some());
+            super::output(display);
+            open.last_request = Some(event);
+        }
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err("extension UI cancelled".into()),
+            response = &mut open.response => response.map_err(|_| "extension UI response was lost")?,
+        };
+        open.pending.completed = true;
+        *dialog = None;
+        let accepted = match &response {
+            UiResponse::Text(value) if !option_keys.is_empty() => option_keys.contains(value),
+            _ => request.accepts_response(&response),
+        };
+        // A reply can cross a refresh on the wire. Ignore an action that
+        // disappeared while the reply was in flight.
+        Ok(if accepted {
+            response
+        } else {
+            UiResponse::Cancelled
+        })
+    }
+
     pub fn resolve(&self, id: Uuid, value: UiResponse) {
         let mut requests = self.pending.lock().expect("extension UI requests");
         if requests.get(&id).is_some_and(|request| {
@@ -712,19 +793,7 @@ impl ExtensionUi for Broker {
                 }),
                 _ => None,
             };
-            let (sender, receiver) = oneshot::channel();
-            let mut requests = self.pending.lock().expect("extension UI requests");
-            if requests.len() >= 16 {
-                return Err("too many pending extension UI requests".into());
-            }
-            requests.insert(
-                id,
-                PendingResponse {
-                    sender,
-                    theme_claim,
-                },
-            );
-            Some(receiver)
+            Some(self.register_response(id, theme_claim)?)
         } else {
             None
         };

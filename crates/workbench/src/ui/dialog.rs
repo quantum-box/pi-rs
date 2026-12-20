@@ -21,6 +21,7 @@ pub struct Dialog {
     transcript: Option<Vec<TranscriptLine>>,
     editor: Editor,
     selected: usize,
+    option_keys: Vec<String>,
     scroll_max: Cell<usize>,
     error: Option<String>,
     error_page: usize,
@@ -114,6 +115,7 @@ impl Dialog {
             transcript: None,
             editor,
             selected: 0,
+            option_keys: Vec::new(),
             scroll_max: Cell::new(0),
             error: None,
             error_page: 0,
@@ -124,6 +126,18 @@ impl Dialog {
             browser_sign_in: None,
         }
     }
+    pub fn update_manager(&mut self, request: UiRequest, option_keys: Vec<String>) {
+        if let UiRequest::Select { options, .. } = &request {
+            self.selected = self
+                .option_keys
+                .get(self.selected)
+                .and_then(|key| option_keys.iter().position(|candidate| candidate == key))
+                .unwrap_or_else(|| self.selected.min(options.len().saturating_sub(1)));
+        }
+        self.request = request;
+        self.option_keys = option_keys;
+    }
+
     pub(crate) fn refresh_transcript(&mut self, replacement: Vec<TranscriptLine>) {
         if matches!(self.request, UiRequest::Custom { .. }) {
             if self.selected >= self.scroll_max.get() {
@@ -313,7 +327,12 @@ impl Dialog {
         match &self.request {
             UiRequest::Select { options, .. } => {
                 if confirm {
-                    return options.get(self.selected).cloned().map(UiResponse::Text);
+                    let values = if self.option_keys.is_empty() {
+                        options
+                    } else {
+                        &self.option_keys
+                    };
+                    return values.get(self.selected).cloned().map(UiResponse::Text);
                 }
                 let count = options.len().max(1);
                 if up {
@@ -1063,6 +1082,31 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &keys),
             Some(UiResponse::Text(text)) if text == "pending edit"
         ));
+    }
+
+    #[test]
+    fn mcp_manager_refresh_preserves_selected_server_key() {
+        let list = |options: &[&str]| UiRequest::Select {
+            title: "MCP servers".into(),
+            options: options.iter().map(|option| (*option).into()).collect(),
+            timeout: None,
+        };
+        let id = Uuid::new_v4();
+        let request = list(&["a · connected", "b · connecting"]);
+        let mut dialog = Dialog::new(id, request.clone());
+        dialog.update_manager(request, vec!["a".into(), "b".into()]);
+        let keys = Keys::default();
+        dialog.input(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &keys);
+
+        dialog.update_manager(
+            list(&["b · failed", "a · connected"]),
+            vec!["b".into(), "a".into()],
+        );
+        assert_eq!(dialog.id, id);
+        assert_eq!(
+            dialog.input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &keys),
+            Some(UiResponse::Text("b".into()))
+        );
     }
 
     #[test]
