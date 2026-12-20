@@ -2071,7 +2071,9 @@ package roots and candidate executables are checked too. Automatic user-package
 Cargo preparation and uncached remote installs wait for project trust during
 terminal activations and their managed workers. Manual approval or switching
 from a denied project to a trusted session resumes deferred preparation
-before the terminal starts its extension worker.
+before the terminal starts its extension worker. After `/resume`, these
+commands run from the admitted destination so Cargo discovers that session's
+configuration even if the CLI originally started in a different directory.
 
 Print and RPC retain user-package preparation for external sources. For an
 untrusted project, automatic Cargo commands run from the filesystem root
@@ -2083,8 +2085,19 @@ If the root contains `.cargo`, metadata and build commands stop.
 use Cargo's user-level configuration lookup in that private home. Offline
 preparation can reuse an external registry index, downloaded crates and Git
 databases. The private home excludes the user's Cargo configuration files,
-credential files, extracted sources and build outputs. Explicit package
-management and the Rust SDK retain their own permission rules.
+credential files, extracted sources and build outputs. An offline build that
+depends on a source replacement in the user's Cargo config needs an explicit
+install or a trusted project.
+
+Before automatically building external user packages from local or Git
+sources for an untrusted project, the CLI checks the workspace root, local
+manifests and target source paths reported by
+[`cargo metadata`](https://doc.rust-lang.org/cargo/commands/cargo-metadata.html),
+including transitive path dependencies. A path resolving into the denied
+project stops preparation before compilation. The build uses `--locked`
+with that dependency resolution. This check does not sandbox build scripts
+from an approved source. Explicit package management and the Rust SDK
+retain their own permission rules.
 
 On macOS, terminal startup pins
 the workspace when it can dispatch an admitted voter or uses a remembered

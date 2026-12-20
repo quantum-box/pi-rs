@@ -1783,6 +1783,10 @@ struct Activation<'a> {
 }
 
 impl package_install::CliPreparation for Activation<'_> {
+    fn requires_dependency_check(&self) -> bool {
+        self.restricted
+    }
+
     fn check_root(&self, root: &Path) -> Result<()> {
         self.args.verify_project_workspace()?;
         if self.restricted {
@@ -1803,7 +1807,10 @@ impl package_install::CliPreparation for Activation<'_> {
             ));
         }
         let mut command = tokio::process::Command::new("cargo");
-        if !self.args.trusted {
+        if self.args.trusted {
+            // /resume changes the admitted workspace, not the host process cwd.
+            command.current_dir(self.args.project_directory());
+        } else {
             if self.cargo_home.is_none() {
                 admit_user_package_preparation(self.args, generation)?;
                 let home = tempfile::Builder::new()

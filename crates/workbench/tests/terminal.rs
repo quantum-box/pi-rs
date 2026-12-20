@@ -1821,12 +1821,33 @@ fn assert_deferred_package_activation(resume: bool) {
     .unwrap();
     let destination = root.path().join("destination");
     let journal = root.path().join("destination.jsonl");
+    let build_context = root.path().join("package-build-context");
     if resume {
         // No .pi directory exists here. The worker must validate the snapshot
         // against the admitted directory even when the session uses an alias.
         let alias = root.path().join("alias");
         std::fs::create_dir(&destination).unwrap();
         std::os::unix::fs::symlink(&destination, &alias).unwrap();
+        for (directory, context) in [(&workspace, "startup"), (&destination, "destination")] {
+            let cargo = directory.join(".cargo");
+            std::fs::create_dir(&cargo).unwrap();
+            std::fs::write(
+                cargo.join("config.toml"),
+                format!("[env]\nPI_TEST_PACKAGE_BUILD_CONTEXT = '{context}'\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            package.join("build.rs"),
+            r#"fn main() {
+    let path = std::env::var_os("PI_TEST_PACKAGE_BUILD_CONTEXT_FILE").unwrap();
+    let context = std::env::var("PI_TEST_PACKAGE_BUILD_CONTEXT")
+        .unwrap_or_else(|_| "<unset>".into());
+    std::fs::write(path, context).unwrap();
+}
+"#,
+        )
+        .unwrap();
         let mut session = pi_rs::Session::open(&journal).unwrap();
         session.set_working_directory(&alias).unwrap();
         session
@@ -1846,6 +1867,11 @@ fn assert_deferred_package_activation(resume: bool) {
         .env("TERM", "xterm-256color")
         .args(["--offline", "--tui-mode", "fullscreen", "--session"])
         .arg(root.path().join("session.jsonl"));
+    if resume {
+        command
+            .env("PI_TEST_PACKAGE_BUILD_CONTEXT_FILE", &build_context)
+            .env_remove("PI_TEST_PACKAGE_BUILD_CONTEXT");
+    }
     let (mut master, _slave, _process) = spawn_child_pty(&mut command);
     output_until(&mut master, |text| {
         text.contains("Load project configuration?")
@@ -1858,6 +1884,7 @@ fn assert_deferred_package_activation(resume: bool) {
             text.contains("Project configuration skipped")
         });
         assert!(!index.exists());
+        assert!(!build_context.exists());
         write!(master, "/resume {}\r", journal.display()).unwrap();
         "resume-ready"
     } else {
@@ -1867,6 +1894,14 @@ fn assert_deferred_package_activation(resume: bool) {
     output_until_with_timeout(&mut master, Duration::from_secs(60), |text| {
         text.contains(ready) && index.is_file()
     });
+    if resume {
+        // The index is published after the build script has recorded Cargo's config.
+        assert_eq!(
+            std::fs::read_to_string(&build_context).unwrap(),
+            "destination",
+            "deferred package build after /resume must use the destination Cargo configuration"
+        );
+    }
     master.write_all(b"/prompts\r").unwrap();
     output_until(&mut master, |text| text.contains("/approved-now"));
     if resume {

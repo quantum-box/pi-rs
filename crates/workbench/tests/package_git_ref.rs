@@ -182,9 +182,18 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
     git(&repo, &["commit", "--quiet", "-m", "fixture"]);
     let url = reqwest::Url::from_directory_path(&repo).unwrap();
     let git_source = format!("git:{}#HEAD", url.as_str().trim_end_matches('/'));
+    let dependency = directory.path().join("external-dependency");
+    std::fs::create_dir_all(dependency.join("src")).unwrap();
+    std::fs::write(
+        dependency.join("Cargo.toml"),
+        "[package]\nname = 'fixture-dependency'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(dependency.join("src/lib.rs"), "pub struct External;").unwrap();
     std::fs::write(
         cargo.join("Cargo.toml"),
-        "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n",
+        "[package]\nname = 'user-package-fixture'\nversion = '0.1.0'\n\
+         [dependencies]\nfixture-dependency = { path = '../external-dependency' }\n",
     )
     .unwrap();
     std::fs::write(cargo.join("src/lib.rs"), "pub fn fixture() {}").unwrap();
@@ -241,6 +250,115 @@ fn denied_rpc_workspace_prepares_uncached_external_user_packages() {
         }),
         "{index}\n{stderr}"
     );
+}
+
+#[test]
+fn denied_rpc_workspace_rejects_transitive_cargo_path_dependency() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    let home = root.join("agent");
+    let user_package = root.join("user-package");
+    let bridge = root.join("bridge");
+    let workspace_package = workspace.join("workspace-package");
+    for (path, name, dependencies) in [
+        (
+            &user_package,
+            "user-package",
+            "[dependencies]\nbridge = { path = '../bridge' }\n",
+        ),
+        (
+            &bridge,
+            "bridge",
+            "[dependencies]\nworkspace-package = { path = '../workspace/workspace-package' }\n",
+        ),
+        (&workspace_package, "workspace-package", ""),
+    ] {
+        std::fs::create_dir_all(path.join("src")).unwrap();
+        std::fs::write(
+            path.join("Cargo.toml"),
+            format!(
+                "[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2021'\n{dependencies}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(path.join("src/lib.rs"), "pub struct Fixture;\n").unwrap();
+    }
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        serde_json::json!({"packages":[user_package]}).to_string(),
+    )
+    .unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .current_dir(&workspace)
+        .env("PI_RS_HOME", &home)
+        .env("CARGO_HOME", root.join("cargo-home"))
+        .args([
+            "--no-trust",
+            "--offline",
+            "--no-mcp",
+            "--no-session",
+            "--mode",
+            "rpc",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(
+        child.stdin.take().unwrap(),
+        r#"{{"id":"transitive-dependency","type":"get_commands"}}"#
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+
+    let mut responded = false;
+    let diagnostic = "package preparation requires a trusted source";
+    let mut rejected = stderr.contains(diagnostic);
+    for line in stdout.lines() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        responded |= event["id"] == "transitive-dependency"
+            && event["command"] == "get_commands"
+            && event["success"] == true;
+        rejected |= event["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(diagnostic));
+    }
+    assert!(rejected, "missing trust diagnostic\n{stdout}\n{stderr}");
+    assert!(
+        responded,
+        "missing successful RPC response\n{stdout}\n{stderr}"
+    );
+
+    let cache = home.join("packages");
+    let index_path = cache.join("index.json");
+    if index_path.try_exists().unwrap() {
+        let index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(index_path).unwrap()).unwrap();
+        assert!(index.as_object().unwrap().is_empty(), "{index}");
+    }
+    // CLI Cargo builds use a target directory inside the per-source cache.
+    if cache.try_exists().unwrap() {
+        for entry in std::fs::read_dir(cache).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                let target = path.join("target");
+                assert!(
+                    !target.try_exists().unwrap(),
+                    "unexpected build output at {target:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(unix)]

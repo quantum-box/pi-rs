@@ -205,11 +205,42 @@ pub async fn prepare(
 /// never supplies this extra activation policy.
 pub trait CliPreparation: Send {
     fn check_root(&self, root: &Path) -> Result<()>;
+    fn requires_dependency_check(&self) -> bool {
+        false
+    }
     fn cargo(
         &mut self,
         registry_install: bool,
         generation: &Path,
     ) -> Result<tokio::process::Command>;
+}
+
+// The root can be external while a transitive path dependency, a workspace
+// member or an explicit build target lives in the denied project.
+fn check_cargo_sources(policy: &dyn CliPreparation, metadata: &Value) -> Result<()> {
+    let invalid = || Error::Config("missing Cargo source information".into());
+    let check = |value: &Value| {
+        let path = Path::new(value.as_str().ok_or_else(invalid)?);
+        if !path.is_absolute() {
+            return Err(invalid());
+        }
+        policy.check_root(path)
+    };
+    check(&metadata["workspace_root"])?;
+    let packages = metadata["packages"]
+        .as_array()
+        .filter(|packages| !packages.is_empty())
+        .ok_or_else(invalid)?;
+    for package in packages {
+        // Cargo reports a null source for local packages and path dependencies.
+        if package["source"].is_null() {
+            check(&package["manifest_path"])?;
+            for target in package["targets"].as_array().ok_or_else(invalid)? {
+                check(&target["src_path"])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn prepare_with_policy(
@@ -367,14 +398,18 @@ pub async fn prepare_with_policy(
             Some(policy) => policy.cargo(false, generation)?,
             None => tokio::process::Command::new("cargo"),
         };
+        metadata.arg("metadata");
+        let check_sources = !registry_install
+            && policy
+                .as_deref()
+                .is_some_and(CliPreparation::requires_dependency_check);
+        if let Some(policy) = policy.as_deref().filter(|_| check_sources) {
+            policy.check_root(&manifest_path)?;
+        } else {
+            metadata.arg("--no-deps");
+        }
         metadata
-            .args([
-                "metadata",
-                "--no-deps",
-                "--format-version",
-                "1",
-                "--manifest-path",
-            ])
+            .args(["--format-version", "1", "--manifest-path"])
             .arg(&manifest_path);
         if runner.is_sdk() {
             metadata.arg("--locked");
@@ -383,6 +418,9 @@ pub async fn prepare_with_policy(
             metadata.arg("--offline");
         }
         let metadata: Value = serde_json::from_slice(&runner.run(metadata).await?)?;
+        if let Some(policy) = policy.as_deref().filter(|_| check_sources) {
+            check_cargo_sources(policy, &metadata)?;
+        }
         let expected_manifest = manifest_path.canonicalize()?;
         if let Some(package) = metadata["packages"].as_array().and_then(|packages| {
             packages.iter().find(|package| {
@@ -426,7 +464,8 @@ pub async fn prepare_with_policy(
             if offline {
                 build.arg("--offline");
             }
-            if runner.is_sdk() {
+            // Use the dependency resolution just inspected by the CLI policy.
+            if runner.is_sdk() || check_sources {
                 build.arg("--locked");
             }
             let artifacts = runner.run(build).await?;
