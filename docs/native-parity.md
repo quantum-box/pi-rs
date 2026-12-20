@@ -2030,13 +2030,15 @@ discovery tools from configuration. Direct tools, including per-tool direct
 overrides and servers registered while the first prompt starts, share a
 deadline capped by ten seconds and the model timeout. The deadline starts when
 a prompt will run the model, after command dispatch and input hooks.
-Before waiting, native reconciles the current registrations. It cancels
-withdrawn or superseded attempts. A replacement starts after cleanup of the
-previous connection. If registrations change during the wait, completed
-connections for unchanged servers remain available for publication. Current
-attempts share the same deadline, including time spent waiting for cleanup.
+Native reconciles the current registrations before waiting and again when they
+change during the wait. It cancels withdrawn or superseded attempts, including
+connections still waiting for discovery. A replacement starts after cleanup of
+the previous connection. Completed connections for unchanged servers remain
+available for publication. Current attempts share the original deadline,
+including time spent waiting for cleanup.
 If worker prompt preparation starts a declared connection that fails, its
-automatic retry is deferred to a later prompt.
+automatic retry is deferred to a later prompt, even if another server's
+declaration changes during the current wait.
 Once a server publishes tools, model requests and tool dispatch use the last successful
 catalog while automatic `tools/list` rechecks run in the background. Each server
 has at most one outstanding recheck, bounded by its request timeout and ten
@@ -2112,8 +2114,11 @@ When a server publishes an unshortened tool name shared by another server,
 that name stops selecting either owner. This also applies when the other
 server's tools were registered before the script started. Calls to withdrawn
 tools reject through saved functions and through fresh lookups of the exact
-published name. A later model call in the same reply also rejects a withdrawn
-name before dispatch. Discovery and loose alias matching omit withdrawn tools,
+published name. A later model call in the same reply rejects a withdrawn
+name before authorization. The scheduler rechecks direct and nested calls
+immediately before dispatch. A nested call still waiting for authorization
+can be withdrawn by concurrent discovery in the same script.
+Discovery and loose alias matching omit withdrawn tools,
 while the current script's startup exports remain a snapshot. A call that
 publishes the competing server updates loose alias matching even if that call
 rejects. The next script starts with the updated selection. Tools selected by
@@ -3460,6 +3465,43 @@ Codemode reserves its four concurrent model-call slots for classifier and image
 inference; model discovery and resolution remain available while those slots are full.
 
 ### Native codemode checkpoint
+
+When the model directly calls an undeclared tool it can reach through Native
+Codemode, the tool result can show the script call to use, such as
+`await tools.mcp__docs__search(args)`. The example uses a property exposed by
+the native sandbox, including exact bracket access when a normalized alias
+would be ambiguous.
+
+For a missing direct call, registered tools in the effective declaration set
+can supply a diagnostic through `Tool::direct_call_error`. The set combines the
+current tool selection, including advisors loaded by an earlier call in the
+same reply, with declarations added to the original request. An active
+advisor can still supply a diagnostic when an SDK hook omits it from that
+request. Every eligible advisor receives the same loadout, and the first
+diagnostic in tool-name order wins. If an advisor panics, the session reports
+a `direct_call_error` extension error and continues to the next advisor. The
+usual unavailable result is used if no advisor answers. When search refreshes
+the MCP catalog during a reply, both declarations and the callable tool list use
+the refreshed catalog. If a script publishes a namespace, its callable tools
+also inform later diagnostics in the same reply. The tool search projection
+uses its saved load state with the newly published candidates, even before a
+`tool_search` call. Both lists omit MCP tools withdrawn during the reply. An
+undeclared call to a withdrawn tool receives the standard unavailable result.
+Codemode leaves tools in the effective declaration set to other advisors or
+to the default missing-tool diagnostic.
+
+Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
+changes in registration order. If Codemode runs after search in only mode,
+the discovered tool stays script-only and can still get a script hint. When an
+SDK request hook adds `codemode`, only mode also applies if the addition came
+before Codemode's request hook. If SDK hooks remove Codemode before its hook
+and restore it afterward, only mode leaves the other declarations intact.
+The session records the inputs the hook saw with the model reply, including
+an empty set when Codemode was absent. Diagnostics use those recorded inputs
+and the current committed tool selection without rerunning SDK hooks. Replies
+without a recorded input set use the current declaration projection. Direct
+dispatch uses the declarations from the original request.
+[Pinned coding-agent loadout](https://github.com/earendil-works/pi/blob/219c7ed4504087d6fcc0e43ab0a2f56ed4868f86/packages/coding-agent/src/core/agent-session.ts#L746-L770)
 
 Model catalogue search checks provider and ID argument types before dispatch,
 including the sandbox's JSON conversion of omitted and non-finite values.

@@ -4467,12 +4467,10 @@ impl<'agent> Agent<'agent> {
                 timestamp: crate::lifecycle::now(),
                 recovered,
             };
-            let (reply, advertised, allowance, output_ceiling) = if let Some((
-                request,
-                metadata,
-                usage,
-                recorded,
-            )) = pending.take()
+            let (reply, advertised, request_tool_inputs, allowance, output_ceiling) = if let Some(
+                (request, metadata, usage, recorded),
+            ) =
+                pending.take()
             {
                 if lifecycle {
                     active
@@ -4514,6 +4512,7 @@ impl<'agent> Agent<'agent> {
                         truncated: metadata.finish_reason.as_deref() == Some("length"),
                     },
                     recorded.advertised_tools.into_iter().collect(),
+                    recorded.request_tool_inputs,
                     allowance,
                     output_ceiling,
                 )
@@ -4553,18 +4552,24 @@ impl<'agent> Agent<'agent> {
                     phase: ToolInventoryPhase::RequestPreparation,
                     registry: active.registry,
                 });
-                let (mut request, transformed, transcript, model_prompt_update, reader_origins) =
-                    active
-                        .request(
-                            session,
-                            &states,
-                            max_output_tokens,
-                            None,
-                            RequestPurpose::Turn,
-                            cancel,
-                            observer,
-                        )
-                        .await?;
+                let (
+                    mut request,
+                    transformed,
+                    transcript,
+                    model_prompt_update,
+                    reader_origins,
+                    request_tool_inputs,
+                ) = active
+                    .request(
+                        session,
+                        &states,
+                        max_output_tokens,
+                        None,
+                        RequestPurpose::Turn,
+                        cancel,
+                        observer,
+                    )
+                    .await?;
                 let selected_agent = &active;
                 let previous_route: Option<RoutePlan> = route_after_compaction.take();
                 let route = if let Some(model) = selected_agent.virtual_model() {
@@ -4816,6 +4821,7 @@ impl<'agent> Agent<'agent> {
                 };
                 attempt.known_loadout = !transformed;
                 attempt.model_prompt_update = model_prompt_update;
+                attempt.request_tool_inputs.clone_from(&request_tool_inputs);
                 let budget_request = attempt.reservation_request();
                 let capacity = session
                     .wait_with_live_model(observer, active.context_capacity(budget_request, cancel))
@@ -5132,6 +5138,7 @@ impl<'agent> Agent<'agent> {
                 (
                     reply,
                     advertised,
+                    request_tool_inputs,
                     allowance,
                     active.limits.output_tokens_per_request,
                 )
@@ -5248,6 +5255,7 @@ impl<'agent> Agent<'agent> {
                         &DispatchScope {
                             cancellation: cancel,
                             advertised: &advertised,
+                            request_tool_inputs: &request_tool_inputs,
                             depth: 0,
                             call_count: Arc::new(AtomicUsize::new(0)),
                         },
@@ -6032,6 +6040,7 @@ impl<'agent> Agent<'agent> {
         Option<crate::journal::SystemTranscriptFallback>,
         Option<String>,
         ModelResourceReaderOrigins,
+        RequestToolInputs,
     )> {
         let branch = session.branch();
         let summary = branch.iter().rev().find_map(|record| match &record.event {
@@ -6179,7 +6188,20 @@ impl<'agent> Agent<'agent> {
         };
         let live_model = session.live_model.clone();
         let mut empty_leading_append_only = matches!(original.messages.first(), Some(Message::System { content }) if content.is_empty());
+        let mut request_tool_inputs = RequestToolInputs::new();
         for extension in &self.registry.extensions {
+            if purpose == RequestPurpose::Turn {
+                let input_names = extension.tool_declaration_inputs();
+                if !input_names.is_empty() {
+                    let inputs = input_names
+                        .iter()
+                        .copied()
+                        .filter(|name| request.tools.iter().any(|tool| tool.name == *name))
+                        .map(str::to_owned)
+                        .collect();
+                    request_tool_inputs.insert(extension.id().to_owned(), inputs);
+                }
+            }
             let mut portable = portable_request(&request);
             let mut guarded = crate::ContextRequest::new(&mut portable);
             let access = guarded.access();
@@ -6391,6 +6413,7 @@ impl<'agent> Agent<'agent> {
             transcript,
             model_prompt_update,
             reader_origins,
+            request_tool_inputs,
         ))
     }
 
@@ -6589,6 +6612,7 @@ impl<'agent> Agent<'agent> {
             configuration,
             thinking_level: None,
             model_prompt_update: None,
+            request_tool_inputs: RequestToolInputs::new(),
             virtual_route: None,
         })
     }
@@ -6638,6 +6662,7 @@ impl<'agent> Agent<'agent> {
             configuration,
             thinking_level,
             model_prompt_update,
+            request_tool_inputs,
             virtual_route,
         } = attempt;
         let request_id = dispatch_context.request_id;
@@ -7328,6 +7353,7 @@ impl<'agent> Agent<'agent> {
                     content: reply.content.clone(),
                     invocations: reply.invocations.clone(),
                     advertised_tools,
+                    request_tool_inputs,
                     max_output_tokens: allowance,
                 })
             }),
@@ -9368,7 +9394,7 @@ impl<'agent> Agent<'agent> {
             return Err(Error::Budget);
         }
         abandon_turn_request_for_summary(session, observer)?;
-        let (mut request, transformed, _, _, reader_origins) = self
+        let (mut request, transformed, _, _, reader_origins, _) = self
             .request(
                 session,
                 states,
@@ -11328,9 +11354,12 @@ fn compaction_failed_event(
         from_extension: false,
     }
 }
+type RequestToolInputs = BTreeMap<String, BTreeSet<String>>;
+
 struct DispatchScope<'a> {
     cancellation: &'a CancellationToken,
     advertised: &'a HashSet<String>,
+    request_tool_inputs: &'a RequestToolInputs,
     depth: usize,
     call_count: Arc<AtomicUsize>,
 }
@@ -12632,6 +12661,7 @@ struct PreparedAttempt<'a> {
     configuration: Option<String>,
     thinking_level: Option<String>,
     model_prompt_update: Option<String>,
+    request_tool_inputs: RequestToolInputs,
     virtual_route: Option<virtual_model::RouteDispatch>,
 }
 
@@ -17948,6 +17978,7 @@ mod tree_tests {
                     content: "partial".into(),
                     invocations: vec![],
                     advertised_tools: vec![],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 16,
                 }),
             })
@@ -18954,6 +18985,7 @@ mod tree_tests {
                         content: "answer".into(),
                         invocations: vec![],
                         advertised_tools: vec![],
+                        request_tool_inputs: Default::default(),
                         max_output_tokens: tokens,
                     }),
                 })
@@ -22576,7 +22608,7 @@ mod tree_tests {
                 assert!(
                     matches!(&session.records().last().unwrap().event, Event::ToolFinished { outcome, .. } if outcome == &expected_outcome)
                 );
-                let (request, _, _, _, origins) = agent
+                let (request, _, _, _, origins, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::new(),
@@ -25202,7 +25234,7 @@ mod request_privacy_tests {
                     system_prompt: "system",
                     limits: Limits::default(),
                 };
-                let (request, transformed, _, _, _) = agent
+                let (request, transformed, _, _, _, _) = agent
                     .request(
                         &mut session,
                         &ExtensionStates::default(),
@@ -25300,7 +25332,7 @@ mod request_privacy_tests {
                     notifications.push(serde_json::to_string(request).unwrap());
                 }
             };
-            let (request, transformed, _, _, _) = agent
+            let (request, transformed, _, _, _, _) = agent
                 .request(
                     &mut session,
                     &ExtensionStates::default(),
@@ -25560,6 +25592,7 @@ mod pending_decision_recovery_tests {
                     content: String::new(),
                     invocations: vec![invocation.clone()],
                     advertised_tools: vec!["job".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -26087,6 +26120,7 @@ mod pending_decision_recovery_tests {
                             content: String::new(),
                             invocations: vec![invocation.clone()],
                             advertised_tools: vec!["job".into()],
+                            request_tool_inputs: Default::default(),
                             max_output_tokens: 10,
                         }),
                     })

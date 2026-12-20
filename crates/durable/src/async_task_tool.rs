@@ -1314,6 +1314,13 @@ pub trait DurableTaskHost: Send + Sync {
 /// registration is available only with an explicit replay-safe attestation.
 #[async_trait::async_trait]
 pub trait DurableAsyncTool: Tool {
+    /// Whether Durable can supply the script catalog to `Tool::direct_call_error`,
+    /// and, if so, whether that catalog includes the foreground subagent.
+    #[doc(hidden)]
+    fn code_mode_host(&self) -> Option<bool> {
+        None
+    }
+
     /// Retention for this tool's `DurableTaskHost::append_output` stream.
     /// Values over 4 KiB are clamped to fit the encoded progress envelope.
     /// Explicit results and replacement progress retain their own limits.
@@ -1406,7 +1413,7 @@ enum OrdinaryChild {
 }
 
 impl ForegroundSubagent {
-    fn spec() -> ToolSpec {
+    pub(crate) fn spec() -> ToolSpec {
         ToolSpec {
             name: FOREGROUND_SUBAGENT.into(),
             description: "Start or reattach to a foreground subagent and wait for its answer."
@@ -1719,6 +1726,14 @@ impl Tool for CheckpointableTool {
         self.tool.spec()
     }
 
+    fn direct_call_error(
+        &self,
+        name: &str,
+        loadout: &pi_rs_core::ToolLoadout<'_>,
+    ) -> Option<String> {
+        self.tool.direct_call_error(name, loadout)
+    }
+
     fn nested_call_subject(
         &self,
         arguments: &serde_json::Value,
@@ -1744,6 +1759,12 @@ impl Tool for CheckpointableTool {
 
 #[async_trait::async_trait]
 impl DurableAsyncTool for CheckpointableTool {
+    fn code_mode_host(&self) -> Option<bool> {
+        self.child_timeout
+            .is_some()
+            .then_some(self.foreground.is_some())
+    }
+
     async fn execute_durable(
         &self,
         arguments: serde_json::Value,

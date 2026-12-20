@@ -2086,7 +2086,19 @@ fn record_tool_result(
     index: usize,
     operation_id: Uuid,
     outcome: &Outcome,
+    diagnostics: Vec<ToolDiagnostic>,
+) -> Result<(), Error> {
+    record_tool_result_with_error_code(c, calls, index, operation_id, outcome, diagnostics, None)
+}
+
+fn record_tool_result_with_error_code(
+    c: &mut Conversation,
+    calls: &[ToolCall],
+    index: usize,
+    operation_id: Uuid,
+    outcome: &Outcome,
     mut diagnostics: Vec<ToolDiagnostic>,
+    error_code: Option<&str>,
 ) -> Result<(), Error> {
     let call = calls
         .get(index)
@@ -2115,11 +2127,11 @@ fn record_tool_result(
     };
     let mut derived_indices = Vec::new();
     if let Outcome::Failed(reason) | Outcome::Skipped(reason) = outcome {
-        let code = if matches!(outcome, Outcome::Skipped(_)) {
+        let code = error_code.unwrap_or(if matches!(outcome, Outcome::Skipped(_)) {
             "tool_skipped"
         } else {
             "tool_failed"
-        };
+        });
         derived_indices.push(diagnostics.len());
         diagnostics.push(ToolDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -6193,12 +6205,16 @@ pub(crate) fn validate_allowed_tools(names: &Option<Vec<String>>) -> Result<(), 
     Ok(())
 }
 
+fn tool_enabled(c: &Conversation, name: &str) -> bool {
+    c.allowed_tools
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|n| n == name))
+        && !c.tool_filters.excluded.iter().any(|n| n == name)
+}
+
 fn model_tool_selected(c: &Conversation, name: &str) -> bool {
     caller_allowed(c, name, true)
-        && c.allowed_tools
-            .as_ref()
-            .is_none_or(|names| names.iter().any(|n| n == name))
-        && !c.tool_filters.excluded.iter().any(|n| n == name)
+        && tool_enabled(c, name)
         && match &c.model_tools {
             Some(names) => names.iter().any(|n| n == name),
             None => {
@@ -6229,6 +6245,13 @@ pub(crate) fn default_subagent_tools(options: &Options) -> Vec<String> {
     allowed.sort();
     allowed.dedup();
     allowed
+}
+
+fn visible_code_mode_tool(name: &str) -> bool {
+    !matches!(
+        name,
+        "codemode" | "tool_search" | pi_rs_core::CODE_MODE_MODEL_OPERATION
+    )
 }
 
 impl crate::session_transaction::SessionTransaction<'_> {
@@ -8011,6 +8034,91 @@ impl Harness {
         }
         Ok(specs)
     }
+    /// Called only when preparing a model-issued call that cannot dispatch.
+    fn script_only_hint(
+        &self,
+        c: &Conversation,
+        tools: &HashMap<String, RegisteredTool>,
+        name: &str,
+    ) -> Option<String> {
+        if !visible_code_mode_tool(name)
+            || name.starts_with("pi.codemode.")
+            || (tools.contains_key(name) && model_tool_selected(c, name))
+            || !model_tool_selected(c, "codemode")
+        {
+            return None;
+        }
+
+        let codemode = &tools.get("codemode")?.tool;
+        let (advisor, callable) = if let Some(adapter) = crate::task_tool::lookup(codemode) {
+            self.validate_checkpointable_selection(c, &adapter).ok()?;
+            let advisor = adapter.code_mode_children.as_ref()?.advisor.clone();
+            let driver = self.task_driver.lock().ok()?.as_ref()?.upgrade()?;
+            // Checkpointable Code Mode dispatch uses the parent's child catalog.
+            // Conversation tool filters govern the parent and direct dispatch.
+            (advisor, driver.code_mode_script_tools(&adapter, name)?)
+        } else {
+            let target = tools.get(name)?;
+            if !caller_allowed(c, name, false)
+                || crate::tool_search::is_search(&target.tool)
+                || crate::task_tool::lookup(&target.tool).is_some()
+            {
+                return None;
+            }
+            let mut callable: Vec<_> = tools
+                .iter()
+                .filter(|(name, tool)| {
+                    caller_allowed(c, name, false) && !crate::tool_search::is_search(&tool.tool)
+                })
+                .map(|(_, tool)| tool.tool.spec())
+                .collect();
+            callable.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            (codemode.clone(), callable)
+        };
+
+        let declared = tools
+            .keys()
+            .filter(|name| model_tool_selected(c, name))
+            .cloned()
+            .collect();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            advisor.direct_call_error(
+                name,
+                &pi_rs_core::ToolLoadout {
+                    declared: &declared,
+                    callable: &callable,
+                },
+            )
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn record_unavailable_tool(
+        &self,
+        c: &mut Conversation,
+        tools: &HashMap<String, RegisteredTool>,
+        calls: &[ToolCall],
+        index: usize,
+        operation_id: Uuid,
+    ) -> Result<(), Error> {
+        let call = calls
+            .get(index)
+            .ok_or_else(|| Error::Invalid("invalid tool result index".into()))?;
+        let hint = self.script_only_hint(c, tools, &call.name);
+        let error_code = hint.as_ref().map(|_| "tool_unavailable");
+        let reason = hint.unwrap_or_else(|| "tool unavailable".into());
+        record_tool_result_with_error_code(
+            c,
+            calls,
+            index,
+            operation_id,
+            &Outcome::Skipped(reason),
+            Vec::new(),
+            error_code,
+        )
+    }
+
     fn supports_blocks(&self, c: &Conversation) -> bool {
         c.provider_adapter
             .as_ref()
@@ -28298,12 +28406,35 @@ impl Harness {
                             operation_id: Uuid::new_v4(),
                             wake: None,
                         };
-                    } else if let Some(reg) = self
-                        .resolved_tools(&c)?
-                        .get(&calls[index].name)
-                        .filter(|_| model_tool_selected(&c, &calls[index].name))
-                    {
+                    } else {
+                        let tools = self.resolved_tools(&c)?;
                         let operation_id = Uuid::new_v4();
+                        let Some(reg) = tools
+                            .get(&calls[index].name)
+                            .filter(|_| model_tool_selected(&c, &calls[index].name))
+                        else {
+                            self.record_unavailable_tool(
+                                &mut c,
+                                &tools,
+                                &calls,
+                                index,
+                                operation_id,
+                            )?;
+                            self.append_tool_with_status(
+                                &mut c,
+                                &calls,
+                                index,
+                                operation_id,
+                                "tool unavailable".into(),
+                            )?;
+                            c.phase = Phase::Tools {
+                                turns,
+                                calls,
+                                index: index + 1,
+                            };
+                            self.save(&c, Expected::Version(version))?;
+                            continue;
+                        };
                         if reg.replay == ReplayPolicy::Unsafe
                             && !matches!(
                                 crate::nested_identity::execution_lease(&reg.tool),
@@ -28420,28 +28551,6 @@ impl Harness {
                                 };
                             }
                         }
-                    } else {
-                        let operation_id = Uuid::new_v4();
-                        record_tool_result(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            &Outcome::Skipped("tool unavailable".into()),
-                            Vec::new(),
-                        )?;
-                        self.append_tool_with_status(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            "tool unavailable".into(),
-                        )?;
-                        c.phase = Phase::Tools {
-                            turns,
-                            calls,
-                            index: index + 1,
-                        };
                     }
                     self.save(&c, Expected::Version(version))?;
                 }
@@ -28508,14 +28617,7 @@ impl Harness {
                         }
                         let arguments = pi_rs_core::parse_tool_arguments(&call.arguments)
                             .unwrap_or(serde_json::Value::Null);
-                        record_tool_result(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            &Outcome::Skipped("tool unavailable".into()),
-                            Vec::new(),
-                        )?;
+                        self.record_unavailable_tool(&mut c, &tools, &calls, index, operation_id)?;
                         c.phase = Phase::ToolFinished {
                             turns,
                             calls,

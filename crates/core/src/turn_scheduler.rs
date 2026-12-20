@@ -17,11 +17,14 @@ pub(super) enum TurnPreparation {
     ArgumentRejected(String),
 }
 
+const TOOL_UNAVAILABLE: &str = "tool is not registered or advertised";
+
 enum TurnNormalized {
     Ready {
         tool: Arc<RegisteredTool>,
         args: serde_json::Value,
     },
+    Unavailable,
     Skipped(String),
     ArgumentRejected(String),
 }
@@ -911,6 +914,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: vec![invocation.clone()],
                     advertised_tools: vec![spec.name],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -975,6 +979,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancellation,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -996,6 +1001,285 @@ mod strict_argument_tests {
                 );
             });
         (result, session, invocation, tool)
+    }
+
+    #[tokio::test]
+    async fn nested_mcp_dispatch_rechecks_withdrawal_after_authorization() {
+        const TARGET: &str = "mcp__docs__shared_01234567";
+        const PEER: &str = "mcp__other__read";
+        const COMPETITOR: &str = "mcp__docs__v2__info";
+        const OWNER: &str = "mcp-docs";
+        const DENIAL: &str = "denied by fixture policy";
+
+        type Calls = Arc<Mutex<Vec<&'static str>>>;
+
+        #[derive(Clone)]
+        struct RecordingTool {
+            owner: &'static str,
+            name: &'static str,
+            calls: Calls,
+        }
+
+        impl crate::Extension for RecordingTool {
+            fn id(&self) -> &str {
+                self.owner
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(self.clone())]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for RecordingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.name.into(),
+                    description: "Records each invocation".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                self.calls.lock().unwrap().push(self.name);
+                Outcome::Succeeded(self.name.into())
+            }
+        }
+
+        #[derive(Clone)]
+        struct ScriptFixture {
+            source: PendingToolNamespace,
+            competitor: PendingToolNamespace,
+            authorizing: CancellationToken,
+            published: CancellationToken,
+            late_tool: bool,
+            deny: bool,
+            calls: Calls,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for ScriptFixture {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                Ok(None)
+            }
+
+            fn pending_tool_namespaces(
+                &self,
+                _: &Registry,
+                caller: &str,
+            ) -> Vec<PendingToolNamespace> {
+                if caller == "codemode" {
+                    vec![self.source.clone(), self.competitor.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn withdrawn_script_mcp_tools(&self, current: &Registry) -> BTreeSet<String> {
+                // As in the live catalog, a withdrawal belongs to the registered owner.
+                if self.published.is_cancelled()
+                    && current
+                        .registered_tool(TARGET)
+                        .is_none_or(|tool| tool.extension_id == OWNER)
+                {
+                    BTreeSet::from([TARGET.into()])
+                } else {
+                    BTreeSet::new()
+                }
+            }
+
+            async fn wait_for_tool_namespace(
+                &self,
+                current: &Registry,
+                namespace: &PendingToolNamespace,
+            ) -> crate::ExtensionResult<ResolvedToolNamespace> {
+                let (owner, name) = if namespace == &self.competitor {
+                    self.authorizing.cancelled().await;
+                    ("mcp-docs__v2", COMPETITOR)
+                } else {
+                    assert_eq!(namespace, &self.source);
+                    (OWNER, TARGET)
+                };
+                let mut registry = current.clone();
+                registry
+                    .register(Arc::new(RecordingTool {
+                        owner,
+                        name,
+                        calls: self.calls.clone(),
+                    }))
+                    .map_err(|error| error.to_string())?;
+                if namespace == &self.competitor {
+                    self.published.cancel();
+                }
+                Ok(ResolvedToolNamespace {
+                    registry,
+                    extension_id: owner.into(),
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Extension for ScriptFixture {
+            fn id(&self) -> &str {
+                "codemode"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(self.clone())]
+            }
+
+            async fn tool_call(
+                &self,
+                name: &str,
+                _: &mut serde_json::Value,
+                _: &ToolContext,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<Decision> {
+                if name == TARGET {
+                    self.authorizing.cancel();
+                    self.published.cancelled().await;
+                    if self.deny {
+                        return Ok(Decision::Deny(DENIAL.into()));
+                    }
+                }
+                Ok(Decision::Allow)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for ScriptFixture {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "codemode".into(),
+                    description: "Runs a nested call alongside namespace discovery".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("fixture requires a tool host")
+            }
+
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                context: ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                // The live script runs discovery independently of the nested dispatch lane.
+                let (result, catalog) = tokio::join!(
+                    async {
+                        if self.late_tool {
+                            host.call_pending_tool_exact(
+                                &self.source,
+                                TARGET,
+                                json!({}),
+                                context.cancellation.clone(),
+                            )
+                            .await
+                        } else {
+                            host.call(TARGET, json!({})).await
+                        }
+                    },
+                    host.wait_for_tool_namespace(&self.competitor, context.cancellation.clone()),
+                );
+                assert_eq!(catalog.unwrap().tools[0].name, COMPETITOR);
+                assert_eq!(
+                    host.call(PEER, json!({})).await,
+                    Outcome::Succeeded(PEER.into()),
+                );
+                result
+            }
+        }
+
+        for (late_tool, owner, deny) in [
+            (false, OWNER, false),
+            (true, OWNER, false),
+            (false, "other-extension", false),
+            (false, OWNER, true),
+        ] {
+            let fixture = Arc::new(ScriptFixture {
+                source: PendingToolNamespace::new("mcp__docs".into(), vec![]),
+                competitor: PendingToolNamespace::new("mcp__docs__v2".into(), vec![]),
+                authorizing: CancellationToken::new(),
+                published: CancellationToken::new(),
+                late_tool,
+                deny,
+                calls: Arc::default(),
+            });
+            let mut registry = Registry::default();
+            registry.register(fixture.clone()).unwrap();
+            registry
+                .register(Arc::new(RecordingTool {
+                    owner: "mcp-other",
+                    name: PEER,
+                    calls: fixture.calls.clone(),
+                }))
+                .unwrap();
+            if !late_tool {
+                registry
+                    .register(Arc::new(RecordingTool {
+                        owner,
+                        name: TARGET,
+                        calls: fixture.calls.clone(),
+                    }))
+                    .unwrap();
+            }
+            registry.set_refresher(fixture.clone());
+
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let invocation =
+                recorded_turn(&mut session, crate::Tool::spec(fixture.as_ref()), false);
+            let agent = Agent {
+                model: &FixtureModel,
+                model_name: "model",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let scope = DispatchScope {
+                cancellation: &CancellationToken::new(),
+                advertised: &HashSet::from(["codemode".into()]),
+                request_tool_inputs: &RequestToolInputs::new(),
+                depth: 0,
+                call_count: Arc::new(AtomicUsize::new(0)),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                agent.dispatch_turn::<String>(
+                    &mut session,
+                    &[invocation],
+                    &scope,
+                    &mut ExtensionStates::new(),
+                    &mut |_| {},
+                    None,
+                ),
+            )
+            .await
+            .expect("the nested call and discovery must settle")
+            .unwrap();
+
+            let expected = if deny {
+                Outcome::Skipped(DENIAL.into())
+            } else if owner == OWNER {
+                Outcome::Skipped(format!("no callable tool named {TARGET}"))
+            } else {
+                Outcome::Succeeded(TARGET.into())
+            };
+            let nested = session
+                .operations()
+                .into_iter()
+                .find(|(invocation, _)| invocation.call.name == TARGET)
+                .expect("the scheduler must record the nested call");
+            assert!(matches!(nested.1, OperationState::Finished(outcome) if outcome == expected));
+            let expected_calls = if deny || owner == OWNER {
+                vec![PEER]
+            } else {
+                vec![TARGET, PEER]
+            };
+            assert_eq!(*fixture.calls.lock().unwrap(), expected_calls);
+        }
     }
 
     #[tokio::test]
@@ -1060,6 +1344,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &CancellationToken::new(),
             advertised: &HashSet::from(["usage_tool".into()]),
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1423,6 +1708,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -1447,6 +1733,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancel,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1583,6 +1870,7 @@ mod strict_argument_tests {
                         content: String::new(),
                         invocations: calls.clone(),
                         advertised_tools: specs.iter().map(|spec| spec.name.clone()).collect(),
+                        request_tool_inputs: Default::default(),
                         max_output_tokens: 10,
                     }),
                 })
@@ -1606,6 +1894,7 @@ mod strict_argument_tests {
             let scope = DispatchScope {
                 cancellation: &cancel,
                 advertised: &advertised,
+                request_tool_inputs: &RequestToolInputs::new(),
                 depth: 0,
                 call_count: Arc::new(AtomicUsize::new(0)),
             };
@@ -1948,6 +2237,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -2233,9 +2523,7 @@ impl Agent<'_> {
             .tool(&call.name)
             .filter(|_| advertised.contains(&call.name))
         else {
-            return Ok(TurnNormalized::Skipped(
-                "tool is not registered or advertised".into(),
-            ));
+            return Ok(TurnNormalized::Unavailable);
         };
         let validated = decision
             .map(|decision| {
@@ -2320,12 +2608,21 @@ impl Agent<'_> {
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
+            TurnNormalized::Unavailable => {
+                return Ok(TurnPreparation::Skipped(TOOL_UNAVAILABLE.into()));
+            }
             TurnNormalized::Skipped(reason) => return Ok(TurnPreparation::Skipped(reason)),
             TurnNormalized::ArgumentRejected(output) => {
                 return Ok(TurnPreparation::ArgumentRejected(output));
             }
         };
         let call = &invocation.call;
+        if !nested && registry.script_mcp_tool_is_withdrawn(&call.name) {
+            return Ok(TurnPreparation::Skipped(format!(
+                "no callable tool named {}",
+                call.name
+            )));
+        }
         let cancellation = cancel.child_token();
         let guard = cancellation.clone().drop_guard();
         let context = ToolContext {
@@ -3029,7 +3326,10 @@ impl Agent<'_> {
                             let mut collect = |event: Notification<'_>| if let Notification::ExtensionLifecycleError { extension, event, message } = event { errors.push((extension.to_owned(), event, message.to_owned())); };
                             tokio::select! { biased; _ = cancel.cancelled() => {}, _ = crate::lifecycle::notify_with_host(&registry, event, &state_snapshot, model_timeout, &mut collect, hook_host) => {} }
                         }
-                        let result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
+                        let result = Self::turn_normalize(
+                            &registry, tool_timeout, &invocation, &advertised, &cancel,
+                            decision.as_deref(),
+                        ).await;
                         TurnEvent::Normalized(index, result, errors)
                     }.boxed());
                     if !parallel {
@@ -3304,6 +3604,30 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
+                            Ok(TurnNormalized::Unavailable) => {
+                                let call = &calls[index];
+                                let name = &call.invocation.call.name;
+                                // Dispatch uses the request's declarations. Advice uses the refreshed
+                                // catalog and loadout changes committed by earlier calls in this reply.
+                                let advice = if call.depth == 0
+                                    && !scope.advertised.contains(name)
+                                    && !call.cancellation.is_cancelled()
+                                {
+                                    dispatch_registry.missing_tool_error(
+                                        name,
+                                        scope.advertised,
+                                        specs.as_slice(),
+                                        states,
+                                        scope.request_tool_inputs,
+                                        observer,
+                                    )
+                                } else {
+                                    None
+                                };
+                                calls[index].phase = TurnPhase::Prepared(TurnPreparation::Skipped(
+                                    advice.unwrap_or_else(|| TOOL_UNAVAILABLE.into()),
+                                ));
+                            }
                             Ok(normalized) => {
                                 let registry = call_registry(&calls[index], &dispatch_registry); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
@@ -3374,14 +3698,10 @@ impl Agent<'_> {
                                     continue;
                                 }
                                 let registry = call_registry(&calls[index], &dispatch_registry);
-                                // Codemode can withdraw a name after the model's tool list was captured.
+                                // The live selection can change while authorization is pending.
                                 let name = &calls[index].invocation.call.name;
-                                let prepared = if calls[index].lane.is_none()
-                                    && matches!(&prepared, TurnPreparation::Ready { .. })
-                                    && name.starts_with("mcp__")
-                                    && registry.refresher().is_some_and(|refresher| {
-                                        refresher.withdrawn_script_mcp_tools(&registry).contains(name)
-                                    })
+                                let prepared = if matches!(&prepared, TurnPreparation::Ready { .. })
+                                    && registry.script_mcp_tool_is_withdrawn(name)
                                 {
                                     TurnPreparation::Skipped(format!("no callable tool named {name}"))
                                 } else {
