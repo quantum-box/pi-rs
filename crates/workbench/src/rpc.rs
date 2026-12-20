@@ -110,6 +110,7 @@ pub(super) fn run(
     let mut live_prompt = false;
     let mut pending_shutdown = None;
     let mut shutdown_deadline = None;
+    let mut input_grace_mode_order = None;
     let mut eof_clear_timed_out = false;
     let mut shutdown_waiting = false;
     let mut worker_pid = None;
@@ -117,6 +118,7 @@ pub(super) fn run(
     let mut transition: Option<(Value, mpsc::Receiver<Result<PreparedTransition>>)> = None;
     let mut deferred = VecDeque::<Value>::new();
     let mut received = 0usize;
+    let mut dispatch_order = 0u64;
     let mut startup_drain = None;
     let mut stream = super::rpc_events::Stream::default();
     let shutdown = 'run: loop {
@@ -144,6 +146,7 @@ pub(super) fn run(
                     let (pending, _) = transition.take().expect("pending transition");
                     cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
                     shutdown_deadline = None;
+                    input_grace_mode_order = None;
                     if request["type"] == "shutdown" {
                         shutdown_waiting = true;
                         pending_shutdown = Some(request);
@@ -434,8 +437,24 @@ pub(super) fn run(
         let draining = startup_drain
             .as_ref()
             .filter(|drain| drain.contains(received));
-        let mode_application_pending = pending_modes.iter().any(|pending| !pending.applied);
-        let input_pending_before_mode = mode_application_pending && !pending_inputs.is_empty();
+        let last_unapplied_mode = pending_modes.iter().rfind(|pending| !pending.applied);
+        let mode_application_pending = last_unapplied_mode.is_some();
+        let first_queue_input = pending_inputs.iter().find(|input| {
+            matches!(
+                input.request["type"].as_str(),
+                Some("prompt" | "steer" | "follow_up" | "clear_queue")
+            )
+        });
+        // Start mode input grace after worker readiness, for queue work
+        // dispatched before the unapplied mode.
+        let blocked_mode_order = last_unapplied_mode
+            .filter(|mode| {
+                pending_start.is_none()
+                    && first_queue_input
+                        .is_some_and(|input| input.dispatch_order < mode.dispatch_order)
+            })
+            .map(|mode| mode.dispatch_order);
+        let input_pending_before_mode = blocked_mode_order.is_some();
         let clear_with_reads_pending = pending_inputs.iter().any(|pending| pending.clears_after_read);
         let clear_pending = pending_inputs
             .iter()
@@ -445,17 +464,38 @@ pub(super) fn run(
         let eof_waiting_for_clear = clear_pending
             && input_eof.load(Ordering::Acquire)
             && received == accepted.load(Ordering::Acquire);
+        let shutting_down = pending_shutdown.is_some();
+        if let Some(order) = blocked_mode_order {
+            input_grace_mode_order = input_grace_mode_order.max(Some(order));
+        } else if !shutting_down
+            && !eof_waiting_for_clear
+            && first_queue_input.is_none_or(|input| {
+                input_grace_mode_order.is_some_and(|order| input.dispatch_order >= order)
+            })
+        {
+            // Settings writes can outlast the input wait on either exit path.
+            shutdown_deadline = None;
+            input_grace_mode_order = None;
+        }
         if draining.is_none() && pending_aborts.is_empty() {
             if let Some(active) = &mut worker {
-                let shutting_down = pending_shutdown.is_some();
-                if shutting_down || eof_waiting_for_clear {
+                // Shutdown may have been queued during startup, before the input
+                // and mode were dispatched. Arm grace once the input holds the
+                // mode, even if shutdown itself is still behind that mode.
+                let blocked_shutdown = shutdown_waiting && input_pending_before_mode;
+                if shutting_down || eof_waiting_for_clear || blocked_shutdown {
                     shutdown_deadline.get_or_insert_with(|| {
                         let _ = active.send(json!({"type":"stop_prompt_preparation"}));
                         Instant::now() + SHUTDOWN_INPUT_GRACE
                     });
                 }
+                // A prior mode may have applied while its settings write is
+                // still pending. Keep draining that write before stopping for
+                // a later input timeout. Its response can arrive independently.
+                let stop_for_input =
+                    input_pending_before_mode && !pending_modes.iter().any(|mode| mode.applied);
                 if (shutting_down && pending_inputs.is_empty())
-                    || ((shutting_down || eof_waiting_for_clear || input_pending_before_mode)
+                    || ((shutting_down || eof_waiting_for_clear || stop_for_input)
                         && shutdown_deadline.is_some_and(|deadline| Instant::now() >= deadline))
                 {
                     // Use the exit drain for replies and committed shutdown entries.
@@ -680,6 +720,7 @@ pub(super) fn run(
             let (pending, _) = transition.take().expect("pending transition");
             cancel_transition(&pending, &mut deferred, &mut shutdown_waiting, response)?;
             shutdown_deadline = None;
+            input_grace_mode_order = None;
             if request["type"] == "shutdown" {
                 shutdown_waiting = true;
                 pending_shutdown = Some(request);
@@ -692,6 +733,9 @@ pub(super) fn run(
             defer_transition_request(request, &mut deferred)?;
             continue;
         }
+        // Deferred commands can share the same received count, and a clear
+        // can carry several reads. Record the order in which work is dispatched.
+        dispatch_order += 1;
         if request["type"] == "get_available_models" {
             if model_queries.len() >= 16 {
                 response(
@@ -785,7 +829,7 @@ pub(super) fn run(
             request["type"].as_str(),
             Some("prompt" | "steer" | "follow_up")
         ) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             match submit_prompt(&pending, &args, &mut worker, active_command) {
                 Ok(()) => pending_inputs.push(pending),
                 Err(error) => response(&pending.request, Err(error))?,
@@ -798,14 +842,14 @@ pub(super) fn run(
                 response(&request, Err(Error::Config(CLEAR_STOPPED.into())))?;
                 continue;
             }
-            let mut pending = PendingInput::new(request);
+            let mut pending = PendingInput::new(request, dispatch_order);
             let mut control = json!({"type":"clear_queue","id":pending.worker_id});
             let reads: Vec<_> = if clear_after_reads {
                 deferred
                     .iter()
                     .take(read_prefix)
                     .cloned()
-                    .map(PendingInput::new)
+                    .map(|request| PendingInput::new(request, dispatch_order))
                     .collect()
             } else {
                 Vec::new()
@@ -853,7 +897,7 @@ pub(super) fn run(
             continue;
         }
         if request["type"] == "set_session_name" && busy(&worker) {
-            let pending = PendingInput::new(request);
+            let pending = PendingInput::new(request, dispatch_order);
             let result = session_name(&pending.request).and_then(|name| {
                 Worker::control(
                     &mut worker,
@@ -916,6 +960,7 @@ pub(super) fn run(
                 pending_modes.push(PendingMode {
                     token,
                     request: request.clone(),
+                    dispatch_order,
                     applied: false,
                 });
                 Ok::<_, Error>(())
@@ -1543,6 +1588,7 @@ fn live_thinking_event(
 struct PendingMode {
     token: String,
     request: Value,
+    dispatch_order: u64,
     applied: bool,
 }
 
@@ -1651,14 +1697,16 @@ fn acknowledge(pending: &mut Vec<Value>, event: &Value) {
 struct PendingInput {
     request: Value,
     worker_id: Value,
+    dispatch_order: u64,
     clears_after_read: bool,
 }
 
 impl PendingInput {
-    fn new(request: Value) -> Self {
+    fn new(request: Value, dispatch_order: u64) -> Self {
         Self {
             request,
             worker_id: json!({"_rpc_input_token": uuid::Uuid::new_v4()}),
+            dispatch_order,
             clears_after_read: false,
         }
     }
@@ -2466,7 +2514,7 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Cycle,
             )?;
             Ok(Some(
-                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":!args.model_scope.is_empty()}),
+                json!({"model":model_value(args, &args.provider, &args.model),"thinkingLevel":args.thinking.as_deref().unwrap_or("off"),"isScoped":args.has_model_scope()}),
             ))
         }
         "get_available_thinking_levels" => {
@@ -2694,6 +2742,7 @@ fn command_cancellable(
             } else {
                 crate::ModelChangeMode::Idle
             };
+            let profile_revision = args.model_profiles.revision().to_owned();
             args.change_model_in_mode(
                 provider,
                 model.to_owned(),
@@ -2701,6 +2750,11 @@ fn command_cancellable(
                 pi_rs::ModelSelectSource::Set,
                 mode,
             )?;
+            let value = if profile_revision == args.model_profiles.revision() {
+                value
+            } else {
+                model_value(args, &args.provider, &args.model)
+            };
             Ok(Some(value))
         }
         "edit_context" => {
@@ -3253,7 +3307,7 @@ fn available_models_at(
     generation: u64,
 ) -> Result<(Vec<super::model_selection::ScopedChoice>, Vec<Value>)> {
     use super::model_selection::ScopedChoice;
-    if !include_details && !args.model_scope.is_empty() {
+    if !include_details && args.has_model_scope() {
         return Ok((args.model_scope.clone(), Vec::new()));
     }
     let args = args.clone();
@@ -6167,6 +6221,93 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn rpc_switch_model_rechecks_the_openrouter_account_catalog() {
+        use crate::model_selection::Catalog;
+
+        const INITIAL: &str = "openai/gpt-6.2-sol";
+        const MASKED: &str = "anthropic/claude-fable-5.2";
+        const ALTERNATE: &str = "fixture/alternate";
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {
+                "apiKey":"fixture-a",
+                "models":[{"id":ALTERNATE, "headers":{"Authorization":"Bearer fixture-b"}}]
+            }}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({(INITIAL): {}})))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.initial_connection = Some((args.provider.clone(), args.endpoint.clone()));
+        args.model = INITIAL.into();
+        args.model_is_literal = true;
+
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert!(!models.iter().any(|id| id == MASKED));
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec![format!("openrouter/{MASKED}")], &catalogs);
+        assert!(args.model_scope.is_empty());
+
+        let response = command(
+            &json!({"type":"set_model", "provider":"openrouter", "modelId":ALTERNATE}),
+            &mut args,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(response["id"], ALTERNATE);
+        assert!(!args.model_profiles.has_openrouter_catalog());
+
+        // Query the same OpenRouter listing used by get_available_models, with
+        // discovery disabled so the fixture needs no server or other credentials.
+        let catalog = crate::model_selection::listing_catalog(&args, args.provider.clone(), false)
+            .await
+            .unwrap();
+        assert!(catalog.models.iter().any(|id| id == MASKED));
+        let (cycle_scope, _) = available_models(&args, false).unwrap();
+        assert_eq!(cycle_scope.len(), 1);
+        let next = crate::model_selection::next_model(&args, &cycle_scope, false).unwrap();
+        assert_eq!(next.model, MASKED);
+    }
+
+    #[test]
+    fn rpc_cycle_model_keeps_an_empty_openrouter_scope() {
+        use crate::model_selection::Catalog;
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut args = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        args.session = directory.path().join("session.jsonl");
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {"openrouter": {"apiKey":"fixture"}}
+        }))
+        .unwrap()
+        .with_openrouter_catalog(Some(&json!({
+            "openai/gpt-6.2-sol": {},
+            "~openai/gpt-sol-latest": {}
+        })))
+        .unwrap();
+        args.provider = args.model_profiles.provider("openrouter").unwrap();
+        args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+        args.model = "openai/gpt-6.2-sol".into();
+        let models = args.model_profiles.model_ids(&args.provider);
+        assert_eq!(models.len(), 2);
+        let catalogs = [Catalog::static_models(&args, args.provider.clone(), models)];
+        args.resolve_model_scope(vec!["openrouter/anthropic/*".into()], &catalogs);
+        assert!(args.has_model_scope());
+        assert!(args.model_scope.is_empty());
+
+        assert_eq!(
+            command(&json!({"type":"cycle_model"}), &mut args, &mut None).unwrap(),
+            Some(Value::Null),
+        );
+        assert_eq!(args.model, "openai/gpt-6.2-sol");
+        assert!(!args.session.exists());
+    }
+
     #[test]
     fn thinking_commands_persist_and_reject_invalid_levels() {
         let root = tempfile::tempdir().unwrap();
@@ -6210,7 +6351,8 @@ mod tests {
             source: pi_rs::ModelSelectSource::Cycle, model, previous_model: Some(previous)
         }) if model["id"] == "b" && previous["id"] == "a")
         );
-        args.model_scope.truncate(1);
+        // The only scoped model is already active.
+        let first = args.model_scope.remove(0);
         assert_eq!(
             command(&json!({"type":"cycle_model"}), &mut args, &mut worker).unwrap(),
             Some(Value::Null)
@@ -6219,6 +6361,18 @@ mod tests {
         assert_eq!(
             Session::open(&args.session).unwrap().model_selection(),
             Some(("b".into(), Some("high".into())))
+        );
+        // A scope that no longer contains the current model still has one
+        // valid destination, just as in the terminal picker.
+        args.model_scope[0] = first;
+        let result = command(&json!({"type":"cycle_model"}), &mut args, &mut worker)
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["model"]["id"], "a");
+        assert_eq!(result["isScoped"], true);
+        assert_eq!(
+            Session::open(&args.session).unwrap().model_selection(),
+            Some(("a".into(), Some("low".into())))
         );
         assert!(
             command(

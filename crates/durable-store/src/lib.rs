@@ -220,8 +220,11 @@ pub enum CommitPhase {
 /// A synchronous check that runs inside the SQLite transaction.
 pub type CommitValidator<'a> = dyn FnMut(CommitPhase) -> Result<(), Error> + 'a;
 
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 enum CommitValidation<'check, 'callback> {
     Cancellation(&'check dyn Fn() -> bool),
+    TryCancellation(&'check dyn Fn() -> bool),
     Callback(&'check mut CommitValidator<'callback>),
 }
 
@@ -1443,7 +1446,7 @@ impl Store {
             path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        connection.busy_timeout(Duration::from_secs(5))?;
+        connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         connection.execute_batch("PRAGMA synchronous=FULL;")?;
         #[cfg(feature = "experimental-graph-revision")]
         let graph_protocol_active = Self::install_graph_protocol_function(&connection)?;
@@ -1477,7 +1480,7 @@ impl Store {
     ) -> Result<Self, Error> {
         #[cfg(feature = "experimental-graph-revision")]
         let graph_protocol_active = Self::install_graph_protocol_function(&conn)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         let protected: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='durable_graph_protocol')", [], |row| row.get(0))?;
         #[cfg(not(feature = "experimental-graph-revision"))]
         if protected {
@@ -1770,11 +1773,10 @@ impl Store {
             .map_or(&self.connection, |writer| &writer.connection)
     }
 
-    // Guarded commits can report contention on the owned writer before
-    // reaching SQLite. Other writes wait here without holding the read connection.
-    fn lock_writer(&self, try_owned: bool) -> Result<std::sync::MutexGuard<'_, Connection>, Error> {
+    // Callers that retry can report contention before reaching SQLite.
+    fn lock_writer(&self, try_lock: bool) -> Result<std::sync::MutexGuard<'_, Connection>, Error> {
         let connection = self.writer_connection();
-        if try_owned && self.writer.is_some() {
+        if try_lock {
             return connection.try_lock().map_err(|error| match error {
                 std::sync::TryLockError::WouldBlock => {
                     Error::WriteLockBusy(rusqlite::Error::SqliteFailure(
@@ -3040,6 +3042,21 @@ impl Store {
         )?)
     }
 
+    /// Last tracked put of a key strictly before a store commit sequence.
+    pub fn previous_commit_for_key(&self, key: &[u8], before: u64) -> Result<Option<u64>, Error> {
+        if before > i64::MAX as u64 {
+            return Err(Error::InvalidSnapshot);
+        }
+        let conn = self.connection.lock().map_err(|_| Error::LockPoisoned)?;
+        Ok(conn
+            .query_row(
+                "SELECT sequence FROM durable_commit_versions WHERE key=?1 AND sequence<?2 ORDER BY version DESC LIMIT 1",
+                params![key, before],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Find the immutable fork snapshot from the last tracked runtime write at
     /// or before `sequence`. A write lacking a matching snapshot fails closed.
     pub fn runtime_snapshot_at(
@@ -3540,6 +3557,25 @@ impl Store {
     ) -> Result<(), Error> {
         self.commit_inner(checks, mutations, acquisitions, None, None, None)
     }
+
+    /// Attempt a checked write without waiting for the writer mutex or SQLite's
+    /// writer lock. Check cancellation after acquiring the lock and before commit.
+    pub fn try_commit_with_cancel_check(
+        &self,
+        checks: &[Check],
+        mutations: &[Mutation],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), Error> {
+        self.commit_inner(
+            checks,
+            mutations,
+            &[],
+            None,
+            None,
+            Some(CommitValidation::TryCancellation(is_cancelled)),
+        )
+    }
+
     /// As above, with a graph put fence for scheduler finalization.
     pub fn commit_task_documents_with_prefix_put_fence(
         &self,
@@ -3636,25 +3672,37 @@ impl Store {
         mut validate: Option<CommitValidation<'_, '_>>,
     ) -> Result<(), Error> {
         let has_validator = validate.is_some();
-        let mut conn = self.lock_writer(matches!(validate, Some(CommitValidation::Callback(_))))?;
+        let no_wait = matches!(validate, Some(CommitValidation::TryCancellation(_)));
+        let try_writer = no_wait
+            || (self.writer.is_some() && matches!(validate, Some(CommitValidation::Callback(_))));
+        let conn = self.lock_writer(try_writer)?;
         #[cfg(feature = "experimental-graph-revision")]
         let protocol = self.graph_protocol_write_scope();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| match &error {
-                rusqlite::Error::SqliteFailure(code, _)
-                    if matches!(
-                        code.code,
-                        rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-                    ) =>
-                {
-                    Error::WriteLockBusy(error)
-                }
-                _ => Error::Storage(error),
-            })?;
+        // The writer mutex is held across both timeout changes. Restore the
+        // ordinary policy even when BEGIN IMMEDIATE returned SQLITE_BUSY.
+        if no_wait {
+            conn.busy_timeout(Duration::ZERO)?;
+        }
+        let tx = rusqlite::Transaction::new_unchecked(&conn, TransactionBehavior::Immediate);
+        if no_wait {
+            conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        }
+        let tx = tx.map_err(|error| match &error {
+            rusqlite::Error::SqliteFailure(code, _)
+                if matches!(
+                    code.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Error::WriteLockBusy(error)
+            }
+            _ => Error::Storage(error),
+        })?;
         let mut panic_payload = None;
         let mut check = |phase| match validate.as_mut() {
-            Some(CommitValidation::Cancellation(cancel)) if cancel() => Err(Error::CommitCancelled),
+            Some(
+                CommitValidation::Cancellation(cancel) | CommitValidation::TryCancellation(cancel),
+            ) if cancel() => Err(Error::CommitCancelled),
             Some(CommitValidation::Callback(callback)) => {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(phase))) {
                     Ok(result) => result,

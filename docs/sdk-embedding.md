@@ -1,10 +1,39 @@
 # Embedding the Rust SDK
 
-The Rust SDK currently targets native hosts. Tauri's Rust backend can own a
-session and expose selected operations to its webview through Tauri commands;
-the webview does not need to compile pi-rs to WebAssembly. The SDK does not
-automatically install the workbench's tools, load its configuration, or manage
-credentials for an embedding host.
+A native host owns the SDK session. In Tauri, the Rust backend can expose
+selected operations through Tauri commands without compiling pi-rs to
+WebAssembly for the webview.
+
+Upstream Pi's `createAgentSession()` supplies default settings, resource loading,
+and model services. Rust embeddings supply their own tools, settings, and
+credential policy. Native hosts can opt into
+[configured package installation and reload](#configured-package-installation-and-reload)
+and [model and credential snapshots](#reload-saved-keys-and-model-routes)
+through `pi-rs-workbench`.
+[Upstream SDK factory](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/src/core/sdk.ts#L191-L206)
+
+## Embedding the native workbench
+
+A standalone Cargo project that depends on `pi-rs-workbench` by path needs
+the two vendored `reqwest` patches in its own workspace root. Cargo does
+not inherit patches from a path dependency. For a Tauri host whose Rust
+workspace and the pi-rs checkout are sibling directories, use the following
+entries. Adjust the paths relative to the manifest containing each entry.
+
+```toml
+# In the host crate
+[dependencies]
+pi-rs-workbench = { path = "../pi-rs/crates/workbench" }
+
+# In the host workspace root
+[patch.crates-io]
+reqwest-012 = { package = "reqwest", path = "../pi-rs/vendor/reqwest-0.12.28" }
+reqwest-013 = { package = "reqwest", path = "../pi-rs/vendor/reqwest-0.13.5" }
+```
+
+Keep the patch versions in sync with the checked-out pi-rs `Cargo.toml`.
+Verify that the host lockfile selects both local versions with `cargo tree`.
+The workbench uses the vendored HTTP client's `observe_post_status` hook.
 
 ## Installing native packages
 
@@ -59,13 +88,22 @@ writes Pi settings, or reloads a session.
 
 ## Configured package installation and reload
 
-Use `plan_configured_packages` when the host wants to read package
-resources using its user and project settings. Pass settings layers that
-the host already read and admitted, its approved local roots, and a
+Use `plan_configured_packages` with settings layers that the host already
+read and admitted. Pass approved local roots and a
 `ConfiguredPackageApproval` for each exact installation it approves.
+`prepare_configured_packages` can install or reuse approved local, Git, and
+Cargo packages before resource discovery. Use
+`prepare_configured_packages_with_home` for home-relative manifest rules.
+Pass the same absolute home to planning, preparation, and discovery.
+The callback sees the original receipt. Once reads are approved, both
+functions check local candidates against the current manifest. With an
+explicit home, `+~/` and `-~/` refer to that home. Without one, overrides
+treat `~` as a package-relative component. Review the final candidate list
+separately before authorizing execution.
 An installation approval binds the original settings source and its scope
 to a native `PackageSource`. The host supplies the resolved full Git commit
-or exact Cargo version when the declaration uses a moving selector.
+or exact Cargo version when the declaration uses a moving selector. npm
+sources are excluded.
 
 The planner preserves project precedence and reports excluded declarations.
 A project delta applies to its user base and can mask the same relative file
@@ -89,18 +127,20 @@ let plan = plan_configured_packages(
     &approved_local_roots,
     &approved_installations,
 )?;
-let prepared = prepare_configured_packages(
+let prepared = prepare_configured_packages_with_home(
     &plan,
     &cache,
     &tool_permissions,
+    home.as_deref(),
     approve_installed_resource_reads,
 ).await?;
-let mut replacement = factory.load_with_prepared_package_resource_provenance(
+let mut replacement = factory.load_with_prepared_package_command_origins(
     &direct_grants,
     &theme_directories,
     &approved_extension_grants,
     &prepared,
     home.as_deref(),
+    (user_settings, approved_project_settings),
 )?;
 ```
 
@@ -111,17 +151,31 @@ The replacement contains a package snapshot and ordered loaded-file records.
 The records identify the winning direct or approved extension grant, or the
 prepared package root that supplied the file. Exact host and extension files
 precede package files, which precede resource directory scans.
-Use `replacement.0.extension_candidates` when selecting the executables the
-host will separately authorize for its registry.
+Select the executables the host will separately authorize from
+`replacement.snapshot.extension_candidates`. Put those paths in the host's
+`NativeExtensionLoader` and compose the registry with
+`loader.load_with_package_origins(&replacement.extension_command_origins).await`.
+Manual and package grants with identical OS path strings and flags share
+one descriptor lookup per load at the first grant's position. Conflicting
+flags for the same OS path string fail before discovery. Package origins
+remain keyed by the granted path.
 
-Prepare the registry update from `replacement.0.resources.reload_update`.
+Prepare the registry update from `replacement.snapshot.resources.reload_update`.
 Under the host's session lock, check that the current session identity and
-settings revision match the ones used to prepare the replacement. Pass the
-whole pair as the host state to
+settings revision match the ones used to prepare the replacement. Reload
+requires an idle, settled session with no live forks sharing its extension
+connections. Pass the whole snapshot as the host state to
 `session.reload_with_host_state(&update, &mut current, &mut replacement)`.
 At acceptance the session swaps the snapshot and its records together.
-Refresh the UI from the installed pair even if lifecycle completion returns
-an error after acceptance.
+Use `session.registered_commands_with_source_info()` for the command picker
+and refresh the UI from the installed snapshot even if lifecycle completion
+returns an error after acceptance.
+
+For a JSON bridge such as a Tauri command, return the rows directly. Each
+row keeps the existing command fields at the top level. A configured package
+adds `sourceInfo` with `origin`, `source`, `scope` and `path`. The field is
+omitted for a command without package metadata. Use `invocation_name` to run
+the selected command, since two packages can register the same name.
 
 ## Classifier calls
 
@@ -299,11 +353,12 @@ file load and snapshot methods.
 
 ### Reload saved keys and model routes
 
-Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a live
-catalog with `AuthFileReadGrants` and `ModelClientFactory`. Prepare the exact
-provider and endpoint grants and the complete set of model definitions for
-each reload. Read the granted file once, then build every client from that
-credential snapshot.
+Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a
+catalog with `AuthFileReadGrants` and `ModelClientFactory`. The file reader
+loads saved API keys from a granted Pi-format `auth.json` for exact provider
+and endpoint pairs. Prepare those grants and the complete set of model
+definitions for each reload. Read the granted file once, then build every
+client from that credential snapshot.
 
 ```rust,no_run
 use pi_rs::ModelCatalog;
@@ -662,18 +717,20 @@ Windows for case-sensitive directories. Windows namespace paths that cannot
 be safely expressed in ordinary form require exact spelling and cannot expand
 relative sources.
 
-`plan.excluded` identifies unapproved roots, unsupported sources such as Git,
-Cargo, npm, and built-ins, and home-relative sources without an explicit home.
-Entries carry the layer and zero-based declaration index, so mixed settings
-can still select their approved directories. A missing, non-string, or blank
-source, a malformed local file URL, or invalid filters in a retained
-declaration fail the plan. Bases, home, and approved roots must be absolute
-without parent components.
+The local planner's `plan.excluded` identifies unapproved roots, sources
+such as Git, Cargo, npm, and built-ins, and home-relative sources without an
+explicit home. Entries carry the layer and zero-based declaration index, so
+mixed settings can still select their approved directories. A missing,
+non-string, or blank source, a malformed local file URL, or invalid filters in
+a retained declaration fail the plan. Bases, home, and approved roots must be
+absolute without parent components.
 
 Planning performs no file reads, environment lookups, or package operations.
 Use a blocking worker for the separate file discovery step. The host handles
-package acquisition, single-file extension inputs, and executable authorization.
-A later plan and load produce a new snapshot for the host's reload flow.
+single-file extension inputs and executable authorization. A later plan and
+load produce a new snapshot for reload. Use the
+[configured installation and reload flow](#configured-package-installation-and-reload)
+for host-approved Git or Cargo installations.
 
 ### Expand a loaded prompt template
 
@@ -827,19 +884,33 @@ cloned control while the prompt owns that mutex. Abort also uses the control.
 In the supervised fixture, aborting a prompt lets a pending idle wait succeed
 once the run settles. Closing the host rejects that wait as soon as shutdown
 begins, even if the prompt still holds the session mutex.
-For streaming, subscribe before starting a prompt with `session.subscribe()`
-and forward only the events the frontend needs; slow receivers can lag, and
-request/record events may contain private context. Call `close().await` when
-the host can arrange asynchronous shutdown. For a durable session, replace
-`in_memory()` with `open()` and a private application-owned path outside the
-workspace exposed to tools, and manage session lifecycle and reopen errors in
-the host.
+Call `close().await` when the host can arrange asynchronous shutdown.
+For a durable session, replace `in_memory()` with `open()` and a private
+application-owned path outside the workspace exposed to tools, and manage
+session lifecycle and reopen errors in the host.
 
 This example registers no tools. If a host enables tools or extensions, it must
 choose which frontend callers may invoke them and enforce its own workspace,
 credential, and network policies. The SDK's session state is not a sandbox.
 See [Tauri's state guide](https://v2.tauri.app/develop/state-management/) and
 [command guide](https://v2.tauri.app/develop/calling-rust/).
+
+### Host event subscriptions
+
+Upstream Pi exposes a single `session.subscribe(listener)` callback. The
+Rust SDK exposes bounded broadcast receivers. Subscribe before starting work.
+`session.subscribe()` delivers committed records, run and retry notifications,
+and text and reasoning deltas. Dedicated subscriptions cover
+[run settlement](#run-settlement-events), [compaction](#compaction-events),
+[branch-summary retries](#observe-branch-summary-retries),
+[assistant content](#live-assistant-content),
+[model tool calls](#live-model-tool-calls), [tool progress](#live-tool-results),
+and [thinking level changes](#subscribe-to-effective-thinking-level-changes).
+After lag, reconcile the transcript with committed journal state. Existing
+receivers stay bound across registry reload. Subscribe again after replacing
+the session. Request and record events may contain private context, so forward
+only what the frontend needs.
+[Upstream SDK events](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/docs/sdk.md#subscribing-to-events)
 
 ### Extension event subscriptions
 

@@ -48,6 +48,10 @@ impl Reader {
         self.read_one = enabled;
     }
 
+    pub fn discard_buffered_input(&mut self) {
+        self.decoder = Decoder::default();
+    }
+
     pub fn drain(&mut self, max: Duration, idle: Duration) -> io::Result<()> {
         // Read bytes directly: an incomplete escape sequence is still activity,
         // even when the event decoder cannot yet produce an event.

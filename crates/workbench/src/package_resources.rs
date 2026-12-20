@@ -10,8 +10,9 @@ use serde_json::Value;
 use crate::package_filter::{self, ResourceLocation};
 use crate::package_manifest::{
     extension_stem_matches, has_resource_fields, is_native_executable, literal_theme_path,
-    local_startup_manifest, manifest_pi, resource_patterns, select_resource_with,
-    select_resource_with_includes, validate_resource_patterns,
+    local_startup_manifest, manifest_pi, order_manifest_extensions_with_filter_root,
+    resource_patterns, select_resource_with, select_resource_with_includes,
+    validate_resource_patterns,
 };
 
 use crate::package_pattern::{
@@ -21,7 +22,11 @@ use crate::package_pattern::{
 
 mod prepared;
 mod settings;
-pub use prepared::{PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages};
+pub use prepared::{
+    PreparedConfiguredPackages, PreparedPackageSlot, prepare_configured_packages,
+    prepare_configured_packages_with_home,
+};
+pub(crate) use settings::declaration_source;
 pub use settings::{
     ConfiguredPackageApproval, ConfiguredPackagePlan, ConfiguredPackageSlot,
     ConfiguredPackageTarget, ExcludedPackageSource, PackageSettingsLayer, PackageSettingsPlan,
@@ -226,9 +231,9 @@ impl PackageResourcePaths {
     }
 
     /// Discover the same paths as [`Self::discover`] with their originating host
-    /// grants. Within each kind, paths are sorted per root and the first grant
-    /// that selects an equal path supplies its provenance. Path equality does
-    /// not resolve symlinks.
+    /// grants. Paths are sorted per root, with manifest sources ordering explicit
+    /// extensions. The first grant that selects an equal path supplies its
+    /// provenance. Path equality does not resolve symlinks.
     pub fn discover_with_provenance(directories: &[PathBuf]) -> Result<PackageResourceProvenance> {
         Self::discover_grants(
             directories.iter().map(|root| DiscoveryGrant {
@@ -239,6 +244,7 @@ impl PackageResourcePaths {
                 installed_extensions: None,
             }),
             None,
+            |_, _| Ok(()),
         )
     }
 
@@ -266,12 +272,14 @@ impl PackageResourcePaths {
                 installed_extensions: None,
             }),
             home,
+            |_, _| Ok(()),
         )
     }
 
     pub(crate) fn discover_prepared_with_provenance(
         prepared: &PreparedConfiguredPackages,
         home: Option<&Path>,
+        mut selected_extension: impl FnMut(&Path, &PreparedPackageSlot) -> Result<()>,
     ) -> Result<PackageResourceProvenance> {
         Self::discover_grants(
             prepared.slots.iter().map(|slot| DiscoveryGrant {
@@ -282,12 +290,14 @@ impl PackageResourcePaths {
                 installed_extensions: slot.extension_candidates.as_deref(),
             }),
             home,
+            |path, index| selected_extension(path, &prepared.slots[index]),
         )
     }
 
     fn discover_grants<'a>(
         grants: impl ExactSizeIterator<Item = DiscoveryGrant<'a>> + Clone,
         home: Option<&Path>,
+        mut selected_extension: impl FnMut(&Path, usize) -> Result<()>,
     ) -> Result<PackageResourceProvenance> {
         if grants.len() > MAX_PATHS {
             return Err(Error::Config("too many package directories".into()));
@@ -318,7 +328,7 @@ impl PackageResourcePaths {
         let mut examined = 0;
         let mut decided: [ResourceVotes; 4] = Default::default();
         let mut packages = BTreeMap::new();
-        for grant in grants {
+        for (grant_index, grant) in grants.enumerate() {
             let DiscoveryGrant {
                 root,
                 filters,
@@ -387,19 +397,25 @@ impl PackageResourcePaths {
                             }
                         }
                     };
+                let autoload = filters.is_none_or(|filters| filters.autoload);
+                let settings_patterns = filters.and_then(|filters| filters.patterns(kind));
                 let states = package_filter::states(
                     candidates,
-                    filters.and_then(|filters| filters.patterns(kind)),
-                    filters.is_none_or(|filters| filters.autoload),
+                    settings_patterns,
+                    autoload,
                     |path, pattern, exact| {
                         matches_setting_filter(path, grant, pattern, exact, home)
                     },
                 )?;
+                let output_start = output.len();
                 for (index, enabled) in states {
                     let path = &candidates[index];
                     if decided.record(path, grant, kind) && enabled {
                         if output.len() == MAX_PATHS {
                             return Err(Error::Config(format!("too many package {name}")));
+                        }
+                        if kind == Kind::Extension {
+                            selected_extension(path, grant_index)?;
                         }
                         output.push(ResourcePathSelection {
                             path: path.clone(),
@@ -408,6 +424,22 @@ impl PackageResourcePaths {
                             },
                         });
                     }
+                }
+                if kind == Kind::Extension
+                    && autoload
+                    && explicit
+                    && output.len() - output_start > 1
+                {
+                    let patterns = resource_patterns(pi, name)?;
+                    order_manifest_extensions_with_filter_root(
+                        &mut output[output_start..],
+                        root,
+                        grant.filter_root,
+                        &patterns,
+                        settings_patterns.is_some(),
+                        || home.map(Path::to_owned),
+                        |entry| &entry.path,
+                    );
                 }
             }
         }

@@ -12,11 +12,15 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
-    BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, TuiMode, View, Worker, builtin_candidates,
-    catalog_candidates,
+    BUILTIN_SLASH_COMPLETIONS, Cli, Editor, Picker, Provider, TuiMode, View, Worker,
+    builtin_candidates, catalog_candidates, model_picker_presentation,
 };
 use crate::backend::AutocompleteSuggestionFiles;
+use crate::model_selection::{ScopedChoice, cached_catalogs, compare_rank};
 use crate::ui::editor::{completion_quotes, completion_separator};
+use crate::ui::keys::Keys;
+use crate::ui::picker::Selection;
+use crate::ui::session_search::fuzzy_score_units;
 
 fn token_separator(ch: char) -> bool {
     pi_whitespace(ch) || "，．：；！？（）［］｛｝“”‘’…—、。".contains(ch)
@@ -118,6 +122,183 @@ pub(super) fn slash_name(prefix: &str) -> bool {
 
 pub(super) fn native_slash_name(editor: &Editor) -> bool {
     completion_prefix(editor).is_some_and(|(boundary, prefix)| boundary == 0 && slash_name(&prefix))
+}
+
+pub(super) fn model_argument_range(editor: &Editor, delegated: bool) -> Option<Range<usize>> {
+    let (boundary, line) = completion_prefix(editor)?;
+    if (boundary != 0 && !(delegated && editor.completion_starts_at_line(boundary)))
+        || editor.removed_file_trigger().is_some()
+        || at_file_start(&line).is_some()
+    {
+        return None;
+    }
+    let arguments = line
+        .trim_start_matches(pi_whitespace)
+        .strip_prefix("/model")?;
+    if !arguments.starts_with(pi_whitespace) {
+        return None;
+    }
+    let query = arguments.trim_start_matches(pi_whitespace);
+    let end = boundary + line.len();
+    Some(end - query.len()..end)
+}
+
+pub(super) struct ModelArgumentConfirmation {
+    draft: AutocompleteDraft,
+    selected: String,
+}
+
+pub(super) enum CompletionRefresh {
+    Menu,
+    ModelArgument,
+}
+
+enum ModelArgumentSource {
+    Scoped(Vec<ScopedChoice>),
+    Available(Vec<String>),
+    Startup(Vec<(String, String)>),
+}
+
+pub(super) struct ModelArgumentCatalog {
+    profiles_revision: String,
+    keys_revision: String,
+    provider: Provider,
+    endpoint: String,
+    proxy: Option<String>,
+    source: ModelArgumentSource,
+    rows: Vec<ModelArgumentRow>,
+}
+
+struct ModelArgumentRow {
+    item: UiAutocompleteItem,
+    search: Vec<u16>,
+    rank: f64,
+}
+
+impl ModelArgumentCatalog {
+    fn new(args: &Cli, available: &[String]) -> Self {
+        let (source, references) = if args.has_model_scope() {
+            let references = args
+                .model_scope
+                .iter()
+                .filter(|choice| choice.in_openrouter_catalog(args))
+                .map(ScopedChoice::qualified)
+                .collect();
+            (
+                ModelArgumentSource::Scoped(args.model_scope.clone()),
+                references,
+            )
+        } else if available.is_empty() {
+            let references = cached_catalogs(args)
+                .into_iter()
+                .flat_map(|catalog| {
+                    catalog
+                        .models
+                        .into_iter()
+                        .map(move |id| format!("{}/{id}", catalog.provider.id()))
+                })
+                .collect();
+            (
+                ModelArgumentSource::Startup(args.discovered_models.clone()),
+                references,
+            )
+        } else {
+            (
+                ModelArgumentSource::Available(available.to_vec()),
+                available.to_vec(),
+            )
+        };
+        let presentation = model_picker_presentation(args, &references);
+        let rows = references
+            .into_iter()
+            .map(|reference| {
+                let (provider, id) = reference.split_once('/').unwrap_or(("", &reference));
+                let metadata = presentation.get(&reference);
+                // Match Pi's argument search text, including the leading bare ID.
+                let mut search = format!("{id} {provider} {provider}/{id} {provider} {id}");
+                if let Some(metadata) = metadata {
+                    for text in [&metadata.name, &metadata.label].into_iter().flatten() {
+                        search.push(' ');
+                        search.push_str(text);
+                    }
+                }
+                let label = Some(id.to_owned());
+                let description = metadata
+                    .and_then(|metadata| metadata.label.as_deref())
+                    .filter(|label| !label.is_empty())
+                    .map_or_else(
+                        || provider.to_owned(),
+                        |label| format!("{provider} · {label}"),
+                    );
+                ModelArgumentRow {
+                    item: UiAutocompleteItem {
+                        value: reference,
+                        label,
+                        description: Some(description),
+                    },
+                    search: search.to_lowercase().encode_utf16().collect(),
+                    rank: metadata.map_or(0.0, |metadata| metadata.rank),
+                }
+            })
+            .collect();
+        Self {
+            profiles_revision: args.model_profiles.revision().into(),
+            keys_revision: args.model_keys.revision().into(),
+            provider: args.provider.clone(),
+            endpoint: args.endpoint.clone(),
+            proxy: args.settings.string("httpProxy").map(str::to_owned),
+            source,
+            rows,
+        }
+    }
+
+    fn is_current(&self, args: &Cli, available: &[String]) -> bool {
+        if self.profiles_revision != args.model_profiles.revision()
+            || self.keys_revision != args.model_keys.revision()
+            || self.provider != args.provider
+            || self.endpoint != args.endpoint
+            || self.proxy.as_deref() != args.settings.string("httpProxy")
+        {
+            return false;
+        }
+        match &self.source {
+            ModelArgumentSource::Scoped(scope) => {
+                args.has_model_scope() && scope == &args.model_scope
+            }
+            ModelArgumentSource::Available(models) => {
+                !args.has_model_scope() && models.as_slice() == available
+            }
+            ModelArgumentSource::Startup(discovered) => {
+                !args.has_model_scope()
+                    && available.is_empty()
+                    && discovered == &args.discovered_models
+            }
+        }
+    }
+
+    fn suggestions(&self, query: &str) -> Vec<UiAutocompleteItem> {
+        let query = query.to_lowercase();
+        let tokens: Vec<Vec<u16>> = query
+            .split(|ch| ch == '/' || pi_whitespace(ch))
+            .filter(|token| !token.is_empty())
+            .map(|token| token.encode_utf16().collect())
+            .collect();
+        if tokens.is_empty() {
+            return self.rows.iter().map(|row| row.item.clone()).collect();
+        }
+        let mut matches: Vec<_> = self
+            .rows
+            .iter()
+            .filter_map(|row| {
+                let score = tokens.iter().try_fold(0.0, |total, token| {
+                    fuzzy_score_units(token, &row.search).map(|score| total + score)
+                })?;
+                Some((&row.item, score + row.rank * 5.0))
+            })
+            .collect();
+        matches.sort_by(|(_, left), (_, right)| compare_rank(*left, *right));
+        matches.into_iter().map(|(item, _)| item.clone()).collect()
+    }
 }
 
 /// Return the command name and the normalized command text for terminal submission.
@@ -522,6 +703,7 @@ struct Pending {
     slash: SlashCompletion,
     file_completion: FileCompletion,
     refreshing_file_menu: bool,
+    refreshing_model_menu: bool,
     submit: Option<KeyEvent>,
 }
 
@@ -607,6 +789,10 @@ impl DynamicAutocomplete {
             .is_some_and(|pending| pending.refreshing_file_menu)
     }
 
+    pub(super) fn discard_buffered_input(&mut self) {
+        self.input.clear();
+    }
+
     pub(super) fn has_file_selection(&self) -> bool {
         self.file_confirmation_pending()
             || self.menu.as_ref().is_some_and(|menu| menu.has_files)
@@ -659,6 +845,7 @@ impl DynamicAutocomplete {
             slash,
             file_completion,
             refreshing_file_menu: false,
+            refreshing_model_menu: false,
             submit: None,
         });
         true
@@ -666,6 +853,196 @@ impl DynamicAutocomplete {
 }
 
 impl View {
+    pub(super) fn refresh_model_argument_completion(
+        &mut self,
+        args: &Cli,
+        worker: Option<&mut Worker>,
+    ) -> bool {
+        if !std::mem::take(&mut self.model_argument_catalog_changed)
+            || self.dynamic_autocomplete.is_applying()
+        {
+            return false;
+        }
+        let Some(range) = model_argument_range(&self.editor, true) else {
+            return false;
+        };
+        let draft = self.autocomplete_draft();
+        let pending_force = self
+            .dynamic_autocomplete
+            .pending
+            .as_ref()
+            .and_then(|pending| match &pending.call {
+                AutocompleteCall::GetSuggestions {
+                    draft: requested,
+                    force,
+                } if requested == &draft
+                    && pending.file_completion.suggestion_files().is_none() =>
+                {
+                    Some(*force)
+                }
+                _ => None,
+            });
+        let explicit = self.picker.is_none() && pending_force == Some(true);
+        let refresh = if self.picker.is_some() {
+            let Some(selected) = self.selected_model_argument(&range) else {
+                return false;
+            };
+            self.model_argument_confirmation = Some(ModelArgumentConfirmation {
+                draft: draft.clone(),
+                selected,
+            });
+            CompletionRefresh::ModelArgument
+        } else {
+            if pending_force.is_none()
+                && !self
+                    .model_argument_confirmation
+                    .as_ref()
+                    .is_some_and(|previous| previous.draft == draft)
+            {
+                return false;
+            }
+            CompletionRefresh::Menu
+        };
+
+        self.picker = None;
+        if self.request_dynamic_suggestions(args, worker, explicit, Some(refresh), false) {
+            return true;
+        }
+        self.dynamic_autocomplete.invalidate();
+        if model_argument_range(&self.editor, false).is_none() {
+            return true;
+        }
+        let prefix = &draft.text[range.clone()];
+        let items = self.model_argument_items(args, prefix);
+        if explicit && items.len() == 1 {
+            self.insert_native_completion(range, &items[0].value, false);
+        } else if !items.is_empty() {
+            let mut picker = Picker::native_completion(
+                items,
+                range,
+                args.settings.autocomplete_max_visible(),
+                false,
+            );
+            if !prefix.starts_with('/') {
+                picker.focus_completion(prefix);
+            }
+            self.restore_model_argument_focus(&mut picker);
+            self.picker = Some(picker);
+        }
+        true
+    }
+
+    fn selected_model_argument(&self, range: &Range<usize>) -> Option<String> {
+        let picker = self.picker.as_ref()?;
+        let Selection::Completion {
+            text,
+            range: selection_range,
+            ..
+        } = picker.selected()?
+        else {
+            return None;
+        };
+        let is_model_argument = if picker.is_extension_completion() {
+            self.dynamic_autocomplete.menu.as_ref().is_some_and(|menu| {
+                self.autocomplete_current(&menu.draft)
+                    && literal_prefix_range(&menu.draft, &menu.prefix).is_some_and(|prefix| {
+                        // Pi preserves extra separator whitespace in the provider's prefix.
+                        prefix.end == range.end
+                            && prefix.start <= range.start
+                            && menu.draft.text[prefix.start..range.start]
+                                .chars()
+                                .all(pi_whitespace)
+                            && menu.draft.text[..prefix.start].ends_with(pi_whitespace)
+                    })
+            })
+        } else {
+            &selection_range == range
+        };
+        is_model_argument.then_some(text)
+    }
+
+    pub(super) fn completion_refresh_for_edit(&self) -> Option<CompletionRefresh> {
+        if self.model_argument_menu_owns_cancel()
+            || (self.picker.as_ref().is_some_and(Picker::is_completion)
+                && model_argument_range(&self.editor, true)
+                    .and_then(|range| self.selected_model_argument(&range))
+                    .is_some())
+        {
+            Some(CompletionRefresh::ModelArgument)
+        } else if self.dynamic_autocomplete.is_suggesting()
+            || self.picker.as_ref().is_some_and(Picker::is_completion)
+        {
+            Some(CompletionRefresh::Menu)
+        } else {
+            None
+        }
+    }
+
+    fn restore_model_argument_focus(&mut self, picker: &mut Picker) {
+        if let Some(previous) = self.model_argument_confirmation.take()
+            && self.autocomplete_current(&previous.draft)
+        {
+            picker.focus_completion_value(&previous.selected);
+        }
+    }
+
+    pub(super) fn model_argument_refresh_waiting(&self) -> bool {
+        self.picker.is_none()
+            && self.dynamic_autocomplete.is_suggesting()
+            && self
+                .model_argument_confirmation
+                .as_ref()
+                .is_some_and(|previous| self.autocomplete_current(&previous.draft))
+    }
+
+    pub(super) fn model_argument_menu_owns_cancel(&self) -> bool {
+        self.picker.is_none()
+            && self
+                .dynamic_autocomplete
+                .pending
+                .as_ref()
+                .is_some_and(|pending| {
+                    pending.refreshing_model_menu && self.autocomplete_current(pending.call.draft())
+                })
+    }
+
+    pub(super) fn cancel_model_argument_refresh(&mut self, keys: &Keys, key: KeyEvent) -> bool {
+        if !keys.matches("tui.select.cancel", key) || !self.model_argument_menu_owns_cancel() {
+            return false;
+        }
+        self.close_completion_menu();
+        true
+    }
+
+    pub(super) fn confirm_stale_model_argument(&mut self) -> bool {
+        if self.model_argument_refresh_waiting() {
+            // Keep the request and selection until the replacement menu arrives.
+            return true;
+        }
+        if self
+            .model_argument_confirmation
+            .take()
+            .is_some_and(|previous| self.autocomplete_current(&previous.draft))
+        {
+            self.close_completion_menu();
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn model_argument_items(&self, args: &Cli, query: &str) -> Vec<UiAutocompleteItem> {
+        let mut cache = self.model_argument_catalog.borrow_mut();
+        if cache
+            .as_ref()
+            .is_some_and(|catalog| !catalog.is_current(args, &self.available_models))
+        {
+            *cache = None;
+        }
+        cache
+            .get_or_insert_with(|| ModelArgumentCatalog::new(args, &self.available_models))
+            .suggestions(query)
+    }
+
     pub(super) fn autocomplete_draft(&self) -> AutocompleteDraft {
         let mut draft = AutocompleteDraft {
             text: self.editor.text.clone(),
@@ -777,6 +1154,7 @@ impl View {
             let inserted_end = cursor.min(range.start + value_len - 1);
             (range.start, inserted_end, trailing_space)
         });
+        self.model_argument_confirmation = None;
         self.editor.replace_completion_range(range, &text, cursor);
         if let Some((start, inserted_end, trailing_space)) = accepted {
             self.editor
@@ -824,7 +1202,9 @@ impl View {
         let Some((boundary, prefix)) = completion_prefix(&self.editor) else {
             return false;
         };
-        if boundary == 0 && slash_name(&prefix) {
+        if boundary == 0
+            && (slash_name(&prefix) || model_argument_range(&self.editor, false).is_some())
+        {
             return true;
         }
         if self.editor.removed_file_trigger().is_some() || at_file_start(&prefix).is_some() {
@@ -850,7 +1230,7 @@ impl View {
         args: &Cli,
         worker: Option<&mut Worker>,
         explicit: bool,
-        refresh: bool,
+        refresh: Option<CompletionRefresh>,
         refreshing_file_menu: bool,
     ) -> bool {
         let Some(worker) = worker else { return false };
@@ -858,7 +1238,7 @@ impl View {
             return false;
         }
         let slash = native_slash_name(&self.editor);
-        if !explicit && !refresh && !self.has_autocomplete_trigger() {
+        if !explicit && refresh.is_none() && !self.has_autocomplete_trigger() {
             return false;
         }
         let force = explicit && !slash;
@@ -870,8 +1250,19 @@ impl View {
             .suggestion_fallback(args, &self.editor, &draft.text, force, false)
             .map_or(
                 (None, SlashCompletion::None, FileCompletion::None),
-                |fallback| (Some(fallback.reply), fallback.slash, fallback.file_completion),
+                |fallback| {
+                    (
+                        Some(fallback.reply),
+                        fallback.slash,
+                        fallback.file_completion,
+                    )
+                },
             );
+        // Carry an open model menu across replacement requests, including a
+        // catalog update that restarts an in-flight edit.
+        let refreshing_model_menu = (matches!(&refresh, Some(CompletionRefresh::ModelArgument))
+            || self.model_argument_menu_owns_cancel())
+            && model_argument_range(&self.editor, true).is_some();
         let call = AutocompleteCall::GetSuggestions { draft, force };
         // A wrapper can delegate to current-line commands even when the editor
         // has no native slash menu for this line.
@@ -894,7 +1285,8 @@ impl View {
             delegated_commands,
         );
         if let Some(pending) = &mut self.dynamic_autocomplete.pending {
-            pending.refreshing_file_menu = (refresh || explicit) && refreshing_file_menu;
+            pending.refreshing_file_menu = (refresh.is_some() || explicit) && refreshing_file_menu;
+            pending.refreshing_model_menu = refreshing_model_menu;
         }
         sent
     }
@@ -989,6 +1381,15 @@ impl View {
                     SlashCompletion::None
                 },
                 reply: AutocompleteReply::Suggestions { prefix, items },
+                file_completion: FileCompletion::None,
+            });
+        }
+        if let Some(range) = model_argument_range(editor, delegated) {
+            let prefix = draft_text[range].to_owned();
+            let items = self.model_argument_items(args, &prefix);
+            return (!items.is_empty()).then_some(SuggestionFallback {
+                reply: AutocompleteReply::Suggestions { prefix, items },
+                slash: SlashCompletion::None,
                 file_completion: FileCompletion::None,
             });
         }
@@ -1364,6 +1765,7 @@ impl View {
                     if focus_completion {
                         picker.focus_completion(&prefix);
                     }
+                    self.restore_model_argument_focus(&mut picker);
                     self.picker = Some(picker);
                 }
             }
@@ -1383,11 +1785,176 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{
-        keys::Keys,
-        picker::{Input, Selection},
-    };
+    use crate::ui::picker::Input;
     use crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn model_argument_completion_includes_startup_discovery_before_opening_a_picker() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.provider = crate::Provider::Ollama;
+        args.endpoint = args.model_profiles.endpoint(&args.provider).to_owned();
+        args.discovered_models = vec![("ollama".into(), "startup-only-fixture".into())];
+        let mut view = View::default();
+        view.editor.replace("/model ollama/startup-only".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        let (reply, files) = view.delegated_fallback(&args, &call).unwrap();
+        assert!(files.is_none());
+        let AutocompleteReply::Suggestions { items, .. } = reply else {
+            panic!("expected a discovered model suggestion");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, "ollama/startup-only-fixture");
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ollama/startup-only-fixture");
+        assert!(view.model_list.is_none());
+    }
+
+    #[test]
+    fn model_argument_completion_rebuilds_after_discovery_and_keeps_ranked_literal_ids() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View {
+            available_models: vec![
+                "ollama/vendor/alpha:high".into(),
+                "ollama/alpha:high".into(),
+            ],
+            ..Default::default()
+        };
+        view.editor.replace("/model alpha:high".into());
+        super::super::complete_natural_input(&args, &mut view);
+        assert!(view.picker.as_ref().is_some_and(Picker::is_completion));
+        let items = view.model_argument_items(&args, "alpha:high");
+        assert_eq!(items[0].value, "ollama/alpha:high");
+        assert_eq!(items[1].value, "ollama/vendor/alpha:high");
+
+        view.update_available_models(
+            &mut args,
+            vec![
+                "ollama/vendor/bravo:high".into(),
+                "ollama/bravo:high".into(),
+            ],
+        );
+        assert!(view.refresh_model_argument_completion(&args, None));
+        assert!(view.picker.is_none());
+        assert!(view.model_argument_items(&args, "alpha:high").is_empty());
+        view.editor.replace("/model vendor/bravo:high".into());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ollama/vendor/bravo:high");
+        assert!(view.model_list.is_none());
+    }
+
+    #[test]
+    fn model_argument_refresh_keeps_an_extension_popup_for_another_token() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        view.editor.replace("/model first #x".into());
+        let draft = view.autocomplete_draft();
+        let range = draft.cursor - 2..draft.cursor;
+        view.picker = Some(Picker::extension_completion(
+            vec![UiAutocompleteItem {
+                value: "#extension".into(),
+                label: None,
+                description: None,
+            }],
+            range,
+            5,
+        ));
+        view.dynamic_autocomplete.menu = Some(Menu {
+            draft,
+            prefix: "#x".into(),
+            application: DefaultApplication::Combined,
+            slash: SlashCompletion::None,
+            has_files: false,
+        });
+
+        view.update_available_models(&mut args, vec!["ollama/second".into()]);
+        assert!(!view.refresh_model_argument_completion(&args, None));
+        assert!(view.dynamic_autocomplete.menu.is_some());
+        assert!(matches!(
+            view.completion_refresh_for_edit(),
+            Some(CompletionRefresh::Menu)
+        ));
+        assert!(matches!(
+            view.picker.as_ref().and_then(Picker::selected),
+            Some(Selection::Completion { text, .. }) if text == "#extension"
+        ));
+    }
+
+    #[test]
+    fn model_argument_tab_and_extension_fallback_use_the_refreshed_scope() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let old = "openai/gpt-5.6-sol";
+        let new = "openai/gpt-6.2-sol";
+        let outside = "openai/gpt-5.5";
+        let profiles = args.model_profiles.clone();
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(old): {}})))
+            .unwrap();
+        let provider = profiles.provider("openrouter").unwrap();
+        let catalog =
+            crate::model_selection::Catalog::static_models(&args, provider, vec![old.into()]);
+        args.resolve_model_scope(vec!["openrouter/openai/*-sol".into()], &[catalog]);
+        let mut view = View {
+            available_models: vec![format!("openrouter/{old}")],
+            ..Default::default()
+        };
+        view.editor.replace("/model sol".into());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, format!("/model openrouter/{old}"));
+        view.editor.replace("/model sol".into());
+        super::super::complete_natural_input(&args, &mut view);
+        assert!(view.picker.as_ref().is_some_and(Picker::is_completion));
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(new): {}, (outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        assert!(view.refresh_model_argument_completion(&args, None));
+        assert!(matches!(
+            view.picker.take().and_then(|picker| picker.selected()),
+            Some(Selection::Completion { text, .. }) if text == format!("openrouter/{new}")
+        ));
+        view.editor.replace("/model openai/".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        let (reply, files) = view.delegated_fallback(&args, &call).unwrap();
+        assert!(files.is_none());
+        let AutocompleteReply::Suggestions { prefix, items } = reply else {
+            panic!("expected native model suggestions");
+        };
+        assert_eq!(prefix, "openai/");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].value, format!("openrouter/{new}"));
+        assert_eq!(items[0].label.as_deref(), Some(new));
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, format!("/model openrouter/{new}"));
+
+        args.model_profiles = profiles
+            .with_openrouter_catalog(Some(&json!({(outside): {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+        view.editor.replace("/model ".into());
+        let call = AutocompleteCall::GetSuggestions {
+            draft: view.autocomplete_draft(),
+            force: true,
+        };
+        assert!(view.delegated_fallback(&args, &call).is_none());
+        super::super::complete_input(&args, &mut view);
+        assert_eq!(view.editor.text, "/model ");
+        assert!(view.picker.is_none());
+    }
 
     fn set_pending(view: &mut View, call: AutocompleteCall) -> Uuid {
         let id = Uuid::new_v4();
@@ -1398,9 +1965,117 @@ mod tests {
             slash: SlashCompletion::None,
             file_completion: FileCompletion::None,
             refreshing_file_menu: false,
+            refreshing_model_menu: false,
             submit: None,
         });
         id
+    }
+
+    #[test]
+    fn model_argument_enter_while_extension_refreshes_preserves_focus() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        view.editor.replace("/model refresh98".into());
+        let draft = view.autocomplete_draft();
+        view.model_argument_confirmation = Some(ModelArgumentConfirmation {
+            draft: draft.clone(),
+            selected: "fixture/vendor/pinned:high".into(),
+        });
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::GetSuggestions {
+                draft: draft.clone(),
+                force: false,
+            },
+        );
+
+        // Both Enter presses reach the guard before the extension replies.
+        assert!(view.confirm_stale_model_argument());
+        assert!(view.confirm_stale_model_argument());
+        assert!(view.autocomplete_current(&draft));
+        assert!(view.take_autocomplete_cancellation().is_none());
+
+        assert!(view.receive_dynamic_autocomplete(
+            &args,
+            None,
+            &json!({"id":id,"reply":{
+                "type":"suggestions","prefix":"refresh98","items":[
+                    {"value":"openrouter/vendor/refresh98","label":"New result"},
+                    {"value":"fixture/vendor/first","label":"Shared label"},
+                    {"value":"fixture/vendor/pinned:high","label":"Shared label"}
+                ]
+            }}),
+        ));
+        assert!(view.autocomplete_current(&draft));
+        let selection = view.picker.as_mut().unwrap().input(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &Keys::default(),
+        );
+        assert!(matches!(
+            selection,
+            Input::Select(Selection::Completion { text, .. })
+                if text == "fixture/vendor/pinned:high"
+        ));
+    }
+
+    #[test]
+    fn model_argument_cancel_while_extension_refreshes_discards_late_suggestions() {
+        use clap::Parser;
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        let keys = Keys::default();
+        let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(keys.action(ctrl_c, false), Some("app.clear"));
+        for key in [escape, ctrl_c] {
+            let mut view = View::default();
+            view.editor.replace("/model refresh98".into());
+            let draft = view.autocomplete_draft();
+            let id = set_pending(
+                &mut view,
+                AutocompleteCall::GetSuggestions {
+                    draft: draft.clone(),
+                    force: false,
+                },
+            );
+
+            // A first lookup has not displayed a menu and leaves both keys to the draft.
+            assert!(view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(!view.cancel_model_argument_refresh(&keys, key));
+            view.dynamic_autocomplete
+                .pending
+                .as_mut()
+                .unwrap()
+                .refreshing_model_menu = true;
+
+            // The edited menu still owns cancellation after its selection was discarded.
+            assert!(!view.model_argument_refresh_waiting());
+            assert!(!view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(view.cancel_model_argument_refresh(&keys, key));
+            assert!(view.autocomplete_current(&draft));
+            assert!(view.draft_receives_interrupt(&args, &keys, escape));
+            assert!(!view.cancel_model_argument_refresh(&keys, key));
+            assert_eq!(
+                view.take_autocomplete_cancellation(),
+                Some(json!({"type":"cancel_autocomplete", "id":id})),
+            );
+            assert!(!view.receive_dynamic_autocomplete(
+                &args,
+                None,
+                &json!({"id":id,"reply":{
+                    "type":"suggestions","prefix":"refresh98",
+                    "items":[{"value":"ollama/refresh98"}]
+                }}),
+            ));
+
+            view.update_available_models(&mut args, vec!["ollama/refresh98".into()]);
+            assert!(!view.refresh_model_argument_completion(&args, None));
+            assert!(view.picker.is_none());
+            assert!(view.autocomplete_current(&draft));
+            assert!(!view.confirm_stale_model_argument());
+        }
     }
 
     fn take_file_selection(view: &mut View) -> bool {
@@ -2012,6 +2687,50 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn fullscreen_external_editor_discards_autocomplete_typeahead() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        view.editor.replace("#".into());
+        let draft = view.autocomplete_draft();
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::ApplyCompletion {
+                draft,
+                prefix: "#".into(),
+                item: UiAutocompleteItem {
+                    value: "#right".into(),
+                    label: None,
+                    description: None,
+                },
+            },
+        );
+        let shortcut = Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for event in [
+            shortcut.clone(),
+            enter.clone(),
+            Event::Paste("queued".into()),
+        ] {
+            assert!(view.dynamic_autocomplete.defer_input(event).is_none());
+        }
+        let result = json!({"id":id,"reply":{
+            "type":"edit","start":0,"end":1,"text":"#right","cursor":6,
+        }});
+        assert!(view.receive_dynamic_autocomplete(&args, None, &result));
+        assert_eq!(view.editor.text, "#right");
+
+        assert_eq!(view.dynamic_autocomplete.next_input(), Some(shortcut));
+        view.dynamic_autocomplete.discard_buffered_input();
+        assert_eq!(view.dynamic_autocomplete.next_input(), None);
+        assert_eq!(
+            view.dynamic_autocomplete.defer_input(enter.clone()),
+            Some(enter)
+        );
     }
 
     #[test]

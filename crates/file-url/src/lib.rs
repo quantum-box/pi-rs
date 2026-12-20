@@ -25,6 +25,20 @@ pub fn to_file_path(input: &str) -> Result<PathBuf, String> {
         return Err("invalid file URL".into());
     }
     validate_path(url.path(), cfg!(windows))?;
+    #[cfg(windows)]
+    if url.scheme() == "file" {
+        // url expects the converted Windows path to be absolute. Neither a
+        // host without a share nor a bare drive can meet that requirement.
+        let path = url.path().strip_prefix('/').unwrap_or_default();
+        let incomplete = if url.host().is_some() {
+            path.is_empty() || path.starts_with('/')
+        } else {
+            !path.contains('/')
+        };
+        if incomplete {
+            return Err("invalid file URL".into());
+        }
+    }
     let path = url
         .to_file_path()
         .map_err(|_| "invalid file URL".to_owned())?;
@@ -272,6 +286,24 @@ mod tests {
             assert_eq!(idna::domain_to_unicode(url.host_str().unwrap()).0, "箥糪紡");
         }
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_require_an_absolute_drive_or_share() {
+        for input in [
+            "file://server/",
+            "file://server/share/..",
+            "file:///C:",
+            "file:///C%3A",
+        ] {
+            assert!(to_file_path(input).is_err(), "{input}");
+        }
+        assert_eq!(
+            to_file_path("file://server/share").unwrap(),
+            PathBuf::from(r"\\server\share")
+        );
+        assert_eq!(to_file_path("file:///C:/").unwrap(), PathBuf::from(r"C:\"));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_file_urls_keep_unicode_unc_and_drive_paths() {

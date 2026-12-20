@@ -21,6 +21,16 @@ pub enum TransitionError {
     BackgroundChild,
 }
 
+pub(crate) fn validate_registry_wait(
+    observed: Uuid,
+    until_millis: i64,
+) -> Result<(), TransitionError> {
+    if observed.is_nil() || until_millis < 0 {
+        return Err(TransitionError::InvalidWait);
+    }
+    Ok(())
+}
+
 impl Task {
     pub fn new(
         id: Uuid,
@@ -40,10 +50,15 @@ impl Task {
             state: TaskState::Ready,
             attempt_id: None,
             nested_tool_subject: None,
+            nested_tool_failure_result: None,
             nested_cancel_subject: None,
             retired_attempt_id: None,
+            waking_park_attempt: None,
+            aborted_park_attempt: None,
             restarts: 0,
             restart_limit,
+            recovered_restart_subject_intent: None,
+            recovered_initial_subject_arguments_version: None,
             delivered_signal: None,
             typed_wake: None,
             registry_wake: None,
@@ -54,6 +69,7 @@ impl Task {
             kind: None,
             replay_safe: false,
             abort_requested: false,
+            aborted_execution_attempt: None,
             background: false,
             task_tool: false,
             retain_task_children_on_success: false,
@@ -97,8 +113,28 @@ impl Task {
     }
 
     pub(crate) fn nested_tool_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
-        if self.abort_requested
+        // An internal restart drain still settles as a restart failure.
+        if self.restart_externally_aborted()
             || !matches!(self.state, TaskState::Succeeded(_) | TaskState::Failed(_))
+        {
+            return None;
+        }
+        self.nested_tool_subject.as_ref()
+    }
+
+    pub(crate) fn nested_tool_failure_result(&self) -> Option<&Value> {
+        if matches!(self.state, TaskState::Failed(_)) {
+            return self.nested_tool_failure_result.as_ref();
+        }
+        None
+    }
+
+    /// Execution-intent metadata committed with an aborted or interrupted child.
+    /// Receipt-backed after metadata is exposed separately.
+    pub(crate) fn nested_cutoff_subject(&self) -> Option<&pi_rs_core::NestedToolSubject> {
+        if !self.restart_externally_aborted()
+            || !matches!(self.state, TaskState::Cancelled | TaskState::Failed(_))
+            || !matches!(self.owner, TaskOwner::Task(_))
         {
             return None;
         }
@@ -173,6 +209,10 @@ impl Task {
     pub(crate) fn migrate(&mut self, version: u32, input: Value, checkpoint: Checkpoint) {
         self.definition_version = version;
         self.input = input;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         // Migration does not consume a child wake or unfreeze a replayed one.
         self.checkpoint = checkpoint;
@@ -193,14 +233,20 @@ impl Task {
     pub(crate) fn is_fresh_admission(&self) -> bool {
         self.state == TaskState::Ready
             && !self.abort_requested
+            && self.aborted_execution_attempt.is_none()
             && !self.restart_cleanup
             && self.interrupted_dispatch_attempt.is_none()
             && self.woken_interrupted_attempt.is_none()
             && self.restarts == 0
+            && self.recovered_restart_subject_intent.is_none()
+            && self.recovered_initial_subject_arguments_version.is_none()
             && self.attempt_id.is_none()
             && self.nested_tool_subject.is_none()
+            && self.nested_tool_failure_result.is_none()
             && self.nested_cancel_subject.is_none()
             && self.retired_attempt_id.is_none()
+            && self.waking_park_attempt.is_none()
+            && self.aborted_park_attempt.is_none()
             && self.delivered_signal.is_none()
             && self.typed_wake.is_none()
             && self.registry_wake.is_none()
@@ -210,12 +256,53 @@ impl Task {
             && self.child_wait_deadline_millis.is_none()
     }
 
+    pub(crate) fn tracks_initial_subject_recovery(&self) -> bool {
+        self.replay_safe
+            && self.task_tool
+            && matches!(self.owner, TaskOwner::Task(_))
+            && matches!(
+                self.checkpoint.phase.as_str(),
+                "initial" | "replay-safe-async-prepared"
+            )
+    }
+
+    pub(crate) fn recovered_initial_subject_arguments_version(&self) -> Option<u64> {
+        self.recovered_initial_subject_arguments_version
+    }
+
+    pub(crate) fn record_recovered_initial_subject_arguments(&mut self, version: u64) {
+        self.recovered_initial_subject_arguments_version = Some(version);
+    }
+
+    fn tracks_nested_tool_park(&self) -> bool {
+        self.replay_safe
+            && self.task_tool
+            && matches!(self.owner, TaskOwner::Task(_))
+            && self.checkpoint.phase == "replay-safe-async-wait"
+    }
+
     pub(crate) fn request_abort(&mut self) -> Result<(), TransitionError> {
         if self.is_terminal() {
             return Err(TransitionError::InvalidState);
         }
         self.restart_internal_abort = false;
+        self.recovered_restart_subject_intent = None;
         if !self.abort_requested {
+            if self.tracks_nested_tool_park()
+                && matches!(
+                    self.state,
+                    TaskState::Waiting(_) | TaskState::Ready | TaskState::Running
+                )
+            {
+                self.aborted_park_attempt =
+                    self.waking_park_attempt.take().or(self.retired_attempt_id);
+            }
+            if self.state == TaskState::Running
+                && self.is_task_tool()
+                && matches!(self.owner, TaskOwner::Task(_))
+            {
+                self.aborted_execution_attempt = self.attempt_id;
+            }
             self.abort_requested = true;
             self.retired_attempt_id = None;
             self.restarts = 0;
@@ -230,6 +317,26 @@ impl Task {
             self.state = TaskState::Ready;
         }
         Ok(())
+    }
+
+    pub(crate) fn matches_execution_abort(&self, mut execution: Task) -> bool {
+        if execution.request_abort().is_err() {
+            return false;
+        }
+        // Older marks lack the reservation field. The caller still checks the
+        // original dispatch and its durable argument record.
+        if self.aborted_execution_attempt.is_none() {
+            execution.aborted_execution_attempt = None;
+        }
+        execution == *self
+    }
+
+    pub(crate) fn waking_park_attempt(&self) -> Option<Uuid> {
+        self.waking_park_attempt
+    }
+
+    pub(crate) fn aborted_park_attempt(&self) -> Option<Uuid> {
+        self.aborted_park_attempt
     }
 
     pub(crate) fn woken_interrupted_attempt(&self) -> Option<Uuid> {
@@ -261,6 +368,17 @@ impl Task {
     }
     pub fn restart_limit(&self) -> u32 {
         self.restart_limit
+    }
+
+    pub(crate) fn recovered_restart_subject_intent(&self) -> Option<RestartSubjectIntent> {
+        self.recovered_restart_subject_intent
+    }
+
+    pub(crate) fn set_recovered_restart_subject_intent(
+        &mut self,
+        intent: Option<RestartSubjectIntent>,
+    ) {
+        self.recovered_restart_subject_intent = intent;
     }
 
     /// Wake reason retained through recovery until progress, parking, or termination.
@@ -355,6 +473,11 @@ impl Task {
         if self.restarts > 0 && self.restarts >= self.restart_limit {
             return Err(TransitionError::RestartLimit);
         }
+        // A wake can be aborted before its own arguments are recorded. Carry
+        // the park reservation across start and recovery of this checkpoint.
+        if !self.abort_requested && self.tracks_nested_tool_park() {
+            self.waking_park_attempt = self.waking_park_attempt.or(self.retired_attempt_id);
+        }
         self.state = TaskState::Running;
         self.attempt_id = None;
         self.retired_attempt_id = None;
@@ -399,10 +522,8 @@ impl Task {
     /// Explicitly recover a persisted running task after the host establishes
     /// that its prior executor is gone. No effects are replayed by this method.
     pub fn recover(&mut self) -> Result<(), TransitionError> {
-        self.require_running()?;
+        self.yield_ready()?;
         self.restarts = self.restarts.saturating_add(1);
-        self.state = TaskState::Ready;
-        self.attempt_id = None;
         self.retired_attempt_id = None;
         Ok(())
     }
@@ -411,6 +532,7 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Ready;
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
         Ok(())
     }
 
@@ -433,7 +555,11 @@ impl Task {
             return Err(TransitionError::UnchangedCheckpoint);
         }
         self.checkpoint = checkpoint;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
         self.restarts = 0;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -466,9 +592,8 @@ impl Task {
             observed,
             until_millis,
         } = &condition
-            && (observed.is_nil() || *until_millis < 0)
         {
-            return Err(TransitionError::InvalidWait);
+            validate_registry_wait(*observed, *until_millis)?;
         }
         if let WaitFor::TasksAnyOrRegistry {
             observed,
@@ -523,6 +648,11 @@ impl Task {
         }
         self.state = TaskState::Waiting(condition);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         Ok(())
     }
 
@@ -545,6 +675,11 @@ impl Task {
         self.require_running()?;
         self.state = TaskState::Succeeded(result);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -664,11 +799,16 @@ impl Task {
     pub(crate) fn restart_externally_aborted(&self) -> bool {
         self.abort_requested && !self.restart_internal_abort
     }
+    pub(crate) fn is_final_abort_attempt(&self) -> bool {
+        self.restart_externally_aborted() && self.restarts.saturating_add(1) >= self.restart_limit
+    }
     pub(crate) fn request_restart_internal_abort(&mut self) -> Result<(), TransitionError> {
         if self.abort_requested {
             return Ok(());
         }
+        let recovered_intent = self.recovered_restart_subject_intent;
         self.request_abort()?;
+        self.recovered_restart_subject_intent = recovered_intent;
         self.restart_internal_abort = true;
         Ok(())
     }
@@ -704,6 +844,7 @@ impl Task {
         }
         self.state = TaskState::Failed("restart limit".into());
         self.attempt_id = None;
+        self.recovered_restart_subject_intent = None;
         self.retired_attempt_id = None;
         self.typed_wake = None;
         self.registry_wake = None;
@@ -719,6 +860,31 @@ impl Task {
             TaskState::Failed(reason) => TaskState::CompletingFailed(reason),
             _ => unreachable!(),
         };
+        Ok(())
+    }
+
+    pub(crate) fn hold_nested_tool_failure(
+        &mut self,
+        reason: String,
+        result: Value,
+    ) -> Result<(), TransitionError> {
+        if !self.task_tool || !self.replay_safe || !matches!(self.owner, TaskOwner::Task(_)) {
+            return Err(TransitionError::InvalidState);
+        }
+        self.hold_failure(reason)?;
+        self.nested_tool_failure_result = Some(result);
+        Ok(())
+    }
+
+    pub(crate) fn recover_held_nested_tool_failure(
+        &mut self,
+        reason: String,
+    ) -> Result<(), TransitionError> {
+        let TaskState::Completing(result) = &mut self.state else {
+            return Err(TransitionError::InvalidState);
+        };
+        self.nested_tool_failure_result = Some(std::mem::take(result));
+        self.state = TaskState::CompletingFailed(reason);
         Ok(())
     }
 
@@ -748,8 +914,14 @@ impl Task {
     pub fn fail(&mut self, reason: String) -> Result<(), TransitionError> {
         self.require_running()?;
         self.nested_tool_subject = None;
+        self.nested_tool_failure_result = None;
         self.state = TaskState::Failed(reason);
         self.attempt_id = None;
+        self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -764,6 +936,9 @@ impl Task {
             return Err(TransitionError::InvalidState);
         }
         self.state = TaskState::Failed("abort restart limit".into());
+        self.recovered_initial_subject_arguments_version = None;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -800,6 +975,11 @@ impl Task {
         self.state = TaskState::Cancelled;
         self.attempt_id = None;
         self.retired_attempt_id = None;
+        self.aborted_execution_attempt = None;
+        self.waking_park_attempt = None;
+        self.aborted_park_attempt = None;
+        self.recovered_restart_subject_intent = None;
+        self.recovered_initial_subject_arguments_version = None;
         self.typed_wake = None;
         self.registry_wake = None;
         self.registry_wait_deadline_millis = None;
@@ -862,6 +1042,57 @@ mod tests {
         assert_eq!(task.state(), &TaskState::Failed("restart limit".into()));
     }
     #[test]
+    fn held_invalid_park_recovers_the_saved_hook_result_as_a_failure() {
+        let reason = "Tool returned an invalid park: invalid wait size";
+        let checkpoint = Checkpoint {
+            phase: "replay-safe-async-after".into(),
+            data: json!({
+                "version": 1,
+                "arguments": {},
+                "outcome": pi_rs_core::Outcome::Failed(reason.into()),
+                "host_error": "invalid_park",
+                "invalid_execution_park": true,
+            }),
+        };
+        let mut task = Task::new(
+            Uuid::new_v4(),
+            TaskOwner::Task(Uuid::new_v4()),
+            checkpoint,
+            3,
+        )
+        .unwrap()
+        .registered("fixture".into(), true)
+        .into_task_tool();
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        let running = task.clone();
+        let result = serde_json::to_value(crate::async_task_tool::DurableTaskResult::Rich {
+            task_content_v1: crate::extension::ToolBlockResult {
+                output: vec![json!({"type": "text", "text": "afterTool result"})],
+                diagnostics: vec![crate::runtime::ToolDiagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Error,
+                    code: Some("invalid_park".into()),
+                    message: reason.into(),
+                }],
+                extra: [("isError".into(), json!(true))].into_iter().collect(),
+            },
+        })
+        .unwrap();
+        task.hold_success(result.clone()).unwrap();
+        task.record_completed_attempt(&running).unwrap();
+        let stored = serde_json::to_value(task).unwrap();
+        assert!(stored.get("nested_tool_failure_result").is_none());
+        let mut task: Task = serde_json::from_value(stored).unwrap();
+        let recovered = crate::async_task_tool::held_invalid_park_failure_reason(&task).unwrap();
+        assert_eq!(recovered, reason);
+        task.recover_held_nested_tool_failure(recovered).unwrap();
+        assert!(task.nested_tool_failure_result().is_none());
+        task.request_abort().unwrap();
+        task.finalize().unwrap();
+        assert_eq!(task.state(), &TaskState::Failed(reason.into()));
+        assert_eq!(task.nested_tool_failure_result(), Some(&result));
+    }
+
+    #[test]
     fn fresh_admission_requires_all_initial_lifecycle_fields() {
         let base = task(3)
             .registered_versioned("job".into(), false, 7, json!({"x":1}))
@@ -921,6 +1152,21 @@ mod tests {
     }
 
     #[test]
+    fn generic_task_recovery_counts_running_reservation_caught_by_abort() {
+        let mut task = task(1);
+        task.start_attempt(Uuid::new_v4()).unwrap();
+        task.request_abort().unwrap();
+
+        let mut task: Task = serde_json::from_value(serde_json::to_value(task).unwrap()).unwrap();
+        task.recover().unwrap();
+        assert_eq!(task.restarts(), 1);
+        assert_eq!(
+            task.start_attempt(Uuid::new_v4()),
+            Err(TransitionError::RestartLimit)
+        );
+    }
+
+    #[test]
     fn progress_resets_restarts_but_unchanged_checkpoint_does_not() {
         let mut t = task(2);
         t.start().unwrap();
@@ -955,6 +1201,43 @@ mod tests {
         assert_eq!(t.wake(), Err(TransitionError::InvalidState));
         assert_eq!(t.cancel(), Err(TransitionError::InvalidState));
         assert_eq!(t, before);
+    }
+
+    #[test]
+    fn abort_remembers_the_park_attempt_before_the_next_reservation() {
+        let dispatch = Uuid::new_v4();
+        for (phase, woke, expected) in [
+            ("replay-safe-async-wait", false, Some(dispatch)),
+            ("replay-safe-async-wait", true, Some(dispatch)),
+            ("replay-safe-async-hook-gate", false, None),
+            ("replay-safe-async-hook-gate", true, None),
+        ] {
+            let mut running = Task::new(
+                Uuid::new_v4(),
+                TaskOwner::Task(Uuid::new_v4()),
+                checkpoint("initial", 0),
+                3,
+            )
+            .unwrap()
+            .registered_versioned("nested".into(), true, 1, json!({}))
+            .unwrap()
+            .into_task_tool();
+            running.start_attempt(dispatch).unwrap();
+            let mut parked = running.clone();
+            parked.advance(checkpoint(phase, 1)).unwrap();
+            parked.wait(WaitFor::Signal("wake".into())).unwrap();
+            parked.record_completed_attempt(&running).unwrap();
+            if woke {
+                parked.wake().unwrap();
+            }
+
+            parked.request_abort().unwrap();
+            assert_eq!(parked.aborted_park_attempt(), expected);
+            parked.start_attempt(Uuid::new_v4()).unwrap();
+            parked.recover().unwrap();
+            parked.request_abort().unwrap();
+            assert_eq!(parked.aborted_park_attempt(), expected);
+        }
     }
 
     #[test]

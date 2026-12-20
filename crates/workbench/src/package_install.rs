@@ -89,6 +89,16 @@ pub async fn install_or_reuse(
     cache: &Path,
     permissions: &PackageInstallPermissions,
 ) -> Result<InstalledPackage> {
+    install_or_reuse_with_generation(source, cache, permissions)
+        .await
+        .map(|(installation, _)| installation)
+}
+
+pub(crate) async fn install_or_reuse_with_generation(
+    source: PackageSource,
+    cache: &Path,
+    permissions: &PackageInstallPermissions,
+) -> Result<(InstalledPackage, PathBuf)> {
     let source = validate_source(source)?;
     if !cache.is_absolute() {
         return Err(Error::Config("package cache path must be absolute".into()));
@@ -125,7 +135,7 @@ pub async fn install_or_reuse(
         && receipt.installation.source == source
         && validate_receipt(&receipt, &directory).is_ok()
     {
-        return Ok(receipt.installation);
+        return Ok((receipt.installation, receipt.generation));
     }
 
     let exact_version;
@@ -196,6 +206,9 @@ pub async fn install_or_reuse(
         prepared.installed_binaries,
         Some(&resource_root),
         |path, root, filters| {
+            if matches!(&source, PackageSource::Local(_)) {
+                return cli::local_extension_selected(path, root, filters, None, None);
+            }
             select_resource_with(filters, |pattern, exact| {
                 ResourceMatcher::new(pattern, exact, true).matches(path, root)
                     || extension_stem_matches(path, pattern)
@@ -217,7 +230,7 @@ pub async fn install_or_reuse(
     publish_receipt(&receipt_path, &directory, &receipt)?;
     // No await or fallible work between publication and retaining its files.
     let _ = generation.keep();
-    Ok(receipt.installation)
+    Ok((receipt.installation, receipt.generation))
 }
 
 fn require_fetch(permissions: &PackageInstallPermissions) -> Result<()> {

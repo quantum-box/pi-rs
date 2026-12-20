@@ -1,6 +1,8 @@
 //! Shared subprocess transport for terminal and RPC frontends.
 use super::Cli;
-use pi_rs::{Error, Result, Session, SessionShutdownReason, SessionStartReason};
+use pi_rs::{
+    Error, InputKind, QueuedMessage, Result, Session, SessionShutdownReason, SessionStartReason,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
@@ -24,11 +26,21 @@ pub(super) struct WorkerSessionTransition {
     pub(super) expected_session_id: Option<Uuid>,
 }
 
-pub(super) fn read_settings_bootstrap() -> Result<super::config::Settings> {
+// Send the already normalized account catalog with the settings. The cache
+// on disk can change between selecting a model and launching a worker.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct SettingsBootstrap {
+    #[serde(flatten)]
+    pub(super) settings: super::config::Settings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) openrouter_catalog: Option<Value>,
+}
+
+pub(super) fn read_settings_bootstrap() -> Result<SettingsBootstrap> {
     read_settings_frame(&mut std::io::stdin().lock())
 }
 
-fn read_settings_frame(input: &mut impl std::io::Read) -> Result<super::config::Settings> {
+fn read_settings_frame(input: &mut impl std::io::Read) -> Result<SettingsBootstrap> {
     let mut length = [0_u8; 8];
     input.read_exact(&mut length)?;
     let length = usize::try_from(u64::from_be_bytes(length))
@@ -339,6 +351,7 @@ pub(super) struct Worker {
     prompt_shutdown: bool,
     shutdown: Option<(SessionShutdownReason, Option<std::path::PathBuf>)>,
     configuration: Value,
+    model_profiles: super::model_profiles::Profiles,
     pub(super) child: Child,
     stdin: Option<ChildStdin>,
     refresh_barrier: tempfile::NamedTempFile,
@@ -481,7 +494,10 @@ impl Worker {
                     .filter(|warning| !args.settings.diagnostics().contains(warning))
                     .map(|warning| json!({"type":"warning", "message":warning})),
             );
-            let bytes = serde_json::to_vec(&settings)?;
+            let bytes = serde_json::to_vec(&SettingsBootstrap {
+                settings: settings.clone(),
+                openrouter_catalog: args.model_profiles.openrouter_snapshot().cloned(),
+            })?;
             if bytes.len() > MAX_SETTINGS_BOOTSTRAP {
                 return Err(Error::Config(
                     "worker settings snapshot is too large".into(),
@@ -698,6 +714,7 @@ impl Worker {
             prompt_shutdown: false,
             shutdown: None,
             configuration: configuration(args),
+            model_profiles: args.model_profiles.clone(),
             child,
             stdin,
             refresh_barrier,
@@ -746,20 +763,40 @@ impl Worker {
             Ok(())
         }
     }
-    pub(super) fn control(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
-        Self::control_with_image_model(slot, args, args, request)
+    pub(super) fn control(slot: &mut Option<Self>, args: &Cli, mut request: Value) -> Result<()> {
+        prepare_images(args, &mut request)?;
+        Self::send_control(slot, args, request)
     }
 
-    pub(super) fn control_with_image_model(
+    pub(super) fn queue_streaming_input(
         slot: &mut Option<Self>,
         args: &Cli,
         image_model: &Cli,
-        mut request: Value,
+        mut message: QueuedMessage,
     ) -> Result<()> {
-        prepare_images(image_model, &mut request)?;
+        if let Some(profile) = image_model.model_image_resize() {
+            message.images = message
+                .images
+                .into_iter()
+                .map(|image| pi_rs_workbench::image_profile::normalize_content(image, profile))
+                .collect::<Result<Vec<_>>>()?;
+        }
+        message.validate()?;
+        let kind = match message.input.kind {
+            InputKind::Steer => "steer",
+            InputKind::FollowUp => "followup",
+        };
+        Self::send_control(
+            slot,
+            args,
+            json!({"type":kind,"content":message.input.content,"images":message.images}),
+        )
+    }
+
+    fn send_control(slot: &mut Option<Self>, args: &Cli, request: Value) -> Result<()> {
         if slot
             .as_ref()
-            .is_none_or(|worker| !worker.matches(args) || worker.session != args.session)
+            .is_none_or(|worker| !worker.matches_control(args))
         {
             if slot
                 .as_ref()
@@ -811,6 +848,23 @@ impl Worker {
 
     pub(super) fn matches(&self, args: &Cli) -> bool {
         self.persistent && self.configuration == configuration(args)
+    }
+
+    fn matches_control(&self, args: &Cli) -> bool {
+        if self.session != args.session {
+            return false;
+        }
+        if (self.operation_busy() || self.bashing)
+            && self.model_profiles.base_revision() == args.model_profiles.base_revision()
+            && self.model_profiles.revision() != args.model_profiles.revision()
+        {
+            // A catalog refresh can finish during a reply. Compare the active
+            // worker against the catalog it started with until it can be replaced.
+            let mut pinned = args.clone();
+            pinned.model_profiles = self.model_profiles.clone();
+            return self.matches(&pinned);
+        }
+        self.matches(args)
     }
     pub(super) fn queue_mode(
         &self,
@@ -1463,7 +1517,7 @@ fn terminate_after_grace(child: &mut Child, barrier: &std::fs::File, deadline: I
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     fn rpc_replacement_preserves_buffered_entry_commit_order() {
         use super::{json, rpc_replacement_entries};
@@ -1524,6 +1578,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_bootstrap_preserves_parent_openrouter_revision_across_refreshes() {
+        use crate::model_profiles::Profiles;
+        let original = Profiles::default();
+        let parent = original.with_openrouter_catalog(Some(&serde_json::json!({
+            "openai/gpt-6.2-sol": {"maxTokens": 8192}
+        }))).unwrap();
+        let bootstrap = super::SettingsBootstrap {
+            settings: crate::config::Settings::default(),
+            openrouter_catalog: parent.openrouter_snapshot().cloned(),
+        };
+        let bytes = serde_json::to_vec(&bootstrap).unwrap();
+        let mut wire = (bytes.len() as u64).to_be_bytes().to_vec();
+        wire.extend_from_slice(&bytes);
+        let frame = super::read_settings_frame(&mut std::io::Cursor::new(wire)).unwrap();
+        let newer = original.with_openrouter_catalog(Some(&serde_json::json!({}))).unwrap();
+        let worker = newer.with_openrouter_catalog(frame.openrouter_catalog.as_ref()).unwrap();
+        assert_ne!(parent.revision(), newer.revision());
+        assert_eq!(worker.revision(), parent.revision());
+        assert_eq!(newer.with_openrouter_catalog(None).unwrap().revision(), original.revision());
+    }
+
+    #[test]
     fn rpc_command_catalog_is_available_before_stdout_events() {
         let controller = super::RpcPhase::create().unwrap();
         assert!(controller.extension_commands().unwrap().is_none());
@@ -1567,7 +1643,7 @@ mod tests {
         wire.extend_from_slice(&bytes);
         wire.extend_from_slice(b"next-control-line\n");
         let mut input = std::io::Cursor::new(wire);
-        super::read_settings_frame(&mut input).unwrap();
+        assert!(super::read_settings_frame(&mut input).unwrap().openrouter_catalog.is_none());
         let mut rest = String::new();
         input.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "next-control-line\n");
@@ -1581,7 +1657,7 @@ mod tests {
     use clap::Parser;
 
     #[cfg(unix)]
-    fn test_worker(
+    pub(crate) fn test_worker(
         args: &super::Cli,
         mut child: super::Child,
         events: super::Receiver<super::Value>,
@@ -1601,7 +1677,8 @@ mod tests {
             persistent: true,
             prompt_shutdown: false,
             shutdown: None,
-            configuration: serde_json::Value::Null,
+            configuration: super::configuration(args),
+            model_profiles: args.model_profiles.clone(),
             child,
             stdin,
             events,

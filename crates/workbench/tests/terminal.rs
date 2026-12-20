@@ -140,6 +140,14 @@ fn output_until(master: &mut File, predicate: impl Fn(&str) -> bool) {
     output_until_with_timeout(master, Duration::from_secs(10), predicate);
 }
 
+// Submit the literal model query without accepting an argument suggestion.
+#[track_caller]
+fn submit_model_query(master: &mut File, query: &str) {
+    master
+        .write_all(format!("\x1b[200~/model {query}\x1b[201~\r").as_bytes())
+        .unwrap();
+}
+
 fn prestart_compaction_command(root: &std::path::Path, endpoint: &str) -> Command {
     let session_path = root.join("session.jsonl");
     let mut events = vec![pi_rs::Event::Created {
@@ -2566,6 +2574,14 @@ fn spawn_pty_child(command: &mut Command, rows: u16, columns: u16) -> (File, Fil
     );
     let master = unsafe { File::from_raw_fd(master_fd) };
     let slave = unsafe { File::from_raw_fd(slave_fd) };
+    // Only the stdio duplicates should survive exec. A child retaining the
+    // master would keep a blocked terminal write alive after test cleanup.
+    for fd in [master_fd, slave_fd] {
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+            0
+        );
+    }
     let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
     assert_eq!(
         unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
@@ -2693,7 +2709,7 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::create_dir(&home).unwrap();
         std::fs::write(
             home.join("keybindings.json"),
-            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"]}"#,
+            r#"{"app.message.dequeue":["ctrl+c","ctrl+q"],"app.message.followUp":"alt+enter"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2707,6 +2723,9 @@ fn durable_pending_inputs_stay_out_of_history_and_restore_the_draft() {
         std::fs::write(&companion, r#"#!/usr/bin/env python3
 import json, sys
 session = '00000000-0000-0000-0000-000000000001'
+child = '00000000-0000-0000-0000-000000000002'
+image = dict(type='image', mimeType='image/png',
+             data='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
 pending = [{'inputMode':'steer','text':'FIRST-QUEUED','imageCount':0},
            {'inputMode':'followUp','text':'SECOND-QUEUED','imageCount':1}]
 for line in sys.stdin:
@@ -2718,13 +2737,34 @@ for line in sys.stdin:
         data = dict(messages=[])
     elif command == 'durable_get_pending_inputs':
         data = dict(sessionId=session, total=len(pending), inputs=pending)
+    elif command == 'list_foreground_subagents':
+        data = dict(sessionId=session, conversationIds=[child])
+    elif command == 'get_foreground_subagent':
+        assert request['conversationId'] == child
+        data = dict(conversationId=child, isRunning=False,
+                    messages=[dict(role='user', content='CHILD-TRANSCRIPT')])
+    elif command == 'prompt':
+        if pending:
+            assert request['message'] == '/mcp-other' and request['images'] == [], request
+            answer = 'EDITED-PROMPT-RECEIVED'
+        else:
+            expected = '/mcp-other reconnect FIRST-QUEUED\n\nSECOND-QUEUED\n\nLATER-DRAFT'
+            assert request['message'] == expected and request['images'] == [image], request
+            answer = 'EDITED-ATTACHMENT-RECEIVED'
+        data = {}
     elif command == 'clear_queue':
         assert request['includeContent'] and pending
-        data = dict(steering=['FIRST-QUEUED'], followUp=['SECOND-QUEUED'])
+        data = dict(inputs=[
+            dict(inputMode='steer', content=[dict(type='text', text='FIRST-QUEUED')]),
+            dict(inputMode='followUp', content=[dict(type='text', text='SECOND-QUEUED'), image]),
+        ])
         pending = []
     else:
         raise AssertionError(command)
     print(json.dumps(dict(type='response',command=command,success=True,id=request.get('id'),data=data)),flush=True)
+    if command == 'prompt':
+        message = dict(role='assistant', content=[dict(type='text', text=answer)])
+        print(json.dumps(dict(type='message_end', message=message)), flush=True)
 "#).unwrap();
         std::fs::set_permissions(&companion, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut command = Command::new(binary);
@@ -2744,6 +2784,26 @@ for line in sys.stdin:
                     && frame.contains("Ctrl+Q to edit all queued messages")
             })
         });
+        master.write_all(b"/agents\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Subagent 00000000"))
+        });
+        master.write_all(b"\x1b[B\r").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("CHILD-TRANSCRIPT"))
+        });
+        master.write_all(b"\x1b").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| frame.contains("Steering: FIRST-QUEUED"))
+        });
+
+        master.write_all(b"/mcp\r").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("MCP management is unavailable in Durable mode.")
+        });
+        master.write_all(b"-other\r").unwrap();
+        output_until(&mut master, |text| text.contains("EDITED-PROMPT-RECEIVED"));
+
         master.write_all(b"LATER-DRAFT").unwrap();
         output_until(&mut master, |text| {
             completed_frame(text, |frame| frame.contains("LATER-DRAFT"))
@@ -2766,6 +2826,21 @@ for line in sys.stdin:
                     && !frame.contains("Steering:")
                     && !frame.contains("edit all queued messages")
             })
+        });
+
+        // Ctrl+PageUp, then Ctrl+A to prepend the command to the restored draft.
+        master.write_all(b"\x1b[5;5~\x01/mcp reconnect ").unwrap();
+        output_until(&mut master, |text| {
+            completed_frame(text, |frame| {
+                completion_terminal_text(frame).contains("/mcp reconnect FIRST-QUEUED")
+            })
+        });
+        // Place the caret after /mcp, try Alt+Enter, then edit and submit with Enter.
+        master
+            .write_all(b"\x01\x06\x06\x06\x06\x1b\r-other\r")
+            .unwrap();
+        output_until(&mut master, |text| {
+            text.contains("EDITED-ATTACHMENT-RECEIVED")
         });
     }
 }
@@ -5933,10 +6008,11 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("ANTHROPIC_API_KEY", "fixture-builtin-key")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -5979,74 +6055,66 @@ fn malformed_models_json_warns_at_terminal_startup_and_reload() {
         }
     });
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/cold:high\r").unwrap();
+    submit_model_query(&mut master, "company/cold:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/cold:high" is ambiguous"#)
     });
 
-    master.write_all(b"/model qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
     server.join().unwrap();
 
-    master
-        .write_all(b"/model company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/ambiguous:high" is ambiguous"#)
     });
-    master
-        .write_all(b"/model ollama/company/ambiguous:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "ollama/company/ambiguous:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/ambiguous:high")
     });
 
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| text.contains("Model: company/shared"));
     profiles["providers"]["anthropic"]["models"]
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({"id": "company/shared"}));
     std::fs::write(&models, profiles.to_string()).unwrap();
-    master.write_all(b"/model company/shared\r").unwrap();
+    submit_model_query(&mut master, "company/shared");
     output_until(&mut master, |text| {
         text.contains(r#"Model "company/shared" is ambiguous"#)
     });
 
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains("Model: inactive/stale-model")
     });
     // The exact literal belongs to Anthropic even when Ollama is active.
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
-    master.write_all(b"/model COMPANY/LITERAL:HIGH\r").unwrap();
+    submit_model_query(&mut master, "COMPANY/LITERAL:HIGH");
     output_until(&mut master, |text| {
         text.contains("Model: company/literal:high")
     });
-    master.write_all(b"/model ollama/qwen2.5:7b\r").unwrap();
+    submit_model_query(&mut master, "ollama/qwen2.5:7b");
     output_until(&mut master, |text| text.contains("Model: qwen2.5:7b"));
 
     std::fs::write(&models, "{,}").unwrap();
-    master.write_all(b"/model inactive/stale-model\r").unwrap();
+    submit_model_query(&mut master, "inactive/stale-model");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "inactive""#)
     });
-    master.write_all(b"/model company/private-model\r").unwrap();
+    submit_model_query(&mut master, "company/private-model");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model")
     });
-    master
-        .write_all(b"/model anthropic/claude-opus-4-6\r")
-        .unwrap();
+    submit_model_query(&mut master, "anthropic/claude-opus-4-6");
     output_until(&mut master, |text| text.contains("Model: claude-opus-4-6"));
-    master
-        .write_all(b"/model company/private-model:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "company/private-model:high");
     output_until(&mut master, |text| {
         text.contains("Model: company/private-model:high")
     });
-    master.write_all(b"/model company/private\r").unwrap();
+    submit_model_query(&mut master, "company/private");
     output_until(&mut master, |text| {
         text.contains(r#"unknown model provider "company""#)
     });
@@ -7107,6 +7175,7 @@ fn spawn_image_terminal(
             .env("PI_RS_HOME", &home)
             .env("TERM", "xterm-256color")
             .env("PI_IMAGE_PROTOCOL", "iterm2")
+            .env("VISUAL", "./image-editor")
             .args([
                 "--offline",
                 "--no-trust",
@@ -7299,6 +7368,63 @@ exit 1
     )
     .unwrap();
     master.write_all(b"/reload\r").unwrap();
+}
+
+fn external_editor_replays_saved_images_once_on_the_main_screen() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const KITTY_PLACEMENT: &str = "\x1b_Ga=p,";
+    for (protocol, image, other) in [
+        ("iterm2", ITERM_IMAGE, KITTY_IMAGE),
+        ("kitty", KITTY_IMAGE, ITERM_IMAGE),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let editor = root.path().join("image-editor");
+        std::fs::write(&editor, "#!/bin/sh\nprintf 'IMAGE_EDITOR_RUNNING\\n'\n").unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut master, _slave, _process, _) =
+            spawn_image_terminal(root.path(), "fullscreen", protocol, true);
+        output_until(&mut master, |text| {
+            text.contains(image)
+                && text.contains(IMAGE_TRANSCRIPT)
+                && text.contains("Enter to send")
+        });
+        master.write_all(b"draft-before-image-editor").unwrap();
+        output_until(&mut master, |text| {
+            text.contains("draft-before-image-editor")
+        });
+        for _ in 0..2 {
+            master.write_all(&[7]).unwrap();
+            output_until(&mut master, |text| {
+                let Some((_, main)) = text.split_once("\x1b[?1049l") else {
+                    return false;
+                };
+                let Some((history, editor)) = main.split_once("IMAGE_EDITOR_RUNNING") else {
+                    return false;
+                };
+                assert_eq!(history.matches("\x1b[3J").count(), 1, "{protocol}");
+                assert_eq!(history.matches(IMAGE_TRANSCRIPT).count(), 1, "{protocol}");
+                assert_eq!(history.matches(image).count(), 1, "{protocol}");
+                if protocol == "kitty" {
+                    assert_eq!(history.matches(KITTY_PLACEMENT).count(), 1, "{protocol}");
+                    let (_, placement) = history.split_once(image).unwrap();
+                    assert!(placement.contains(KITTY_PLACEMENT), "{protocol}");
+                } else {
+                    assert!(!history.contains(KITTY_PLACEMENT), "{protocol}");
+                }
+                assert!(!history.contains(other), "{protocol}");
+                assert!(!history.contains("draft-before-image-editor"), "{protocol}");
+                editor
+                    .split_once("\x1b[?1049h")
+                    .is_some_and(|(_, restored)| {
+                        restored.contains(image)
+                            && restored.contains(IMAGE_TRANSCRIPT)
+                            && restored.contains("draft-before-image-editor")
+                            && (protocol != "kitty" || restored.contains(KITTY_PLACEMENT))
+                    })
+            });
+        }
+    }
 }
 
 fn terminal_image_exit_replay_uses_settings_from_an_interrupted_reload() {
@@ -7612,7 +7738,12 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     std::fs::create_dir_all(root.path().join(".pi")).unwrap();
     std::fs::write(
         home.join("models.json"),
-        r#"{"providers":{"openai":{"models":[{"id":"second"}]}}}"#,
+        r#"{"providers":{
+            "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+            "openai":{
+                "baseUrl":"http://127.0.0.1:0/v1","apiKey":"test-key","models":[{"id":"second"}]
+            }
+        }}"#,
     )
     .unwrap();
     std::fs::write(
@@ -7655,13 +7786,16 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
     let _process = Process(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(root.path())
+            .env_clear()
+            .env("HOME", &home)
             .env("PI_RS_HOME", &home)
-            .env("OPENAI_API_KEY", "test-key")
             .env("TERM", "xterm-256color")
             .args([
                 "--trust",
                 "--no-mcp",
                 "--offline",
+                "--provider",
+                "ollama",
                 "--model",
                 "fixture",
                 "--context-window",
@@ -7705,7 +7839,7 @@ fn project_settings_do_not_prevent_live_compaction_and_retry_toggles() {
         master.write_all(b"\x1b").unwrap();
         output_until(&mut master, |text| text.contains("Enter to send"));
     }
-    master.write_all(b"/model openai/second\r").unwrap();
+    submit_model_query(&mut master, "openai/second");
     output_until(&mut master, |text| text.contains("Model: second"));
     master.write_all(b"test worker restart\r").unwrap();
     output_until(&mut master, |text| {
@@ -8200,21 +8334,26 @@ else:
 
 fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
     let home = tempfile::tempdir().unwrap();
-    let profiles = serde_json::json!({"providers":{"fixture":{
-        "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
-        "models":[
-            {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
-            {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
-            {"id":"vendor/literal:high", "name":"Literal"}
-        ]
-    }}});
+    // Exercise the configured rows with a local, unavailable discovery endpoint.
+    let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
+            "models":[
+                {"id":"beta", "name":"Beta", "label":"remote lagoon", "rank":2},
+                {"id":"zeta", "name":"Orchard", "label":"remote lagoon", "rank":-1},
+                {"id":"vendor/literal:high", "name":"Literal"}
+            ]
+        }
+    }});
     std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
     let (mut master, _slave, _process) = spawn_child_pty(
         Command::new(env!("CARGO_BIN_EXE_pi"))
             .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
             .env("PI_RS_HOME", home.path())
             .env("TERM", "xterm-256color")
-            .env_remove("PI_RS_MODEL_TOKEN")
             .args([
                 "--offline",
                 "--no-trust",
@@ -8230,23 +8369,21 @@ fn model_command_ranks_qualified_label_queries_and_keeps_literal_ids() {
             ]),
     );
     output_until(&mut master, |text| text.contains("Enter to send"));
-    master.write_all(b"/model fixture/lagn\r").unwrap();
+    submit_model_query(&mut master, "fixture/lagn");
     output_until(&mut master, |text| {
         text.contains("Select model") && text.contains("Orchard") && text.contains("remote lagoon")
     });
     master.write_all(b"\r").unwrap();
     output_until(&mut master, |text| text.contains("Model: zeta"));
 
-    master.write_all(b"/model fixture/beta\r").unwrap();
+    submit_model_query(&mut master, "fixture/beta");
     output_until(&mut master, |text| text.contains("Model: beta"));
-    master
-        .write_all(b"/model fixture/vendor/literal:high\r")
-        .unwrap();
+    submit_model_query(&mut master, "fixture/vendor/literal:high");
     output_until(&mut master, |text| {
         text.contains("Model: vendor/literal:high")
     });
 
-    master.write_all(b"/model fixture/uncatalogued\r").unwrap();
+    submit_model_query(&mut master, "fixture/uncatalogued");
     output_until(&mut master, |text| text.contains("Model: uncatalogued"));
 }
 
@@ -8254,12 +8391,13 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
     let home = tempfile::tempdir().unwrap();
     let session_path = home.path().join("session.jsonl");
     let profiles = serde_json::json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
         "fixture":{
-            "api":"openai-completions", "baseUrl":"https://example.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1", "apiKey":"fixture",
             "models":[{"id":"beta"}, {"id":"fixture/free"}, {"id":"fixture/free:high"}]
         },
         "fixture-alt":{
-            "api":"openai-completions", "baseUrl":"https://other.invalid/v1", "apiKey":"fixture",
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/other/v1", "apiKey":"fixture",
             "models":[{"id":"fixture/free"}, {"id":"fixture/free:high"}, {"id":"new-model"},
                 {"id":"fixture/colliding-model"}]
         }
@@ -8295,14 +8433,561 @@ fn model_command_preserves_qualified_literal_and_unlisted_routes() {
         ("fixture/new-model", "new-model"),
         ("fixture/colliding-model", "colliding-model"),
     ] {
-        master
-            .write_all(format!("/model {query}\r").as_bytes())
-            .unwrap();
+        submit_model_query(&mut master, query);
         output_until(&mut master, |text| text.contains(&format!("Model: {id}")));
         let session = pi_rs::Session::snapshot(&session_path).unwrap();
         assert_eq!(session.model_provider(), Some("fixture"), "{query}");
         assert_eq!(session.model_selection().unwrap().0, id, "{query}");
     }
+}
+
+fn model_argument_completion_inserts_before_submitting_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let home = tempfile::tempdir().unwrap();
+        let journal = home.path().join("session.jsonl");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let profiles = serde_json::json!({"providers":{"fixture":{
+            "api":"openai-completions", "baseUrl": endpoint, "apiKey":"fixture",
+            "models":[{"id":"initial"}, {
+                "id":"vendor/switch:high", "label":"router97-completion"
+            }]
+        }}});
+        std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+        let (mut master, _slave, _process) = spawn_child_pty(
+            Command::new(env!("CARGO_BIN_EXE_pi"))
+                .current_dir(home.path())
+                .env_clear()
+                .env("HOME", home.path())
+                .env("PI_RS_HOME", home.path())
+                .env("TERM", "xterm-256color")
+                .args([
+                    "--offline",
+                    "--no-trust",
+                    "--no-mcp",
+                    "--no-extensions",
+                    "--tui-mode",
+                    mode,
+                    "--provider",
+                    "fixture",
+                    "--model",
+                    "initial",
+                    "--session",
+                ])
+                .arg(&journal),
+        );
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
+        let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+        master.write_all(b"/model router97-complet").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-complet")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"i").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model router97-completi")
+                && text.contains("Autocomplete")
+                && text.contains("fixture/vendor/switch:high")
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model fixture/vendor/switch:high") && !text.contains("Autocomplete")
+        });
+        assert_eq!(
+            pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+            initial,
+            "{mode}: selecting an argument should only edit the draft",
+        );
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        master.write_all(b"\r").unwrap();
+        wait_for_fixture_frame(&mut master, home.path(), mode, "Model: vendor/switch:high");
+        let session = pi_rs::Session::snapshot(&journal).unwrap();
+        assert_eq!(session.model_provider(), Some("fixture"));
+        assert_eq!(session.model_selection().unwrap().0, "vendor/switch:high");
+    }
+}
+
+fn model_argument_enter_after_credential_reload_keeps_the_draft() {
+    for mode in ["regular", "fullscreen"] {
+        check_model_argument_enter_after_credential_reload(mode, &[]);
+        check_model_argument_enter_after_credential_reload(
+            mode,
+            &["--models", "fixture/*,gated/*"],
+        );
+    }
+}
+
+fn check_model_argument_enter_after_credential_reload(mode: &str, scope_args: &[&str]) {
+    const DRAFT: &str = "/model gated/refresh98-lock";
+    const SELECTED: &str = "› gated/refresh98-locked";
+
+    let scoped = !scope_args.is_empty();
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let auth = home.path().join("auth.json");
+    let lock = home.path().join("auth.json.lock");
+    let profiles = serde_json::json!({"providers":{
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"initial"}, {"id":"other"}]
+        },
+        "gated":{
+            "api":"openai-responses", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[{"id":"refresh98-locked"}]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+    std::fs::write(
+        &auth,
+        br#"{"gated":{"type":"api_key","key":"fixture-key","endpoint":"http://127.0.0.1:0/v1/responses"}}"#,
+    )
+    .unwrap();
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .args([
+                "--offline",
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                mode,
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal)
+            .args(scope_args),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Enter to send");
+
+    std::fs::create_dir(&lock).unwrap();
+    master.write_all(b"/reload\r").unwrap();
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Reloaded settings");
+    master.write_all(DRAFT.as_bytes()).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains(DRAFT) && text.contains(SELECTED)
+    });
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    if scoped {
+        // Fullscreen shows the picker in place of the transcript. Dismiss it
+        // before releasing the reload, then reopen it after seeing the notice.
+        master.write_all(b"\x1b").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains(DRAFT) && !text.contains("Autocomplete")
+        });
+    }
+    std::fs::write(&auth, "{}").unwrap();
+    std::fs::remove_dir(lock).unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("Provider credentials reloaded")
+            && text.contains(DRAFT)
+            && !text.contains("Autocomplete")
+    });
+
+    if scoped {
+        // As in Pi, a credential-only reload retains the resolved session scope.
+        master.write_all(b"e").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locke") && text.contains(SELECTED)
+        });
+        master.write_all(b"\r").unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("/model gated/refresh98-locked") && !text.contains("Autocomplete")
+        });
+    } else {
+        // The reload removed the open picker. The first Enter still belongs to it.
+        master.write_all(b"\rx").unwrap();
+        wait_for_fixture_frame(
+            &mut master,
+            home.path(),
+            mode,
+            "/model gated/refresh98-lockx",
+        );
+    }
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+
+    master.write_all(b"\x15").unwrap();
+    submit_model_query(&mut master, "fixture/other");
+    wait_for_fixture_frame(&mut master, home.path(), mode, "Model: other");
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal)
+            .unwrap()
+            .model_selection()
+            .unwrap()
+            .0,
+        "other",
+    );
+}
+
+fn model_catalog_refresh_uses_reloaded_openrouter_route_and_key() {
+    use serde_json::{Value, json};
+    use std::net::TcpListener;
+
+    const OLD_MODEL: &str = "openai/gpt-6.2-sol";
+    const NEW_MODEL: &str = "~openai/gpt-sol-latest";
+    const ANSWER: &str = "Reply from the reloaded route.";
+    let home = tempfile::tempdir().unwrap();
+    let loopback_listener = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        listener
+    };
+    let old_listener = loopback_listener();
+    let new_listener = loopback_listener();
+    let models_path = home.path().join("models.json");
+    let cache_path = home.path().join("openrouter-models.json");
+    let write_profiles = |listener: &TcpListener, route: &str, key: &str| {
+        let base = format!("http://{}/{route}/v1", listener.local_addr().unwrap());
+        let profiles = json!({"providers":{"openrouter":{"baseUrl":base,"apiKey":key}}});
+        std::fs::write(&models_path, profiles.to_string()).unwrap();
+    };
+    let wait_for_request = |master: &mut File, listener: &TcpListener, request: &str, key: &str| {
+        let mut received = None;
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            request,
+            &mut Vec::new(),
+            |_| {
+                let (socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        return false;
+                    }
+                    Err(error) => panic!("waiting for {request}: {error}"),
+                };
+                prepare_gate(&socket);
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), request);
+                let mut authorization = None;
+                let mut length = 0;
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            authorization = Some(value.trim().to_owned());
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                assert_eq!(authorization, Some(format!("Bearer {key}")), "{request}");
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                received = Some((reader.into_inner(), body));
+                true
+            },
+            String::new,
+        );
+        received.unwrap()
+    };
+    let serve_catalog = |master: &mut File,
+                         listener: &TcpListener,
+                         route: &str,
+                         key: &str,
+                         model: &str| {
+        let request = format!("GET /{route}/v1/models/user HTTP/1.1");
+        let (mut socket, request_body) = wait_for_request(master, listener, &request, key);
+        assert!(request_body.is_empty());
+        let body = json!({"data":[{"id":model}]}).to_string();
+        write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        drop(socket);
+        output_until(master, |_| {
+            std::fs::read(&cache_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|cache| cache["models"] == json!({(model):{}}))
+        });
+    };
+
+    write_profiles(&old_listener, "old", "fixture-old");
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "openrouter",
+                "--model",
+                OLD_MODEL,
+                "--thinking",
+                "off",
+            ]),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+    serve_catalog(&mut master, &old_listener, "old", "fixture-old", OLD_MODEL);
+
+    write_profiles(&new_listener, "new", "fixture-new");
+    master.write_all(b"/reload\r").unwrap();
+    output_until(&mut master, |text| {
+        text.contains("Provider credentials reloaded")
+    });
+
+    // Send on the current model before /model can reload the profiles itself.
+    master
+        .write_all(b"Check the reloaded connection\r")
+        .unwrap();
+    let (mut socket, body) = wait_for_request(
+        &mut master,
+        &new_listener,
+        "POST /new/v1/chat/completions HTTP/1.1",
+        "fixture-new",
+    );
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["model"], OLD_MODEL);
+    let delta = json!({"choices":[{"index":0,"delta":{"content":ANSWER},"finish_reason":null}]});
+    let done = json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+    let body = format!("data: {delta}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+    write!(
+        socket,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    drop(socket);
+    let mut answer_visible = false;
+    wait_for_synchronized_frame(
+        &mut master,
+        &mut Vec::new(),
+        "completed reply from the reloaded route",
+        |frame| {
+            let frame = completion_terminal_text(frame);
+            answer_visible |= frame.contains(ANSWER);
+            answer_visible && !frame.contains("Escで取消")
+        },
+    );
+
+    // This model is absent from the old account cache. Its exact selection
+    // must succeed before the new account has returned its catalog.
+    submit_model_query(&mut master, &format!("openrouter/{NEW_MODEL}"));
+    output_until(&mut master, |text| {
+        text.contains(&format!("Model: {NEW_MODEL}"))
+    });
+    serve_catalog(&mut master, &new_listener, "new", "fixture-new", NEW_MODEL);
+}
+
+fn model_argument_completion_refreshes_while_relay_discovery_finishes() {
+    use serde_json::json;
+
+    let home = tempfile::tempdir().unwrap();
+    let journal = home.path().join("session.jsonl");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+    let profiles = json!({"providers":{
+        "ollama":{"baseUrl":"http://127.0.0.1:0/v1"},
+        "openrouter":{"baseUrl":endpoint, "apiKey":"fixture-key"},
+        "fixture":{
+            "api":"openai-completions", "baseUrl":"http://127.0.0.1:0/v1",
+            "models":[
+                {"id":"initial"},
+                {"id":"vendor/decoy", "name":"refresh9 decoy"},
+                {"id":"vendor/first", "name":"refresh98 display", "label":"Shared label", "rank":10},
+                {"id":"vendor/pinned:high", "name":"refresh98 display", "label":"Shared label", "rank":12}
+            ]
+        }
+    }});
+    std::fs::write(home.path().join("models.json"), profiles.to_string()).unwrap();
+
+    let accept_get = |master: &mut File, route: &str| {
+        let mut received = None;
+        read_terminal_output_until(
+            master,
+            Duration::from_secs(10),
+            route,
+            &mut Vec::new(),
+            |_| match listener.accept() {
+                Ok((socket, _)) => {
+                    received = Some(socket);
+                    true
+                }
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    false
+                }
+                Err(error) => panic!("expected GET {route}: {error}"),
+            },
+            String::new,
+        );
+        let socket = received.expect("expected a catalog request");
+        prepare_gate(&socket);
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line.trim_end(), format!("GET {route} HTTP/1.1"));
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        reader.into_inner()
+    };
+    let reply = |mut socket: std::net::TcpStream, status: &str, body: &str| {
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    };
+    let (mut master, _slave, _process) = spawn_child_pty(
+        Command::new(env!("CARGO_BIN_EXE_pi"))
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PI_RS_HOME", home.path())
+            .env("TERM", "xterm-256color")
+            // Account refresh needs online mode. Route every non-fixture request
+            // to a closed loopback port, including credential metadata traffic.
+            .env("HTTP_PROXY", "http://127.0.0.1:0")
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .env("ALL_PROXY", "http://127.0.0.1:0")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--tui-mode",
+                "regular",
+                "--provider",
+                "fixture",
+                "--model",
+                "initial",
+                "--session",
+            ])
+            .arg(&journal),
+    );
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Enter to send");
+
+    // Startup on fixture leaves OpenRouter alone. An explicit model command
+    // prepares the account cache before the next command exercises relay fallback.
+    submit_model_query(&mut master, "fixture/vendor/decoy");
+    reply(
+        accept_get(&mut master, "/v1/models/user"),
+        "200 OK",
+        r#"{"data":[{"id":"openai/gpt-6.2-sol"}]}"#,
+    );
+    // The parent publishes the account cache on its UI thread. Drain the
+    // selection redraws so bounded PTYs cannot block that thread.
+    let cache = home.path().join("openrouter-models.json");
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "account catalog publication",
+        |_| cache.is_file(),
+        String::new,
+    );
+
+    submit_model_query(&mut master, "fixture/initial");
+    wait_for_fixture_frame(&mut master, home.path(), "regular", "Model: initial");
+    let initial = pi_rs::Session::snapshot(&journal).unwrap().records().len();
+    reply(
+        accept_get(&mut master, "/v1/models/user"),
+        "404 Not Found",
+        "{}",
+    );
+    let relay = accept_get(&mut master, "/v1/models");
+
+    master.write_all(b"/model refresh9").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh9") && text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"8").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/first")
+            && text.contains("Shared label")
+            && !text.contains("fixture/vendor/decoy")
+    });
+    master.write_all(b"\x1b[B").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "› fixture/vendor/pinned:high",
+    );
+
+    reply(relay, "200 OK", r#"{"data":[{"id":"~vendor/refresh98"}]}"#);
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model refresh98")
+            && text.contains("› fixture/vendor/pinned:high")
+            && text.contains("openrouter/~vendor/refresh98")
+    });
+    master.write_all(b"\r").unwrap();
+    wait_for_widget_frame(&mut master, |frame| {
+        let text = completion_terminal_text(frame);
+        text.contains("/model fixture/vendor/pinned:high") && !text.contains("Autocomplete")
+    });
+    assert_eq!(
+        pi_rs::Session::snapshot(&journal).unwrap().records().len(),
+        initial,
+    );
+    master.write_all(b"\r").unwrap();
+    wait_for_fixture_frame(
+        &mut master,
+        home.path(),
+        "regular",
+        "Model: vendor/pinned:high",
+    );
+    let session = pi_rs::Session::snapshot(&journal).unwrap();
+    assert_eq!(session.model_provider(), Some("fixture"));
+    assert_eq!(session.model_selection().unwrap().0, "vendor/pinned:high");
 }
 
 fn start_theme_extension(root: &std::path::Path, args: &[&str], handler: &str) -> (File, Process) {
@@ -8672,6 +9357,11 @@ fn start_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process) {
+    let executable = write_autocomplete_fixture(root, scenario);
+    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+}
+
+fn write_autocomplete_fixture(root: &std::path::Path, scenario: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
 
     let executable = root.join(scenario);
@@ -8686,7 +9376,7 @@ fn start_autocomplete_fixture(
     )
     .unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
-    start_ui_extension_executable(root, &["--tui-mode", mode], &executable, deadlines)
+    executable
 }
 
 fn start_gated_autocomplete(
@@ -8703,6 +9393,13 @@ fn start_gated_autocomplete_fixture(
     scenario: &str,
     deadlines: &str,
 ) -> (File, Process, std::net::TcpListener) {
+    let listener = autocomplete_callback_gate(root);
+    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
+    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
+    (master, process, listener)
+}
+
+fn autocomplete_callback_gate(root: &std::path::Path) -> std::net::TcpListener {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     std::fs::write(
@@ -8710,9 +9407,7 @@ fn start_gated_autocomplete_fixture(
         listener.local_addr().unwrap().port().to_string(),
     )
     .unwrap();
-    let (mut master, process) = start_autocomplete_fixture(root, mode, scenario, deadlines);
-    wait_for_fixture_frame(&mut master, root, mode, "Dynamic completion ready");
-    (master, process, listener)
+    listener
 }
 
 fn wait_for_autocomplete_callback(
@@ -8815,6 +9510,172 @@ fn forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes
         });
         master.write_all(b"\r!").unwrap();
         wait_for_fixture_frame(&mut master, root.path(), mode, "report.txt !");
+    }
+}
+
+fn wait_for_cancelled_autocomplete(
+    master: &mut File,
+    mut socket: std::net::TcpStream,
+    reason: &str,
+) {
+    // The terminal has to finish writing the previous frame before it can handle
+    // the cancelling key. Require EOF from the blocked callback while draining it.
+    socket.set_nonblocking(true).unwrap();
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(5),
+        reason,
+        &mut Vec::new(),
+        |_| match socket.read(&mut [0]) {
+            Ok(0) => true,
+            Ok(n) => panic!("expected EOF from the cancelled callback, received {n} bytes"),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                false
+            }
+            Err(error) => panic!("waiting for callback cancellation: {error}"),
+        },
+        String::new,
+    );
+}
+
+fn editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes() {
+    for mode in ["regular", "fullscreen"] {
+        let root = tempfile::tempdir().unwrap();
+        let (mut master, _process, gate) =
+            start_gated_autocomplete_fixture(root.path(), mode, "model-refresh", "success");
+
+        master.write_all(b"\x1b[200~/model fres\x1b[201~h").unwrap();
+        let _first_lookup = wait_for_autocomplete_callback(&gate, mode, &mut master);
+        master
+            .write_all(b"\x03\x1b[200~new draft\x1b[201~")
+            .unwrap();
+        wait_for_widget_frame(&mut master, |frame| {
+            let text = completion_terminal_text(frame);
+            text.contains("new draft") && !text.contains("/model fresh")
+        });
+
+        for cancel in [b"\x03", b"\x1b"] {
+            master
+                .write_all(b"\x15\x1b[200~/model f\x1b[201~i")
+                .unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            master.write_all(cancel).unwrap();
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model fix!") && !text.contains("Autocomplete")
+            });
+        }
+    }
+}
+
+fn model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    for mode in ["regular", "fullscreen"] {
+        for cancel in [b"\x03", b"\x1b"] {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("home");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(home.join("settings.json"), br#"{"theme":"dark"}"#).unwrap();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            server.set_nonblocking(true).unwrap();
+            let endpoint = format!("http://{}/v1", server.local_addr().unwrap());
+            std::fs::write(
+                home.join("models.json"),
+                json!({"providers":{"openrouter":{"baseUrl":endpoint,"apiKey":"fixture"}}})
+                    .to_string(),
+            )
+            .unwrap();
+            let gate = autocomplete_callback_gate(root.path());
+            let extension = write_autocomplete_fixture(root.path(), "model-refresh");
+            let (mut master, slave, mut process) = spawn_child_pty(
+                terminal_fixture_command(root.path(), "success")
+                    .env("HOME", &home)
+                    .env("PI_RS_HOME", &home)
+                    .env("TERM", "xterm-256color")
+                    .env("http_proxy", "http://127.0.0.1:0")
+                    .env("https_proxy", "http://127.0.0.1:0")
+                    .env("all_proxy", "http://127.0.0.1:0")
+                    .env("no_proxy", "127.0.0.1")
+                    .env("AWS_EC2_METADATA_DISABLED", "true")
+                    .env_remove("OPENROUTER_API_KEY")
+                    .args(["--no-trust", "--no-mcp", "--tui-mode", mode])
+                    .args([
+                        "--provider",
+                        "openrouter",
+                        "--model",
+                        MODEL,
+                        "--thinking",
+                        "off",
+                    ])
+                    .arg("--extension")
+                    .arg(extension),
+            );
+            send_primary_device_attributes(&mut master, &slave, || {
+                assert!(process.0.try_wait().unwrap().is_none());
+            });
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Dynamic completion ready");
+
+            master.write_all(b"start a held response\r").unwrap();
+            let (mut catalog, mut stream) =
+                accept_openrouter_catalog_and_chat(&server, &mut master);
+            stream.write_all(concat!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Held response started.\"},\"finish_reason\":null}]}\n\n",
+            ).as_bytes()).unwrap();
+            wait_for_fixture_frame(&mut master, root.path(), mode, "Held response started.");
+
+            master.write_all(b"\x1b[200~/model  f\x1b[201~i").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fi") && text.contains("› Model fixture choice")
+            });
+            master.write_all(b"x").unwrap();
+            let edit = wait_for_autocomplete_callback(&gate, mode, &mut master);
+
+            // Publishing the startup account catalog replaces the outstanding edit lookup.
+            let body = json!({"data":[{"id":MODEL}]}).to_string();
+            write!(
+                catalog,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            )
+            .unwrap();
+            drop(catalog);
+            let refresh = wait_for_autocomplete_callback(&gate, mode, &mut master);
+            wait_for_cancelled_autocomplete(&mut master, edit, &format!("{mode}: edit request"));
+
+            master.write_all(cancel).unwrap();
+            wait_for_cancelled_autocomplete(&mut master, refresh, &format!("{mode}: {cancel:?}"));
+            master.write_all(b"\x1b[200~!\x1b[201~").unwrap();
+            wait_for_widget_frame(&mut master, |frame| {
+                let text = completion_terminal_text(frame);
+                text.contains("/model  fix!") && !text.contains("Autocomplete")
+            });
+
+            stream.write_all(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" Response continued after cancel.\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ).as_bytes()).unwrap();
+            drop(stream);
+            wait_for_fixture_frame(
+                &mut master,
+                root.path(),
+                mode,
+                "Response continued after cancel.",
+            );
+        }
     }
 }
 
@@ -10245,7 +11106,7 @@ elif event['type'] == 'model_select':
         serde_json::from_slice(&std::fs::read(root.path().join("home/settings.json")).unwrap())
             .unwrap();
     assert_eq!(settings["theme"], "light");
-    master.write_all(b"/model ollama/alternate\r").unwrap();
+    submit_model_query(&mut master, "ollama/alternate");
     output_until_with_timeout(&mut master, Duration::from_secs(5), |text| {
         assert!(!text.contains("timed out"), "{text}");
         text.contains("Model callback finished with dark theme")
@@ -10562,7 +11423,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
                 })
             );
             assert!(received.try_recv().is_err());
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
             std::fs::write(root.path().join("release-before-agent-start"), b"").unwrap();
         }
@@ -10685,7 +11546,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
             || "stream is held open by the model fixture".into(),
         );
         if model_switch == ImageModelSwitch::FollowUp {
-            master.write_all(b"/model ollama/wide\r").unwrap();
+            submit_model_query(&mut master, "ollama/wide");
             wait_for_fixture_frame(&mut master, root.path(), mode, "Model: wide");
         }
         if switch_model {
@@ -11237,7 +12098,7 @@ elif event['type'] == 'model_select':
         output_until(&mut master, |text| {
             text.contains("Widget progress 76 light")
         });
-        master.write_all(b"/model ollama/alternate\r").unwrap();
+        submit_model_query(&mut master, "ollama/alternate");
         output_until(&mut master, |text| text.contains("Static replacement"));
     }
 }
@@ -12421,6 +13282,159 @@ fn check_setting_cycle(
         master.write_all(label.as_bytes()).unwrap();
         output_until(&mut master, |text| settings_row_shows(text, label, "7"));
     }
+}
+
+fn accept_openrouter_catalog_and_chat(
+    listener: &std::net::TcpListener,
+    master: &mut File,
+) -> (std::net::TcpStream, std::net::TcpStream) {
+    let mut catalog = None;
+    let mut stream = None;
+    // A full PTY can otherwise block the next redraw before the provider starts.
+    read_terminal_output_until(
+        master,
+        Duration::from_secs(10),
+        "startup catalog and chat requests",
+        &mut Vec::new(),
+        |_| {
+            let (socket, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(error)
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+                {
+                    return false;
+                }
+                Err(error) => panic!("waiting for startup catalog and chat requests: {error}"),
+            };
+            prepare_gate(&socket);
+            let mut reader = BufReader::new(socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                assert_ne!(reader.read_line(&mut header).unwrap(), 0);
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            match request.trim_end() {
+                "GET /v1/models/user HTTP/1.1" => {
+                    assert!(catalog.replace(reader.into_inner()).is_none());
+                }
+                "POST /v1/chat/completions HTTP/1.1" => {
+                    assert!(stream.replace(reader.into_inner()).is_none());
+                }
+                _ => panic!("unexpected request: {request}"),
+            }
+            catalog.is_some() && stream.is_some()
+        },
+        String::new,
+    );
+    (catalog.unwrap(), stream.unwrap())
+}
+
+fn startup_openrouter_refresh_preserves_streaming_queues() {
+    use serde_json::json;
+
+    const MODEL: &str = "openai/gpt-6.2-sol";
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home");
+    let journal = root.path().join("session.jsonl");
+    std::fs::create_dir(&home).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::fs::write(
+        home.join("models.json"),
+        json!({"providers":{"openrouter":{"baseUrl":format!("{base}/v1"),"apiKey":"fixture"}}})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("keybindings.json"),
+        br#"{"app.message.followUp":"ctrl+q"}"#,
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", &home)
+        .env("TERM", "xterm-256color")
+        .env("HTTP_PROXY", &base)
+        .env("HTTPS_PROXY", &base)
+        .env("NO_PROXY", "127.0.0.1")
+        .args(["--no-trust", "--no-mcp", "--no-extensions", "--session"])
+        .arg(&journal)
+        .args([
+            "--tui-mode",
+            "regular",
+            "--provider",
+            "openrouter",
+            "--model",
+            MODEL,
+        ]);
+    let (mut master, _process) = spawn_capability_test_terminal(&mut command);
+    output_until(&mut master, |text| text.contains("Enter to send"));
+    master.write_all(b"start a held response\r").unwrap();
+
+    let (mut catalog, mut stream) = accept_openrouter_catalog_and_chat(&listener, &mut master);
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"held-stream-marker\"},\"finish_reason\":null}]}\n\n").unwrap();
+    output_until(&mut master, |text| text.contains("held-stream-marker"));
+
+    let body = json!({"data":[{"id":MODEL,"top_provider":{"max_completion_tokens":768}}]});
+    let body = body.to_string();
+    write!(
+        catalog,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
+    .unwrap();
+    drop(catalog);
+
+    // The parent commits the cache and updates its profiles in the same loop iteration.
+    let cache = home.join("openrouter-models.json");
+    read_terminal_until(
+        &mut master,
+        Duration::from_secs(5),
+        "startup catalog publication",
+        |text| {
+            assert!(
+                !text.contains("cannot redirect controls for an active session"),
+                "{text}"
+            );
+            cache.is_file()
+        },
+        String::new,
+    );
+
+    master.write_all(b"queued steering\r").unwrap();
+    master.write_all(b"queued follow-up\x11").unwrap();
+    output_until(&mut master, |text| {
+        assert!(
+            !text.contains("cannot redirect controls for an active session"),
+            "{text}"
+        );
+        pi_rs::Session::snapshot(&journal).is_ok_and(|session| {
+            let queued = session.queued_inputs();
+            [
+                (pi_rs::InputKind::Steer, "queued steering"),
+                (pi_rs::InputKind::FollowUp, "queued follow-up"),
+            ]
+            .into_iter()
+            .all(|(kind, text)| {
+                queued
+                    .iter()
+                    .any(|message| message.input.kind == kind && message.input.content == text)
+            })
+        })
+    });
+    // Keep the first response open until both inputs reached the same session's queue.
+    drop(stream);
 }
 
 fn settings_stays_open_after_changes_and_editor_cancel() {
@@ -14933,7 +15947,11 @@ request = json.load(sys.stdin)
 if request['type'] == 'describe':
     result = {'id':'slow-transition', 'dependencies':[], 'commands':[], 'tools':[], 'session_transition_hook':True}
 elif request['type'] == 'before_session_transition':
-    with open(os.path.join(os.environ['PI_RS_HOME'], 'transition-started'), 'w') as f: f.write(str(os.getpid()))
+    # The PTY driver reads the PID as soon as the marker exists.
+    marker = os.path.join(os.environ['PI_RS_HOME'], 'transition-started')
+    with open(marker + '.tmp', 'w') as f:
+        f.write(str(os.getpid()))
+    os.replace(marker + '.tmp', marker)
     time.sleep(30)
     result = False
 else:
@@ -15577,6 +16595,303 @@ fn vertex_login_saves_service_account_configuration() {
     );
 }
 
+fn external_editor_replays_the_fullscreen_transcript_once_per_launch() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let history_marker = regex::Regex::new(r"history-\d{2}").unwrap();
+    for mode in ["fullscreen", "regular"] {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let editor = root.path().join("editor");
+        let release = root.path().join("release-editor");
+        let session = root.path().join("session.jsonl");
+        let messages: Vec<_> = (0..24).map(|index| format!("history-{index:02}")).collect();
+        // Leave more replay output than the PTY can buffer so the test can
+        // stop draining after the purge, before the editor can start.
+        let replay_filler = "\n\nOutput from replay fixture.".repeat(32);
+        let events = std::iter::once(pi_rs::Event::Created {
+            session_id: uuid::Uuid::new_v4(),
+        })
+        .chain(messages.iter().enumerate().map(|(index, message)| {
+            let filler = if mode == "fullscreen" && index + 1 < messages.len() {
+                replay_filler.as_str()
+            } else {
+                ""
+            };
+            if index % 2 == 0 {
+                pi_rs::Event::User {
+                    content: format!("{message}{filler}"),
+                    input_id: None,
+                }
+            } else {
+                pi_rs::Event::Assistant {
+                    content: format!("**{message}**{filler}"),
+                    invocations: vec![],
+                    request_id: None,
+                    usage: None,
+                }
+            }
+        }));
+        let records = events.zip(1..).map(|(event, id)| pi_rs::Record {
+            id,
+            parent: (id > 1).then_some(id - 1),
+            run_id: None,
+            version: 3,
+            timestamp: None,
+            event,
+        });
+        pi_rs::Session::from_records(records.collect())
+            .unwrap()
+            .export_jsonl(&session)
+            .unwrap();
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("settings.json"),
+            r#"{"theme":"dark","quietStartup":true,"terminal":{"trueColor":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &editor,
+            r#"#!/bin/sh
+printf 'EDITOR_READY\n'
+attempt=0
+while [ "$attempt" -lt 200 ]; do
+    if [ -f release-editor ]; then
+        action=$(cat release-editor)
+        rm release-editor
+        if [ "$action" = cancel ]; then
+            printf 'DISCARDED_DRAFT\n' > "$1"
+            exit 130
+        fi
+        if [ "$action" = read ]; then
+            IFS= read -r input || exit 1
+            printf '%s\n' "$input" > editor-input
+        fi
+        printf 'EDITED_DRAFT\n' > "$1"
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    sleep .05
+done
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+        command
+            .current_dir(root.path())
+            .env("PI_RS_HOME", &home)
+            .env("VISUAL", &editor)
+            .env_remove("NO_COLOR")
+            .env("TERM", "xterm-256color")
+            .args([
+                "--no-trust",
+                "--no-mcp",
+                "--no-extensions",
+                "--offline",
+                "--model",
+                "fixture",
+                "--tui-mode",
+                mode,
+                "--session",
+            ])
+            .arg(session);
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        set_fixture_intro_seen(&command).unwrap();
+        let (master, terminal, child) = spawn_pty_child(&mut command, 12, 76);
+        drop(command);
+        // Release both PTY ends before waiting for the session leader. macOS
+        // can wait for pending terminal output during process teardown.
+        let mut process = BoundedProcess {
+            child,
+            master: Some(master),
+        };
+        let slave = terminal;
+        let master = process.master.as_mut().unwrap();
+        let tty_modes = || {
+            let mut modes = std::mem::MaybeUninit::<libc::termios>::uninit();
+            assert_eq!(
+                unsafe { libc::tcgetattr(slave.as_raw_fd(), modes.as_mut_ptr()) },
+                0
+            );
+            unsafe { modes.assume_init() }
+        };
+        let assert_full_history = |text: &str| {
+            let plain = strip_sgr(text);
+            assert!(
+                history_marker
+                    .find_iter(&plain)
+                    .map(|matched| matched.as_str())
+                    .eq(messages.iter().map(String::as_str)),
+                "unexpected transcript markers: {:?}",
+                history_marker.find_iter(&plain).collect::<Vec<_>>()
+            );
+        };
+        let assert_regular_update = |text: &str| {
+            if let Some((_, restored)) = text.rsplit_once("\x1b[3J") {
+                assert_full_history(restored);
+            } else {
+                // Without a purge the existing transcript is still in scrollback.
+                assert!(!history_marker.is_match(&strip_sgr(text)), "{text:?}");
+            }
+        };
+
+        output_until(master, |text| {
+            if !text.contains("history-23") {
+                return false;
+            }
+            if mode == "regular" {
+                let initial = text.rsplit("\x1b[3J").next().unwrap();
+                assert_full_history(initial);
+            }
+            true
+        });
+        master.write_all(b"ORIGINAL_DRAFT").unwrap();
+        output_until(master, |text| text.contains("ORIGINAL_DRAFT"));
+
+        let mut expected_draft = String::from("EDITED_DRAFT");
+        for action in ["save", "cancel", "missing"] {
+            if action == "missing" {
+                std::fs::remove_file(&editor).unwrap();
+            }
+            let fullscreen_save = mode == "fullscreen" && action == "save";
+            let open_editor: &[u8] = if fullscreen_save {
+                // Queue Ctrl+G and Enter together so the reader can decode
+                // both before the full-screen handoff.
+                b"\x07\r"
+            } else {
+                b"\x07"
+            };
+            master.write_all(open_editor).unwrap();
+            let mut output = Vec::new();
+
+            if mode == "fullscreen" && action != "missing" {
+                read_terminal_output_until(
+                    master,
+                    Duration::from_secs(10),
+                    "main-screen scrollback purge",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("\x1b[3J"),
+                    String::new,
+                );
+                let modes = tty_modes();
+                assert_eq!(modes.c_lflag & (libc::ECHO | libc::ICANON), 0);
+                assert_eq!(modes.c_oflag & libc::OPOST, 0);
+                master.write_all(b"PRIVATE_TYPEAHEAD\r").unwrap();
+            }
+
+            if action != "missing" {
+                read_terminal_output_until(
+                    master,
+                    Duration::from_secs(10),
+                    "external editor ready",
+                    &mut output,
+                    |output| String::from_utf8_lossy(output).contains("EDITOR_READY"),
+                    String::new,
+                );
+                let output = String::from_utf8_lossy(&output);
+                let (handoff, _) = output.split_once("EDITOR_READY").unwrap();
+                if mode == "fullscreen" {
+                    let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                    assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                    assert!(main_screen.contains("\x1b[48;2;"));
+                    assert!(main_screen.contains("\r\n"));
+                    assert!(!main_screen.contains("\r\r\n"));
+                    assert!(!main_screen.contains("_DRAFT"));
+                    assert!(!main_screen.contains("PRIVATE_TYPEAHEAD"));
+                    assert_full_history(main_screen);
+                } else {
+                    assert!(!handoff.contains("\x1b[?1049l"));
+                    assert!(!handoff.contains("\x1b[3J"));
+                    assert_regular_update(handoff);
+                }
+
+                let modes = tty_modes();
+                assert_eq!(
+                    modes.c_lflag & (libc::ECHO | libc::ICANON),
+                    libc::ECHO | libc::ICANON
+                );
+                assert_ne!(modes.c_oflag & libc::OPOST, 0);
+                let editor_action = if fullscreen_save {
+                    // This line must reach the editor after the replay probe was discarded.
+                    master.write_all(b"EDITOR_INPUT\n").unwrap();
+                    "read"
+                } else {
+                    action
+                };
+                // Publish the release atomically so the editor cannot read an empty file.
+                let ready = root.path().join("ready");
+                std::fs::write(&ready, editor_action).unwrap();
+                std::fs::rename(ready, &release).unwrap();
+            }
+
+            output_until(master, |text| {
+                let resumed = if mode == "fullscreen" {
+                    let Some((handoff, resumed)) = text.split_once("\x1b[?1049h") else {
+                        return false;
+                    };
+                    if action == "missing" {
+                        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+                        assert_eq!(main_screen.matches("\x1b[3J").count(), 1);
+                        assert_full_history(main_screen);
+                    }
+                    resumed
+                } else {
+                    text
+                };
+                assert!(!resumed.contains("PRIVATE_TYPEAHEAD"), "{resumed:?}");
+                completed_frame(resumed, |frame| {
+                    if !frame.contains(expected_draft.as_str())
+                        || (action == "missing" && !frame.contains("Failed to launch"))
+                    {
+                        return false;
+                    }
+                    assert!(!frame.contains("DISCARDED_DRAFT"), "{frame:?}");
+                    if mode == "regular" {
+                        assert_regular_update(frame);
+                    }
+                    true
+                })
+            });
+            if fullscreen_save {
+                assert_eq!(
+                    std::fs::read_to_string(root.path().join("editor-input")).unwrap(),
+                    "EDITOR_INPUT\n"
+                );
+                // The buffered Enter must not submit the edited draft. Fresh
+                // input after resume must still append to that draft.
+                master.write_all(b"-AFTER-SAVE").unwrap();
+                expected_draft.push_str("-AFTER-SAVE");
+                output_until(master, |text| {
+                    completed_frame(text, |frame| frame.contains(expected_draft.as_str()))
+                });
+            }
+            if mode == "fullscreen" && action == "cancel" {
+                // The cancelled editor did not read stdin. A fresh key must reach
+                // the existing draft without any of the replay probe.
+                master.write_all(b"-AFTER-CANCEL").unwrap();
+                expected_draft.push_str("-AFTER-CANCEL");
+                output_until(master, |text| {
+                    assert!(!text.contains("PRIVATE_TYPEAHEAD"), "{text:?}");
+                    text.contains(expected_draft.as_str())
+                });
+            }
+        }
+        assert_eq!(tty_modes().c_lflag & (libc::ECHO | libc::ICANON), 0);
+        master.write_all(b"-AFTER-FAILURE").unwrap();
+        expected_draft.push_str("-AFTER-FAILURE");
+        output_until(master, |text| text.contains(expected_draft.as_str()));
+    }
+}
+
 fn external_editor_ctrl_c_does_not_cancel_active_backend_shell() {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
@@ -15707,7 +17022,7 @@ else:
     frame = json.loads(sys.stdin.readline())
     assert frame['request']['type'] == 'invoke'
     print(json.dumps({'type':'ui','request':{
-        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'original','timeout':6000
+        'method':'editor','title':'EDIT EXTENSION DRAFT','prefill':'PRIVATE_FORM_VALUE','timeout':6000
     }}), flush=True)
     response = json.loads(sys.stdin.readline())
     pathlib.Path('ui-reply').write_text(json.dumps(response))
@@ -15862,6 +17177,8 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
             "--no-trust",
             "--no-mcp",
             "--offline",
+            "--tui-mode",
+            "fullscreen",
             "--model",
             "fixture",
             "--endpoint",
@@ -15893,7 +17210,18 @@ pathlib.Path('editor-end').write_text(line if line else 'disconnected')
     master.write_all(b"exercise editor fixture\r").unwrap();
     output_until(master, |text| text.contains("EDIT EXTENSION DRAFT"));
     master.write_all(&[7]).unwrap();
-    output_until(master, |text| text.contains("EDITOR READY 110x32"));
+    output_until(master, |text| {
+        let Some((handoff, _)) = text.split_once("EDITOR READY 110x32") else {
+            return false;
+        };
+        let (_, main_screen) = handoff.split_once("\x1b[?1049l").unwrap();
+        let (_, transcript) = main_screen.split_once("\x1b[3J").unwrap();
+        let plain = strip_sgr(transcript);
+        assert!(plain.contains("exercise editor fixture"), "{plain:?}");
+        assert!(!plain.contains("PRIVATE_FORM_VALUE"), "{plain:?}");
+        assert!(!plain.contains("EDIT EXTENSION DRAFT"), "{plain:?}");
+        true
+    });
     size.ws_row = 34;
     size.ws_col = 112;
     assert_eq!(
@@ -17266,6 +18594,10 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         malformed_models_json_warns_at_terminal_startup_and_reload,
         model_command_ranks_qualified_label_queries_and_keeps_literal_ids,
         model_command_preserves_qualified_literal_and_unlisted_routes,
+        model_argument_completion_inserts_before_submitting_in_both_modes,
+        model_argument_enter_after_credential_reload_keeps_the_draft,
+        model_argument_completion_refreshes_while_relay_discovery_finishes,
+        model_catalog_refresh_uses_reloaded_openrouter_route_and_key,
         terminal_color_and_hyperlink_capabilities_apply_at_startup_and_reload_in_both_modes,
         terminal_hyperlink_capabilities_reprobe_tmux_after_override,
         markdown_show_link_urls_redraws_saved_messages_in_both_modes,
@@ -17281,6 +18613,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         terminal_image_protocol_applies_at_startup_reload_and_resize_in_both_modes,
         terminal_image_protocol_switch_preserves_regular_scrollback_without_images,
         terminal_image_visibility_reflows_the_regular_screen_after_fullscreen_reload,
+        external_editor_replays_saved_images_once_on_the_main_screen,
         terminal_image_exit_replay_uses_settings_from_an_interrupted_reload,
         terminal_image_interrupt_during_reload_keeps_regular_transcript,
         initial_appearance_report_keeps_late_color_replies,
@@ -17296,6 +18629,8 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         native_dynamic_autocomplete_wraps_and_applies_in_both_terminal_modes,
         native_dynamic_autocomplete_accepts_input_around_apply_in_both_terminal_modes,
         native_dynamic_autocomplete_refreshes_suggestions_after_edit_in_both_terminal_modes,
+        editing_model_completion_keeps_cancel_keys_in_the_menu_in_both_modes,
+        model_catalog_restart_keeps_cancel_keys_out_of_the_draft_and_stream,
         forced_file_refresh_blocks_confirmations_until_the_latest_reply_in_both_modes,
         slash_path_refresh_blocks_quit_in_both_modes,
         nonforced_delegated_absolute_file_stays_in_the_editor_in_both_modes,
@@ -17351,6 +18686,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         fork_picker_uses_original_imported_messages_across_branches,
         settings_live_wheel_speed_resets_when_forking_or_cloning,
         settings_switching_into_fullscreen_reapplies_project_wheel_speed,
+        startup_openrouter_refresh_preserves_streaming_queues,
         settings_stays_open_after_changes_and_editor_cancel,
         resize_and_suspend_preserve_input_and_restore_terminal,
         external_suspend_restores_the_terminal_and_preserves_the_draft,
@@ -17376,6 +18712,7 @@ pub(super) fn cases() -> Vec<super::terminal_runner::Case> {
         bedrock_login_selects_profile_chain_and_logout,
         tree_navigation_during_streaming_restores_the_queue_before_checkout,
         vertex_login_saves_service_account_configuration,
+        external_editor_replays_the_fullscreen_transcript_once_per_launch,
         external_editor_ctrl_c_does_not_cancel_active_backend_shell,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         extension_editor_timeout_disconnects_reparented_terminal_reader,

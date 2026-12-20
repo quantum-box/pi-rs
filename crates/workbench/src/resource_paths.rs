@@ -1,5 +1,5 @@
 //! Resource discovery keeps user and trusted-project paths in their own scopes.
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use pi_rs::{Error, Result, trim_ecmascript_whitespace};
@@ -165,6 +165,76 @@ pub fn builtin_enabled(args: &Cli, name: &str) -> Result<bool> {
     }
     Ok(enabled)
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct TopLevelExtensionOrigin {
+    pub source: &'static str,
+    pub scope: &'static str,
+}
+
+#[derive(Default)]
+struct TopLevelExtensions {
+    by_spelling: BTreeMap<PathBuf, usize>,
+    entries: Vec<(PathBuf, PathBuf, TopLevelExtensionOrigin)>,
+}
+
+impl TopLevelExtensions {
+    fn record(
+        &mut self,
+        enabled: &[PathBuf],
+        spellings: Vec<(PathBuf, PathBuf)>,
+        origin: TopLevelExtensionOrigin,
+    ) {
+        if spellings.is_empty() {
+            return;
+        }
+        let enabled: HashSet<_> = enabled.iter().map(PathBuf::as_path).collect();
+        for (path, spelling) in spellings {
+            if enabled.contains(path.as_path()) {
+                let index = self.entries.len();
+                let prior = self.by_spelling.entry(spelling.clone()).or_insert(index);
+                // Settings entries with the same spelling precede discovery in either scope.
+                if let Some((_, _, prior_origin)) = self.entries.get(*prior)
+                    && (origin.source == "auto", origin.scope == "user")
+                        < (prior_origin.source == "auto", prior_origin.scope == "user")
+                {
+                    *prior = index;
+                }
+                self.entries.push((path, spelling, origin));
+            }
+        }
+    }
+
+    fn append_winners(
+        self,
+        paths: &mut Vec<PathBuf>,
+        package_spellings: &BTreeMap<PathBuf, &Path>,
+    ) -> BTreeMap<PathBuf, (PathBuf, TopLevelExtensionOrigin)> {
+        let Self {
+            by_spelling,
+            entries,
+        } = self;
+        let mut winners = BTreeMap::new();
+        let additions = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (path, spelling, origin))| {
+                if let Some(&package_spelling) = package_spellings.get(&path) {
+                    // A package claims its exact spelling. A surviving alias keeps its
+                    // own position in the project settings, project discovery, user
+                    // settings, user discovery order.
+                    if spelling.as_path() == package_spelling || by_spelling[&spelling] != index {
+                        return None;
+                    }
+                    winners.entry(path.clone()).or_insert((spelling, origin));
+                }
+                Some(path)
+            });
+        append_with_selection(paths, additions, |_, _| {});
+        winners
+    }
+}
+
 pub(super) fn resolve(
     args: &Cli,
     kind: Kind,
@@ -172,8 +242,31 @@ pub(super) fn resolve(
     explicit: &[ExplicitPath],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PathBuf>> {
+    resolve_with_package_selection(
+        args,
+        kind,
+        (packaged, &BTreeMap::new()),
+        explicit,
+        warnings,
+        |_, _, _| {},
+    )
+}
+
+pub(super) fn resolve_with_package_selection(
+    args: &Cli,
+    kind: Kind,
+    (packaged, package_origins): (
+        &[PathBuf],
+        &BTreeMap<PathBuf, packages::PackageCommandOrigin>,
+    ),
+    explicit: &[ExplicitPath],
+    warnings: &mut Vec<String>,
+    mut selected_package: impl FnMut(&Path, &Path, Option<TopLevelExtensionOrigin>),
+) -> Result<Vec<PathBuf>> {
     let workspace = args.workspace.canonicalize()?;
+    let spelling_workspace = extension_spelling_base(kind, &args.workspace, &workspace);
     let mut paths = Vec::new();
+    let mut explicit_spellings = BTreeMap::new();
     for input in explicit {
         let selected = match input {
             ExplicitPath::Cli(value) => {
@@ -225,6 +318,12 @@ pub(super) fn resolve(
             append(&mut paths, vec![path.to_owned()]);
             continue;
         }
+        let spelling_roots = match (input, &spelling_workspace) {
+            (ExplicitPath::Cli(value), Some(base)) => cli_input(base, value)
+                .ok()
+                .and_then(|spelling| selected.extension_spelling_roots(spelling)),
+            _ => None,
+        };
         let mut found = match selected {
             SelectedPath::Glob(pattern) => expand_glob(&pattern, kind, Origin::Cli, warnings)?,
             SelectedPath::Literal(path) => collect(&path, kind, true, warnings)?,
@@ -234,6 +333,9 @@ pub(super) fn resolve(
                 *path = path.canonicalize()?;
             }
             found.sort_unstable();
+        }
+        for (path, spelling) in canonicalize_extensions(kind, &mut found, spelling_roots)? {
+            explicit_spellings.entry(path).or_insert(spelling);
         }
         append(&mut paths, found);
     }
@@ -246,6 +348,7 @@ pub(super) fn resolve(
     } else {
         Vec::new()
     };
+    let mut top_level_extensions = TopLevelExtensions::default();
     let mut layers = args.settings.resource_layers(kind.key())?;
     let project = workspace.join(".pi");
     let project = project.canonicalize().unwrap_or(project);
@@ -254,13 +357,21 @@ pub(super) fn resolve(
             .iter()
             .any(|(base, _)| base.canonicalize().as_ref().unwrap_or(base) == &project)
     {
-        layers.push((project, Vec::new()));
+        let base = if kind == Kind::Extension {
+            args.workspace.join(".pi")
+        } else {
+            project
+        };
+        layers.push((base, Vec::new()));
     }
     let mut seen_prompts = Vec::new();
     // An excluded theme still wins against aliases from lower-priority sources.
     let mut seen_themes = HashSet::new();
-    for (layer_index, (base, entries)) in layers.into_iter().enumerate().rev() {
-        let base = base.canonicalize().unwrap_or(base);
+    for (layer_index, (settings_base, entries)) in layers.into_iter().enumerate().rev() {
+        let base = settings_base
+            .canonicalize()
+            .unwrap_or_else(|_| settings_base.clone());
+        let spelling_base = extension_spelling_base(kind, &settings_base, &base);
         let entries: Vec<_> = entries
             .into_iter()
             .filter(|entry| {
@@ -275,13 +386,14 @@ pub(super) fn resolve(
             .collect();
         packages::validate_patterns(&patterns)?;
         let mut configured = Vec::new();
+        let mut configured_spellings = Vec::new();
         for entry in entries
             .iter()
             .filter(|entry| !entry.starts_with(['+', '-', '!']))
         {
             let selected = configured_input(&base, entry)?.select(Origin::Settings, kind);
             let path = selected.path();
-            let found = match &selected {
+            let mut found = match &selected {
                 SelectedPath::Glob(pattern) => {
                     expand_glob(pattern, kind, Origin::Settings, warnings)?
                 }
@@ -295,6 +407,11 @@ pub(super) fn resolve(
             if found.is_empty() && (matches!(&selected, SelectedPath::Glob(_)) || !path.exists()) {
                 warnings.push(format!("Resource {} was not found", path.display()));
             }
+            let spelling_roots = spelling_base
+                .as_deref()
+                .and_then(|base| configured_input(base, entry).ok())
+                .and_then(|spelling| selected.extension_spelling_roots(spelling));
+            configured_spellings.extend(canonicalize_extensions(kind, &mut found, spelling_roots)?);
             if kind == Kind::Theme {
                 // Match settings against the discovered spelling. Use the real
                 // path for precedence and pass it to the theme loader.
@@ -324,7 +441,19 @@ pub(super) fn resolve(
         } else if kind != Kind::Theme && !patterns.is_empty() {
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
-        append(&mut paths, configured);
+        let scope = if layer_index == 0 { "user" } else { "project" };
+        if kind == Kind::Extension {
+            top_level_extensions.record(
+                &configured,
+                configured_spellings,
+                TopLevelExtensionOrigin {
+                    source: "local",
+                    scope,
+                },
+            );
+        } else {
+            append(&mut paths, configured);
+        }
         let mut roots = vec![(base.join(kind.key()), base.clone())];
         if kind == Kind::Skill {
             if layer_index == 0 {
@@ -345,11 +474,15 @@ pub(super) fn resolve(
                 .filter(|entry| entry.starts_with(['+', '-', '!']))
                 .cloned(),
         );
-        for (root, scope) in roots {
+        for (root, filter_base) in roots {
             let mut discovered = match kind {
                 Kind::Prompt | Kind::Theme => auto_resources(&root, kind, warnings)?,
                 _ => collect(&root, kind, false, warnings)?,
             };
+            let spelling_roots = spelling_base
+                .as_ref()
+                .map(|base| (root.clone(), base.join(kind.key())));
+            let spellings = canonicalize_extensions(kind, &mut discovered, spelling_roots)?;
             discovered.retain(|path| {
                 if kind == Kind::Prompt {
                     let previous = seen_prompts.len();
@@ -359,20 +492,58 @@ pub(super) fn resolve(
                     }
                 }
                 (kind != Kind::Theme || seen_themes.insert(path_key(path)))
-                    && packages::selected(path, &scope, &overrides)
+                    && packages::selected(path, &filter_base, &overrides)
             });
-            append(&mut paths, discovered);
+            if kind == Kind::Extension {
+                top_level_extensions.record(
+                    &discovered,
+                    spellings,
+                    TopLevelExtensionOrigin {
+                        source: "auto",
+                        scope,
+                    },
+                );
+            } else {
+                append(&mut paths, discovered);
+            }
         }
     }
-    append(
+    let package_spellings = package_origins
+        .iter()
+        .filter(|(path, _)| path.is_file())
+        .map(|(path, entry)| (path_key(path), dunce::simplified(&entry.spelling)))
+        .collect();
+    let top_level_winners = top_level_extensions.append_winners(&mut paths, &package_spellings);
+
+    // Exact spelling matches that belong to a package load here, after the
+    // top-level winners. Explicit paths already occupy their CLI positions.
+    append_with_selection(
         &mut paths,
         packaged
             .iter()
             .filter(|path| {
                 path.is_file() && (kind != Kind::Theme || !seen_themes.contains(&path_key(path)))
             })
-            .cloned()
-            .collect(),
+            .cloned(),
+        |load_path, package_path| {
+            let package_spelling = package_origins
+                .get(package_path)
+                .map(|entry| dunce::simplified(&entry.spelling));
+            let top_level = top_level_winners
+                .get(load_path)
+                .map(|(spelling, origin)| (spelling.as_path(), *origin));
+            let settings_spelling = top_level.map(|(path, _)| path).or(package_spelling);
+            let origin = match (explicit_spellings.get(load_path), settings_spelling) {
+                (Some(explicit), Some(settings)) if explicit.as_path() != settings => {
+                    Some(TopLevelExtensionOrigin {
+                        source: "cli",
+                        scope: "temporary",
+                    })
+                }
+                _ => top_level.map(|(_, origin)| origin),
+            };
+            selected_package(load_path, package_path, origin);
+        },
     );
     append(&mut paths, additional_prompts);
     Ok(paths)
@@ -466,12 +637,67 @@ fn auto_resources(root: &Path, kind: Kind, warnings: &mut Vec<String>) -> Result
     Ok(files)
 }
 fn append(paths: &mut Vec<PathBuf>, additions: Vec<PathBuf>) {
+    append_with_selection(paths, additions, |_, _| {});
+}
+
+fn append_with_selection(
+    paths: &mut Vec<PathBuf>,
+    additions: impl IntoIterator<Item = PathBuf>,
+    mut selected: impl FnMut(&Path, &Path),
+) {
     for path in additions {
         let key = path_key(&path);
-        if !paths.iter().any(|existing| path_key(existing) == key) {
+        if let Some(existing) = paths.iter().find(|existing| path_key(existing) == key) {
+            selected(existing, &path);
+        } else {
+            selected(&path, &path);
             paths.push(path);
         }
     }
+}
+
+// Package declarations record their base before following symlinks. Keep that
+// same base for provenance while continuing to resolve resources from the load base.
+fn extension_spelling_base(kind: Kind, base: &Path, load_base: &Path) -> Option<PathBuf> {
+    if kind != Kind::Extension || base == load_base {
+        return None;
+    }
+    std::path::absolute(base)
+        .ok()
+        .filter(|base| base.as_path() != load_base)
+}
+
+fn canonicalize_extensions(
+    kind: Kind,
+    paths: &mut Vec<PathBuf>,
+    spelling_roots: Option<(PathBuf, PathBuf)>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if kind != Kind::Extension {
+        return Ok(Vec::new());
+    }
+    let mut spellings = paths
+        .iter()
+        .map(|path| {
+            let load_path = path.canonicalize()?;
+            let spelling = spelling_roots
+                .as_ref()
+                .and_then(|(load_root, spelling_root)| {
+                    path.strip_prefix(load_root)
+                        .ok()
+                        .map(|suffix| spelling_root.join(suffix))
+                })
+                // Resolve dot segments before checking the target, as package declarations do.
+                .map(|spelling| normalize_resource_path(dunce::simplified(&spelling)))
+                .filter(|spelling| spelling.canonicalize().is_ok_and(|target| target == load_path))
+                .unwrap_or_else(|| normalize_resource_path(dunce::simplified(path)));
+            Ok((load_path, spelling))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    // Keep the previous canonical sort order used for filtering and loading.
+    spellings.sort_unstable();
+    *paths = spellings.iter().map(|(path, _)| path.clone()).collect();
+    paths.dedup();
+    Ok(spellings)
 }
 
 pub(super) fn path_key(path: &Path) -> PathBuf {
@@ -495,6 +721,24 @@ impl SelectedPath {
             Self::Literal(path) => path,
             Self::Glob(pattern) => &pattern.path,
         }
+    }
+
+    fn extension_spelling_roots(&self, spelling: InputPaths) -> Option<(PathBuf, PathBuf)> {
+        let (load_root, spelling_root) = match self {
+            Self::Literal(path) => (path.clone(), spelling.literal),
+            Self::Glob(pattern) => {
+                let (_, written) = spelling.pattern?;
+                if pattern.path == written.path {
+                    return None;
+                }
+                // Extension glob walks use the literal prefix of the selected pattern.
+                (
+                    split_glob_path(pattern, false, false).0,
+                    split_glob_path(&written, false, false).0,
+                )
+            }
+        };
+        (load_root != spelling_root).then_some((load_root, spelling_root))
     }
 }
 
@@ -968,11 +1212,7 @@ fn collect_matching(
     matcher: Option<&globset::GlobMatcher>,
 ) -> Result<Vec<PathBuf>> {
     if matcher.is_none() && path.is_file() {
-        return Ok(vec![if matches!(kind, Kind::Prompt | Kind::Skill | Kind::Theme) {
-            path.to_owned()
-        } else {
-            path.canonicalize()?
-        }]);
+        return Ok(vec![path.to_owned()]);
     }
     if !path.is_dir() {
         return if required {
@@ -1032,11 +1272,7 @@ fn collect_matching(
             && kind.accepts(entry.path())
             && matches_pattern(entry.path(), path, matcher)
         {
-            files.push(if matches!(kind, Kind::Prompt | Kind::Theme) {
-                entry.into_path()
-            } else {
-                entry.path().canonicalize()?
-            });
+            files.push(entry.into_path());
         }
     }
     files.sort();

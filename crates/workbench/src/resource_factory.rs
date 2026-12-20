@@ -1,16 +1,21 @@
 //! Resource snapshots for native SDK hosts that own discovery and permissions.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-use pi_rs::{Error, Registry, RegistryUpdate, Result, SessionBuilder};
+use pi_rs::{
+    Error, ExtensionPackageOrigin, ExtensionPackageScope, Registry, RegistryUpdate, Result,
+    SessionBuilder,
+};
 
 use crate::extension_resources::{
     ExtensionResourceAccess, ExtensionResourceGrant, ExtensionResourceKind,
 };
+use crate::package_install::cli::display_configured_source;
 use crate::package_pattern::comparable_path;
 use crate::package_resources::{
-    PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, PreparedConfiguredPackages,
-    ResourcePathOrigin, ResourcePathSelection,
+    PackageReadGrant, PackageResourcePaths, PackageResourceProvenance, PackageSettingsLayer,
+    PackageSettingsScope, PreparedConfiguredPackages, PreparedPackageSlot, ResourcePathOrigin,
+    ResourcePathSelection, declaration_source,
 };
 use crate::prompt_resources::{
     ContextReadGrants, ContextResources, ExplicitPromptResourceFactory, PromptReadGrants,
@@ -87,6 +92,15 @@ pub struct PackageResourceSnapshot {
     pub extension_candidates: Vec<PathBuf>,
 }
 
+/// The prepared resource snapshot and its selected paths' provenance.
+#[derive(Clone, Debug)]
+pub struct PreparedPackageResourceSnapshot {
+    pub snapshot: PackageResourceSnapshot,
+    pub loaded: Vec<LoadedResource>,
+    /// Exact candidate paths for use after separate executable approval.
+    pub extension_command_origins: BTreeMap<PathBuf, ExtensionPackageOrigin>,
+}
+
 impl PackageResourceSnapshot {
     fn from_load(resources: ResourceSnapshot, provenance: &PackageResourceProvenance) -> Self {
         Self {
@@ -134,7 +148,7 @@ impl ResourceFactory {
         theme_directories: &[PathBuf],
         approved: &[ExtensionResourceGrant],
     ) -> Result<(ResourceSnapshot, Vec<LoadedResource>)> {
-        self.load_with_tracked_grants(grants, theme_directories, approved, None)
+        self.load_with_tracked_grants(grants, theme_directories, approved, None, |_, _| Ok(()))
             .map(|(snapshot, loaded)| (snapshot.resources, loaded))
     }
 
@@ -154,7 +168,61 @@ impl ResourceFactory {
         prepared: &PreparedConfiguredPackages,
         home: Option<&Path>,
     ) -> Result<(PackageResourceSnapshot, Vec<LoadedResource>)> {
-        self.load_with_tracked_grants(grants, theme_directories, approved, Some((prepared, home)))
+        self.load_with_tracked_grants(
+            grants,
+            theme_directories,
+            approved,
+            Some((prepared, home)),
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Load resources and retain the declaration that selected each executable.
+    /// Pass the same user and project layers that produced the prepared plan.
+    /// Candidates still require separate execution approval.
+    pub fn load_with_prepared_package_command_origins(
+        &self,
+        grants: &ResourceReadGrants,
+        theme_directories: &[PathBuf],
+        approved: &[ExtensionResourceGrant],
+        prepared: &PreparedConfiguredPackages,
+        home: Option<&Path>,
+        settings: (PackageSettingsLayer<'_>, Option<PackageSettingsLayer<'_>>),
+    ) -> Result<PreparedPackageResourceSnapshot> {
+        let mut extension_command_origins = BTreeMap::new();
+        let (snapshot, loaded) = self.load_with_tracked_grants(
+            grants,
+            theme_directories,
+            approved,
+            Some((prepared, home)),
+            |path, slot| {
+                let (layer, scope) = match slot.scope {
+                    PackageSettingsScope::User => (Some(settings.0), ExtensionPackageScope::User),
+                    PackageSettingsScope::Project => (settings.1, ExtensionPackageScope::Project),
+                };
+                let declaration = layer
+                    .and_then(|layer| layer.packages.get(slot.index))
+                    .ok_or_else(|| {
+                        Error::Config(format!(
+                            "missing {:?} package {} from the prepared settings snapshot",
+                            slot.scope, slot.index
+                        ))
+                    })?;
+                let source = display_configured_source(declaration_source(
+                    slot.scope,
+                    slot.index,
+                    declaration,
+                )?);
+                extension_command_origins
+                    .insert(path.to_owned(), ExtensionPackageOrigin { source, scope });
+                Ok(())
+            },
+        )?;
+        Ok(PreparedPackageResourceSnapshot {
+            snapshot,
+            loaded,
+            extension_command_origins,
+        })
     }
 
     fn load_with_tracked_grants(
@@ -163,6 +231,7 @@ impl ResourceFactory {
         theme_directories: &[PathBuf],
         approved: &[ExtensionResourceGrant],
         prepared: Option<(&PreparedConfiguredPackages, Option<&Path>)>,
+        selected_extension: impl FnMut(&Path, &PreparedPackageSlot) -> Result<()>,
     ) -> Result<(PackageResourceSnapshot, Vec<LoadedResource>)> {
         use ExtensionResourceAccess::{Directory, File};
         use ExtensionResourceKind::{PromptTemplate, Skill, Theme};
@@ -179,8 +248,11 @@ impl ResourceFactory {
         validate_grants(&grants, &theme_directories)?;
         let mut package_provenance = PackageResourceProvenance::default();
         if let Some((prepared, home)) = prepared {
-            package_provenance =
-                PackageResourcePaths::discover_prepared_with_provenance(prepared, home)?;
+            package_provenance = PackageResourcePaths::discover_prepared_with_provenance(
+                prepared,
+                home,
+                selected_extension,
+            )?;
             merge_package_file_grants(&mut grants, &mut package_provenance);
             for (kind, selections) in [
                 (Skill, &package_provenance.skills),
@@ -305,8 +377,9 @@ impl ResourceFactory {
 
     /// Load the host-approved generations prepared from configured settings.
     /// A matched project delta keeps its precedence across package generations.
-    /// Installed executable candidates come from the installation receipt and
-    /// pass through the settings filters. Execution requires separate approval.
+    /// Discovery filters the installed candidates fixed during preparation.
+    /// Hosts can opt into exact home-relative restores when preparing local
+    /// packages. Execution requires separate approval.
     pub fn load_with_prepared_package_settings(
         &self,
         grants: &ResourceReadGrants,
@@ -315,7 +388,8 @@ impl ResourceFactory {
         home: Option<&Path>,
     ) -> Result<(PackageResourceSnapshot, PackageResourceProvenance)> {
         validate_grants(grants, theme_directories)?;
-        let provenance = PackageResourcePaths::discover_prepared_with_provenance(prepared, home)?;
+        let provenance =
+            PackageResourcePaths::discover_prepared_with_provenance(prepared, home, |_, _| Ok(()))?;
         self.load_package_paths(grants, theme_directories, provenance)
     }
 
