@@ -24,6 +24,8 @@ use sha2::{Digest, Sha256};
 
 use crate::tool_search::{SearchDocument, rank_with_name_normalization};
 
+mod discovery;
+
 const ID: &str = "codemode";
 // Bump when the native Rust VM protocol or global host calling convention changes.
 const REPLAY_VM_PROTOCOL: &[u8] = b"pi-rs native Code Mode replay v1";
@@ -512,6 +514,9 @@ struct ScriptTool {
 }
 #[async_trait::async_trait]
 impl Tool for ScriptTool {
+    fn resolves_pending_tool_namespaces(&self) -> bool {
+        true
+    }
     fn reaches_tools(&self) -> bool {
         true
     }
@@ -1612,14 +1617,68 @@ fn install_globals(
             })
             .collect(),
     );
-    let catalogue: Vec<_> = documents
+    let pending = if live {
+        host.pending_tool_namespaces()
+    } else {
+        Vec::new()
+    };
+    let pending_names: Vec<_> = pending.iter().map(|ns| &ns.name).collect();
+    globals.set(
+        "__pending_namespaces",
+        ctx.json_parse(serde_json::to_string(&pending_names).unwrap())?,
+    )?;
+    let search_names = Arc::new(original_names);
+    let pre_registration_names = Arc::new(if live {
+        host.script_tool_pre_registration_names()
+    } else {
+        BTreeMap::new()
+    });
+    let mut discovery = discovery::Discovery {
+        registered_names: documents.iter().map(|doc| doc.tool.name.clone()).collect(),
+        visible: Mutex::new(discovery::Catalog {
+            documents: documents.clone(),
+            schemas: output_schemas.clone(),
+            original_names: Arc::clone(&pre_registration_names),
+            search_names: Arc::clone(&search_names),
+            mcp_names: Arc::new(
+                namespaces
+                    .iter()
+                    .filter(|(_, namespace)| namespace.starts_with("mcp__"))
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            ),
+            ..discovery::Catalog::default()
+        }),
+        pending,
+        host: host.clone(),
+        cancellation: cancellation.clone(),
+    };
+    // The turn registry can predate a publication by an earlier script.
+    let (startup, startup_original_names) = if live {
+        discovery.snapshot_startup()
+    } else {
+        (documents.clone(), pre_registration_names.clone())
+    };
+    let catalogue: Vec<_> = startup
         .iter()
         .map(|document| {
-            json!({
-                "name": document.tool.name,
-                "description": document.tool.description,
-                "namespace": namespaces.get(&document.tool.name),
-            })
+            let name = &document.tool.name;
+            if discovery.registered_names.contains(name) {
+                json!({
+                    "name": name,
+                    "description": document.tool.description,
+                    "namespace": namespaces.get(name),
+                    "preRegistrationName": pre_registration_names.get(name),
+                })
+            } else {
+                json!({
+                    "name": name,
+                    "description": document.tool.description,
+                    "namespace": document.namespace,
+                    "preRegistrationName": startup_original_names.get(name),
+                    "arrived": true,
+                })
+            }
         })
         .collect();
     globals.set(
@@ -1719,64 +1778,173 @@ fn install_globals(
             }
         })),
     )?;
+    let discovery = Arc::new(discovery);
+    let catalog = discovery.clone();
     globals.set(
         "__call_tool",
-        Func::from(Async(move |name: String, arguments: String| {
-            let host = host.clone();
-            let output = tool_output.clone();
-            let cancellation = cancellation.clone();
-            let progress = progress.clone();
-            async move {
-                if output.lock().expect("codemode output").limit_exceeded {
-                    return Ok::<_, rquickjs::Error>(
-                        json!({"ok":false,"error":"Script output limit exceeded"}).to_string(),
-                    );
-                }
-                let result = match serde_json::from_str(&arguments) {
-                    Ok(_)
-                        if matches!(
-                            name.as_str(),
-                            "codemode" | "tool_search" | MODEL_OPERATION
-                        ) =>
-                    {
-                        json!({"ok":false,"error":"This tool is not callable from a script"})
+        Func::from(Async(
+            move |name: String,
+                  arguments: String,
+                  owner: rquickjs::function::Opt<Option<String>>,
+                  flat: rquickjs::function::Opt<bool>,
+                  exact: rquickjs::function::Opt<bool>| {
+                let host = host.clone();
+                let catalog = catalog.clone();
+                let output = tool_output.clone();
+                let cancellation = cancellation.clone();
+                let progress = progress.clone();
+                async move {
+                    if output.lock().expect("codemode output").limit_exceeded {
+                        return Ok::<_, rquickjs::Error>(
+                            json!({"ok":false,"error":"Script output limit exceeded"}).to_string(),
+                        );
                     }
-                    Ok(parsed) => {
-                        let index = if let Some(progress) = &progress {
-                            progress
-                                .lock()
-                                .await
-                                .start(host.as_ref(), &name, &arguments)
-                                .await
-                        } else {
-                            None
-                        };
-                        let started = Instant::now();
-                        let pi_rs_core::NestedToolReply { outcome, subject } = host
-                            .call_with_subject(&name, parsed, cancellation.clone())
-                            .await;
-                        if let Some((progress, index)) = progress.as_ref().zip(index) {
-                            progress
-                                .lock()
-                                .await
-                                .complete(
-                                    host.as_ref(),
-                                    index,
-                                    started,
-                                    &outcome,
-                                    subject,
-                                    cancellation.is_cancelled(),
-                                )
-                                .await;
+                    let result = match serde_json::from_str(&arguments) {
+                        Ok(_)
+                            if matches!(
+                                name.as_str(),
+                                "codemode" | "tool_search" | MODEL_OPERATION
+                            ) =>
+                        {
+                            json!({"ok":false,"error":"This tool is not callable from a script"})
                         }
-                        nested_tool_value(&name, outcome)
-                    }
-                    Err(error) => json!({"ok":false,"error":error.to_string()}),
-                };
-                Ok::<_, rquickjs::Error>(result.to_string())
-            }
-        })),
+                        Ok(parsed) => {
+                            let index = if let Some(progress) = &progress {
+                                progress
+                                    .lock()
+                                    .await
+                                    .start(host.as_ref(), &name, &arguments)
+                                    .await
+                            } else {
+                                None
+                            };
+                            let started = Instant::now();
+                            let owner = owner.0.flatten();
+                            let (outcome, subject) = match owner.as_deref() {
+                                Some(owner) => (
+                                    catalog
+                                        .call_pending(
+                                            &name,
+                                            owner,
+                                            flat.0.unwrap_or_default(),
+                                            exact.0.unwrap_or_default(),
+                                            parsed,
+                                            cancellation.clone(),
+                                        )
+                                        .await,
+                                    None,
+                                ),
+                                None if live
+                                    && name.starts_with("mcp__")
+                                    && host.withdrawn_script_mcp_tools().contains(&name) =>
+                                {
+                                    (
+                                        Outcome::Skipped(format!("no callable tool named {name}")),
+                                        None,
+                                    )
+                                }
+                                None => {
+                                    let reply = host
+                                        .call_with_subject(&name, parsed, cancellation.clone())
+                                        .await;
+                                    (reply.outcome, reply.subject)
+                                }
+                            };
+                            if let Some((progress, index)) = progress.as_ref().zip(index) {
+                                progress
+                                    .lock()
+                                    .await
+                                    .complete(
+                                        host.as_ref(),
+                                        index,
+                                        started,
+                                        &outcome,
+                                        subject,
+                                        cancellation.is_cancelled(),
+                                    )
+                                    .await;
+                            }
+                            let mut reply = nested_tool_value(&name, outcome);
+                            if live && owner.is_some() {
+                                reply["withdrawnMcpTools"] =
+                                    json!(catalog.withdrawn_visible_tools());
+                            }
+                            reply
+                        }
+                        Err(error) => json!({"ok":false,"error":error.to_string()}),
+                    };
+                    Ok::<_, rquickjs::Error>(result.to_string())
+                }
+            },
+        )),
     )?;
+    if live {
+        globals.set(
+            "__discover",
+            Func::from(Async(move |op: String, arguments: String| {
+                let discovery = discovery.clone();
+                async move {
+                    let reply = match serde_json::from_str::<Vec<Value>>(&arguments) {
+                        Ok(args) => match discovery.lookup(&op, &args).await {
+                            Ok(lookup) => json!({
+                                "ok": true,
+                                "value": lookup.answer,
+                                "publishedOwners": lookup.published_owners,
+                                "publishedOriginalNames": lookup.published_original_names,
+                                "withdrawnRegistered": lookup.withdrawn_registered,
+                            }),
+                            Err(error) => json!({"ok":false,"error":error}),
+                        },
+                        Err(error) => json!({"ok":false,"error":error.to_string()}),
+                    };
+                    Ok::<_, rquickjs::Error>(reply.to_string())
+                }
+            })),
+        )?;
+    } else {
+        install_replay_discovery(
+            ctx,
+            documents,
+            output_schemas,
+            registered_discovery,
+            search_names,
+        )?;
+    }
+    if let Some(queue) = model_queue {
+        let install_model_call =
+            ctx.eval::<Function, _>("(name => args => __call_tool(name, args))")?;
+        let call: Function = install_model_call.call((queue.call,))?;
+        globals.set("__call_model_operation", call)?;
+    } else if rounds {
+        // The startup snapshot has no journalled model capability.
+        // Its deterministic fallback must not introduce a Rust-backed Promise
+        // into the VM's drain, which only handles QuickJS jobs.
+        globals.set(
+            "__call_model_operation",
+            Func::from(|arguments: String| {
+                match serde_json::from_str::<Value>(&arguments) {
+                    Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
+                    Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
+                    Err(error) => json!({"ok":false,"error":error.to_string()}),
+                }
+                .to_string()
+            }),
+        )?;
+    }
+    ctx.eval::<(), _>(if live { LIVE_BOOTSTRAP } else { BOOTSTRAP })?;
+    Ok(())
+}
+
+// The journalled VM drains QuickJS jobs synchronously. Discovery must not
+// create a Rust future or re-check the host's current MCP connections.
+fn install_replay_discovery(
+    ctx: &rquickjs::Ctx<'_>,
+    documents: Arc<Vec<SearchDocument>>,
+    output_schemas: Arc<BTreeMap<String, Arc<Value>>>,
+    registered_discovery: bool,
+    original_names: Arc<BTreeMap<String, String>>,
+) -> rquickjs::Result<()> {
+    let globals = ctx.globals();
     let searchable = documents.clone();
     globals.set(
         "__search_tools",
@@ -1801,15 +1969,7 @@ fn install_globals(
                     &documents,
                     limit,
                     |name| original_names.get(name).map(String::as_str),
-                    |name| {
-                        if live {
-                            namespaces
-                                .get(name)
-                                .is_some_and(|namespace| namespace.starts_with("mcp__"))
-                        } else {
-                            original_names.contains_key(name)
-                        }
-                    },
+                    |name| original_names.contains_key(name),
                 )
                 .into_iter()
                 .map(|(index, _)| {
@@ -1827,7 +1987,7 @@ fn install_globals(
         "__api",
         Func::from(move |arguments: String| {
             let selectors = serde_json::from_str::<Vec<Value>>(&arguments).unwrap_or_default();
-            render_api(
+            recorded_api::render_api(
                 &api_documents,
                 &api_schemas,
                 &selectors,
@@ -1862,30 +2022,270 @@ fn install_globals(
             }
         }),
     )?;
-    if let Some(queue) = model_queue {
-        let install_model_call =
-            ctx.eval::<Function, _>("(name => args => __call_tool(name, args))")?;
-        let call: Function = install_model_call.call((queue.call,))?;
-        globals.set("__call_model_operation", call)?;
-    } else if rounds {
-        // The startup snapshot has no journalled model capability.
-        // Its deterministic fallback must not introduce a Rust-backed Promise
-        // into the VM's drain, which only handles QuickJS jobs.
-        globals.set(
-            "__call_model_operation",
-            Func::from(|arguments: String| {
-                match serde_json::from_str::<Value>(&arguments) {
-                    Ok(args) if args["action"] == "list" => json!({"ok":true,"value":[]}),
-                    Ok(_) => json!({"ok":false,"error":"native model operations are unavailable"}),
-                    Err(error) => json!({"ok":false,"error":error.to_string()}),
-                }
-                .to_string()
-            }),
-        )?;
-    }
-    ctx.eval::<(), _>(if live { LIVE_BOOTSTRAP } else { BOOTSTRAP })?;
     Ok(())
 }
+
+// Replaying a journal must yield the same declarations, including ambiguous
+// owner names. Live selectors can also see pending owners and renamed tools.
+mod recorded_api {
+    use super::*;
+    enum McpToolPath<'a> {
+        Mixed(&'a str),
+        Scoped { server: &'a str, member: &'a str },
+    }
+
+    fn strip_mcp_prefix(name: &str) -> Option<&str> {
+        let (prefix, rest) = name.split_at_checked("mcp__".len())?;
+        prefix.eq_ignore_ascii_case("mcp__").then_some(rest)
+    }
+
+    fn mcp_tool_path<'a>(documents: &[SearchDocument], name: &'a str) -> Option<McpToolPath<'a>> {
+        let name = name.trim();
+        if let Some((head, rest)) = name.split_once(['.', '/']) {
+            if head.eq_ignore_ascii_case("mcp") {
+                return (rest.contains(['.', '/']) || rest.contains("__"))
+                    .then_some(McpToolPath::Mixed(rest));
+            }
+            return Some(McpToolPath::Scoped {
+                server: strip_mcp_prefix(head).unwrap_or(head),
+                member: rest,
+            });
+        }
+        let rest = strip_mcp_prefix(name).unwrap_or(name);
+        if !rest.contains("__") {
+            return None;
+        }
+        // A selector without the MCP prefix can still identify a server.
+        (rest != name || mcp_api_servers(documents).any(|owner| has_mcp_server_prefix(rest, owner)))
+            .then_some(McpToolPath::Mixed(rest))
+    }
+
+    fn scoped_mcp_api_tool<'a>(
+        documents: &'a [SearchDocument],
+        path: McpToolPath<'_>,
+    ) -> Option<&'a SearchDocument> {
+        let owners = mcp_api_servers(documents);
+        let joined;
+        let (server, member) = match path {
+            McpToolPath::Scoped { server, member } => (server, member),
+            McpToolPath::Mixed(path) => {
+                joined = path.replace(['.', '/'], "__");
+                // A joined path can also spell a registered server with an
+                // embedded separator. Require an exact flat key at that boundary.
+                if joined.contains("___")
+                    || owners
+                        .clone()
+                        .filter(|owner| owner.contains("__"))
+                        .any(|owner| has_mcp_server_prefix(&joined, owner))
+                {
+                    return None;
+                }
+                joined.split_once("__")?
+            }
+        };
+        let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
+            exact
+        } else {
+            let wanted = comparable_member(server);
+            let mut folded = owners.filter(|owner| comparable_member(owner) == wanted);
+            let owner = folded.next()?;
+            // These spellings can hide the boundary in a dotted access.
+            if owner.starts_with('_')
+                || owner.ends_with('_')
+                || owner.contains("__")
+                || folded.any(|other| other != owner)
+            {
+                return None;
+            }
+            owner
+        };
+
+        // Use the registered namespace before considering the member's spelling.
+        let namespace = format!("mcp__{owner}");
+        let prefix = format!("{namespace}__");
+        let member = member.replace(['.', '/'], "__");
+        let members = documents
+            .iter()
+            .filter(|document| document.namespace == namespace)
+            .filter_map(|document| Some((document.tool.name.strip_prefix(&prefix)?, document)));
+        if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
+            return Some(document);
+        }
+        // A mixed spelling must not collapse a selected namespace and its
+        // member into the name of an unrelated tool on the same server.
+        let mut selected = members.collect::<Vec<_>>();
+        let mut rest = member.as_str();
+        while let Some((part, tail)) = rest.split_once("__") {
+            let wanted = comparable_member(part);
+            let parents = selected
+                .iter()
+                .filter_map(|&(name, _)| name.split_once("__").map(|(p, _)| p));
+            let parent = if parents.clone().any(|p| p == part) {
+                part
+            } else {
+                let mut matching = parents.filter(|p| comparable_member(p) == wanted);
+                let Some(first) = matching.next() else { break };
+                if matching.any(|p| p != first) {
+                    return None;
+                }
+                first
+            };
+            selected.retain_mut(|(name, _)| {
+                if let Some((prefix, suffix)) = name.split_once("__")
+                    && prefix == parent
+                {
+                    *name = suffix;
+                    true
+                } else {
+                    false
+                }
+            });
+            rest = tail;
+            if let Some((_, document)) = selected.iter().find(|(name, _)| *name == rest) {
+                return Some(document);
+            }
+        }
+        let wanted = comparable_member(rest);
+        let mut folded = selected
+            .into_iter()
+            .filter(|(name, _)| comparable_member(name) == wanted);
+        let (_, document) = folded.next()?;
+        folded.next().is_none().then_some(document)
+    }
+
+    pub(super) fn render_api(
+        documents: &[SearchDocument],
+        output_schemas: &BTreeMap<String, Arc<Value>>,
+        selectors: &[Value],
+        registered_discovery: bool,
+    ) -> String {
+        let mut types = NamedTypes::new();
+        let mut blocks = Vec::new();
+        let mut headers = BTreeSet::new();
+
+        for selector in selectors {
+            let namespace = selector.get("namespace").and_then(Value::as_str);
+            let Some(name) = namespace.or_else(|| selector.as_str()) else {
+                blocks.push("// api() takes tool and namespace names or { namespace }".into());
+                continue;
+            };
+            let wanted = api_name(name);
+            let mcp_qualified = wanted.starts_with("mcp__");
+            let matches_name = |candidate: &str| {
+                let candidate = api_name(candidate);
+                candidate == wanted
+                    || (!mcp_qualified && candidate.strip_prefix("mcp__") == Some(wanted.as_str()))
+            };
+            let exact = namespace
+                .is_none()
+                .then(|| documents.iter().find(|document| document.tool.name == name))
+                .flatten();
+            let scoped_tool = if registered_discovery && namespace.is_none() && exact.is_none() {
+                mcp_tool_path(documents, name).filter(|_| {
+                    name.contains(['.', '/'])
+                        || !documents
+                            .iter()
+                            .any(|document| matches_name(&document.namespace))
+                })
+            } else {
+                None
+            };
+            let is_scoped_tool = scoped_tool.is_some();
+            let (mut matches, is_namespace) = if let Some(document) = exact {
+                (vec![document], false)
+            } else if let Some(path) = scoped_tool {
+                let matches = scoped_mcp_api_tool(documents, path).into_iter().collect();
+                (matches, false)
+            } else {
+                let mut matches: Vec<_> = documents
+                    .iter()
+                    .filter(|document| document.namespace == name)
+                    .collect();
+                if matches.is_empty() {
+                    matches = documents
+                        .iter()
+                        .filter(|document| matches_name(&document.namespace))
+                        .collect();
+                }
+                let is_namespace = !matches.is_empty();
+                (matches, is_namespace)
+            };
+            if matches.is_empty() && namespace.is_none() {
+                matches = documents
+                    .iter()
+                    .filter(|document| {
+                        !is_scoped_tool || (!mcp_qualified && document.namespace == "builtin")
+                    })
+                    .filter(|document| matches_name(&document.tool.name))
+                    .collect();
+                if matches.is_empty() && !mcp_qualified && !is_scoped_tool {
+                    let suffix = format!("__{wanted}");
+                    matches = documents
+                        .iter()
+                        .filter(|document| api_name(&document.tool.name).ends_with(&suffix))
+                        .take(5)
+                        .collect();
+                }
+            }
+            if matches.is_empty() {
+                blocks.push(format!("// no namespace or tool named {}", json!(name)));
+                continue;
+            }
+
+            let start = types.len();
+            let mut signatures = Vec::new();
+            let mut length = 0;
+            for document in &matches {
+                let tool = &document.tool;
+                let schema = output_schemas.get(&tool.name).map(Arc::as_ref);
+                let callee = script_callee(&tool.name);
+                let signature = tool_signature(tool, &callee, schema, Some(&mut types));
+                length +=
+                    signature.encode_utf16().count() + tool.description.encode_utf16().count();
+                if is_namespace && length > 6000 {
+                    break;
+                }
+                signatures.push((document, signature));
+            }
+            if signatures.len() != matches.len() {
+                types.truncate(start);
+                let namespace = &matches[0].namespace;
+                let names = matches.iter().map(|document| document.tool.name.as_str());
+                blocks.push(format!(
+                    "// {namespace}\n{}",
+                    names.collect::<Vec<_>>().join(", ")
+                ));
+                headers.insert(namespace);
+                continue;
+            }
+            let mut lines = Vec::new();
+            for (document, signature) in signatures {
+                if document.namespace != "builtin" && headers.insert(&document.namespace) {
+                    lines.push(format!("// {}", document.namespace));
+                }
+                for line in document
+                    .tool
+                    .description
+                    .trim()
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                {
+                    lines.push(format!("// {}", line.replace("*/", "*\\/")));
+                }
+                lines.push(signature);
+            }
+            blocks.push(lines.join("\n"));
+        }
+
+        types
+            .into_iter()
+            .map(|(name, body)| format!("type {name} = {body};"))
+            .chain(blocks)
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
+
 fn model_image_subject(arguments: &Value) -> String {
     let provider = arguments["provider"].as_str().unwrap_or_default();
     let model = arguments["id"].as_str().unwrap_or_default();
@@ -2059,7 +2459,11 @@ fn api_name(name: &str) -> String {
 
 enum McpToolPath<'a> {
     Mixed(&'a str),
-    Scoped { server: &'a str, member: &'a str },
+    Scoped {
+        server: &'a str,
+        member: &'a str,
+        grouped: bool,
+    },
 }
 
 fn strip_mcp_prefix(name: &str) -> Option<&str> {
@@ -2071,12 +2475,22 @@ fn mcp_tool_path<'a>(documents: &[SearchDocument], name: &'a str) -> Option<McpT
     let name = name.trim();
     if let Some((head, rest)) = name.split_once(['.', '/']) {
         if head.eq_ignore_ascii_case("mcp") {
+            if let Some((server, member)) = rest.split_once(['.', '/'])
+                && !server.contains("__")
+            {
+                return Some(McpToolPath::Scoped {
+                    server,
+                    member,
+                    grouped: true,
+                });
+            }
             return (rest.contains(['.', '/']) || rest.contains("__"))
                 .then_some(McpToolPath::Mixed(rest));
         }
         return Some(McpToolPath::Scoped {
             server: strip_mcp_prefix(head).unwrap_or(head),
             member: rest,
+            grouped: false,
         });
     }
     let rest = strip_mcp_prefix(name).unwrap_or(name);
@@ -2113,97 +2527,73 @@ fn has_mcp_server_prefix(path: &str, owner: &str) -> bool {
         })
 }
 
+fn mcp_api_owner<'a>(
+    owners: impl Iterator<Item = &'a str> + Clone,
+    server: &str,
+) -> Option<&'a str> {
+    let bare = |owner: &'a str| owner.strip_prefix("mcp__").unwrap_or(owner);
+    if let Some(exact) = owners.clone().find(|&owner| bare(owner) == server) {
+        return Some(exact);
+    }
+    let wanted = comparable_member(server);
+    let mut folded = owners.filter(|owner| comparable_member(bare(owner)) == wanted);
+    let owner = folded.next()?;
+    let name = bare(owner);
+    // These spellings can hide the boundary in a dotted access.
+    if name.starts_with('_')
+        || name.ends_with('_')
+        || name.contains("__")
+        || folded.any(|other| other != owner)
+    {
+        return None;
+    }
+    Some(owner)
+}
+
 fn scoped_mcp_api_tool<'a>(
     documents: &'a [SearchDocument],
-    path: McpToolPath<'_>,
+    original_names: &BTreeMap<String, String>,
+    owner: &str,
+    member: &str,
 ) -> Option<&'a SearchDocument> {
-    let owners = mcp_api_servers(documents);
-    let joined;
-    let (server, member) = match path {
-        McpToolPath::Scoped { server, member } => (server, member),
-        McpToolPath::Mixed(path) => {
-            joined = path.replace(['.', '/'], "__");
-            // A joined path can also spell a registered server with an
-            // embedded separator. Require an exact flat key at that boundary.
-            if joined.contains("___")
-                || owners
-                    .clone()
-                    .filter(|owner| owner.contains("__"))
-                    .any(|owner| has_mcp_server_prefix(&joined, owner))
-            {
-                return None;
-            }
-            joined.split_once("__")?
-        }
-    };
-    let owner = if let Some(exact) = owners.clone().find(|&owner| owner == server) {
-        exact
-    } else {
-        let wanted = comparable_member(server);
-        let mut folded = owners.filter(|owner| comparable_member(owner) == wanted);
-        let owner = folded.next()?;
-        // These spellings can hide the boundary in a dotted access.
-        if owner.starts_with('_')
-            || owner.ends_with('_')
-            || owner.contains("__")
-            || folded.any(|other| other != owner)
-        {
-            return None;
-        }
-        owner
-    };
-
-    // Use the registered namespace before considering the member's spelling.
-    let namespace = format!("mcp__{owner}");
-    let prefix = format!("{namespace}__");
+    let prefix = format!("{owner}__");
     let member = member.replace(['.', '/'], "__");
-    let members = documents
+    let tools = documents
         .iter()
-        .filter(|document| document.namespace == namespace)
-        .filter_map(|document| Some((document.tool.name.strip_prefix(&prefix)?, document)));
-    if let Some((_, document)) = members.clone().find(|(name, _)| *name == member) {
-        return Some(document);
-    }
-    // A mixed spelling must not collapse a selected namespace and its
-    // member into the name of an unrelated tool on the same server.
-    let mut selected = members.collect::<Vec<_>>();
-    let mut rest = member.as_str();
-    while let Some((part, tail)) = rest.split_once("__") {
-        let wanted = comparable_member(part);
-        let parents = selected
-            .iter()
-            .filter_map(|&(name, _)| name.split_once("__").map(|(p, _)| p));
-        let parent = if parents.clone().any(|p| p == part) {
-            part
-        } else {
-            let mut matching = parents.filter(|p| comparable_member(p) == wanted);
-            let Some(first) = matching.next() else { break };
-            if matching.any(|p| p != first) {
-                return None;
-            }
-            first
-        };
-        selected.retain_mut(|(name, _)| {
-            if let Some((prefix, suffix)) = name.split_once("__")
-                && prefix == parent
-            {
-                *name = suffix;
-                true
-            } else {
-                false
-            }
+        .filter(|document| document.namespace == owner)
+        .filter_map(|document| {
+            let name = document.tool.name.as_str();
+            let original = original_names.get(name).map(String::as_str);
+            (name.starts_with(&prefix) || original.is_some_and(|name| name.starts_with(&prefix)))
+                .then_some((name, original, document))
         });
-        rest = tail;
-        if let Some((_, document)) = selected.iter().find(|(name, _)| *name == rest) {
-            return Some(document);
-        }
+    pi_rs_core::resolve_script_tool_member(owner, &member, tools)
+        .ok()
+        .flatten()
+}
+
+fn mixed_mcp_api_tool<'a>(
+    documents: &'a [SearchDocument],
+    original_names: &BTreeMap<String, String>,
+    path: &str,
+) -> Option<&'a SearchDocument> {
+    let joined = path.replace(['.', '/'], "__");
+    // A joined path can also spell a registered server with an
+    // embedded separator. Require an exact flat key at that boundary.
+    if joined.contains("___")
+        || mcp_api_servers(documents)
+            .filter(|owner| owner.contains("__"))
+            .any(|owner| has_mcp_server_prefix(&joined, owner))
+    {
+        return None;
     }
-    let wanted = comparable_member(rest);
-    let mut folded = selected
-        .into_iter()
-        .filter(|(name, _)| comparable_member(name) == wanted);
-    let (_, document) = folded.next()?;
-    folded.next().is_none().then_some(document)
+    let (server, member) = joined.split_once("__")?;
+    let owners = documents
+        .iter()
+        .map(|document| document.namespace.as_str())
+        .filter(|owner| owner.starts_with("mcp__"));
+    let owner = mcp_api_owner(owners, server)?;
+    scoped_mcp_api_tool(documents, original_names, owner, member)
 }
 
 type NamedTypes = Vec<(String, String)>;
@@ -2212,7 +2602,9 @@ fn render_api(
     documents: &[SearchDocument],
     output_schemas: &BTreeMap<String, Arc<Value>>,
     selectors: &[Value],
-    registered_discovery: bool,
+    original_names: &BTreeMap<String, String>,
+    tool_targets: &discovery::ApiToolTargets<'_>,
+    record_name: &mut impl FnMut(&str),
 ) -> String {
     let mut types = NamedTypes::new();
     let mut blocks = Vec::new();
@@ -2231,45 +2623,80 @@ fn render_api(
             candidate == wanted
                 || (!mcp_qualified && candidate.strip_prefix("mcp__") == Some(wanted.as_str()))
         };
-        let exact = namespace
-            .is_none()
-            .then(|| documents.iter().find(|document| document.tool.name == name))
-            .flatten();
-        let scoped_tool = if registered_discovery && namespace.is_none() && exact.is_none() {
-            mcp_tool_path(documents, name).filter(|_| {
-                name.contains(['.', '/'])
-                    || !documents
-                        .iter()
-                        .any(|document| matches_name(&document.namespace))
-            })
-        } else {
-            None
+        // Keep the server candidates selected before waiting. A folded peer
+        // may be the only server with declarations in the current catalog.
+        let target = selector.as_str().and_then(|name| tool_targets.get(name));
+        let in_scope = |document: &SearchDocument| match target {
+            Some(discovery::ApiToolTarget::Owners { candidates, .. }) => {
+                candidates.contains(document.namespace.as_str())
+            }
+            Some(discovery::ApiToolTarget::Scoped { owner, .. }) => owner
+                .map_or(document.namespace == "builtin", |owner| {
+                    owner == document.namespace.as_str()
+                }),
+            None => true,
         };
-        let is_scoped_tool = scoped_tool.is_some();
-        let (mut matches, is_namespace) = if let Some(document) = exact {
-            (vec![document], false)
-        } else if let Some(path) = scoped_tool {
-            let matches = scoped_mcp_api_tool(documents, path).into_iter().collect();
-            (matches, false)
+        // Namespace selectors were already resolved before waiting.
+        let is_namespace = namespace.is_some();
+        let explicit_owner = matches!(target, Some(discovery::ApiToolTarget::Scoped { .. }));
+        let mixed_path = if is_namespace || explicit_owner {
+            None
         } else {
-            let mut matches: Vec<_> = documents
+            match mcp_tool_path(documents, name) {
+                Some(McpToolPath::Mixed(path))
+                    if name.contains(['.', '/'])
+                        || !documents
+                            .iter()
+                            .any(|document| matches_name(&document.namespace)) =>
+                {
+                    Some(path)
+                }
+                _ => None,
+            }
+        };
+        // A flat API selector can have more than one pending server/member
+        // boundary. Their pre-wait owner set already excludes folded peers
+        // at each exact boundary. Only discovery may list these candidates.
+        let flat_pending = |document: &SearchDocument| {
+            !name.contains(['.', '/'])
+                && matches!(target, Some(discovery::ApiToolTarget::Owners { pending, .. })
+                    if pending.contains(document.namespace.as_str()))
+        };
+        let is_scoped_tool = mixed_path.is_some() || explicit_owner;
+        let mut matches: Vec<_> = if is_namespace {
+            documents
                 .iter()
                 .filter(|document| document.namespace == name)
-                .collect();
-            if matches.is_empty() {
-                matches = documents
-                    .iter()
-                    .filter(|document| matches_name(&document.namespace))
-                    .collect();
-            }
-            let is_namespace = !matches.is_empty();
-            (matches, is_namespace)
+                .collect()
+        } else {
+            documents
+                .iter()
+                .find(|document| in_scope(document) && document.tool.name == name)
+                .into_iter()
+                .collect()
         };
-        if matches.is_empty() && namespace.is_none() {
+        if matches.is_empty() {
+            let document = match target {
+                Some(discovery::ApiToolTarget::Scoped {
+                    owner: Some(owner),
+                    member,
+                }) => scoped_mcp_api_tool(documents, original_names, owner, member),
+                _ => {
+                    mixed_path.and_then(|path| mixed_mcp_api_tool(documents, original_names, path))
+                }
+            };
+            if let Some(document) = document.filter(|document| in_scope(document)) {
+                matches.push(document);
+            }
+        }
+        if matches.is_empty() && !is_namespace {
             matches = documents
                 .iter()
                 .filter(|document| {
-                    !is_scoped_tool || (!mcp_qualified && document.namespace == "builtin")
+                    in_scope(document)
+                        && (!is_scoped_tool
+                            || flat_pending(document)
+                            || (!mcp_qualified && document.namespace == "builtin"))
                 })
                 .filter(|document| matches_name(&document.tool.name))
                 .collect();
@@ -2277,7 +2704,9 @@ fn render_api(
                 let suffix = format!("__{wanted}");
                 matches = documents
                     .iter()
-                    .filter(|document| api_name(&document.tool.name).ends_with(&suffix))
+                    .filter(|document| {
+                        in_scope(document) && api_name(&document.tool.name).ends_with(&suffix)
+                    })
                     .take(5)
                     .collect();
             }
@@ -2287,6 +2716,10 @@ fn render_api(
             continue;
         }
 
+        // Both the signatures and the large-namespace index expose every matched name.
+        for document in &matches {
+            record_name(&document.tool.name);
+        }
         let start = types.len();
         let mut signatures = Vec::new();
         let mut length = 0;
@@ -6825,6 +7258,7 @@ mod tests {
                     "mcpdocs__status",
                     "mcp__docs__list",
                     "mcp__docs__list_users",
+                    "mcp__docs__name__status",
                     "mcp__docs__v2__up_date",
                     "mcp__docs__v2__update",
                     "mcp__docs__deep__count",
@@ -6852,6 +7286,7 @@ mod tests {
                 [
                     ("mcp__docs__list", "mcp__docs"),
                     ("mcp__docs__list_users", "mcp__docs"),
+                    ("mcp__docs__name__status", "mcp__docs__name"),
                     ("mcp__docs__v2__up_date", "mcp__docs"),
                     ("mcp__docs__v2__update", "mcp__docs__v2"),
                     ("mcp__docs__deep__count", "mcp__docs"),
@@ -6885,6 +7320,10 @@ mod tests {
                 if (v2?.name !== "mcp__docs__v2" ||
                     v2.tools.map(tool => tool.name).sort().join(",") !== "mcp__docs__v2__search,mcp__docs__v2__update")
                     throw new Error("wrong namespace membership " + JSON.stringify(v2));
+                const docs = tools["mcp__docs"];
+                if (!String(docs).startsWith("function ")) {
+                    throw new Error("could not stringify the docs namespace");
+                }
                 const parent = await describeNamespace("docs");
                 if (!parent.tools.some(tool => tool.name === "mcp__docs__v2__up_date") ||
                     parent.tools.some(tool => tool.name === "mcp__docs__v2__search"))
@@ -6896,6 +7335,7 @@ mod tests {
                 if (await describeNamespace("docs__missing") !== undefined)
                     throw new Error("missing namespace resolved to its parent");
                 for (const read of [
+                    () => docs.name,
                     () => tools.Web__Search, () => tools.WebSearch,
                     () => tools.mcp.docs.V2Search, () => tools.mcp.docs.v2.Search,
                     () => tools.mcp.docs.v2__Search, () => tools.mcp.lab.List,
@@ -6921,6 +7361,7 @@ mod tests {
                 if (await tools["web-search"]() !== "web-search" ||
                     await tools.web__search() !== "web__search" ||
                     await tools.McpDocs__ListUsers() !== "mcp__docs__list_users" ||
+                    await tools["mcp__docs__name"].status() !== "mcp__docs__name__status" ||
                     await tools.mcp__docs__v2__up_date() !== "mcp__docs__v2__up_date" ||
                     await tools.mcp__docs__v2__update() !== "mcp__docs__v2__update" ||
                     await tools.mcp.docs.deep.Count() !== "mcp__docs__deep__count" ||

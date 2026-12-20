@@ -25,7 +25,80 @@ fn mcp_stdio_startup_waits_at_model_and_discovery_tool_boundaries() {
 }
 
 #[test]
-fn mcp_direct_startup_deadline_allows_late_publication() {
+fn codemode_calculation_and_unscoped_api_finish_while_mcp_connects() {
+    run_fixture("codemode-unscoped");
+}
+
+#[test]
+fn codemode_api_waits_only_for_the_named_mcp_server() {
+    run_fixture("codemode-named-api");
+}
+
+#[test]
+fn codemode_tool_alias_waits_only_for_its_mcp_server() {
+    run_fixture("codemode-named-call");
+}
+
+#[test]
+fn codemode_unscoped_discovery_sees_arrived_tools_while_another_server_connects() {
+    run_fixture("codemode-arrived");
+}
+
+#[test]
+fn codemode_can_call_a_tool_discovered_by_an_earlier_script_in_the_same_turn() {
+    run_fixture("codemode-next-script");
+}
+
+#[test]
+fn codemode_keeps_embedded_server_names_intact_after_late_discovery() {
+    run_fixture("codemode-embedded-server");
+}
+
+#[test]
+fn codemode_late_discovery_selects_shortened_tools_by_logical_name() {
+    run_fixture("codemode-short-name-selected");
+}
+
+#[test]
+fn codemode_late_discovery_excludes_shortened_tools_by_logical_namespace() {
+    run_fixture("codemode-short-name-excluded");
+}
+
+#[test]
+fn codemode_late_discovery_rejects_ambiguous_logical_names_across_servers() {
+    run_fixture("codemode-late-name-collision");
+    run_fixture("codemode-late-name-collision-v2-first");
+}
+
+#[test]
+fn codemode_late_discovery_withdraws_already_registered_mcp_tools() {
+    run_fixture("codemode-late-name-collision-registered");
+    run_fixture("codemode-late-name-collision-registered-v2-first");
+}
+
+#[test]
+fn codemode_pending_calls_update_aliases_after_a_name_collision() {
+    run_fixture("codemode-late-name-collision-by-call");
+    run_fixture("codemode-late-name-collision-registered-by-call");
+}
+
+#[test]
+fn codemode_withdrawal_prevents_a_later_model_call_in_the_same_reply() {
+    run_fixture("codemode-withdraws-model-call");
+}
+
+#[test]
+fn codemode_registration_alias_keeps_its_owner_after_publication() {
+    run_fixture("codemode-registration-alias");
+}
+
+#[test]
+fn codemode_nested_registration_alias_keeps_its_owner_after_publication() {
+    run_fixture("codemode-nested-registration-alias");
+}
+
+#[test]
+fn mcp_direct_startup_deadline_allows_calculation_before_late_publication() {
     run_fixture("foreground-deadline");
 }
 

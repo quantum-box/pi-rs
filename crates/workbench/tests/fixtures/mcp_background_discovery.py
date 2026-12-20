@@ -25,6 +25,29 @@ def wait_for(path, timeout):
 FAILURE_CANARY = "fixture-secret-in-mcp-error"
 RECONNECT_CANARY = "fixture-secret-in-reconnect-error"
 AUTH_CANARY = "fixture-secret-in-auth-challenge"
+LONG_MCP_MEMBER = "a" * 60
+DOCS_LONG_MEMBER = f"v2__{LONG_MCP_MEMBER}"
+NESTED_ALIAS_METHODS = ("call", "bind", "apply", "toString")
+NESTED_ALIAS_LONG_PART = "x" * 22
+NESTED_ALIAS_MEMBERS = [
+    "_lookup__item__status",
+    *(f"_lookup__{method}__status" for method in NESTED_ALIAS_METHODS),
+    f"_lookup__{NESTED_ALIAS_LONG_PART}__call__end",
+]
+NESTED_ALIAS_CHILD_MEMBERS = ("status", "call", "bind", "apply")
+
+
+def shortened_mcp_name(server, member):
+    logical = f"mcp__{server}__{member}"
+    digest = hashlib.sha256(server.encode() + b"\0" + member.encode()).hexdigest()[:8]
+    return f"{logical[:55]}_{digest}"
+
+
+DOCS_CASE_VARIANT = (
+    shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+    .removeprefix("mcp__docs__")
+    .replace("v2__", "V2__", 1)
+)
 
 
 def stdio(root, mode):
@@ -39,12 +62,33 @@ def stdio(root, mode):
             return
         # Keep the lock for the lifetime of this process.
 
+    tool_names = {
+        "long-name-first": [DOCS_LONG_MEMBER, DOCS_CASE_VARIANT],
+        "long-name-second": [LONG_MCP_MEMBER],
+        "registration-alias": ["_lookup", "look_up"],
+        "registration-owner": ["lookup"],
+        "nested-registration-alias": [
+            *NESTED_ALIAS_MEMBERS, "ping", "lookup",
+            *(f"lookup__{key}" for key in NESTED_ALIAS_CHILD_MEMBERS),
+        ],
+        "nested-registration-owner": [name.removeprefix("_") for name in NESTED_ALIAS_MEMBERS],
+        "nested-registration-child-owner": NESTED_ALIAS_CHILD_MEMBERS,
+        "nested-registration-ancestor": ["v2__items__ping__status"],
+    }.get(mode, ["hello"])
     gate = {
         "ready": None,
         "ready-with-helper": None,
         "list": "tools/list",
         "stubborn-list": "tools/list",
         "exclusive-list": "tools/list",
+        "long-name-first": "tools/list",
+        "long-name-second": "tools/list",
+        "registration-alias": "tools/list",
+        "registration-owner": None,
+        "nested-registration-alias": "tools/list",
+        "nested-registration-owner": None,
+        "nested-registration-child-owner": None,
+        "nested-registration-ancestor": None,
         "list-error": "tools/list",
         "reconnect-error": "tools/list",
         "reconnect-success": "tools/list",
@@ -76,13 +120,17 @@ def stdio(root, mode):
                 "instructions": "Fixture server summary.",
             }
         elif method == "tools/list":
-            result = {"tools": [{
-                "name": "hello",
-                "description": "Get the fixture greeting",
-                "inputSchema": {"type": "object"},
-            }]}
+            result = {"tools": [
+                {
+                    "name": tool_name,
+                    "description": "Get the fixture greeting",
+                    "inputSchema": {"type": "object"},
+                }
+                for tool_name in tool_names
+            ]}
         elif method == "tools/call":
-            (root / "called").write_text(request["params"]["name"])
+            with (root / "called").open("a") as calls:
+                calls.write(request["params"]["name"] + "\n")
             result = {"content": [{"type": "text", "text": "late MCP greeting"}]}
         else:
             continue
@@ -137,12 +185,12 @@ def stdio_helper(root):
         time.sleep(0.02)
 
 
-def tool_calls(calls):
+def tool_calls(calls, offset=0):
     return [
         {"delta": {"tool_calls": [
             {
                 "index": index,
-                "id": f"call-{index}",
+                "id": f"call-{offset + index}",
                 "type": "function",
                 "function": {"name": name, "arguments": json.dumps(args)},
             }
@@ -153,7 +201,7 @@ def tool_calls(calls):
 
 
 @contextmanager
-def model_fixture(root, calls=(), wait_for_stdio=False):
+def model_fixture(root, calls=(), stdio_gates=(), follow_up_calls=()):
     requests = []
     first_request = threading.Event()
     first_reply = threading.Event()
@@ -174,16 +222,18 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
                 (root / "auth-challenged").touch()
                 return
             requests.append(((root / "release").exists(), request))
-            first = len(requests) == 1
-            if first:
+            request_number = len(requests)
+            if request_number == 1:
                 first_request.set()
-                if wait_for_stdio:
-                    wait_for(root / "gated", 6)
-            else:
+                for gate in stdio_gates:
+                    wait_for(gate, 6)
+            if request_number == 2:
                 second_request.set()
-            events = tool_calls(calls) if first and calls else [
-                {"delta": {"content": "fixture answer"}, "finish_reason": "stop"}
-            ]
+            events = [{"delta": {"content": "fixture answer"}, "finish_reason": "stop"}]
+            if request_number == 1 and calls:
+                events = tool_calls(calls)
+            elif request_number == 2 and follow_up_calls:
+                events = tool_calls(follow_up_calls, offset=len(calls))
             body = "".join(
                 f"data: {json.dumps({'choices': [{'index': 0, **event}]})}\n\n"
                 for event in events
@@ -193,7 +243,7 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-            if first:
+            if request_number == 1:
                 first_reply.set()
 
         def log_message(self, *args):
@@ -210,7 +260,7 @@ def model_fixture(root, calls=(), wait_for_stdio=False):
             thread.join()
 
 
-def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False):
+def configure(root, exposure="codemode", mode="ok", overrides=None, extra_servers=(), server_name="slow"):
     server = {
         "command": sys.executable,
         "args": [__file__, "--stdio", str(root), mode],
@@ -221,11 +271,11 @@ def configure(root, exposure="codemode", mode="ok", overrides=None, ready=False)
         server["protocol"] = "auto"
     if overrides:
         server["toolExposure"] = overrides
-    servers = {"slow": server}
-    if ready:
-        ready_root = root / "ready"
-        ready_root.mkdir()
-        servers["ready"] = {**server, "args": [__file__, "--stdio", str(ready_root), "ready"]}
+    servers = {server_name: server}
+    for name, extra_mode in extra_servers:
+        server_root = root / name
+        server_root.mkdir()
+        servers[name] = {**server, "args": [__file__, "--stdio", str(server_root), extra_mode]}
     (root / "mcp.json").write_text(json.dumps({"mcpServers": servers}))
     (root / "settings.json").write_text(json.dumps({"radiusIntroShown": True}))
 
@@ -292,6 +342,676 @@ def stop_fixture_helper(root):
         assert_stopped(int(path.read_text()), time.monotonic() + 3, orphan=True)
 
 
+def new_tool_results(request, offset, count):
+    results = [message for message in request["messages"] if message["role"] == "tool"]
+    assert [message["tool_call_id"] for message in results] == [
+        f"call-{index}" for index in range(offset + count)
+    ], results
+    return [message["content"] for message in results[offset:]]
+
+
+def assert_script_results(request, offset, expected, *, stderr=""):
+    contents = new_tool_results(request, offset, len(expected))
+    for call_index, (content, value) in enumerate(zip(contents, expected), offset):
+        try:
+            result = json.loads(content)["data"]
+        except json.JSONDecodeError as error:
+            message = f"Codemode call-{call_index} expected {value!r}, received:\n{content}"
+            if stderr:
+                message += f"\nCLI stderr:\n{stderr}"
+            raise AssertionError(message) from error
+        assert result["isError"] is False, result
+        output = "\n".join(block["text"] for block in result["content"] if block["type"] == "text")
+        assert value in output, output
+
+
+def check_codemode_pending(cli, scenario):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        has_docs = scenario != "codemode-unscoped"
+        embedded = scenario == "codemode-embedded-server"
+        doc_name = "docs__v2" if embedded else "docs"
+        waiting_server = "docs" if embedded else "slow"
+        docs = root / doc_name
+        gates = [root / "gated"]
+        configure(
+            root,
+            mode="list",
+            extra_servers=[(doc_name, "list")] if has_docs else (),
+            server_name=waiting_server,
+        )
+        if has_docs:
+            gates.append(docs / "gated")
+
+        initial = [
+            ("codemode", {"code": 'return "calculated " + (38 * 29);'}),
+            ("codemode", {"code": 'return await api({query: "hello"});'}),
+        ]
+        follow_up = []
+        expected = []
+        if has_docs:
+            check_embedded_lookup = r'''
+const callee = "tools." + key + "(";
+const entry = await describeTool(key);
+if (entry?.name !== key || !entry.declaration.includes(callee)) throw Error("wrong declaration for " + key);
+const signature = await api(key);
+if (!signature.includes(callee) || !signature.includes("// mcp__docs__v2\n")) throw Error(signature);
+'''
+            check_discovered = '''
+const hits = await searchTools("hello");
+const key = hits.find(tool => tool.name === "mcp__docs__v2__hello")?.name;
+if (!key) throw Error("missing discovered tool");
+if (ALL_TOOLS.some(tool => tool.name === key) || key in tools || Object.keys(tools).includes(key))
+    throw Error("discovery changed the startup snapshot");
+''' + check_embedded_lookup if embedded else ""
+            call_tool = scenario == "codemode-named-call"
+            operation = "tools.MCP.Docs.Hello({})" if call_tool else f'api("mcp__{doc_name}")'
+            value = "result.content[0].text" if call_tool else "result"
+            follow_up.append(("codemode", {"code": f'''
+const pending = {operation};
+const before = await Promise.race([
+    pending.then(() => {{ throw Error("named operation finished before docs was released"); }}),
+    api({{query: "hello"}}),
+]);
+const prefix = "// not searched, still connecting: ";
+const waiting = before.split("\\n").find(line => line.startsWith(prefix));
+const connecting = waiting?.slice(prefix.length).split(";")[0].split(", ") ?? [];
+if (!connecting.includes("mcp__{doc_name}") || !connecting.includes("mcp__{waiting_server}")) throw Error(before);
+const [result] = await Promise.all([
+    pending,
+    tools.write({{ path: "{doc_name}/release", content: "requested from QuickJS" }}),
+]);
+{check_discovered}
+return {value};
+'''}))
+            expected.append("late MCP greeting" if call_tool else f"mcp__{doc_name}__hello")
+
+            # The named operation has finished installing docs before either
+            # later script starts, while the other server still has no tools/list response.
+            if scenario == "codemode-arrived":
+                follow_up.append(("codemode", {"code": '''
+const matches = await searchTools("hello");
+const signatures = await api({query: "hello"});
+if (!matches.some(tool => tool.name === "mcp__docs__hello")) throw Error("missing arrived tool");
+if (!signatures.includes("mcp__docs__hello") || !signatures.includes("still connecting: mcp__slow"))
+    throw Error(signatures);
+return "found arrived docs";
+'''}))
+                expected.append("found arrived docs")
+            elif embedded:
+                # docs is still blocked and could also own the flat key.
+                # The published docs__v2 declaration already identifies its owner.
+                follow_up.append(("codemode", {"code": '''// @options: {"timeout_ms": 2000}
+let rejected = false;
+try { await tools.mcp.docs.v2.Hello({}); }
+catch (err) { rejected = err instanceof TypeError; }
+if (!rejected) throw Error("accepted an invented namespace for docs__v2");
+const key = "mcp__docs__v2__hello";
+if (ALL_TOOLS.filter(tool => tool.name === key).length !== 1) throw Error("missing or duplicate arrived tool");
+if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
+''' + check_embedded_lookup + '''
+return (await tools[key]({})).content[0].text;
+'''}))
+                expected.append("late MCP greeting")
+            elif scenario == "codemode-next-script":
+                follow_up.append(("codemode", {"code": '''
+const key = "mcp__docs__hello";
+const matches = ALL_TOOLS.filter(tool => tool.name === key);
+if (matches.length !== 1) throw Error("missing or duplicate arrived tool in ALL_TOOLS");
+if (ALL_TOOLS.some(tool => tool.name.startsWith("mcp__slow__"))) throw Error("listed connecting tool");
+if (!(key in tools) || !Object.keys(tools).includes(key)) throw Error("missing exported tool");
+const connecting = "mcp__slow__hello";
+if (connecting in tools || Object.keys(tools).includes(connecting)) throw Error("exported connecting tool");
+const docs = tools.mcp.docs;
+if (!("hello" in docs) || !Object.keys(docs).includes("hello")) throw Error("missing namespace member");
+return (await docs.hello({})).content[0].text;
+'''}))
+                expected.append("late MCP greeting")
+
+        with model_fixture(root, initial, stdio_gates=gates, follow_up_calls=follow_up) as model:
+            endpoint, requests, _, _, second_request = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    # Each stage must make progress before a full-catalog wait
+                    # could fall back at its ten-second deadline.
+                    assert second_request.wait(8), requests
+                    stdout, stderr = process.communicate(timeout=8)
+                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
+                    assert len(requests) == (3 if has_docs else 2), requests
+                    assert all(not released for released, _ in requests), requests
+                    for _, request in requests:
+                        assert not any(name.startswith("mcp__") for name in offered(request)), request
+                    first, second = (request for _, request in requests[:2])
+                    assert "codemode" in offered(first), first
+                    assert f"{waiting_server}: connecting" in json.dumps(first["messages"]), first
+                    assert_script_results(second, 0, [
+                        "calculated 1102",
+                        "// not searched, still connecting:",
+                    ])
+                    assert not (root / "release").exists()
+                    assert not (root / "listed").exists()
+                    assert not (root / "called").exists()
+                    if has_docs:
+                        assert f"{doc_name}: connecting" in json.dumps(first["messages"]), first
+                        _, third = requests[2]
+                        assert_script_results(third, len(initial), expected)
+                        assert (docs / "release").read_text() == "requested from QuickJS"
+                        if scenario in ("codemode-named-call", "codemode-next-script", "codemode-embedded-server"):
+                            assert (docs / "called").read_text().splitlines() == ["hello"]
+                        else:
+                            assert not (docs / "called").exists()
+                finally:
+                    for gate in gates:
+                        (gate.parent / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+
+
+def check_codemode_pending_short_name(cli, exclude):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        server = "s" * 54
+        namespace = f"mcp__{server}"
+        logical = f"{namespace}__hello"
+        digest = hashlib.sha256(server.encode() + b"\0hello").hexdigest()[:8]
+        published = f"{logical[:55]}_{digest}"
+        configure(root, mode="list", server_name=server)
+
+        check = (
+            'if (hits.length) throw Error(JSON.stringify(hits));\nreturn "hello excluded";'
+            if exclude else f'''
+if (hits.length !== 1 || hits[0].name !== {json.dumps(published)}) throw Error(JSON.stringify(hits));
+return (await tools[hits[0].name]({{}})).content[0].text;
+'''
+        )
+        calls = [("codemode", {"code": f'''
+const namespace = {json.dumps(namespace)};
+const pending = searchTools("fixture greeting", {{namespace}});
+const before = await Promise.race([
+    pending.then(() => {{ throw Error("scoped search finished before tools/list was released"); }}),
+    api({{query: "fixture greeting"}}),
+]);
+if (!before.includes("still connecting: " + namespace)) throw Error(before);
+await tools.write({{path: "release", content: "requested from QuickJS"}});
+const hits = await pending;
+{check}
+'''})]
+        selection = (
+            ["--exclude-tools", f"{namespace}__*"] if exclude
+            else ["--tools", f"codemode,write,{logical}"]
+        )
+        with model_fixture(root, calls, stdio_gates=[root / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + selection + [
+                "--no-session", "-p", "Give a short fixture answer",
+            ]
+            try:
+                process = subprocess.run(
+                    args, cwd=root, env=subprocess_env(), capture_output=True, text=True,
+                    timeout=15,
+                )
+                assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                    process.stdout, process.stderr,
+                )
+                assert len(requests) == 2, requests
+                (first_released, first), (second_released, second) = requests
+                assert not first_released and second_released, requests
+                assert "codemode" in offered(first) and published not in offered(first), first
+                assert_script_results(second, 0, [
+                    "hello excluded" if exclude else "late MCP greeting",
+                ])
+                assert (root / "release").read_text() == "requested from QuickJS"
+                if exclude:
+                    assert not (root / "called").exists()
+                else:
+                    assert (root / "called").read_text().splitlines() == ["hello"]
+            finally:
+                (root / "release").touch()
+
+
+def check_codemode_late_name_collision(cli, first_server, prepublished, publish_by_call):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        later = root / "docs__v2"
+        logical = f"mcp__docs__{DOCS_LONG_MEMBER}"
+        docs_key = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+        v2_key = shortened_mcp_name("docs__v2", LONG_MCP_MEMBER)
+        case_key = f"mcp__docs__{DOCS_CASE_VARIANT}"
+        assert len({docs_key, v2_key, case_key}) == 3
+        assert docs_key.lower() == case_key.lower()
+        docs_first = first_server == "docs"
+        late_server = "docs__v2" if docs_first else "docs"
+        first_key, late_key = (docs_key, v2_key) if docs_first else (v2_key, docs_key)
+        first_gate, late_gate = (
+            ("release", "docs__v2/release") if docs_first else ("docs__v2/release", "release")
+        )
+        first_names = [first_key, case_key] if docs_first else [first_key]
+        late_names = [] if docs_first else [case_key]
+        configure(
+            root,
+            mode="long-name-first",
+            server_name="docs",
+            extra_servers=[("docs__v2", "long-name-second")],
+        )
+
+        if prepublished:
+            # Direct servers settle before the first model request. Hold the
+            # other server until the script has saved and called the ready tool.
+            config_path = root / "mcp.json"
+            config = json.loads(config_path.read_text())
+            config["mcpServers"][first_server]["exposure"] = "direct"
+            config_path.write_text(json.dumps(config))
+            (root / first_gate).touch()
+
+        # Exercise both owner orders, with both servers pending or the first
+        # server already in the turn registry.
+        calls = [
+            ("codemode", {"code": f"""
+const firstKey = {json.dumps(first_key)};
+const lateKey = {json.dumps(late_key)};
+const caseKey = {json.dumps(case_key)};
+const startup = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__")).map(tool => tool.name).sort();
+const expectedStartup = {json.dumps(first_names if prepublished else [])}.sort();
+if (JSON.stringify(startup) !== JSON.stringify(expectedStartup)) throw Error("wrong startup catalog: " + startup);
+const startupCall = {json.dumps(prepublished)} ? tools[firstKey] : undefined;
+if (!{json.dumps(prepublished)}) {{
+    await tools.write({{path: {json.dumps(first_gate)}, content: "release first server"}});
+}}
+const firstCatalog = await describeNamespace({json.dumps(f"mcp__{first_server}")});
+const names = firstCatalog?.tools.map(tool => tool.name).sort();
+if (JSON.stringify(names) !== JSON.stringify({json.dumps(first_names)}.sort()))
+    throw Error("unexpected first catalog after release: " + JSON.stringify(firstCatalog ?? null));
+if ((await describeTool(firstKey))?.name !== firstKey) throw Error("missing first declaration");
+const callFirst = startupCall ?? tools[firstKey];
+const boundFirst = callFirst.bind(undefined, {{}});
+const firstCalls = [
+    () => callFirst.apply(undefined, [{{}}]),
+    () => callFirst.call(undefined, {{}}),
+    boundFirst,
+];
+for (const call of firstCalls) {{
+    if ((await call()).content[0].text !== "late MCP greeting") throw Error("wrong first tool result");
+}}
+
+const mcp = tools.mcp;
+await tools.write({{path: {json.dumps(late_gate)}, content: "release second server"}});
+const publishByCall = {json.dumps(publish_by_call)};
+const checkLateCatalog = async () => {{
+    const late = await describeNamespace({json.dumps(f"mcp__{late_server}")});
+    const lateNames = {json.dumps(late_names)};
+    if (lateNames.length === 0 ? late !== undefined :
+        JSON.stringify(late?.tools.map(tool => tool.name)) !== JSON.stringify(lateNames))
+        throw Error("unexpected second catalog after release: " + JSON.stringify(late));
+}};
+if (!publishByCall) await checkLateCatalog();
+const rejection = async call => {{
+    try {{ await call(); }} catch (error) {{ return error.message; }}
+    return "";
+}};
+const lateError = await rejection(() => tools[lateKey]({{}}));
+if (!lateError.includes("no callable tool named " + lateKey))
+    throw Error("unexpected rejection for " + lateKey + ": " + JSON.stringify(lateError));
+// In the call-driven case the rejected call has just published the second server.
+// Resolve these aliases before any other call or discovery can refresh them.
+const alias = caseKey.slice("mcp__".length).replace(/_/g, "");
+for (const call of [tools[caseKey], tools["Mcp" + alias], mcp[alias]]) {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting")
+        throw Error("wrong case variant result");
+}}
+for (const call of [() => callFirst({{}}), ...firstCalls, () => tools[firstKey]({{}})]) {{
+    const error = await rejection(call);
+    if (!error.includes("no callable tool named " + firstKey))
+        throw Error("unexpected rejection for cached or re-read " + firstKey + ": " + JSON.stringify(error));
+}}
+if (publishByCall) await checkLateCatalog();
+const first = await describeTool(firstKey);
+const hits = await searchTools("fixture greeting", {{namespace: "mcp__docs"}});
+if (first !== undefined || (await describeTool(lateKey)) !== undefined ||
+    hits.length !== 1 || hits[0].name !== caseKey)
+    throw Error("unexpected discovery after collision: " + JSON.stringify({{first: first ?? null, hits}}));
+if ((await describeTool("write"))?.name !== "write") throw Error("missing write declaration");
+await tools.write({{path: "after-collision", content: "still writable"}});
+return "withdrawn calls rejected and case variant callable";
+"""}),
+            ("codemode", {"code": f"""
+const caseKey = {json.dumps(case_key)};
+const mcp = ALL_TOOLS.filter(tool => tool.name.startsWith("mcp__"));
+if (mcp.length !== 1 || mcp[0].name !== caseKey)
+    throw Error("unexpected startup catalog after collision: " + JSON.stringify(mcp));
+const keys = Object.keys(tools).filter(key => key.startsWith("mcp__"));
+if (keys.length !== 1 || keys[0] !== caseKey)
+    throw Error("unexpected startup tool exports after collision: " + JSON.stringify(keys));
+return "only the case variant in the startup catalog";
+"""}),
+        ]
+        with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + [
+                "--tools", f"codemode,write,{logical},{case_key}", "--no-session",
+                "-p", "Give a short fixture answer",
+            ]
+            try:
+                process = subprocess.run(
+                    args, cwd=root, env=subprocess_env(), capture_output=True, text=True,
+                    timeout=15,
+                )
+                assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                    process.stdout, process.stderr,
+                )
+                assert len(requests) == 2, requests
+                (first_released, first), (second_released, second) = requests
+                assert first_released == (prepublished and docs_first) and second_released, requests
+                first_offered = offered(first)
+                assert "codemode" in first_offered, first
+                assert (first_key in first_offered) == prepublished, first
+                assert late_key not in first_offered, first
+                assert_script_results(second, 0, [
+                    "withdrawn calls rejected and case variant callable",
+                    "only the case variant in the startup catalog",
+                ], stderr=process.stderr)
+                assert (root / "after-collision").read_text() == "still writable"
+                assert (root / "called").read_text().splitlines() == (
+                    [DOCS_LONG_MEMBER] * (3 if docs_first else 0) + [DOCS_CASE_VARIANT] * 3
+                )
+                assert (later / "listed").exists()
+                if docs_first:
+                    assert not (later / "called").exists()
+                else:
+                    assert (later / "called").read_text().splitlines() == [LONG_MCP_MEMBER] * 3
+            finally:
+                (root / "release").touch()
+                (later / "release").touch()
+
+
+def check_codemode_withdraws_model_call(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        later = root / "docs__v2"
+        logical = f"mcp__docs__{DOCS_LONG_MEMBER}"
+        published = shortened_mcp_name("docs", DOCS_LONG_MEMBER)
+        case_key = f"mcp__docs__{DOCS_CASE_VARIANT}"
+        configure(
+            root, mode="long-name-first", server_name="docs",
+            extra_servers=[("docs__v2", "long-name-second")],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        config["mcpServers"]["docs"]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        (root / "release").touch()
+        calls = [
+            (published, {}),
+            ("codemode", {"code": """
+await tools.write({path: "docs__v2/release", content: "publish competing owner"});
+if (await describeNamespace("mcp__docs__v2") !== undefined) {
+    throw Error("the shared spelling still selects the second tool");
+}
+return "competing owner published";
+"""}),
+            (published, {}),
+            (case_key, {}),
+        ]
+        with model_fixture(root, calls, stdio_gates=[root / "gated", later / "gated"]) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + [
+                "--tools", f"codemode,write,{logical},{case_key}", "--no-session",
+                "-p", "Give a short fixture answer",
+            ]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 2, requests
+            first, second = (request for _, request in requests)
+            assert {published, case_key} <= offered(first), first
+            assert published not in offered(second) and case_key in offered(second), second
+            before, publication, withdrawn, case_variant = new_tool_results(second, 0, 4)
+            assert "late MCP greeting" in before, before
+            script = json.loads(publication)["data"]
+            assert script["isError"] is False and "competing owner published" in publication, script
+            assert f"no callable tool named {published}" in withdrawn, withdrawn
+            assert "late MCP greeting" in case_variant, case_variant
+            assert (later / "listed").exists()
+            assert not (later / "called").exists()
+            assert (root / "called").read_text().splitlines() == [
+                DOCS_LONG_MEMBER, DOCS_CASE_VARIANT,
+            ]
+
+
+def check_codemode_registration_alias(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        other = root / "search_"
+        configure(
+            root, mode="registration-alias", server_name="search",
+            extra_servers=[("search_", "registration-owner")],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        config["mcpServers"]["search_"]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        original = "mcp__search___lookup"
+        published = shortened_mcp_name("search", "_lookup")
+        check = f"""
+const published = {json.dumps(published)};
+const declaration = await api("search._lookup");
+if (!declaration.includes("tools." + published + "(") ||
+    declaration.includes("tools.mcp__search__look_up(")) throw Error(declaration);
+for (const call of [tools.mcp.search._lookup, tools[published], tools[{json.dumps(original)}]]) {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}}
+return "scoped alias and exact names called";
+"""
+        first = [("codemode", {"code": f"""
+if (ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("already connected");
+await tools.write({{path: "release", content: "publish search"}});
+{check}
+"""})]
+        second = [("codemode", {"code": f"""
+if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("missing registered tool");
+{check}
+"""})]
+        with model_fixture(root, first, stdio_gates=[root / "gated"], follow_up_calls=second) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Give a short fixture answer"]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 3, requests
+            assert original in offered(requests[0][1]), requests[0][1]
+            for index in range(2):
+                assert_script_results(
+                    requests[index + 1][1], index, ["scoped alias and exact names called"],
+                    stderr=process.stderr,
+                )
+            assert (root / "called").read_text().splitlines() == ["_lookup"] * 4
+            assert (other / "called").read_text().splitlines() == ["lookup"] * 2
+
+
+def check_codemode_nested_registration_alias(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        server = "docs__v2__items"
+        other = server + "_"
+        child = server + "__lookup"
+        owner = f"mcp__{server}"
+        member = NESTED_ALIAS_MEMBERS[0]
+        original = f"{owner}__{member}"
+        published = shortened_mcp_name(server, member)
+        configure(
+            root, mode="nested-registration-alias", server_name=server,
+            extra_servers=[
+                (other, "nested-registration-owner"),
+                (child, "nested-registration-child-owner"),
+                ("docs", "nested-registration-ancestor"),
+            ],
+        )
+        config_path = root / "mcp.json"
+        config = json.loads(config_path.read_text())
+        for name in [other, child, "docs"]:
+            config["mcpServers"][name]["exposure"] = "direct"
+        config_path.write_text(json.dumps(config))
+        save_scope = f"""
+const owner = {json.dumps(owner)};
+const scope = tools[owner];
+const legacyParent = scope._lookup;
+const lookup = scope.lookup;
+const checkProbes = async (...values) => {{
+    for (const value of values) {{
+        if ((await value) !== value || value.then !== undefined || value.toJSON !== undefined ||
+            JSON.stringify({{value}}) !== "{{}}") throw Error("member path probes");
+    }}
+}};
+await checkProbes(scope, legacyParent, lookup);
+"""
+        check = f"""
+const published = {json.dumps(published)};
+const original = {json.dumps(original)};
+// The ready docs server has v2__items__ping__status. Its path must not
+// hide pending ping in the selected owner, even before the first discovery.
+const greet = async (call) => {{
+    if ((await call({{}})).content[0].text !== "late MCP greeting") throw Error("wrong result");
+}};
+await greet(scope.ping);
+const declaration = await api({json.dumps(owner + "._lookup.item.status")});
+if (!declaration.includes("tools." + published + "(") ||
+    declaration.includes("tools." + original + "(")) throw Error(declaration);
+const catalog = (await describeNamespace(owner))?.tools.map(tool => tool.name) ?? [];
+const longMember = {json.dumps(NESTED_ALIAS_MEMBERS[-1])};
+const longPublished = {json.dumps(shortened_mcp_name(server, NESTED_ALIAS_MEMBERS[-1]))};
+if (!catalog.includes(longPublished) || longPublished.includes("__call__"))
+    throw Error("missing truncated alias " + longPublished);
+for (const call of [
+    scope[{json.dumps(member)}], legacyParent.item.status,
+    scope["_lookup__item"].status, tools[published], tools[original],
+]) await greet(call);
+for (const method of {json.dumps(NESTED_ALIAS_METHODS)}) {{
+    await greet(legacyParent[method].status);
+    await greet(scope["_lookup__" + method + "__status"]);
+}}
+const longPath = legacyParent[{json.dumps(NESTED_ALIAS_LONG_PART)}].call.end;
+await checkProbes(longPath);
+await greet(longPath);
+await greet(scope[longMember]);
+
+// A child server's exact namespace spells this server's lookup tool.
+// Access to lookup must still work, including through a saved view.
+for (const method of ["call", "bind", "apply"]) {{
+    if (lookup[method] !== Function.prototype[method] || scope.lookup[method] !== Function.prototype[method])
+        throw Error("lost the lookup tool's " + method);
+}}
+await greet((args) => lookup.call(undefined, args));
+await greet(scope.lookup.bind(undefined));
+await greet((args) => lookup.apply(undefined, [args]));
+await greet(scope.lookup.status);
+for (const key of {json.dumps(NESTED_ALIAS_CHILD_MEMBERS)}) {{
+    await greet(scope["lookup__" + key]);
+    await greet(tools[owner + "__lookup__" + key]);
+}}
+if (("_lookup" in scope) || Object.keys(scope).includes({json.dumps(member)})) {{
+    throw Error("a lookup alias became an exported member");
+}}
+let ambiguity;
+try {{ await tools.mcp[original.slice("mcp__".length)]({{}}); }} catch (error) {{ ambiguity = error; }}
+if (!String(ambiguity).includes("Ambiguous namespace")) throw Error(String(ambiguity));
+return "nested alias kept its owner";
+"""
+        first = [(original, {}), ("codemode", {"code": f"""
+if (ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("already connected");
+{save_scope}
+await tools.write({{path: "release", content: "publish nested alias"}});
+{check}
+"""})]
+        follow_up = [(original, {}), ("codemode", {"code": f"""
+if (!ALL_TOOLS.some(tool => tool.name === {json.dumps(published)})) throw Error("missing registered tool");
+{save_scope}
+{check}
+"""})]
+        with model_fixture(root, first, stdio_gates=[root / "gated"], follow_up_calls=follow_up) as model:
+            endpoint, requests, *_ = model
+            args = command(cli, root, endpoint) + ["--no-session", "-p", "Check the nested MCP alias"]
+            process = subprocess.run(
+                args, cwd=root, env=subprocess_env(), capture_output=True, text=True, timeout=15,
+            )
+            assert process.returncode == 0 and "fixture answer" in process.stdout, (
+                process.stdout, process.stderr,
+            )
+            assert len(requests) == 3, requests
+            for index in range(2):
+                assert original in offered(requests[index][1]), requests[index][1]
+                direct, script = new_tool_results(requests[index + 1][1], index * 2, 2)
+                assert "late MCP greeting" in direct, direct
+                assert json.loads(script)["data"]["isError"] is False, (script, process.stderr)
+                assert "nested alias kept its owner" in script, script
+            expected_calls = [
+                "ping", *([member] * 4),
+                *(name for name in NESTED_ALIAS_MEMBERS[1:] for _ in range(2)),
+                "lookup", "lookup", "lookup", "lookup__status",
+                *(f"lookup__{key}" for key in NESTED_ALIAS_CHILD_MEMBERS),
+            ]
+            assert (root / "called").read_text().splitlines() == expected_calls * 2
+            assert (root / other / "called").read_text().splitlines() == ["lookup__item__status"] * 4
+            assert (root / child / "called").read_text().splitlines() == list(NESTED_ALIAS_CHILD_MEMBERS) * 2
+            assert not (root / "docs" / "called").exists()
+
+
+def check_foreground_deadline(cli):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        configure(root, exposure="direct", mode="list")
+        initial = [("codemode", {"code": "return 1234;"})]
+        follow_up = [
+            ("write", {"path": "release", "content": "allow direct discovery"}),
+            ("tool_search", {"query": "fixture greeting"}),
+        ]
+        with model_fixture(root, initial, stdio_gates=[root / "gated"], follow_up_calls=follow_up) as model:
+            endpoint, requests, _, first_reply, second_request = model
+            args = command(cli, root, endpoint) + [
+                "--no-session", "--tools", "+codemode,+tool_search", "-p", "Give a short fixture answer",
+            ]
+            with subprocess.Popen(
+                args, cwd=root, env=subprocess_env(), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True,
+            ) as process:
+                try:
+                    # The initial direct wait may use its full deadline.
+                    # The calculation must reach the model before another such wait.
+                    assert first_reply.wait(13), requests
+                    assert second_request.wait(8), requests
+                    stdout, stderr = process.communicate(timeout=12)
+                    assert process.returncode == 0 and "fixture answer" in stdout, (stdout, stderr)
+                    assert len(requests) == 3, requests
+                    (first_released, first), (second_released, second), (third_released, third) = requests
+                    assert "codemode" in offered(first), first
+                    assert not first_released and "mcp__slow__hello" not in offered(first), first
+                    assert "slow: connecting" in json.dumps(first["messages"]), first
+                    assert_script_results(second, 0, ["1234"])
+                    assert not second_released and "mcp__slow__hello" not in offered(second), second
+                    assert {"write", "tool_search"} <= offered(second), second
+                    # tool_search joins startup and finds no deferred tool here.
+                    # The direct tool enters the next request through catalog publication.
+                    _, search = new_tool_results(third, len(initial), len(follow_up))
+                    assert json.loads(search)["data"] == {"tools": [], "loaded": []}, search
+                    assert third_released and "mcp__slow__hello" in offered(third), third
+                    assert (root / "release").read_text() == "allow direct discovery"
+                    assert_stopped(int((root / "pid").read_text()), time.monotonic() + 3)
+                finally:
+                    (root / "release").touch()
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+
+
 def check(cli, scenario, exposure="codemode", overrides=None):
     if sys.platform == "linux" and scenario == "shutdown":
         use_linux_subreaper()
@@ -300,7 +1020,6 @@ def check(cli, scenario, exposure="codemode", overrides=None):
         (root / "independent.txt").write_text("independent tool result")
         mode = {
             "failed": "fail",
-            "foreground-deadline": "list",
             "invalid-search": "list",
             "blank-search": "list",
             "ordered-search": "ordered-search",
@@ -322,21 +1041,28 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                 search,
                 ("write", {"path": "after-search", "content": "search settled"}),
             ],
-            "foreground-deadline": [("codemode", {"code": "return 1234;"})],
             "dispatch-deadline": [
                 ("codemode", {"code": "return 1234;"}),
                 ("read", {"path": "independent.txt"}),
             ],
         }.get(scenario, [])
-        wait_for_stdio = scenario in ("shutdown", "ordered-search", "invalid-search", "blank-search")
-        with model_fixture(root, calls, wait_for_stdio=wait_for_stdio) as model:
+        # Local calls may finish before the stdio child receives initialize.
+        # Send the tool calls while discovery is actually blocked, without
+        # waiting for the server to publish its tools.
+        gated = scenario in (
+            "shutdown", "ordered-search", "invalid-search", "blank-search", "dispatch-deadline",
+        )
+        gates = [root / "gated"] if gated else []
+        with model_fixture(root, calls, stdio_gates=gates) as model:
             endpoint, requests, first_request, first_reply, second_request = model
             args = command(cli, root, endpoint) + ["--no-session"]
             if scenario == "search" and exposure != "deferred":
                 args.extend(["--tools", "tool_search"])
-            if scenario == "foreground-deadline":
-                args.extend(["--tools", "+codemode"])
-            if scenario in ("dispatch-deadline", "ordered-search"):
+            if scenario == "dispatch-deadline":
+                # Only the first model reply waits for stdio initialization
+                # (up to six seconds). Time tool dispatch separately below.
+                args.extend(["--model-timeout-secs", "8"])
+            elif scenario == "ordered-search":
                 args.extend(["--model-timeout-secs", "2"])
             if scenario == "ordered-search":
                 args.extend(["--mode", "json"])
@@ -360,12 +1086,16 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                     # Initialization itself times out at ten seconds.
                     shutdown_deadline = float((root / "gated").read_text()) + 5
                     assert first_reply.wait(2), requests
+                elif scenario == "dispatch-deadline":
+                    assert first_reply.wait(7), requests
+                    assert second_request.wait(2), "local tool dispatch waited for MCP"
+                    assert not (root / "release").exists()
                 elif scenario in ("invalid-search", "blank-search"):
                     assert first_reply.wait(7), requests
                     assert second_request.wait(5), "invalid search waited for the pending MCP catalog"
                     assert not (root / "release").exists()
-                elif scenario in ("foreground-deadline", "codemode", "search", "failed"):
-                    assert first_reply.wait(13 if scenario == "foreground-deadline" else 7), requests
+                elif scenario in ("codemode", "search", "failed"):
+                    assert first_reply.wait(7), requests
                     assert not second_request.wait(0.25), requests
                     (root / "release").touch()
                 stdout, stderr = process.communicate(
@@ -416,12 +1146,10 @@ def check(cli, scenario, exposure="codemode", overrides=None):
                         assert "mcp__slow__hello" in json.dumps(results[1]), results
                         assert (root / "catalog-created").exists()
                         assert (root / "after-search").read_text() == "search settled"
-                    elif scenario == "foreground-deadline":
-                        assert "mcp__slow__hello" in offered(second), second
                     else:
                         assert "Fixture server summary." in messages, second
                         if scenario == "codemode":
-                            assert (root / "called").read_text() == "hello"
+                            assert (root / "called").read_text().splitlines() == ["hello"]
                             assert "late MCP greeting" in messages, second
                         else:
                             assert "mcp__slow__hello" in offered(second), second
@@ -813,7 +1541,8 @@ def check_manager(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         configure(root, exposure="direct" if direct else "deferred" if reconnect else "codemode",
-                  mode=mode, ready=bool(submenu))
+                  mode=mode,
+                  extra_servers=[("ready", "ready")] if submenu else ())
         with model_fixture(root) as (endpoint, requests, _, _, _), (root / "stderr").open("w+") as log:
             args = command(cli, root, endpoint) + ["--session", str(root / "session.jsonl"), "serve"]
             with subprocess.Popen(
@@ -915,7 +1644,7 @@ def check_manager_enable(cli, scenario):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         mode = "exclusive-list" if reenable else "stubborn-list" if with_helper else "list"
-        configure(root, exposure="deferred", mode=mode, ready=True)
+        configure(root, exposure="deferred", mode=mode, extra_servers=[("ready", "ready")])
         config = root / "mcp.json"
         value = json.loads(config.read_text())
         value["mcpServers"]["slow"]["enabled"] = False
@@ -1850,7 +2579,8 @@ def check_stalled_catalog_recheck(cli, scenario):
         env = {key: value for key, value in os.environ.items()
                if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR"}}
         try:
-            with model_fixture(root, calls=calls, wait_for_stdio=not printed) as (endpoint, requests, _, _, _):
+            with model_fixture(root, calls=calls, stdio_gates=() if printed else [root / "gated"]) as model:
+                endpoint, requests, _, _, _ = model
                 args = command(cli, root, endpoint) + [
                     "--model-timeout-secs", "2", "--tool-timeout-secs", "1",
                 ]
@@ -2174,6 +2904,28 @@ if __name__ == "__main__":
             check_connected_stdio_shutdown(cli)
         elif scenario.startswith("manager-enable-"):
             check_manager_enable(cli, scenario)
+        elif scenario in (
+            "codemode-unscoped", "codemode-named-api", "codemode-named-call",
+            "codemode-next-script", "codemode-arrived", "codemode-embedded-server",
+        ):
+            check_codemode_pending(cli, scenario)
+        elif scenario == "foreground-deadline":
+            check_foreground_deadline(cli)
+        elif scenario in ("codemode-short-name-selected", "codemode-short-name-excluded"):
+            check_codemode_pending_short_name(cli, scenario == "codemode-short-name-excluded")
+        elif scenario == "codemode-withdraws-model-call":
+            check_codemode_withdraws_model_call(cli)
+        elif scenario == "codemode-registration-alias":
+            check_codemode_registration_alias(cli)
+        elif scenario == "codemode-nested-registration-alias":
+            check_codemode_nested_registration_alias(cli)
+        elif scenario.startswith("codemode-late-name-collision"):
+            check_codemode_late_name_collision(
+                cli,
+                "docs__v2" if scenario.endswith("-v2-first") else "docs",
+                "-registered" in scenario,
+                "-by-call" in scenario,
+            )
         elif scenario == "disable" or scenario.startswith("manager-"):
             check_manager(cli, scenario)
         elif scenario in ("ordered-search", "invalid-search", "blank-search"):
@@ -2203,4 +2955,4 @@ if __name__ == "__main__":
         elif scenario in ("live-thinking-prompt", "live-thinking-extension"):
             check_live_thinking_during_input(cli, via_command=scenario == "live-thinking-extension")
         else:
-            check(cli, scenario, "direct" if scenario == "foreground-deadline" else "codemode")
+            check(cli, scenario)
