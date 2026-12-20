@@ -1,15 +1,20 @@
 //! Shared implementation used by the native host installer and the CLI adapter.
 use super::{PackageInstallPermissions, PackageTool, contained_file, open_package_directory};
+use crate::package_filter::{normalize_filter_home, normalize_filter_path, resolve_filter_pattern};
 use crate::package_manifest::{
-    PackageManifest, is_native_executable, local_startup_manifest_with, manifest_pi,
-    read_optional_manifest, read_scoped_manifest,
+    PackageManifest, extension_stem_matches, has_resource_fields, is_native_executable,
+    local_startup_manifest_with, manifest_pi, read_optional_manifest, read_scoped_manifest,
+    resource_patterns, select_resource_with_includes,
 };
-use crate::package_pattern::{has_extglob, has_path_glob};
+use crate::package_pattern::{
+    ResourceMatcher, comparable_path, has_extglob, has_path_glob, relative_path,
+};
 use crate::process_cleanup::{Children, owns_kill_target};
 use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -462,27 +467,18 @@ pub fn collect_executables(
     let extensions = if let Some(names) = pi.get("extensions") {
         let names: Vec<String> = serde_json::from_value(names.clone())?;
         for name in &names {
-            if scoped.is_some()
-                && (name.starts_with(['!', '+', '-']) || has_path_glob(name) || has_extglob(name))
-            {
+            if scoped.is_some() && !is_literal_executable_source(name) {
                 continue;
             }
             let path = root.join(name);
             let is_file = if let Some(dir) = scoped {
                 let relative = Path::new(name);
-                if !relative
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-                {
+                if !is_scoped_relative_path(relative) {
                     return Err(Error::Config(format!(
                         "package extension path must be relative to its approved root: {name}"
                     )));
                 }
-                match dir.metadata(relative) {
-                    Ok(metadata) => is_scoped_executable(relative, &metadata),
-                    Err(error) if missing_entry(&error) => false,
-                    Err(error) => return Err(scoped_extension_error(relative, error)),
-                }
+                scoped_executable_at(dir, relative)?
             } else {
                 path.is_file()
             };
@@ -502,6 +498,179 @@ pub fn collect_executables(
         extension_files()?
     };
     Ok(extensions)
+}
+
+pub(super) fn local_extension_selected(
+    path: &Path,
+    root: &Path,
+    patterns: &[String],
+    alias: Option<(&Path, &Path)>,
+    home: Option<&Path>,
+) -> bool {
+    select_resource_with_includes(
+        patterns,
+        // Plain manifest entries use package-relative spelling, even under ~/.
+        |pattern| {
+            ResourceMatcher::new(pattern, false, true).matches(path, root)
+                || extension_stem_matches(path, pattern)
+        },
+        |pattern, exact| matches_local_extension_override(path, root, alias, home, pattern, exact),
+    )
+}
+
+fn matches_local_extension_override(
+    path: &Path,
+    root: &Path,
+    alias: Option<(&Path, &Path)>,
+    home: Option<&Path>,
+    pattern: &str,
+    exact: bool,
+) -> bool {
+    let target = if exact {
+        pattern
+            .strip_prefix("./")
+            .or_else(|| pattern.strip_prefix(".\\"))
+            .unwrap_or(pattern)
+    } else {
+        pattern
+    };
+    let expanded_home = home.zip(home_filter_suffix(target));
+    if let Some((home, suffix)) = expanded_home
+        && exact
+    {
+        // Preserve the OS path for exact home comparisons.
+        let target = normalize_filter_home(home, suffix);
+        let target = comparable_path(&target);
+        return comparable_path(path) == target
+            || alias.is_some_and(|(path, _)| comparable_path(path) == target);
+    }
+
+    let Ok((resolved, _)) = resolve_filter_pattern(pattern, exact, || home.map(Path::to_owned))
+    else {
+        return false;
+    };
+    // Expanded home globs require an explicit dot to match hidden components.
+    let matcher = ResourceMatcher::new(&resolved, exact, expanded_home.is_none());
+    matcher.matches(path, root)
+        || if expanded_home.is_some() {
+            alias.is_some_and(|(path, root)| matcher.matches(path, root))
+        } else {
+            extension_stem_matches(path, pattern)
+        }
+}
+
+/// Recheck local receipt candidates after the host approves installed-resource reads.
+pub(crate) fn refresh_local_extension_candidates(
+    root: &Path,
+    generation: &Path,
+    filter_root: &Path,
+    home: Option<&Path>,
+    candidates: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let scope = open_package_directory(root)?;
+    let manifest =
+        match local_startup_manifest_with(root, |name| read_scoped_manifest(&scope, root, name)) {
+            // The no-home API can still stage an empty receipt. Discovery validates
+            // the manifest when it reads package resources.
+            Err(_) if home.is_none() && candidates.is_empty() => return Ok(()),
+            result => result?,
+        };
+    let pi = manifest_pi(&manifest.manifest)?;
+    let patterns = resource_patterns(pi, "extensions")?;
+    let literal_sources = || {
+        patterns
+            .iter()
+            .filter(|name| is_literal_executable_source(name))
+            .map(Path::new)
+            .filter(|path| is_scoped_relative_path(path))
+    };
+    let declared: HashSet<_> = literal_sources().map(|path| root.join(path)).collect();
+    // Reuse only candidates from the approved generation, current literal
+    // sources or the convention directory. A cache may live inside the source.
+    // Only a build that produced an executable creates bin/ in this local
+    // generation. The previous manifest may have filtered out *every* binary
+    // before the receipt was saved. Never infer a new grant from its contents.
+    let has_binaries = match open_package_directory(generation)?.symlink_metadata("bin") {
+        Ok(metadata) => metadata.is_dir(),
+        Err(error) if missing_entry(&error) => false,
+        Err(error) => return Err(error.into()),
+    };
+    let conventional = root.join("extensions");
+    candidates.retain(|path| {
+        path.starts_with(generation)
+            || declared.contains(path)
+            || (!has_binaries && path.parent() == Some(conventional.as_path()))
+    });
+    if !has_resource_fields(pi) {
+        return Ok(());
+    }
+    let comparison_root = comparable_path(root);
+    let alias_for = |path: &Path| {
+        let comparison = comparable_path(path);
+        // The configured spelling is only used for matching.
+        relative_path(path, root, &comparison, &comparison_root)
+            .map(|relative| normalize_filter_path(&filter_root.join(relative)))
+    };
+    let selected = |path: &Path| {
+        let alias = alias_for(path);
+        let alias = alias.as_deref().map(|path| (path, filter_root));
+        local_extension_selected(path, root, &patterns, alias, home)
+    };
+    candidates.retain(|path| selected(path));
+
+    let force_includes = patterns.iter().filter_map(|rule| rule.strip_prefix('+'));
+    if home.is_none() && force_includes.clone().next().is_none() {
+        return Ok(());
+    }
+    let mut seen: HashSet<_> = candidates.iter().cloned().collect();
+    for relative in literal_sources() {
+        let path = root.join(relative);
+        if seen.contains(&path) || !selected(&path) {
+            continue;
+        }
+        let alias = alias_for(&path);
+        let alias = alias.as_deref().map(|path| (path, filter_root));
+        let forced = force_includes.clone().any(|pattern| {
+            matches_local_extension_override(&path, root, alias, home, pattern, true)
+        });
+        // A receipt prepared without home may have excluded a literal ~/ source.
+        let released_by_home =
+            home.is_some() && !local_extension_selected(&path, root, &patterns, None, None);
+        if (forced || released_by_home) && scoped_executable_at(&scope, relative)? {
+            seen.insert(path.clone());
+            candidates.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn home_filter_suffix(target: &str) -> Option<&str> {
+    if target == "~" {
+        Some("")
+    } else {
+        #[cfg(windows)]
+        if let Some(suffix) = target.strip_prefix("~\\") {
+            return Some(suffix);
+        }
+        target.strip_prefix("~/")
+    }
+}
+
+fn is_literal_executable_source(name: &str) -> bool {
+    !name.starts_with(['!', '+', '-']) && !has_path_glob(name) && !has_extglob(name)
+}
+
+fn is_scoped_relative_path(path: &Path) -> bool {
+    path.components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+}
+
+fn scoped_executable_at(scope: &Dir, relative: &Path) -> Result<bool> {
+    match scope.metadata(relative) {
+        Ok(metadata) => Ok(is_scoped_executable(relative, &metadata)),
+        Err(error) if missing_entry(&error) => Ok(false),
+        Err(error) => Err(scoped_extension_error(relative, error)),
+    }
 }
 
 fn scoped_executables(root: &Path, scope: &Dir, relative: &Path) -> Result<Vec<PathBuf>> {

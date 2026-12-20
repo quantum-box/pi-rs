@@ -377,8 +377,9 @@ impl ResourceFactory {
 
     /// Load the host-approved generations prepared from configured settings.
     /// A matched project delta keeps its precedence across package generations.
-    /// Installed executable candidates come from the installation receipt and
-    /// pass through the settings filters. Execution requires separate approval.
+    /// Discovery filters the installed candidates fixed during preparation.
+    /// Hosts can opt into exact home-relative restores when preparing local
+    /// packages. Execution requires separate approval.
     pub fn load_with_prepared_package_settings(
         &self,
         grants: &ResourceReadGrants,

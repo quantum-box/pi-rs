@@ -208,7 +208,7 @@ or custom models through the native fallback.
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
-| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native package installation and extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
+| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, exact-identity model catalog and recovery, client factories with granted `models.json` routes and `auth.json` API keys, offline model availability and host-driven catalog rebuilds, local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package snapshots, host-approved local/Git/Cargo package preparation and idle registry/resource reload with provenance, extension composition, controls, bounded subscriptions for run settlement, streaming content, tool calls and progress, compaction and retry events, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown. [Embedding guide](sdk-embedding.md) | Hosts supply settings and initiate package discovery, installation, and reload. OAuth acquisition and refresh stay with the host. npm sources are unsupported. Full Pi SDK API and event coverage remains open. |
 | Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
@@ -269,9 +269,14 @@ filters accept Git Bash/MSYS, Cygwin, and WSL drive spellings such as `/c/...`,
 Package resource filters expand home-relative paths and local `file://` URLs
 before matching, including exact `+` and `-` overrides, as in upstream Pi.
 Positive extglobs such as `prompts/@(review|triage).md` work in package filters
-for bounded ASCII patterns and paths without dot-prefixed components. Package
-settings filters also support a single negated group with literal alternatives
-and a supported suffix, such as `prompts/!(review|triage).md`. Exact path and
+for bounded ASCII patterns and paths. Each hidden component requires a literal
+leading dot in the matching branch. A manifest exclusion such as
+`!bin/.@(restored|other)` can exclude an explicitly listed hidden executable.
+The manifest override `+bin/.restored` restores it at its source position
+during default loading and at the end of the manifest list when extension
+settings filters are present. Package settings filters also support a single
+negated group with literal alternatives and a supported suffix, such as
+`prompts/!(review|triage).md`. Exact path and
 force-inclusion rules still apply. With `autoload: false`, a path takes its
 position from the first matching pattern and its enabled state from the
 last matching pattern. Unmatched paths remain available to a lower-scope
@@ -10978,6 +10983,14 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
+Manual and package executable grants with identical OS path strings and
+flags share one descriptor lookup per load at the first grant's position.
+Conflicting flags for the same OS path string are rejected before any
+executable discovery. Each distinct path string goes through executable path
+validation. Pi deduplicates explicit and configured paths by canonicalized
+path before loading extensions.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/coding-agent/src/core/resource-loader.ts#L1070-L1082)
+
 ### Native SDK extension resource discovery
 
 Hosts can invoke `AgentSession::discover_extension_resources` for an idle
@@ -11066,9 +11079,31 @@ spelling and full commit ID so a home-relative path stays relative.
 The native SDK also requires the host's SSH command on a cache miss.
 
 `prepare_configured_packages` installs or reuses exact host-approved sources.
-It requires host approval of resource reads after acquisition, then
-`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
-filters manifest and receipt candidates.
+It requires host approval of resource reads after acquisition. The approval
+callback sees the receipt candidates. Preparation reapplies the current
+manifest to installed local candidates and preserves the receipt. It drops
+removed source declarations. If a local build produced binaries, the
+convention directory stays disabled even when the old manifest filtered out
+every binary. Preparation cannot add those unlisted build outputs. Use a
+new cache to rebuild a changed package. An exact
+force-include such as `+./bin/.restored` can restore an explicitly listed
+executable after a scoped check inside the installed root. As in Pi, plain
+`~/` source entries are package-relative. Only
+`prepare_configured_packages_with_home` uses a host-supplied home to expand
+manifest overrides. Without a supplied home, tilde overrides use their
+package-relative spelling. Home expansion can recover a literal source
+excluded under that spelling. Discovery applies
+settings filters to the prepared executable list, including an empty list.
+For native executables, a positive manifest file URL orders already selected
+candidates by its literal path, including brackets and percent-encoded
+wildcards. An unescaped asterisk in the URL path retains its glob meaning.
+A directory URL gives descendants that same position. On Windows, safe
+verbatim paths can match their corresponding drive or UNC spelling.
+Only the server and share in a UNC prefix compare without regard to case.
+The remaining spelling stays case-sensitive. Windows file URLs require
+an absolute drive path or a network share. URL ordering never adds an
+executable to the approved list.
+[Pinned Pi manifest sources](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L2578-L2631), [pinned Pi override matching](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L764-L891)
 `ResourceFactory::load_with_prepared_package_resource_provenance` combines
 the same prepared package resources with direct and approved extension grants
 and reports the winning grant of each loaded skill, template and theme.

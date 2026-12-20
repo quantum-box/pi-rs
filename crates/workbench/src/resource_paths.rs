@@ -174,8 +174,8 @@ pub(super) struct TopLevelExtensionOrigin {
 
 #[derive(Default)]
 struct TopLevelExtensions {
-    by_spelling: BTreeMap<PathBuf, TopLevelExtensionOrigin>,
-    spellings_by_path: BTreeMap<PathBuf, Vec<PathBuf>>,
+    by_spelling: BTreeMap<PathBuf, usize>,
+    entries: Vec<(PathBuf, PathBuf, TopLevelExtensionOrigin)>,
 }
 
 impl TopLevelExtensions {
@@ -191,33 +191,47 @@ impl TopLevelExtensions {
         let enabled: HashSet<_> = enabled.iter().map(PathBuf::as_path).collect();
         for (path, spelling) in spellings {
             if enabled.contains(path.as_path()) {
-                let prior = self.by_spelling.entry(spelling.clone()).or_insert(origin);
+                let index = self.entries.len();
+                let prior = self.by_spelling.entry(spelling.clone()).or_insert(index);
                 // Settings entries with the same spelling precede discovery in either scope.
-                if (origin.source == "auto", origin.scope == "user")
-                    < (prior.source == "auto", prior.scope == "user")
+                if let Some((_, _, prior_origin)) = self.entries.get(*prior)
+                    && (origin.source == "auto", origin.scope == "user")
+                        < (prior_origin.source == "auto", prior_origin.scope == "user")
                 {
-                    *prior = origin;
+                    *prior = index;
                 }
-                self.spellings_by_path
-                    .entry(path)
-                    .or_default()
-                    .push(spelling);
+                self.entries.push((path, spelling, origin));
             }
         }
     }
 
-    fn winner(
-        &self,
-        path: &Path,
-        package_spelling: Option<&Path>,
-    ) -> Option<(&Path, TopLevelExtensionOrigin)> {
-        self.spellings_by_path
-            .get(path)?
-            .iter()
-            .map(PathBuf::as_path)
-            .filter(|spelling| Some(*spelling) != package_spelling)
-            .map(|spelling| (spelling, self.by_spelling[spelling]))
-            .min_by_key(|(_, origin)| (origin.scope == "user", origin.source == "auto"))
+    fn append_winners(
+        self,
+        paths: &mut Vec<PathBuf>,
+        package_spellings: &BTreeMap<PathBuf, &Path>,
+    ) -> BTreeMap<PathBuf, (PathBuf, TopLevelExtensionOrigin)> {
+        let Self {
+            by_spelling,
+            entries,
+        } = self;
+        let mut winners = BTreeMap::new();
+        let additions = entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, (path, spelling, origin))| {
+                if let Some(&package_spelling) = package_spellings.get(&path) {
+                    // A package claims its exact spelling. A surviving alias keeps its
+                    // own position in the project settings, project discovery, user
+                    // settings, user discovery order.
+                    if spelling.as_path() == package_spelling || by_spelling[&spelling] != index {
+                        return None;
+                    }
+                    winners.entry(path.clone()).or_insert((spelling, origin));
+                }
+                Some(path)
+            });
+        append_with_selection(paths, additions, |_, _| {});
+        winners
     }
 }
 
@@ -428,15 +442,18 @@ pub(super) fn resolve_with_package_selection(
             configured.retain(|path| packages::selected(path, &base, &patterns));
         }
         let scope = if layer_index == 0 { "user" } else { "project" };
-        top_level_extensions.record(
-            &configured,
-            configured_spellings,
-            TopLevelExtensionOrigin {
-                source: "local",
-                scope,
-            },
-        );
-        append(&mut paths, configured);
+        if kind == Kind::Extension {
+            top_level_extensions.record(
+                &configured,
+                configured_spellings,
+                TopLevelExtensionOrigin {
+                    source: "local",
+                    scope,
+                },
+            );
+        } else {
+            append(&mut paths, configured);
+        }
         let mut roots = vec![(base.join(kind.key()), base.clone())];
         if kind == Kind::Skill {
             if layer_index == 0 {
@@ -477,20 +494,29 @@ pub(super) fn resolve_with_package_selection(
                 (kind != Kind::Theme || seen_themes.insert(path_key(path)))
                     && packages::selected(path, &filter_base, &overrides)
             });
-            top_level_extensions.record(
-                &discovered,
-                spellings,
-                TopLevelExtensionOrigin {
-                    source: "auto",
-                    scope,
-                },
-            );
-            append(&mut paths, discovered);
+            if kind == Kind::Extension {
+                top_level_extensions.record(
+                    &discovered,
+                    spellings,
+                    TopLevelExtensionOrigin {
+                        source: "auto",
+                        scope,
+                    },
+                );
+            } else {
+                append(&mut paths, discovered);
+            }
         }
     }
-    // Settings first keep the package on an exact spelling match, then prefer a
-    // separately spelled top-level entry for the same file. An explicit path
-    // inherits that winner's metadata only when it uses the winner's spelling.
+    let package_spellings = package_origins
+        .iter()
+        .filter(|(path, _)| path.is_file())
+        .map(|(path, entry)| (path_key(path), dunce::simplified(&entry.spelling)))
+        .collect();
+    let top_level_winners = top_level_extensions.append_winners(&mut paths, &package_spellings);
+
+    // Exact spelling matches that belong to a package load here, after the
+    // top-level winners. Explicit paths already occupy their CLI positions.
     append_with_selection(
         &mut paths,
         packaged
@@ -503,7 +529,9 @@ pub(super) fn resolve_with_package_selection(
             let package_spelling = package_origins
                 .get(package_path)
                 .map(|entry| dunce::simplified(&entry.spelling));
-            let top_level = top_level_extensions.winner(load_path, package_spelling);
+            let top_level = top_level_winners
+                .get(load_path)
+                .map(|(spelling, origin)| (spelling.as_path(), *origin));
             let settings_spelling = top_level.map(|(path, _)| path).or(package_spelling);
             let origin = match (explicit_spellings.get(load_path), settings_spelling) {
                 (Some(explicit), Some(settings)) if explicit.as_path() != settings => {
