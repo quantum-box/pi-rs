@@ -9501,7 +9501,9 @@ account changes or the terminal refreshes OpenRouter, patterns without
 a prior relay selection can use the latest listing for an exact or partial
 match from any relay. The workbench records each pattern's matches before
 deduplication, so shared display names and changes in catalog order do not
-reassign an existing relay selection.
+reassign an existing relay selection. The enabled rows in `/scoped-models`
+follow the resolved session order used by Ctrl+P. Toggling an unrelated
+row preserves the selected relay ID and its thinking level.
 If the replacement resolves to a relay model already in scope, that model
 keeps its own position and thinking level. New matches enter the refreshed
 scope in pattern order, so subsequent RPC and terminal cycles continue

@@ -11794,9 +11794,29 @@ fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
     if !args.has_model_scope() {
         return models.to_vec();
     }
-    let catalogs = catalogs_from_references(args, models);
     let mut enabled = Vec::new();
     let mut seen = BTreeSet::new();
+    if !args.model_scope.is_empty() && !args.model_scope_patterns.is_empty() {
+        // Show the session's actual cycle order. Re-resolving display names
+        // here can enable a different relay from the one selected by Ctrl+P.
+        // Keep unavailable patterns in their original positions as well.
+        let mut remaining = args.model_scope.iter();
+        for pattern in &args.model_scope_patterns {
+            let Some(matches) = args.model_scope_matches.get(pattern).filter(|m| !m.is_empty()) else {
+                enabled.push(pattern.clone());
+                continue;
+            };
+            if let Some(last) = remaining.clone().rposition(|entry| {
+                matches.iter().any(|m| m.provider == entry.provider && m.model == entry.model)
+            }) {
+                enabled.extend(remaining.by_ref().take(last + 1).map(ScopedChoice::qualified));
+            }
+        }
+        enabled.extend(remaining.map(ScopedChoice::qualified));
+        enabled.retain(|id| seen.insert(id.clone()));
+        return enabled;
+    }
+    let catalogs = catalogs_from_references(args, models);
     for pattern in model_scope_patterns(args) {
         let choices = scoped_choices([pattern.as_str()], &catalogs).0;
         if choices.is_empty() {
@@ -13061,6 +13081,15 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         selected.clear();
     }
     args.set_scope_patterns(edited, &catalogs);
+    // A qualified ID with a level can now also be a literal model ID.
+    // Keep the row that was actually checked when saving an unrelated edit.
+    for choice in &selected {
+        if let Some(matches) = args.model_scope_matches.get_mut(&choice.pattern())
+            && !matches.iter().any(|m| m.provider == choice.provider && m.model == choice.model)
+        {
+            matches.push(choice.clone());
+        }
+    }
     args.model_scope = selected;
 }
 
@@ -23922,6 +23951,26 @@ exit {exit}
         let next = next_cycle_model(&args, &args, &view.available_models, false).unwrap();
         assert_eq!(next.pattern(), QWEN_WITH_LEVEL);
         assert_eq!(scope(&args), [OPENAI, QWEN_WITH_LEVEL]);
+
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+        let picker = view.picker.as_mut().unwrap();
+        assert_eq!(picker.model_scope().unwrap().1, [OPENAI, QWEN]);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == OPENAI));
+
+        let keys = Keys::default();
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+
+        view.adopt_openrouter_catalog(&mut args);
+        let picker = view.picker.as_ref().unwrap();
+        assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
     }
 
     #[test]
