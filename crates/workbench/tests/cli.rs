@@ -16422,6 +16422,101 @@ fn qwen_token_plan_rpc_new_session_uses_listed_relay_catalog() {
     server.join().unwrap();
 }
 
+#[test]
+fn qwen_token_plan_rpc_new_session_replaces_removed_implicit_relay_model() {
+    let provider = "qwen-token-plan-individual";
+    let current = "qwen4-max";
+    for (initial, explicit, scope, expected) in [
+        ("qwen3.8-max", false, &["qwen3.8-max", current][..], current),
+        ("relay-only", false, &["relay-only"][..], current),
+        (
+            "qwen3.8-max",
+            true,
+            &["qwen3.8-max", current][..],
+            "qwen3.8-max",
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let enabled_models: Vec<_> = scope.iter().map(|id| format!("{provider}/{id}")).collect();
+        std::fs::write(
+            root.path().join("settings.json"),
+            json!({"defaultProvider":provider, "enabledModels":enabled_models}).to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = qwen_relay_catalog_fixture(
+            listener,
+            vec![Some(vec![initial, current]), Some(vec![current])],
+        );
+        let mut command = relay_fixture_cli(root.path(), false);
+        command.args([
+            "--mode",
+            "rpc",
+            "--endpoint",
+            &endpoint,
+            "--api-key",
+            "fixture",
+        ]);
+        if explicit {
+            command.args(["--model", initial]);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let output = child.stdout.take().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let event = serde_json::from_str::<Value>(&line.unwrap()).unwrap();
+                if sender.send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut rpc = |id: &str, kind: &str| {
+            writeln!(input, "{}", json!({"id":id, "type":kind})).unwrap();
+            loop {
+                let event = receiver.recv_timeout(Duration::from_secs(15)).unwrap();
+                if event["type"] == "response" && event["id"] == id {
+                    assert_eq!(event["success"], true, "{event}");
+                    break event;
+                }
+            }
+        };
+        let before = rpc("before", "get_state");
+        assert_eq!(before["data"]["model"]["id"], initial, "{before}");
+        let listed = rpc("listed", "get_available_models");
+        assert!(
+            listed["data"]["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|model| model["provider"] == provider && model["id"] == current),
+            "{listed}"
+        );
+        let new = rpc("new", "new_session");
+        assert_eq!(new["data"]["cancelled"], false, "{new}");
+        let after = rpc("after", "get_state");
+        assert_eq!(after["data"]["model"]["provider"], provider, "{after}");
+        assert_eq!(after["data"]["model"]["id"], expected, "{after}");
+
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+}
+
 fn qwen_relay_rpc_events(
     root: &std::path::Path,
     endpoint: &str,

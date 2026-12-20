@@ -3045,7 +3045,18 @@ impl Cli {
             self.include_unconfirmed_qwen_default_in_scope(&provider, model, &mut catalogs);
         }
         let unavailable_default = configured_model
-            .filter(|model| !degraded && self.saved_model_is_missing(&provider, model));
+            .filter(|model| !degraded && self.saved_model_is_missing(&provider, model))
+            .or_else(|| {
+                // The catalog can also invalidate the implicitly selected startup model.
+                (configured_model.is_none()
+                    && self.cli_selection.is_none()
+                    && fallback.provider == provider
+                    && fallback.endpoint == self.endpoint_for(&provider)
+                    && model_selection::is_qwen_token_plan(&provider)
+                    && model_selection::available_catalog_model(self, &provider, &fallback.model)
+                        .is_none())
+                .then_some(fallback.model.as_str())
+            });
         let (custom_fallback, preferred_fallback) = unavailable_default
             .map_or((None, None), |id| {
                 self.saved_model_fallbacks(&provider, id, &mut catalogs)

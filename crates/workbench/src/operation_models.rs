@@ -2533,7 +2533,7 @@ impl Operations {
                     continue;
                 }
                 let adapter = profiles.model_adapter(&candidate, &id);
-                let metadata = profiles.model(&candidate, &id);
+                let metadata = self.args.model_metadata(&candidate, &id);
                 let mut detail = pi_rs::ollama::ModelDetails::default();
                 if let Some(metadata) = &metadata {
                     metadata.apply(adapter, &mut detail);
@@ -5460,6 +5460,51 @@ mod tests {
             .unwrap();
         assert_eq!(mapped["thinkingLevelMap"]["high"], "high");
         assert!(mapped["thinkingLevelMap"]["xhigh"].is_null());
+    }
+
+    #[tokio::test]
+    async fn chat_catalogue_reports_the_active_retired_qwen_relay_model() {
+        use clap::Parser;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const MODEL: &str = "qwen4-max-preview";
+        const RELAY: &str = "https://relay.example/v1";
+
+        for relay in [true, false] {
+            let mut args = Cli::parse_from(["pi", "--offline"]);
+            if relay {
+                args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+                    "providers": {(PROVIDER): {"baseUrl": RELAY}}
+                }))
+                .unwrap();
+            }
+            args.provider = args.model_profiles.provider(PROVIDER).unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.model = MODEL.into();
+            let operation = Operations::new(&args).unwrap();
+            let Outcome::Structured { data, .. } = operation
+                .invoke_operation(
+                    json!({"action":"list","type":"chat","provider":PROVIDER,"id":MODEL}),
+                    &pi_rs::CancellationToken::new(),
+                )
+                .await
+            else {
+                panic!("expected a chat catalogue row");
+            };
+            let row = &data[0];
+            assert_eq!(row["id"], MODEL);
+            if relay {
+                assert_eq!(row["input"], json!(["text", "image"]));
+                assert_eq!(row["reasoning"], true);
+                assert_eq!(row["maxTokens"], 393_216);
+                assert_eq!(row["contextWindow"], 1_000_000);
+                assert_eq!(row["thinkingLevelMap"]["xhigh"], "xhigh");
+            } else {
+                assert_eq!(row["input"], json!(["text"]));
+                assert!(row.get("reasoning").is_none());
+                assert!(row.get("maxTokens").is_none());
+            }
+        }
     }
 
     #[tokio::test]

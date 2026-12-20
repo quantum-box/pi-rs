@@ -158,6 +158,7 @@ pub(super) fn run(
     let mut received = 0usize;
     let mut dispatch_order = 0u64;
     let mut startup_drain = None;
+    let mut early_startup_listing_boundary = 0;
     let mut stream = super::rpc_events::Stream::default();
     let shutdown = 'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
@@ -169,20 +170,21 @@ pub(super) fn run(
         // Drain accepted input before committing a completed transition. This
         // lets cancellation controls overtake commands queued during preparation.
         if transition.is_some() {
-            // Startup can queue shutdown behind a switch before the switch
-            // reserves its place and starts waiting for the catalog.
+            // Startup or a pending settings write can queue shutdown before
+            // the switch reaches the catalog wait.
             let mut queued_shutdown = None;
             if matches!(
                 &transition,
                 Some((_, TransitionPreparation::WaitingForCatalog))
-            ) && let Some(index) = shutdown_state.startup_shutdown_index(&deferred)
+            ) && let Some(index) = shutdown_state.queued_shutdown_index(&deferred)
             {
                 queued_shutdown = deferred.remove(index);
             }
 
             let boundary = accepted.load(Ordering::Acquire);
             while queued_shutdown.is_some() || received < boundary {
-                let from_startup_queue = queued_shutdown.is_some();
+                let from_startup_queue = queued_shutdown.is_some()
+                    && matches!(shutdown_state, ShutdownState::QueuedAtStartup { .. });
                 let request = if let Some(request) = queued_shutdown.take() {
                     request
                 } else {
@@ -289,7 +291,7 @@ pub(super) fn run(
                 }
             }
         }
-        poll_model_listings(
+        let listing_reply_boundary = poll_model_listings(
             &mut model_queries,
             &mut args,
             || {
@@ -305,6 +307,13 @@ pub(super) fn run(
             &deferred,
             response,
         )?;
+        if received < listing_reply_boundary {
+            // The reply can bypass a paused worker query. Keep its input
+            // boundary so a shutdown already accepted at startup can cancel
+            // the switch even though the listing has answered.
+            early_startup_listing_boundary =
+                early_startup_listing_boundary.max(listing_reply_boundary);
+        }
         if startup_drain
             .as_ref()
             .is_some_and(|drain| !drain.contains(received))
@@ -689,9 +698,15 @@ pub(super) fn run(
             )?;
             continue;
         }
+        let listing_replied_early = received <= early_startup_listing_boundary;
         let request = if let Some(drain) = draining {
-            let Some(request) =
-                drain.route(request, &mut deferred, &mut shutdown_state, response)?
+            let Some(request) = drain.route(
+                request,
+                &mut deferred,
+                &mut shutdown_state,
+                listing_replied_early,
+                response,
+            )?
             else {
                 continue;
             };
@@ -764,7 +779,9 @@ pub(super) fn run(
             };
             if defer_request(request, &mut deferred, limit_error, response)? && shutdown {
                 shutdown_state = if pending_start.is_some() {
-                    ShutdownState::QueuedAtStartup
+                    ShutdownState::QueuedAtStartup {
+                        listing_replied_early,
+                    }
                 } else {
                     ShutdownState::Queued
                 };
@@ -846,9 +863,18 @@ pub(super) fn run(
                     }
                     Some(_) => None,
                 };
-                // Reserve the transition for cancellation without running its
-                // hook until the pending model listings have been answered.
-                if !model_queries.is_empty() && transition_uses_model_catalog(&args) {
+                // Reserve the switch before running its hook. A queued startup
+                // shutdown retains this cancellation point if a listing replied
+                // while the input that contained shutdown was still unread.
+                if (!model_queries.is_empty()
+                    || matches!(
+                        shutdown_state,
+                        ShutdownState::QueuedAtStartup {
+                            listing_replied_early: true
+                        }
+                    ))
+                    && transition_uses_model_catalog(&args)
+                {
                     return Ok(Some(TransitionPreparation::WaitingForCatalog));
                 }
                 if Worker::check_session_transition_cancellable(
@@ -1371,7 +1397,7 @@ fn transition_uses_model_catalog(args: &Cli) -> bool {
 enum ShutdownState {
     None,
     Queued,
-    QueuedAtStartup,
+    QueuedAtStartup { listing_replied_early: bool },
     Pending(Value),
     CancellingStartupSwitch(Value),
     PendingAfterFailedStartup(Value),
@@ -1391,8 +1417,8 @@ impl ShutdownState {
         !matches!(self, Self::None | Self::PendingAfterFailedStartup(_))
     }
 
-    fn startup_shutdown_index(&self, deferred: &VecDeque<Value>) -> Option<usize> {
-        if *self != Self::QueuedAtStartup {
+    fn queued_shutdown_index(&self, deferred: &VecDeque<Value>) -> Option<usize> {
+        if !matches!(self, Self::Queued | Self::QueuedAtStartup { .. }) {
             return None;
         }
         deferred
@@ -1401,14 +1427,15 @@ impl ShutdownState {
     }
 
     fn startup_switch_precedes_shutdown(&self, deferred: &VecDeque<Value>) -> bool {
-        self.startup_shutdown_index(deferred).is_some_and(|index| {
-            deferred.iter().take(index).any(|request| {
-                matches!(
-                    request["type"].as_str(),
-                    Some("switch_session" | "new_session")
-                )
+        matches!(self, Self::QueuedAtStartup { .. })
+            && self.queued_shutdown_index(deferred).is_some_and(|index| {
+                deferred.iter().take(index).any(|request| {
+                    matches!(
+                        request["type"].as_str(),
+                        Some("switch_session" | "new_session")
+                    )
+                })
             })
-        })
     }
 }
 
@@ -1431,6 +1458,7 @@ impl StartupDrain {
         request: Value,
         deferred: &mut VecDeque<Value>,
         shutdown_state: &mut ShutdownState,
+        listing_replied_early: bool,
         mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
     ) -> Result<Option<Value>> {
         if self.failed {
@@ -1457,7 +1485,9 @@ impl StartupDrain {
             respond,
         )? && shutdown
         {
-            *shutdown_state = ShutdownState::QueuedAtStartup;
+            *shutdown_state = ShutdownState::QueuedAtStartup {
+                listing_replied_early,
+            };
         }
         Ok(None)
     }
@@ -3511,20 +3541,21 @@ fn poll_model_listings(
     shutdown_state: &ShutdownState,
     deferred: &VecDeque<Value>,
     mut respond: impl FnMut(&Value, Result<Option<Value>>) -> Result<()>,
-) -> Result<()> {
+) -> Result<usize> {
     if model_queries.is_empty()
         || matches!(shutdown_state, ShutdownState::CancellingStartupSwitch(_))
     {
-        return Ok(());
+        return Ok(0);
     }
     // Publish the catalog for earlier commands while the startup switch still
     // needs its queued shutdown to cancel it.
     let hold_reply = shutdown_state.startup_switch_precedes_shutdown(deferred)
         && transition_uses_model_catalog(args);
     let configuration = ModelListingConfiguration::capture(args);
+    let mut reply_boundary = 0;
     let mut index = 0;
     while index < model_queries.len() {
-        if let Some(result) = model_queries[index].poll(
+        if let Some((boundary, result)) = model_queries[index].poll(
             args,
             &configuration,
             &startup_boundary,
@@ -3534,11 +3565,12 @@ fn poll_model_listings(
         ) {
             let listing = model_queries.swap_remove(index);
             respond(&listing.request, result.map(Some))?;
+            reply_boundary = reply_boundary.max(boundary);
         } else {
             index += 1;
         }
     }
-    Ok(())
+    Ok(reply_boundary)
 }
 
 struct PendingModelListing {
@@ -3557,7 +3589,7 @@ impl PendingModelListing {
         input_received: Option<usize>,
         hold_reply: bool,
         restart: impl FnOnce(&Cli) -> mpsc::Receiver<Result<AvailableModels>>,
-    ) -> Option<Result<Value>> {
+    ) -> Option<(usize, Result<Value>)> {
         if self.configuration.as_ref() != Some(current) {
             // Remember the change even if the settings revert before the lookup finishes.
             self.configuration = None;
@@ -3592,7 +3624,7 @@ impl PendingModelListing {
         }
         self.completed
             .take()
-            .map(|(_, result)| result.map(|models| models.list_response(args)))
+            .map(|(boundary, result)| (boundary, result.map(|models| models.list_response(args))))
     }
 }
 
@@ -4393,7 +4425,9 @@ mod tests {
 
     #[test]
     fn queued_shutdown_only_cancels_earlier_switches() {
-        let shutdown_state = ShutdownState::QueuedAtStartup;
+        let shutdown_state = ShutdownState::QueuedAtStartup {
+            listing_replied_early: false,
+        };
         for command in ["switch_session", "new_session"] {
             let mut deferred = VecDeque::from([
                 json!({"type":"get_messages"}),
@@ -4403,9 +4437,10 @@ mod tests {
             ]);
             assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
             assert_eq!(
-                ShutdownState::Queued.startup_shutdown_index(&deferred),
-                None
+                ShutdownState::Queued.queued_shutdown_index(&deferred),
+                Some(3)
             );
+            assert!(!ShutdownState::Queued.startup_switch_precedes_shutdown(&deferred));
 
             let shutdown = deferred.pop_back().unwrap();
             assert!(!shutdown_state.startup_switch_precedes_shutdown(&deferred));
@@ -4499,6 +4534,7 @@ mod tests {
                     request,
                     &mut deferred,
                     &mut shutdown_state,
+                    false,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4561,6 +4597,7 @@ mod tests {
                 abort.clone(),
                 &mut deferred,
                 &mut shutdown_state,
+                false,
                 &mut respond,
             )
             .unwrap();
@@ -4604,6 +4641,7 @@ mod tests {
                     request.clone(),
                     &mut deferred,
                     &mut shutdown_state,
+                    false,
                     |request, result| {
                         responses.push(response_value(request, result));
                         Ok(())
@@ -4700,7 +4738,13 @@ mod tests {
             received += 1;
             assert!(
                 drain
-                    .route(request, &mut deferred, &mut shutdown_state, &mut respond)
+                    .route(
+                        request,
+                        &mut deferred,
+                        &mut shutdown_state,
+                        false,
+                        &mut respond
+                    )
                     .unwrap()
                     .is_none()
             );
@@ -6554,6 +6598,90 @@ mod tests {
     }
 
     #[test]
+    fn scoped_rpc_cycle_preserves_the_literal_qwen_id_from_the_first_listing() {
+        use crate::model_selection::Catalog;
+
+        const PROVIDER: &str = "qwen-token-plan-individual";
+        const CURRENT: &str = "qwen4-max";
+        const ORIGINAL: &str = "qwen4-max-preview";
+        const ADVERTISED: &str = "QWEN4-MAX-PREVIEW";
+
+        let root = tempfile::tempdir().unwrap();
+        let mut launch = Cli::try_parse_from(["pi", "--offline"]).unwrap();
+        launch.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {(PROVIDER): {
+                "baseUrl": "https://relay.example/v1",
+                "apiKey": "fixture",
+                "modelOverrides": {(ORIGINAL): {"maxTokens": 8192}}
+            }}
+        }))
+        .unwrap();
+        let provider = launch.model_profiles.provider(PROVIDER).unwrap();
+        launch.provider = provider.clone();
+        launch.endpoint = launch.model_profiles.endpoint(&provider).into();
+        launch.model = CURRENT.into();
+        let mut catalog =
+            Catalog::static_models(&launch, provider, vec![CURRENT.into(), ADVERTISED.into()]);
+        catalog.advertised_models = Some(catalog.models.clone());
+        launch.remember_advertised_models(restorable_catalog(&launch, &catalog, 1).unwrap());
+
+        let cases = [
+            (
+                vec![format!("{PROVIDER}/{ORIGINAL}:low")],
+                ORIGINAL,
+                "low",
+                8192,
+            ),
+            (
+                vec![
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                    format!("{PROVIDER}/{ADVERTISED}:medium"),
+                ],
+                ADVERTISED,
+                "low",
+                393_216,
+            ),
+            (
+                vec![format!("{PROVIDER}/{ADVERTISED}:medium")],
+                ADVERTISED,
+                "medium",
+                393_216,
+            ),
+            (
+                vec![
+                    format!("{PROVIDER}/*preview:medium"),
+                    format!("{PROVIDER}/{ORIGINAL}:low"),
+                ],
+                ADVERTISED,
+                "medium",
+                393_216,
+            ),
+        ];
+        for (index, (patterns, recorded, level, max_tokens)) in cases.into_iter().enumerate() {
+            let mut args = launch.clone();
+            args.session = root.path().join(format!("first-listing-{index}.jsonl"));
+            let patterns = std::iter::once(format!("{PROVIDER}/{CURRENT}"))
+                .chain(patterns)
+                .collect();
+            let warnings = args.resolve_model_scope(patterns, std::slice::from_ref(&catalog));
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(args.model_scope[1].model, ADVERTISED);
+
+            let cycled = command(&json!({"type":"cycle_model"}), &mut args, &mut None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(cycled["model"]["id"], ADVERTISED);
+            assert_eq!(cycled["model"]["maxTokens"], max_tokens);
+            assert_eq!(cycled["thinkingLevel"], level);
+            assert_eq!(args.recorded_model(), recorded);
+            assert_eq!(
+                args.open_session().unwrap().model_selection().unwrap().0,
+                recorded
+            );
+        }
+    }
+
+    #[test]
     fn completed_rpc_model_listing_waits_for_accepted_startup_shutdown() {
         let mut args = Cli::try_parse_from(["pi", "--offline", "--provider", "ollama"]).unwrap();
         let current = ModelListingConfiguration::capture(&args);
@@ -6598,12 +6726,18 @@ mod tests {
                     json!({"type":"shutdown","id":"stop"}),
                     &mut deferred,
                     &mut shutdown_state,
+                    false,
                     |request, _| panic!("unexpected response to {request}"),
                 )
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(shutdown_state, ShutdownState::QueuedAtStartup);
+        assert_eq!(
+            shutdown_state,
+            ShutdownState::QueuedAtStartup {
+                listing_replied_early: false,
+            }
+        );
         assert!(shutdown_state.startup_switch_precedes_shutdown(&deferred));
 
         // Paused reads do not release a listing needed to cancel a queued switch.
@@ -6665,7 +6799,7 @@ mod tests {
 
             // Dispatching get_commands pauses reads with get_state still unread.
             let mut replies = Vec::new();
-            poll_model_listings(
+            let reply_boundary = poll_model_listings(
                 &mut queries,
                 &mut args,
                 startup_boundary,
@@ -6678,6 +6812,7 @@ mod tests {
                 },
             )
             .unwrap();
+            assert_eq!(reply_boundary, 4);
             assert!(
                 queries.is_empty(),
                 "boundary already captured: {boundary_already_captured}"
@@ -6709,7 +6844,9 @@ mod tests {
             ),
             (
                 "shutdown queued at startup without a switch",
-                ShutdownState::QueuedAtStartup,
+                ShutdownState::QueuedAtStartup {
+                    listing_replied_early: false,
+                },
                 VecDeque::from([shutdown]),
             ),
         ] {
@@ -6768,7 +6905,7 @@ mod tests {
             args.provider = Provider::Ollama;
             args.model = "alpha".into();
             args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
-                "providers": {"ollama": {"baseUrl": "http://ollama.example.invalid/v1"}}
+                "providers": {"ollama": {"baseUrl": "https://ollama.example.invalid/v1"}}
             }))
             .unwrap();
             args.endpoint = args.model_profiles.endpoint(&Provider::Ollama).into();
@@ -6811,13 +6948,19 @@ mod tests {
                                 request,
                                 &mut deferred,
                                 &mut shutdown_state,
+                                false,
                                 |request, _| panic!("unexpected response to {request}"),
                             )
                             .unwrap()
                             .is_none()
                     );
                 }
-                assert_eq!(shutdown_state, ShutdownState::QueuedAtStartup);
+                assert_eq!(
+                    shutdown_state,
+                    ShutdownState::QueuedAtStartup {
+                        listing_replied_early: false,
+                    }
+                );
             }
 
             catalog.advertised_models = Some(["alpha", "next"].map(str::to_owned).to_vec());
@@ -7002,7 +7145,7 @@ mod tests {
 
             // A later command cannot extend the replacement lookup's boundary.
             accepted.store(2, Ordering::Release);
-            let models = pending
+            let (boundary, models) = pending
                 .poll(
                     &mut args,
                     &current,
@@ -7011,9 +7154,9 @@ mod tests {
                     false,
                     |_| panic!("current lookup already started"),
                 )
-                .unwrap()
                 .unwrap();
-            let response = response_value(&pending.request, Ok(Some(models)));
+            assert_eq!(boundary, 1);
+            let response = response_value(&pending.request, models.map(Some));
             assert_eq!(response["id"], "list");
             assert_eq!(response["command"], "get_available_models");
             assert_eq!(response["success"], true);

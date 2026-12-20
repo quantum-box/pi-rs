@@ -588,6 +588,10 @@ the history has no recorded thinking level, restoration can use the saved
 model's configured level. Explicit RPC
 selection uses the advertised ID's
 own settings. A scope that excludes the saved model can select another model.
+When a confirmed Qwen relay listing drops the implicit startup choice,
+RPC `new_session` selects an available model from the scope. An explicit
+`--model` keeps its selection. Code Mode reports the selected relay model's
+input types and limits using the same route as inference.
 RPC `new_session` uses
 the latest successful relay catalog discovered by `set_model` or
 `get_available_models` within the same workspace, endpoint, and model,
@@ -7225,8 +7229,10 @@ configuration changes is retried against the current configuration under the
 same request ID. An idle session transition can wait for a pending listing
 before running its `session_before_switch` hook and resolving its model
 selection. RPC `abort` and `shutdown` can cancel the transition during that
-wait. This includes a shutdown queued behind the transition during startup,
-even when other requests are queued ahead of or between them. During startup,
+wait. This includes shutdown queued behind a transition while a mode change
+is being saved or during startup. If a listing answers while `get_commands`
+pauses startup dispatch, a shutdown already accepted behind the switch
+can still cancel it before the switch hook starts. During startup,
 RPC can hold the reply until it has routed the input accepted when it observed
 the listing's completion, within the startup drain boundary once that boundary
 is set. Later input does not extend the wait. If a worker query such as

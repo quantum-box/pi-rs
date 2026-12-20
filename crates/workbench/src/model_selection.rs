@@ -1730,9 +1730,11 @@ pub(super) fn restorable_catalog(
     }
 }
 
-fn scoped_cycle_model<'a>(args: &'a Cli, choice: &'a ScopedChoice) -> Option<&'a str> {
-    let provider = &choice.provider;
-    let model = &choice.model;
+pub(super) fn available_catalog_model<'a>(
+    args: &'a Cli,
+    provider: &Provider,
+    model: &'a str,
+) -> Option<&'a str> {
     if provider != &Provider::Ollama && !keeps_relay_catalog(args, provider) {
         return Some(model);
     }
@@ -1740,7 +1742,7 @@ fn scoped_cycle_model<'a>(args: &'a Cli, choice: &'a ScopedChoice) -> Option<&'a
         return Some(model);
     };
     // A provider-wide list only governs models on its own route.
-    if advertised.contains(model)
+    if advertised.iter().any(|id| id == model)
         || args
             .model_profiles
             .configured_model_ids(provider)
@@ -1753,6 +1755,47 @@ fn scoped_cycle_model<'a>(args: &'a Cli, choice: &'a ScopedChoice) -> Option<&'a
         return None;
     }
     args.unique_qwen_relay_spelling(provider, model, advertised)
+}
+
+fn retired_scope_alias(
+    args: &Cli,
+    choice: &ScopedChoice,
+    catalogs: &mut Option<Vec<Catalog>>,
+) -> Option<RelayModelOverride> {
+    let provider = &choice.provider;
+    let model = &choice.model;
+    if !args.is_retired_qwen_relay_model(provider, model)
+        || !args.advertised_models(provider)?.contains(model)
+    {
+        return None;
+    }
+
+    let patterns = &args.model_scope_patterns;
+    let references = patterns.iter().map(|pattern| {
+        let reference = unqualified(pattern, provider.id());
+        thinking_suffix(reference).map_or(reference, |(id, _)| id)
+    });
+    // The relay's exact spelling owns its settings when explicitly in scope.
+    if references.clone().any(|id| id == model)
+        || !references.clone().any(|id| id.eq_ignore_ascii_case(model))
+    {
+        return None;
+    }
+
+    // The first catalog can already have normalized the literal scope ID.
+    // Recover it only if its pattern actually contributed this choice.
+    let catalogs = catalogs.get_or_insert_with(|| cached_catalogs(args));
+    let (_, saved) = patterns.iter().zip(references).find(|(pattern, _)| {
+        scoped_choices([pattern.as_str()], catalogs)
+            .0
+            .iter()
+            .any(|candidate| candidate.provider == *provider && candidate.model == *model)
+    })?;
+    if !saved.eq_ignore_ascii_case(model) {
+        return None;
+    }
+    args.qwen_relay_alias(provider, saved)
+        .filter(|alias| alias.advertised == *model)
 }
 
 #[derive(Default)]
@@ -1769,8 +1812,9 @@ impl CycleCandidates {
     }
 
     fn extend_scope(&mut self, args: &Cli, scope: &[ScopedChoice]) {
+        let mut catalogs = None;
         for choice in scope {
-            let Some(model) = scoped_cycle_model(args, choice) else {
+            let Some(model) = available_catalog_model(args, &choice.provider, &choice.model) else {
                 continue;
             };
             let mut candidate = choice.clone();
@@ -1789,6 +1833,12 @@ impl CycleCandidates {
                     model,
                 ));
                 candidate.model = model.to_owned();
+            } else if let Some(alias) = retired_scope_alias(args, choice, &mut catalogs)
+                && !scope
+                    .iter()
+                    .any(|entry| entry.provider == choice.provider && entry.model == alias.saved)
+            {
+                self.relay_overrides.push(alias);
             }
             self.choices.push(candidate);
         }
