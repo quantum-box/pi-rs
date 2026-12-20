@@ -12982,52 +12982,98 @@ fn model_scope_patterns(args: &Cli) -> Vec<String> {
     }
 }
 
+fn patterns_for_scope_rows(
+    patterns: &[String],
+    catalogs: &[super::model_selection::Catalog],
+    mut remaining: &[(String, String)],
+) -> Vec<String> {
+    use super::model_selection::scoped_choices;
+
+    let mut matches: Vec<_> = patterns
+        .iter()
+        .map(|pattern| {
+            let choices = scoped_choices([pattern.as_str()], catalogs).0;
+            let rows = if choices.is_empty() {
+                vec![(pattern.clone(), pattern.clone())]
+            } else {
+                choices
+                    .iter()
+                    .map(|choice| (choice.qualified(), choice.pattern()))
+                    .collect()
+            };
+            Some(rows)
+        })
+        .collect();
+    let mut emitted = BTreeSet::new();
+    let mut edited = Vec::new();
+    loop {
+        // Scope resolution gives each model to its first matching pattern.
+        // A kept pattern only needs to describe the rows not already emitted.
+        let retained = matches.iter().enumerate().find_map(|(index, rows)| {
+            let mut count = 0;
+            for row in rows
+                .as_ref()?
+                .iter()
+                .filter(|(id, _)| !emitted.contains(id))
+            {
+                if remaining.get(count) != Some(row) {
+                    return None;
+                }
+                count += 1;
+            }
+            Some((index, count))
+        });
+        let count = if let Some((index, count)) = retained {
+            edited.push(patterns[index].clone());
+            matches[index] = None;
+            count
+        } else if let Some((_, pattern)) = remaining.first() {
+            edited.push(pattern.clone());
+            1
+        } else {
+            break;
+        };
+        emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
+        remaining = &remaining[count..];
+    }
+    edited
+}
+
 fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
     use super::model_selection::{ScopedChoice, catalogs_from_references, scoped_choices};
 
     let mut patterns = model_scope_patterns(args);
-    // A relay can add a literal ID that shadows a display name or a
-    // thinking suffix. Check the same lookup the next session will use,
-    // including for Ctrl+S without any toggles. Persist Pi's checked row
-    // IDs for a conflicting pattern, keeping unrelated patterns intact.
     if let Some((catalog, enabled)) = picker.model_scope()
-        && !args.model_scope_matches.is_empty()
+        && !patterns.is_empty()
     {
         let catalogs = catalogs_from_references(args, catalog);
-        let checked: BTreeSet<_> = enabled.iter().map(String::as_str).collect();
-        let mut saved = Vec::new();
-        let mut written = BTreeSet::new();
-        for (index, pattern) in patterns.iter().enumerate() {
-            let bound: BTreeSet<_> = args
-                .model_scope_matches
-                .get(pattern)
-                .into_iter()
-                .flatten()
-                .map(ScopedChoice::qualified)
-                .filter(|id| checked.contains(id.as_str()))
+        let available: BTreeSet<_> = catalog.iter().map(String::as_str).collect();
+        let reloaded = scoped_choices(patterns.iter().map(String::as_str), &catalogs).0;
+        let checked = enabled.iter().filter(|id| available.contains(id.as_str()));
+        // A literal tag can shadow a display name or thinking suffix.
+        // If a restart would change the cycle, reconstruct the patterns
+        // in picker order, keeping globs that still describe those rows.
+        if reloaded
+            .iter()
+            .map(ScopedChoice::qualified)
+            .ne(checked.cloned())
+        {
+            let rows: Vec<_> = enabled
+                .iter()
+                .map(|id| {
+                    let pattern = args
+                        .model_scope
+                        .iter()
+                        .find(|choice| choice.qualified() == *id)
+                        .filter(|choice| !scope_has_literal_tag(choice, catalog))
+                        .map_or_else(|| id.clone(), ScopedChoice::pattern);
+                    (id.clone(), pattern)
+                })
                 .collect();
-            if !bound.is_empty() && !pattern.contains(['*', '?', '[']) {
-                let reloaded = scoped_choices([pattern.as_str()], &catalogs).0;
-                let ids: BTreeSet<_> = reloaded.iter().map(ScopedChoice::qualified).collect();
-                if !ids.is_empty() && ids != bound {
-                    // A literal and a leveled choice can share a key at
-                    // nonadjacent positions. Reserve later rows for later
-                    // occurrences and leave unrelated globs in place.
-                    let repeats = patterns[index + 1..].contains(pattern);
-                    for id in enabled {
-                        if bound.contains(id) && written.insert(id) {
-                            saved.push(id.clone());
-                            if repeats {
-                                break;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            saved.push(pattern.clone());
+            patterns = patterns_for_scope_rows(&patterns, &catalogs, &rows);
+            let mut seen = BTreeSet::new();
+            patterns.retain(|pattern| seen.insert(pattern.clone()));
         }
-        patterns = saved;
     }
     // A refresh can make saved patterns cover the whole current catalog.
     // The session patterns record whether the scope is still restricted.
@@ -13061,21 +13107,6 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
     let available: BTreeSet<_> = catalog.iter().map(String::as_str).collect();
     let catalogs = catalogs_from_references(args, catalog);
     let patterns = model_scope_patterns(args);
-    let mut matches: Vec<_> = patterns
-        .iter()
-        .map(|pattern| {
-            let choices = scoped_choices([pattern.as_str()], &catalogs).0;
-            let rows = if choices.is_empty() {
-                vec![(pattern.clone(), pattern.clone())]
-            } else {
-                choices
-                    .iter()
-                    .map(|choice| (choice.qualified(), choice.pattern()))
-                    .collect()
-            };
-            Some(rows)
-        })
-        .collect();
     let mut selected = Vec::new();
     let mut remaining = Vec::new();
     for id in enabled {
@@ -13106,39 +13137,7 @@ fn update_model_scope(args: &mut Cli, picker: &Picker) {
         }
     }
 
-    let mut remaining = remaining.as_slice();
-    let mut emitted = BTreeSet::new();
-    let mut edited = Vec::new();
-    loop {
-        // Scope resolution gives each model to its first matching pattern.
-        // A kept pattern only needs to describe the rows not already emitted.
-        let retained = matches.iter().enumerate().find_map(|(index, rows)| {
-            let mut count = 0;
-            for row in rows
-                .as_ref()?
-                .iter()
-                .filter(|(id, _)| !emitted.contains(id))
-            {
-                if remaining.get(count) != Some(row) {
-                    return None;
-                }
-                count += 1;
-            }
-            Some((index, count))
-        });
-        let count = if let Some((index, count)) = retained {
-            edited.push(patterns[index].clone());
-            matches[index] = None;
-            count
-        } else if let Some((_, pattern)) = remaining.first() {
-            edited.push(pattern.clone());
-            1
-        } else {
-            break;
-        };
-        emitted.extend(remaining[..count].iter().map(|(id, _)| id.clone()));
-        remaining = &remaining[count..];
-    }
+    let mut edited = patterns_for_scope_rows(&patterns, &catalogs, &remaining);
     // An earlier pattern can shadow the thinking level of every current
     // match. Resolve each retained pattern on its own before clearing the scope.
     if picker.model_scope_enabled_all_by_edit()
@@ -24158,6 +24157,67 @@ exit {exit}
         assert_eq!(
             reopened
                 .model_scope
+                .iter()
+                .map(ScopedChoice::qualified)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[test]
+    fn saving_scope_after_partial_glob_deselection_keeps_literal_row_in_order() {
+        use super::*;
+        use crate::model_selection::{ScopedChoice, catalogs_from_references};
+        use clap::Parser;
+
+        const BASE: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        const REMOVED: &str = "qwen-token-plan-individual/qwen3.6-flas1";
+        const LITERAL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
+        const OPENROUTER: &str = "openrouter/openai/gpt-5.6-sol";
+        const OPENROUTER_SCOPE: &str = "openrouter/openai/gpt-5.6-*:low";
+        const OPENAI: &str = "openai/gpt-6.2-sol";
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let models = [BASE, REMOVED, LITERAL, OPENROUTER, OPENAI]
+            .map(str::to_owned)
+            .to_vec();
+        let catalogs = catalogs_from_references(&args, &models);
+        let patterns = [
+            "qwen-token-plan-individual/qwen3.6-flas?:low",
+            OPENROUTER_SCOPE,
+            OPENAI,
+            "qwen3.6-flash:low",
+        ];
+        args.resolve_model_scope(patterns.map(str::to_owned).to_vec(), &catalogs);
+
+        let mut picker = model_scope_picker(&args, models);
+        let keys = Keys::default();
+        picker.paste(REMOVED);
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == REMOVED));
+        assert!(matches!(
+            picker.input(keys.first_binding("tui.select.confirm").unwrap(), &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, &picker);
+        let expected = [BASE, OPENROUTER, OPENAI, LITERAL];
+        assert_eq!(picker.model_scope().unwrap().1, expected);
+
+        assert!(matches!(
+            picker.input(keys.first_binding("app.models.save").unwrap(), &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, &mut picker, &path);
+        let saved = crate::config::Settings::load_from_paths(directory.path(), false, &path)
+            .unwrap()
+            .strings("enabledModels");
+        assert!(saved.iter().any(|pattern| pattern == OPENROUTER_SCOPE));
+        args.resolve_model_scope(saved, &catalogs);
+        assert_eq!(
+            args.model_scope
                 .iter()
                 .map(ScopedChoice::qualified)
                 .collect::<Vec<_>>(),
