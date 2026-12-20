@@ -8029,6 +8029,7 @@ impl AdmissionHandle<'_> {
         intent: &[u8],
         result: &crate::async_task_tool::DurableToolStep,
         arguments: &serde_json::Value,
+        budget: crate::async_task_tool::ResultBudget,
     ) -> Result<(), String> {
         if self.abort || self.lease.retired || self.running.task.replay_safe() {
             return Err("invalid unsafe result executor".into());
@@ -8066,6 +8067,7 @@ impl AdmissionHandle<'_> {
                     &self.running.task,
                     intent,
                     outcome,
+                    budget,
                 )?
             }
             crate::async_task_tool::DurableToolStep::Park { checkpoint, wait } => {
@@ -9338,6 +9340,71 @@ impl AdmissionHandle<'_> {
             .map_err(|error| error.to_string())
     }
 
+    /// Require the script's own persisted startup snapshot. A matching tool
+    /// name or a task-owned model call alone does not establish Code Mode.
+    pub(crate) fn has_code_mode_start(&self, model_child: Option<&pi_rs_core::ToolSpec>) -> bool {
+        use crate::code_mode_journal::{START_KEY, start_definition, validate_start};
+        let store = self.lease.attachment.owner.store();
+        let owner;
+        let script = if model_child.is_some() {
+            let TaskOwner::Task(parent) = self.running.task.owner() else {
+                return false;
+            };
+            let Ok(Some(parent)) = TaskStore::new(store).load(*parent) else {
+                return false;
+            };
+            owner = parent;
+            &owner.task
+        } else {
+            &self.running.task
+        };
+        let Some(kind) = script.kind() else {
+            return false;
+        };
+        let registered = self.definitions.read().is_ok_and(|definitions| {
+            definitions.registry.entries.get(kind).is_some_and(|entry| {
+                entry.version == script.definition_version()
+                    && entry.replay_safe
+                    && script.replay_safe()
+                    && entry
+                        .conversation_checkpointable
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| {
+                            id.tool_name() == "codemode" && !id.has_conversation_hooks()
+                        })
+            })
+        });
+        if !registered {
+            return false;
+        }
+        let Ok(mut docs) = crate::document::TaskDocuments::new(store, script) else {
+            return false;
+        };
+        let Ok(Some(snapshot)) = docs.defined_document(&start_definition(), START_KEY) else {
+            return false;
+        };
+        let Some(start) = snapshot.value.start else {
+            return false;
+        };
+        if validate_start(&start).is_err() {
+            return false;
+        }
+        let Some(spec) = model_child else { return true };
+        let Ok(Some(journal)) = docs.defined_document(
+            &crate::code_mode_journal::definition(),
+            crate::code_mode_journal::KEY,
+        ) else {
+            return false;
+        };
+        start.tools.contains(spec)
+            && crate::code_mode_dispatch::matches_image_call(
+                store,
+                &journal.value,
+                script.id(),
+                &self.running.task,
+            )
+    }
+
     pub(crate) fn code_mode_start(
         &self,
         cancellation: &pi_rs_core::CancellationToken,
@@ -10016,7 +10083,7 @@ impl AdmissionHandle<'_> {
             })
             .ok_or(Error::Registration)?;
         let mut registrations: Vec<_> = parent.child_namespaces.iter().collect();
-        registrations.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        registrations.sort_unstable_by_key(|(name, _)| *name);
         let mut discovery = crate::async_task_tool::CodeModeToolDiscovery::default();
         for (name, namespace) in registrations {
             for tool in &namespace.tools {

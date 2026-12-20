@@ -2,7 +2,7 @@
 use super::{
     AsyncTaskCall, AsyncTaskResult, CodeModeToolDiscovery, DurableAsyncTool, DurableParkCancel,
     DurableTaskHost, DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep,
-    DurableWait, ToolIdentity,
+    DurableWait, ResultBudget, ToolIdentity,
 };
 use crate::document::OwnedChildReadError;
 use crate::task::{Checkpoint, Task, WaitFor, validate_registry_wait};
@@ -5238,8 +5238,15 @@ impl Handler for Executor {
                 return Err(reason);
             }
         };
+        let budget = if admission.is_conversation_checkpointable() && self.hook.is_none() {
+            ResultBudget::for_code_mode(&self.identity.spec, &args, &result, |child| {
+                admission.has_code_mode_start(child)
+            })?
+        } else {
+            ResultBudget::default()
+        };
         if !self.replay_safe && !no_dispatch {
-            admission.capture_unsafe_durable_outcome(&intent, &result, &args)?;
+            admission.capture_unsafe_durable_outcome(&intent, &result, &args, budget)?;
             #[cfg(test)]
             {
                 let hook = park_hooks().lock().unwrap().remove(&task.id());
@@ -5254,10 +5261,11 @@ impl Handler for Executor {
         {
             return Err("tool identity changed during execution".into());
         }
-        let oversized = serde_json::to_vec(&result)
-            .map_err(|e| e.to_string())?
-            .len()
-            > 65536;
+        let oversized = !budget.allows(
+            serde_json::to_vec(&result)
+                .map_err(|e| e.to_string())?
+                .len(),
+        );
         let mut successful_diagnostics = if !oversized
             && admission.is_conversation_checkpointable()
             && matches!(

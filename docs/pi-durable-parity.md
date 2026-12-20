@@ -932,6 +932,26 @@ live model scripts keep their original invocation path on resume. Upstream
 also translates classification and image generation into internal tool calls.
 [Upstream Code Mode adapter](https://github.com/earendil-works/pi/blob/a682bff640b56368ad0d6bde37e89824b39595f4/packages/durable/src/codemode/codemode.ts#L1280-L1286)
 
+Like [upstream image generation](https://github.com/earendil-works/pi/blob/51c98db77b1f2376248cbe1a8bdb90be592b6ac3/packages/durable/src/codemode/models.ts#L271-L289),
+the nested operation returns the image blocks to the script. The script chooses
+which blocks to show with [`image(block)`](https://github.com/earendil-works/pi/blob/51c98db77b1f2376248cbe1a8bdb90be592b6ac3/packages/durable/test/codemode-models.test.ts#L256-L270).
+For unhooked checkpointable conversation tools, pi-rs counts validated inline
+image data separately in the child's `generateImages` output, its unsafe
+receipt and the Code Mode script's final content. Each record permits up to
+4,718,592 base64 bytes in total across images, plus 64 KiB for all other fields.
+Persistence preserves the original bytes. The auxiliary tool-result metadata
+keeps its 64 KiB limit. A truncated metadata copy leaves the images available
+in the stored tool message. This allowance does not extend to checkpoints,
+hook records, standalone tools or ordinary text results.
+
+The existing startup snapshot, call fingerprint and keyed child ID establish
+which generation produced a result. No storage migration is needed. If an
+unsafe generation is interrupted after receipt capture and its inline images
+alone exceed 64 KiB, the VM receives a reconciliation error identifying the
+child. The image bytes remain in the receipt and are excluded from the error
+text. Smaller receipts keep the original error text so previously recorded
+scripts can replay the same decisions.
+
 ### Parallel parked nested calls: compatibility boundary
 
 Compared with upstream pi at [`c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0`](https://github.com/earendil-works/pi/blob/c1d4b0ac3e35dc4eb1c5d00d90bf54003cf517c0/packages/durable/README.md#tools-that-park), this is not just a concurrency restriction. Upstream starts or finds each nested call as a caller-owned tool task with `executeTool(..., { key, wait: false })`; the returned task ID can be used in a parent park with an `any` wait. A wake re-enters the parent with its checkpoint and ended task IDs. Explicit keys are required after a wake, and a parked parent retains its children across restart, including when the parent is replay-unsafe. Settlement or abort handles its remaining children; parking does not settle them. A normal awaited nested call instead keeps the parent invocation alive.

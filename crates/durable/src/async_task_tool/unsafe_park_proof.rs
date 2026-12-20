@@ -1,5 +1,5 @@
 //! Checked proof that an unsafe invocation committed its park before a wake.
-use super::{DurableToolStep, DurableWait};
+use super::{DurableToolStep, DurableWait, ResultBudget};
 use crate::task::{Checkpoint, Task, TaskState, WaitFor};
 use durable_store::{Check, Expected, Mutation, Store};
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ pub(crate) fn prepare_receipt(
     task: &Task,
     intent_key: &[u8],
     outcome: &pi_rs_core::Outcome,
+    budget: ResultBudget,
 ) -> Result<(Vec<Check>, Vec<Mutation>), String> {
     let attempt = task.attempt_id().ok_or("unsafe receipt has no attempt")?;
     let receipt = UnsafeDurableReceipt {
@@ -41,6 +42,7 @@ pub(crate) fn prepare_receipt(
         intent_key,
         b"/receipt",
         serde_json::to_vec(&receipt).map_err(|e| e.to_string())?,
+        budget,
     )
 }
 
@@ -59,6 +61,7 @@ pub(crate) fn prepare_no_dispatch(
         intent,
         b"/no-dispatch",
         serde_json::to_vec(outcome).map_err(|e| e.to_string())?,
+        ResultBudget::default(),
     )
 }
 
@@ -148,6 +151,7 @@ pub(crate) fn prepare_park_evidence(
         intent_key,
         b"/park-evidence",
         serde_json::to_vec(&evidence).map_err(|e| e.to_string())?,
+        ResultBudget::default(),
     )?;
     // The first unhooked attempt prepares arguments after intent. Bind them
     // in separate joined evidence without treating the proposal as a park.
@@ -162,6 +166,7 @@ pub(crate) fn prepare_park_evidence(
             intent_key,
             b"/prepared-arguments",
             argument_digest(arguments)?,
+            ResultBudget::default(),
         )?;
         for check in extra_checks {
             if !checks.contains(&check) {
@@ -190,6 +195,7 @@ fn prepare_evidence(
     intent_key: &[u8],
     suffix: &[u8],
     value: Vec<u8>,
+    budget: ResultBudget,
 ) -> Result<(Vec<Check>, Vec<Mutation>), String> {
     let attempt = task.attempt_id().ok_or("unsafe evidence has no attempt")?;
     if task.replay_safe()
@@ -207,7 +213,7 @@ fn prepare_evidence(
     if &recorded != task {
         return Err("unsafe receipt intent mismatch".into());
     }
-    if value.len() > 65536 {
+    if !budget.allows(value.len()) {
         return Err("unsafe receipt exceeds 64 KiB".into());
     }
     let mut receipt_key = intent_key.to_vec();

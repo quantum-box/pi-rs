@@ -1,8 +1,9 @@
 //! A single VM attempt replays the journal before admitting keyed child calls.
 
 use crate::async_task_tool::{
-    AsyncTaskCall, CodeModeChild, DurableTaskHost, DurableWait, FOREGROUND_SUBAGENT,
-    ForegroundSubagent, NamespacedChild, NamespacedChildRequest, ordinary_child_outcome,
+    AsyncTaskCall, AsyncTaskResult, CodeModeChild, DurableTaskHost, DurableWait,
+    FOREGROUND_SUBAGENT, ForegroundSubagent, NamespacedChild, NamespacedChildRequest,
+    ordinary_child_outcome,
 };
 use crate::code_mode_journal::{
     CodeModeAcknowledgement, CodeModeDelivery, CodeModeDeliveryResult, CodeModeJournal,
@@ -14,6 +15,76 @@ use pi_rs_core::{
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
+
+fn call_fingerprint(call: &CodeModeCall) -> Result<String, String> {
+    let encoded = serde_json::to_vec(call).map_err(|error| error.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(&encoded)))
+}
+
+/// Reuse the VM's durable call identity and the exact keyed child admission.
+/// The same script can also invoke an ordinary child with identical arguments.
+pub(crate) fn matches_image_call(
+    store: &durable_store::Store,
+    journal: &CodeModeJournal,
+    parent: uuid::Uuid,
+    child: &crate::task::Task,
+) -> bool {
+    let call = CodeModeCall {
+        name: CODE_MODE_MODEL_OPERATION.into(),
+        arguments: child.input().clone(),
+    };
+    let Ok(expected) = call_fingerprint(&call) else {
+        return false;
+    };
+    let delivered: HashSet<_> = journal
+        .entries()
+        .iter()
+        .map(|entry| entry.delivery.call_id)
+        .collect();
+    journal
+        .call_fingerprints()
+        .iter()
+        .enumerate()
+        .rev()
+        .any(|(index, saved)| {
+            let id = index as u32 + 1;
+            saved == &expected
+                && !delivered.contains(&id)
+                && crate::keyed_child::admitted_tool_child(
+                    store,
+                    parent,
+                    &format!("code-mode-{id}"),
+                    None,
+                    &call.name,
+                    &call.arguments,
+                )
+                .is_ok_and(|binding| binding.is_some_and(|(task, _)| task == child.id()))
+        })
+}
+
+fn delivered_outcome(id: uuid::Uuid, result: AsyncTaskResult, generated_image: bool) -> Outcome {
+    if generated_image
+        && let AsyncTaskResult::Uncertain(
+            Outcome::Structured { data, .. } | Outcome::StructuredWithDetails { data, .. },
+        ) = &result
+        // A journal stores a reference to the child. Reconstruct every
+        // legacy error verbatim, including scripts that branch on its text.
+        // These payloads alone could never fit in a legacy 64 KiB receipt.
+        && data["output"].as_array().is_some_and(|blocks| {
+            blocks.iter()
+                .filter(|block| block["type"] == "image")
+                .filter_map(|block| block["data"].as_str())
+                .map(str::len)
+                .sum::<usize>() > 64 * 1024
+        })
+    {
+        // Keep these bytes in the receipt and out of the VM's error string.
+        return Outcome::Unknown(format!(
+            "image generation requires reconciliation for task {id}. Check the saved receipt before retrying."
+        ));
+    }
+    ordinary_child_outcome(Ok(Some(result)))
+}
 
 pub(crate) enum DispatchNext {
     Vm(CodeModeNext),
@@ -28,6 +99,7 @@ pub(crate) struct CodeModeDispatch {
     delivered: HashSet<u32>,
     active: BTreeMap<u32, CodeModeChild>,
     model_inference: HashSet<u32>,
+    image_generations: HashSet<u32>,
     expired_foreground: HashSet<u32>,
     child_timeout: i64,
     expired_children: HashSet<u32>,
@@ -71,6 +143,7 @@ impl CodeModeDispatch {
             delivered: HashSet::new(),
             active: BTreeMap::new(),
             model_inference: HashSet::new(),
+            image_generations: HashSet::new(),
             expired_foreground,
             child_timeout: i64::try_from(child_timeout.as_millis()).unwrap_or(i64::MAX),
             expired_children,
@@ -138,12 +211,16 @@ impl CodeModeDispatch {
 
         let expected = self.journal.call_fingerprints();
         for (index, call) in (self.fingerprints.len()..).zip(round.calls) {
-            let encoded = serde_json::to_vec(&call).map_err(|error| error.to_string())?;
-            let identity = format!("{:x}", Sha256::digest(&encoded));
+            let identity = call_fingerprint(&call)?;
             if expected.get(index).is_some_and(|saved| saved != &identity) {
                 return Err(format!("Code Mode replay diverged at call {}", index + 1));
             }
             self.fingerprints.push(identity);
+            if call.name == CODE_MODE_MODEL_OPERATION
+                && call.arguments["action"] == "generateImages"
+            {
+                self.image_generations.insert(index as u32 + 1);
+            }
             self.staged.insert(index as u32 + 1, call);
         }
         let acknowledged = if self.sequence == 0 {
@@ -500,6 +577,7 @@ impl CodeModeDispatch {
             return Err("Code Mode replay has no matching pending call".into());
         }
         let mut subject = None;
+        let generated_image = self.image_generations.remove(&id);
         let outcome = match delivery.result {
             CodeModeDeliveryResult::Tool(child) => {
                 let child = child.with_admission_key(format!("code-mode-{id}"));
@@ -508,7 +586,7 @@ impl CodeModeDispatch {
                     .await?
                     .ok_or("Code Mode delivery references an unsettled child")?;
                 subject = host.child_subject(&child).await?;
-                ordinary_child_outcome(Ok(Some(outcome)))
+                delivered_outcome(child.task_id(), outcome, generated_image)
             }
             CodeModeDeliveryResult::Foreground(call) => host
                 .code_mode_foreground_result(&call)
@@ -548,4 +626,37 @@ fn check_deadline(deadline: Option<(i64, u64)>) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_generation_reports_the_child_without_echoing_the_image() {
+        let id = uuid::Uuid::new_v4();
+        let image = |data: &str| Outcome::Structured {
+            data: serde_json::json!({"output":[{"type":"image","mimeType":"image/png","data":data}]}),
+            attachments: vec![],
+        };
+        let legacy = image("iVBORw0KGgo=");
+        let legacy_error = Outcome::Unknown(legacy.tool_content());
+        assert_eq!(
+            delivered_outcome(id, AsyncTaskResult::Uncertain(legacy), true),
+            legacy_error
+        );
+        let image = image(&format!("iVBORw0KGgoA{}", "A".repeat(65_536)));
+        let expected = image.tool_content();
+        let Outcome::Unknown(reason) =
+            delivered_outcome(id, AsyncTaskResult::Uncertain(image.clone()), true)
+        else {
+            panic!("an interrupted image is not a successful generation")
+        };
+        assert!(reason.contains("reconciliation") && reason.contains(&id.to_string()));
+        assert!(!reason.contains("iVBORw0KGgo"));
+        assert_eq!(
+            delivered_outcome(id, AsyncTaskResult::Uncertain(image), false),
+            Outcome::Unknown(expected)
+        );
+    }
 }

@@ -529,6 +529,35 @@ to a standard build. Promotion requires a representative store with no
 scan-budget failures within the supported workload, an agreed write-latency
 and reconciliation budget, and a successful restore drill.
 
+### Multi-task graph checks
+
+A second release-build drill on macOS arm64 at `22e08e2a5` used one
+conversation, four related tasks and three versioned documents per root.
+Four connections each wrote 24 times. In the mixed workload two connections
+used graph checks. Each write carried 800 bytes. A separate run added 1,920
+unrelated updates in batches of 160, checking the same boundary four times
+after each batch.
+
+| Roots | Ordinary writer p95 | Ordinary writer p95 with checks | Mixed checks refused | Checks refused as history grew |
+| ---: | ---: | ---: | ---: | ---: |
+| 768 | 12.993 ms | 106.298 ms | 0 / 48 | 28 / 48 |
+| 1,536 | 12.718 ms | 43.667 ms | 48 / 48 | 48 / 48 |
+
+The larger graph occupied 24,049,944 bytes before any new history. The
+smaller graph crossed the 16 MiB limit between 800 and 960 updates. Root
+count alone cannot predict admission. In the larger drill the standard
+backup, v4 migration with reopen, and restore with verification took 652,
+337 and 2,140 ms. The corresponding v3 timings were 452, 229 and 1,385 ms.
+The v3 writer could reopen and write the restored copy. On the standard
+source's backup, migrated and restored copies, six interrupted reservations
+required reconciliation and six became retryable, with no handler dispatch.
+
+Keep both experimental options disabled by default. Treat any scan-budget
+refusal in a representative workload as a blocker for promotion. Preserve
+the original boundary and the recorded receipt. Reconcile external effects
+before retrying. A fresh boundary can miss intervening changes. If a rollback
+is necessary, account for writes since the backup before switching stores.
+
 ### Migration and restore drill
 
 On Unix, `durable-graph-rehearsal` takes a standard Durable database or a
@@ -694,8 +723,15 @@ The separate `durable-store` test
 limits one SQLite connection with `max_page_count`. It verifies that a
 `SQLITE_FULL` error while creating the packing index leaves the original
 record and cursor usable after reopen. Retrying preserves the bytes, version
-and commit sequence. This exercises a SQLite allocation failure. An actual
-volume running out of space or losing power still needs a separate drill.
+and commit sequence.
+
+An isolated Linux guest also exhausted a 32 MiB ext4 data volume. The OS
+returned `ENOSPC` and the store reported `SQLITE_FULL`. After a forced VM
+stop and restart, both committed keys retained their versions, the failed
+overwrite and insert were absent, and a new commit succeeded after freeing
+space. Four additional hard stops during multi-key WAL writes preserved
+all acknowledged commits with no partial transactions. All integrity checks
+passed. These runs leave physical power loss and host cache loss untested.
 
 The checked-in stores can also exercise both sides of unsafe park recovery.
 Make an isolated copy of each input before running the rehearsal.
