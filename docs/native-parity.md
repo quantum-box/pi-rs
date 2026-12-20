@@ -211,7 +211,7 @@ or custom models through the native fallback.
 | MCP | Existing AIP read-only Linear host integration; local MCP stdio and streamable HTTP clients; user/trusted-project configuration; namespaced tools, resources, URI templates and prompts with per-server resource pagination; deferred tool discovery, codemode exposure and task polling; environment/command credentials; OAuth PKCE login/logout, private credential persistence, refresh, first-use consent, configured clients and interactive scope upgrades; automatic selection of configured hosted client metadata; add/remove/list commands; tool catalog notifications; per-request model-provider bearer forwarding | Live acceptance with a hosted pi-rs client identity |
 | Codemode | Bounded QuickJS execution, journaled native tool calls, parallel reads, transactional branch-local store, discovery, text/image output and console capture, classifier and image model calls via System One and OpenRouter, catalog and durable usage | Additional non-chat provider APIs, complete chat-model catalog, provider retries and remaining execution-limit fidelity |
 | Themes | Pi theme schema, system/dark/light themes, indexed/hex/OKHSL/OKLCH colors, variables, user and trusted-project loading, `/theme`, `/reload`, live custom-file reload and VT appearance notifications on Unix and Windows | Real Windows Terminal acceptance and remaining palette synchronization |
-| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, host-owned exact-identity model catalog and recovery, coherent local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package resource snapshots, explicit native package installation and extension composition, controls, event subscriptions, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown | Automatic SDK package discovery, install and reload, remaining model/auth factory and other Pi SDK equivalents |
+| SDK | Public Rust agent/session/model/tool/extension interfaces, owned session builder, exact-identity model catalog and recovery, client factories with granted `models.json` routes and `auth.json` API keys, offline model availability and host-driven catalog rebuilds, local and remote coding/read-only tool factories, host-granted prompt, context, skill, template, theme and package snapshots, host-approved local/Git/Cargo package preparation and idle registry/resource reload with provenance, extension composition, controls, bounded subscriptions for run settlement, streaming content, tool calls and progress, compaction and retry events, in-memory/persistent forks, JSONL export, compaction, idle custom-message turn triggering and lifecycle shutdown. [Embedding guide](sdk-embedding.md) | Hosts supply settings and initiate package discovery, installation, and reload. OAuth acquisition and refresh stay with the host. npm sources are unsupported. Full Pi SDK API and event coverage remains open. |
 | Browser SDK | Experimental Rust `AgentSession` with text and image prompts via a Fetch gateway or host-supplied session adapter; Web Locks and localStorage recovery; live gateway events; tree navigation, labels, summaries and forks; host tool callbacks with text and image results | Native tools and extensions, built-in provider clients, live-provider acceptance and broader browser coverage |
 | Packages | Native Cargo/git/local install, remove, update, list, per-source build cache, dependency builds and filtered resources | Remaining native source/filter edge cases |
 
@@ -272,9 +272,14 @@ filters accept Git Bash/MSYS, Cygwin, and WSL drive spellings such as `/c/...`,
 Package resource filters expand home-relative paths and local `file://` URLs
 before matching, including exact `+` and `-` overrides, as in upstream Pi.
 Positive extglobs such as `prompts/@(review|triage).md` work in package filters
-for bounded ASCII patterns and paths without dot-prefixed components. Package
-settings filters also support a single negated group with literal alternatives
-and a supported suffix, such as `prompts/!(review|triage).md`. Exact path and
+for bounded ASCII patterns and paths. Each hidden component requires a literal
+leading dot in the matching branch. A manifest exclusion such as
+`!bin/.@(restored|other)` can exclude an explicitly listed hidden executable.
+The manifest override `+bin/.restored` restores it at its source position
+during default loading and at the end of the manifest list when extension
+settings filters are present. Package settings filters also support a single
+negated group with literal alternatives and a supported suffix, such as
+`prompts/!(review|triage).md`. Exact path and
 force-inclusion rules still apply. With `autoload: false`, a path takes its
 position from the first matching pattern and its enabled state from the
 last matching pattern. Unmatched paths remain available to a lower-scope
@@ -1170,10 +1175,9 @@ and stdin EOF wait for accepted abort responses before stopping the worker.
 An explicit RPC shutdown gives pending prompts, queued inputs and concurrent
 commands up to five seconds to reply. Stdin EOF gives pending `clear_queue`
 requests the same grace period, including during `session_start` and while
-waiting for mode application. Shutdown
-interrupts an outstanding MCP catalog
-refresh during prompt preparation so queued inputs can reach the journal owner
-during that grace period. A pending input hook can still acknowledge a handled
+waiting for mode application. Shutdown interrupts a pending direct MCP
+discovery wait or catalog preparation so queued inputs can reach the journal
+owner during that grace period. A pending input hook can still acknowledge a handled
 prompt. Shutdown during preparation cancels the prompt before RPC acknowledges
 it as started or emits `agent_start`. For image prompts, message hooks finalize the
 text before the initial run checkpoint. Pi edits the message during the run.
@@ -1181,6 +1185,11 @@ Native needs the edited text earlier to avoid persisting the original in the
 recovery journal. Preflight and recovery use this edited prompt with its original
 attachments. A run interrupted before its first model request can resume from
 this checkpoint even without a saved preflight plan or compaction record.
+With `--no-extensions` and no explicit extension, an RPC connection that only
+sends `get_messages` leaves the pending preflight dormant. Like Pi,
+`get_messages` reads the conversation without starting generation. The saved
+text and images appear in history once the user message commits. A `prompt`
+starts the worker, which resumes the checkpoint before processing the new input.
 Resuming the checkpoint skips the completed edit. RPC acknowledges
 a prepared image prompt before the `agent_start` hook and emits the initial
 message after the `agent_start` notification. The edited image prompt stays in
@@ -2113,14 +2122,20 @@ MCP tool names that exceed 64 characters after sanitization use Pi's
 eight-digit SHA-256 suffix. Sanitization replaces each UTF-16 code unit outside
 the allowed ASCII characters with one underscore. For short names that
 normalize to the same spelling, pi-rs retains its original tool-only hash to
-keep existing scripts working. Across servers discovered during startup, literal
-short names take priority over generated aliases. If two servers produce the
-same literal name, the first in startup registration order keeps it. After
-startup, previously assigned owners keep their names across refreshes and
-reconnects, including when a newly connected server offers a conflicting short
-name. Conflicting tools use the server and tool hash, retrying with a counter
-if necessary.
+keep existing scripts working. When catalogs are published together, literal
+short names take priority over generated aliases for newly registered tools.
+If two new tools produce the same literal name, the first in registration order
+keeps it. Conflicting tools use the server and tool hash, retrying with a counter
+if necessary. Once published, each name stays bound to its server and remote
+tool for the life of the runtime, including across catalog updates, withdrawal
+and reconnection. A background connection uses an alias when its preferred
+name is already reserved or belongs to an existing extension. A resource or
+prompt helper and a server tool with the same spelling have separate reservations.
 The registered script namespace keeps the full normalized server name.
+Codemode uses that owner for `api`, `describeNamespace`, and scoped
+`searchTools` calls. A server named `docs__v2` stays separate from a
+`v2__search` tool on `docs`, even when the names share a prefix.
+[Pi MCP tool ownership](https://github.com/earendil-works/pi/blob/db59616a6ff116e36e8d43dd711b887f04769428/packages/coding-agent/src/extensions/mcp/index.ts#L412-L451).
 [Pi MCP naming](https://github.com/earendil-works/pi/blob/fd7752ffdf7d5bae8bbac2c57b529484b25c8d4b/packages/mcp/src/naming.ts#L9-L35).
 
 `--timeout SECONDS` bounds discovery, sign-in, and preparation to save
@@ -2146,6 +2161,194 @@ stdio and streamable HTTP. It exposes namespaced server tools and resource
 listing/reading. Configuration can reference environment variables or bounded
 credential commands. Server processes are isolated into process groups/jobs,
 and the CLI closes connections after each run.
+For agent runs, MCP servers connect in the background and enable their
+discovery tools from configuration. Direct tools, including per-tool direct
+overrides and servers registered while the first prompt starts, share a
+deadline capped by ten seconds and the model timeout. The deadline starts when
+a prompt will run the model, after command dispatch and input hooks.
+Native reconciles the current registrations before waiting and again when they
+change during the wait. It cancels withdrawn or superseded attempts, including
+connections still waiting for discovery. A replacement starts after cleanup of
+the previous connection. Completed connections for unchanged servers remain
+available for publication. Current attempts share the original deadline,
+including time spent waiting for cleanup.
+If worker prompt preparation starts a declared connection that fails, its
+automatic retry is deferred to a later prompt, even if another server's
+declaration changes during the current wait.
+A model selected in the terminal during initial discovery uses the discovered
+tools and supplies the shell context when the next model request starts.
+Once a server publishes tools, model requests and tool dispatch use the last successful
+catalog while automatic `tools/list` rechecks run in the background. Each server
+has at most one outstanding recheck, bounded by its request timeout and ten
+seconds. A completed successful recheck can update the catalog at the next model
+or dispatch boundary. A failed recheck leaves the catalog available for retry at
+a later boundary. A list-change notification makes the catalog eligible for a
+recheck. For a dropped transport, a call to that server or an explicit refresh
+can reconnect. An explicit refresh waits for the resulting list. Signing out
+cancels the server's outstanding recheck and closes its connection before
+reporting success.
+The MCP manager is available during startup. Late tools appear on subsequent
+requests.
+Native extension dependencies, explicit CLI diagnostics, and Radius share
+preparation retain foreground discovery.
+Model prompts and the open MCP manager reflect connecting and failed attempts.
+The manager retains the current screen and selection through discovery updates.
+Failure details identify the connection stage or local I/O issue without
+including transport URLs, credentials, or server-provided error bodies.
+Enable and Reconnect start connections in the background. A replacement
+connection waits for cleanup of the same server's previous session, including
+the bounded HTTP DELETE attempt after pending replies drain. If the manager's
+wait expires, it reports the delay and a later reconnect can wait for the
+same cleanup. The manager shows a background HTTP tool discovery failure
+after session cleanup. Users can manage other servers during the wait and
+connection. The
+manager shows the connection progress and the latest failure. Exposure
+changes saved in the manager apply to the pending connection. The catalog checks the current
+configuration before adopting the connection. Disabling a pending server
+cancels its connection attempt and removes it from the model's catalog.
+For stdio, cancelling a handshake joins the child before cleanup completes.
+Closing a stdio connection gives the server stdin EOF and drains stdout
+during its shutdown grace period. Native then terminates any remaining
+members of its process group or job and waits for the direct child. The
+same cleanup runs before respawning after a protocol rejection. On
+Unix, the adopting process reaps orphaned descendants. Runtime configuration
+errors and worker startup resource reload errors cancel pending discovery and
+wait for cleanup before returning. Cleanup includes a bounded DELETE for an
+assigned HTTP session.
+
+Native gives the outstanding catalog up to ten seconds
+(capped by the model timeout) after argument preparation and authorization for
+`tool_search` or a script host that needs a complete catalog. Blank search
+queries skip this wait, using the query after extension changes. When discovery
+needs a catalog refresh, earlier calls settle first and following calls run
+afterward. With no pending startup or unapplied publication, `tool_search`
+can run alongside other parallel reads.
+A later `tool_search` in the same model reply can discover tools that Codemode
+published. The search results become model-callable on the next request.
+Native Codemode starts while MCP servers connect. Reading a member or
+performing a calculation does not start a wait. As in
+[Pi's discovery helpers](https://github.com/earendil-works/pi/blob/e89292e28adaaff5d033bd1e0bbc4d258d65dcc9/packages/codemode/src/discovery.ts),
+`api`, `searchTools`, `describeTool` and `describeNamespace` can wait for
+the named servers. A search across servers uses the tools already available.
+`api({query: "..."})` also lists servers it could not search yet. `ALL_TOOLS`
+remains a snapshot of the tools visible at script startup. Those names are
+own properties of `tools`. Namespace views also enumerate startup members
+whose paths split unambiguously. Discovering more names during a script
+leaves the startup list and membership unchanged.
+When shortening a tool name to the provider's length limit removes its namespace
+prefix, the alias stays associated with the server that published it. After
+discovery, scripts can call it by that exact registered name.
+Disabling the built-in tool search leaves script-only and deferred tools
+available to nested calls without adding their schemas to model requests.
+An exact tool name listed in `ALL_TOOLS` or returned by discovery routes to its
+registered owner without waiting for other possible owners. `describeTool` and
+`api` can also look up that exact name without waiting for another server.
+Later discovery replies omit late-arriving tools whose publication was
+withdrawn, including when the server is retired. A retired attempt that the
+script has seen settle no longer appears as connecting. A callable bound to a
+published name still requires that exact name in its captured owner's callable
+catalog.
+When a server publishes an unshortened tool name shared by another server,
+that name stops selecting either owner. This also applies when the other
+server's tools were registered before the script started. Calls to withdrawn
+tools reject through saved functions and through fresh lookups of the exact
+published name. A later model call in the same reply rejects a withdrawn
+name before authorization. The scheduler rechecks direct and nested calls
+immediately before dispatch. A nested call still waiting for authorization
+can be withdrawn by concurrent discovery in the same script.
+Discovery and loose alias matching omit withdrawn tools,
+while the current script's startup exports remain a snapshot. A call that
+publishes the competing server updates loose alias matching even if that call
+rejects. The next script starts with the updated selection. Tools selected by
+their own published names remain callable.
+The exact name takes precedence over generated and loose aliases in flat
+lookups and within the selected owner in dotted lookups. For example, a
+published `toString` tool is callable as `tools.mcp.docs.toString()` even
+through a namespace saved before discovery. This call can also wait for the
+server during initialization. Discovery exposes exact child members such as
+`tools.mcp.docs.lookup.toString()` in the current script, including through a
+saved reference to the `lookup` namespace. Tool functions retain inherited
+methods such as `.apply()`, `.call()`, and `.bind()`. A loose dotted member
+also prefers a unique discovered tool from that owner over a loose startup
+alias, including through a namespace obtained before discovery. A loose alias
+that matches tools from multiple servers is ambiguous at either `tools` or
+`tools.mcp`. Both views resolve a unique loose alias from the tools currently
+visible to the script, including names learned through discovery. An alias
+without a `__` separator matches the whole name in these views. A withdrawn
+publication stops contributing to the match. An unresolved flat callable uses
+the published owner if that exact name has been discovered by the time it is
+called.
+For an unresolved flat name such as
+`mcp__docs__v2__update` that could belong to both `docs` and `docs__v2`, native
+checks the nested-call limits before waiting for either catalog, then compares
+the original declarations from both before dispatch. Renaming a duplicate
+during registration cannot turn an ambiguous pending call into a unique one.
+A registered alias that matches another server's original declaration is also
+ambiguous until the script discovers its published owner.
+Native rejects incomplete or ambiguous matches. Unresolved dotted
+members appended to a flat tool prefix use the same comparison. A folded
+member match across competing pending server boundaries requires an exact
+flat key. If `docs` exposes `v2__up_date` and `docs__v2` exposes `update`,
+`tools.mcp__docs__v2__upDate()` reports an ambiguous namespace. Each exact
+flat key calls its registered owner. If only one server has a folded match,
+the absent exact key remains unavailable. This also keeps a withdrawn key
+distinct from a surviving case variant. Crossing an embedded `__` in a
+server name through a flat tool prefix requires the server's exact spelling.
+When `docs__v2` is the only candidate,
+`tools.mcp__docs__v2.update()` can call its
+`update` tool while the server is connecting or after it has published.
+Selecting a server namespace explicitly keeps that server for nested members.
+An `api()` selector such as `mcp.search._lookup` waits only for the named
+server, even when the flattened name could also belong to `search_`. For a
+server selected explicitly, discovery and dotted calls match an exact member
+name from before registration renaming ahead of a loose match to a published
+name. This rule applies while discovering the server and in later scripts
+after its catalog is registered. For a server whose name contains `__`, select
+the exact server key first. Both `tools["mcp__docs__v2__items"]["_lookup__item__status"]`
+and `tools["mcp__docs__v2__items"]._lookup.item.status` resolve the same old
+member before and after registration when the server namespace is selected.
+If the exact server key is also a partial path under a shorter pending server,
+it uses flat resolution when both servers were pending at startup and the
+startup catalog had no server declaration at or below that key. For example,
+`tools.mcp__docs__v2.update()` compares both pending owners when `docs` and
+`docs__v2` overlap and the tool key has yet to be published to the script.
+Members appended to a flat prefix keep using flat lookup across embedded
+boundaries. If a server key ends in a segment that matches a property of
+`Object.prototype`, use the complete top-level key, as in
+`tools["mcp__docs__constructor"].lookup()`. To disambiguate, use
+`describeNamespace("docs__v2")` and call the exact tool key it returns.
+Members of a selected namespace stay within its owner. A callable pending
+prefix keeps inherited methods such as `valueOf` and `toString` until a
+matching child is visible to the script. Before discovery, use the complete
+tool key, as in `tools["mcp__docs__v2__valueOf"]({})`.
+A visible old member path can include inherited properties such as
+`toString`, `call`, `bind`, or `apply`. A callable tool at the parent path keeps
+its function methods, and a joined member key can still select its child.
+The exact flat tool name calls the owner that published it.
+Awaiting, serializing, or coercing a namespace view does not call its tools.
+Use the exact flat tool name for members named `then` or `toJSON`, such as
+`tools["mcp__docs__v2__then"]({})`. A pending server with a dedicated namespace
+view supports explicit `toString()` and `valueOf()` tool calls before discovery.
+Exact namespace names take precedence over aliases, including when the selected
+server's connection has already failed. Failed attempts participate in namespace
+lookup only when the server or one of its tools is configured for Code Mode or
+deferred exposure. Native accepts a case-insensitive namespace only when it
+identifies one server. Calls use normal
+nested tool authorization and dispatch. Missing members and failed connections
+reject the call. Each wait is bound to the connection attempt
+captured at script startup. Cancellation stops a wait. Reconnect, reload, and
+shutdown discard superseded attempts.
+
+Live Code Mode scripts can wait for an MCP server that was connecting when
+the script started. Durable scripts use the catalog and namespace records
+saved at admission. Replay keeps the original JavaScript bootstrap and its
+fingerprint, so a later live connection or an updated list of tools cannot
+change a recorded script's discovery results.
+
+After initial discovery settles, the terminal
+reports sign-in requirements from the initial attempts once and points to
+`/mcp`. The MCP manager reports sign-in requirements from reconnects. The
+manager and the worker's next sign-in check can use the challenge.
 In the terminal, `/mcp` now opens a server list with each server's status,
 scope, tool count and exposure. Select one to inspect its description and
 the announced tools with their effective exposure. The view reflects the
@@ -2164,9 +2367,18 @@ retain precedence. Extension-registered servers retain their extension scope
 and their extension controls their enabled state and exposure. The manager offers Sign in for a server requiring OAuth
 and Sign out for a live OAuth connection. Sign-in opens the browser, checks
 the applied configuration before saving credentials, and reconnects the
-server. Sign-in can validate a read-only trusted project without creating
-a project lock file there. Sign-out clears the selected server's stored credentials and removes
-its live tools. The sign-in panel shows the authorization URL and can accept
+server. If HTTP tool discovery fails after sign-in, the manager waits for
+session cleanup before reporting the failure.
+If a legacy HTTP `initialize` response supplies a session ID in its JSON
+response headers and the body is cut short, native attempts to close that
+session before returning the initialization error. Cancelling the initial
+OAuth challenge probe leaves its session cleanup tracked, so a reconnect
+waits for that cleanup too.
+Sign-in can validate a read-only trusted project without creating
+a project lock file there. Sign-out cancels pending tool discovery, removes the
+server's live tools, and closes its connection before clearing its stored OAuth
+credentials. A credential-store error leaves the server disconnected.
+The sign-in panel shows the authorization URL and can accept
 a pasted redirect URL if the browser cannot reach the loopback callback.
 Both routes validate the callback origin, path and OAuth state. Loopback
 tests covered nonstandard metadata discovery, browser and pasted callbacks,
@@ -2234,7 +2446,9 @@ discovery reuses the client and its proxy and authentication configuration
 with a fresh MCP transport and no legacy session ID. For stdio, discovery
 first uses the same process. If that attempt fails with a rejection or
 connection loss, an omitted protocol setting permits one fresh process.
-Explicit `"auto"` and a discovery timeout suppress this restart. Each
+Before restarting, native closes the previous process's stdin and gives it
+a bounded grace period, then terminates its group or job and waits for the
+direct child. Explicit `"auto"` and a discovery timeout suppress this restart. Each
 discovery attempt sends one request for 2026-07-28, even if a -32022 rejection
 lists the same revision in `data.supported`. A JSON-RPC rejection can trigger
 the implicit stdio restart. A successful discovery response listing only
@@ -3202,7 +3416,8 @@ unshortened name for tools over 64 characters, including server-wide patterns
 such as `mcp__<server>__*`. Exact `+` and `-` modifiers use the last spelling
 specified. For shorter names that collide across servers or extensions, only
 the published spelling selects the tool. If two overlength names coincide,
-select by published name. Exact and wildcard exclusions also match the shared
+select by published name. Late Codemode discovery checks for this ambiguity
+across all published servers with current configurations. Exact and wildcard exclusions also match the shared
 unshortened name when tools on one server collide after normalization and need
 shortening. Published names and each owner's individual and shared exclusion
 keys survive catalog changes during the session. This includes names published
@@ -3416,6 +3631,43 @@ inference; model discovery and resolution remain available while those slots are
 
 ### Native codemode checkpoint
 
+When the model directly calls an undeclared tool it can reach through Native
+Codemode, the tool result can show the script call to use, such as
+`await tools.mcp__docs__search(args)`. The example uses a property exposed by
+the native sandbox, including exact bracket access when a normalized alias
+would be ambiguous.
+
+For a missing direct call, registered tools in the effective declaration set
+can supply a diagnostic through `Tool::direct_call_error`. The set combines the
+current tool selection, including advisors loaded by an earlier call in the
+same reply, with declarations added to the original request. An active
+advisor can still supply a diagnostic when an SDK hook omits it from that
+request. Every eligible advisor receives the same loadout, and the first
+diagnostic in tool-name order wins. If an advisor panics, the session reports
+a `direct_call_error` extension error and continues to the next advisor. The
+usual unavailable result is used if no advisor answers. When search refreshes
+the MCP catalog during a reply, both declarations and the callable tool list use
+the refreshed catalog. If a script publishes a namespace, its callable tools
+also inform later diagnostics in the same reply. The tool search projection
+uses its saved load state with the newly published candidates, even before a
+`tool_search` call. Both lists omit MCP tools withdrawn during the reply. An
+undeclared call to a withdrawn tool receives the standard unavailable result.
+Codemode leaves tools in the effective declaration set to other advisors or
+to the default missing-tool diagnostic.
+
+Native `tool_search` and `codemode.mode = "only"` apply their pure declaration
+changes in registration order. If Codemode runs after search in only mode,
+the discovered tool stays script-only and can still get a script hint. When an
+SDK request hook adds `codemode`, only mode also applies if the addition came
+before Codemode's request hook. If SDK hooks remove Codemode before its hook
+and restore it afterward, only mode leaves the other declarations intact.
+The session records the inputs the hook saw with the model reply, including
+an empty set when Codemode was absent. Diagnostics use those recorded inputs
+and the current committed tool selection without rerunning SDK hooks. Replies
+without a recorded input set use the current declaration projection. Direct
+dispatch uses the declarations from the original request.
+[Pinned coding-agent loadout](https://github.com/earendil-works/pi/blob/219c7ed4504087d6fcc0e43ab0a2f56ed4868f86/packages/coding-agent/src/core/agent-session.ts#L746-L770)
+
 Model catalogue search checks provider and ID argument types before dispatch,
 including the sandbox's JSON conversion of omitted and non-finite values.
 Tool discovery also validates string queries and names, string namespace
@@ -3476,11 +3728,15 @@ normalization and discovery answers even when the VM fingerprint is identical.
 Discovery on resume uses the saved tool catalog.
 
 Exact tool and namespace names take precedence over normalized names. Selectors
-with an explicit `mcp__` prefix stay within MCP. A selector such as
-`api("mcp.docs_v2.Lookup")` searches for the member within the selected server.
-`api()`, `describeNamespace()` and namespace-filtered `searchTools()` group
-MCP tools by their registered server namespace, including when the server name
-contains `__` or the registered tool name is shortened.
+with an explicit `mcp__` prefix stay within MCP. `api()` resolves a name to
+a tool lookup or a namespace before waiting and keeps that choice when
+rendering. A server-qualified tool lookup keeps its original server
+candidates while those connections settle. A selector such as
+`api("mcp.docs_v2.Lookup")` looks up the member only within the selected
+server. `api()`,
+`describeNamespace()` and namespace-filtered `searchTools()` group MCP tools
+by their registered server namespace, including when the server name contains
+`__` or the registered tool name is shortened.
 `describeTool()` accepts aliases that identify exactly one callable. Native
 output declarations preserve representable sibling constraints in compositions
 and local references. Object and array keywords constrain their own JSON kinds
@@ -3490,10 +3746,13 @@ for additional keys, its string index also includes the fixed field types and
 and the server's optional
 `structuredContent` schema. Local references in that schema resolve within
 `structuredContent`, including URI-encoded JSON Pointer fragments. Native
-Codemode reuses identical rendered bodies across copied schemas. Pi's `api()`
-also supports search selectors and compact summaries. Native scripts use
-`searchTools()` for ranked discovery. `describeTool()` and `describeNamespace()`
-retain their existing response shapes and render known result schemas inline.
+Codemode reuses identical rendered bodies across copied schemas. Native scripts can use
+`searchTools(query, {namespace, limit})` for ranked results or
+`api({query, namespace, limit})` for their signatures. The namespace and
+limit are optional. Pi can also summarize large catalogs and search for an
+unrecognized string selector. Native `api()` still treats a string as a name.
+`describeTool()` and `describeNamespace()` retain their existing response
+shapes and render known result schemas inline.
 Tools without output metadata and request-time inline declarations still use
 `Promise<unknown>`.
 [Pinned Codemode discovery](https://github.com/earendil-works/pi/blob/946bb7ae1558ce1fc7b2f9d85105254ea23b2beb/packages/codemode/src/discovery.ts)
@@ -4152,10 +4411,13 @@ string `entryId` format.
 
 During an RPC prompt, `set_thinking_level` records each effective change in
 the session journal before the success response, including while waiting for
-a tool, an MCP catalog refresh, or a turn-end hook. The extension hook starts
-asynchronously. An in-flight model request and its response metadata keep the
-original level. The next model
-request, including a follow-up within the same run, uses the new selection.
+a tool, initial MCP discovery, or a turn-end hook. The extension hook starts
+asynchronously. The session records usage from this hook while the first prompt
+waits for direct MCP discovery. A change committed during that wait sets the
+thinking level at prompt start and the shell tool's `PI_REASONING_LEVEL`.
+An in-flight model request and its response metadata keep the original level.
+The next model request, including a follow-up within the same run, uses the new
+selection.
 For a live llama.cpp router selection, the response reports the worker's
 effective level in `data.level`. The change event and state use that same
 level, even if the router's capabilities changed during selection.
@@ -5574,7 +5836,10 @@ starts discovery, dynamic client registration and a browser-based PKCE flow
 with a loopback callback. `--client-id` selects a pre-registered public client,
 and repeated `--scope` options select scopes. Pass `--local` to log in to a
 project-scoped definition.
-`pi mcp logout NAME` removes the saved credentials.
+`pi mcp logout NAME` removes the saved credentials. In the interactive MCP
+manager, sign-out attempts HTTP session deletion with the last token sent on
+that connection and clears the saved grant only if its generation still matches
+the connection.
 
 Login publishes a single credential file using a synced temporary file and
 atomic replacement inside the user agent directory. A process interrupted
@@ -7456,8 +7721,18 @@ When a configured OAuth server requires sign-in, the terminal or RPC frontend
 can confirm browser authorization before the first prompt uses that server.
 The terminal also offers sign-in through `/mcp`. Accepted credentials use
 the existing private store, and the tool catalog is available to the current
-turn after authorization. Declining continues without the server. Print mode
-and `pi mcp list` keep their noninteractive behavior.
+turn after authorization. Declining continues without the server. If the
+first prompt is interrupted while the HTTP initialized notification awaits
+a response, the pending request is cancelled. An interrupted, failed, or
+timed-out HTTP handshake gets a bounded close attempt for a session ID
+reported by the transport. If cancellation interrupts the JSON
+`initialize` body, pi-rs can also close the session using the valid ID from
+the HTTP 200 response headers. This early DELETE uses the configured
+endpoint and authentication. The negotiated protocol version is unavailable
+until the response body has been decoded.
+`/mcp` Reconnect waits for cleanup after interruption or failure in the
+handshake, tool discovery, or configuration validation.
+Print mode and `pi mcp list` keep their noninteractive behavior.
 
 Loopback checks covered rejection without a browser launch, initial consent
 through both terminal and RPC, tool execution during the same turn, and
@@ -8139,8 +8414,12 @@ order. An executable negotiates this access through
 `mcp_registry_host_calls` and the duplex capability advertisement. SDK forks
 have their own snapshot of the active MCP registrations.
 Workbench reconciles these declarations at its next catalog refresh, before
-preparing the next model request. It reconnects changed definitions and
-retires the connections and tools for removed ones. A model reply keeps
+preparing the next model request. Workbench waits for the previous connection's
+cleanup before starting a replacement for a changed definition. This also
+applies after withdrawal and re-registration with a spelling that shares the
+same normalized namespace, such as `docs-v2` and `docs_v2`. A manager reconnect
+uses the current declaration while the previous connection closes. Workbench
+retires the connections and tools for removed declarations. A model reply keeps
 the tool identities advertised to its request. A retired endpoint cannot
 receive a queued call, and its replacement appears on the next request.
 MCP inspection shows
@@ -10751,7 +11030,18 @@ platform defaults. On successful return it decodes UTF-8 with replacement,
 strips one leading BOM and removes exactly one final LF. Failed editors leave
 the draft unchanged. As in Pi, the temporary draft is closed before the editor
 launches, allowing editors that require exclusive file access. Native shell-style
-command splitting remains supported.
+command splitting remains supported. In fullscreen, opening an external editor
+replaces the main terminal screen and scrollback with the themed conversation
+before launching the editor, using all history retained by the TUI. Each launch
+replaces the previous copy. Drafts, dialog fields, and widgets stay out of
+scrollback. The terminal keeps input echo disabled during replay. The handoff
+discards input buffered by Pi's terminal decoder or deferred by autocomplete
+and flushes the terminal input queue at the end of replay. Pi restores the prior
+terminal settings before launching the editor. Input after that handoff follows
+the normal editor and TUI paths. Returning to Pi restores fullscreen, including
+after cancellation or a launch failure. On Windows, Pi restores the console
+input mode saved before launching the editor when the editor exits, including
+after an unsuccessful exit.
 Multiline extension editor dialogs and local multiline editors use the same
 external-editor action and configured keybinding. Editor failures remain
 visible in the dialog without submitting or losing its draft. Escape cancels
@@ -11216,6 +11506,14 @@ host controls settings, load order, and which executable candidates to pass
 to the loader. Pi's default resource loader discovers project and package
 extensions automatically.
 
+Manual and package executable grants with identical OS path strings and
+flags share one descriptor lookup per load at the first grant's position.
+Conflicting flags for the same OS path string are rejected before any
+executable discovery. Each distinct path string goes through executable path
+validation. Pi deduplicates explicit and configured paths by canonicalized
+path before loading extensions.
+[Pinned Pi resource loader](https://github.com/earendil-works/pi/blob/7deb7dc73e2862132b77d4730653aaa3a07c6add/packages/coding-agent/src/core/resource-loader.ts#L1070-L1082)
+
 ### Native SDK extension resource discovery
 
 Hosts can invoke `AgentSession::discover_extension_resources` for an idle
@@ -11304,9 +11602,31 @@ spelling and full commit ID so a home-relative path stays relative.
 The native SDK also requires the host's SSH command on a cache miss.
 
 `prepare_configured_packages` installs or reuses exact host-approved sources.
-It requires host approval of resource reads after acquisition, then
-`ResourceFactory::load_with_prepared_package_settings` loads the snapshot and
-filters manifest and receipt candidates.
+It requires host approval of resource reads after acquisition. The approval
+callback sees the receipt candidates. Preparation reapplies the current
+manifest to installed local candidates and preserves the receipt. It drops
+removed source declarations. If a local build produced binaries, the
+convention directory stays disabled even when the old manifest filtered out
+every binary. Preparation cannot add those unlisted build outputs. Use a
+new cache to rebuild a changed package. An exact
+force-include such as `+./bin/.restored` can restore an explicitly listed
+executable after a scoped check inside the installed root. As in Pi, plain
+`~/` source entries are package-relative. Only
+`prepare_configured_packages_with_home` uses a host-supplied home to expand
+manifest overrides. Without a supplied home, tilde overrides use their
+package-relative spelling. Home expansion can recover a literal source
+excluded under that spelling. Discovery applies
+settings filters to the prepared executable list, including an empty list.
+For native executables, a positive manifest file URL orders already selected
+candidates by its literal path, including brackets and percent-encoded
+wildcards. An unescaped asterisk in the URL path retains its glob meaning.
+A directory URL gives descendants that same position. On Windows, safe
+verbatim paths can match their corresponding drive or UNC spelling.
+Only the server and share in a UNC prefix compare without regard to case.
+The remaining spelling stays case-sensitive. Windows file URLs require
+an absolute drive path or a network share. URL ordering never adds an
+executable to the approved list.
+[Pinned Pi manifest sources](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L2578-L2631), [pinned Pi override matching](https://github.com/earendil-works/pi/blob/026b82d0340b3fba40374a6ae86ee4889b42d1ef/packages/coding-agent/src/core/package-manager.ts#L764-L891)
 `ResourceFactory::load_with_prepared_package_resource_provenance` combines
 the same prepared package resources with direct and approved extension grants
 and reports the winning grant of each loaded skill, template and theme.
@@ -11468,7 +11788,8 @@ Executable extensions that do not advertise support for usage entries receive
 a source-entry placeholder in tree and compaction hooks, with the journal IDs
 and parent links preserved.
 Lifecycle hooks can record usage during model and thinking
-selection or session shutdown. The native footer and `/session` include totals
+selection or session shutdown. RPC selection hooks can commit usage while MCP
+catalog discovery holds the prompt. The native footer and `/session` include totals
 from all branches, including provider attempts recorded during retries.
 Native HTML exports show usage for the selected branch. Consecutive native and
 imported `cache_warm` entries with the same note share a dim, inset notice with a

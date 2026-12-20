@@ -1,9 +1,11 @@
 use pi_rs_core::{
-    Extension, Model, ModelRequest, ModelStream, Outcome, Registry, Result, SessionBuilder, Tool,
-    ToolContext, ToolSpec,
+    Extension, ExtensionResult, ExtensionState, Message, Model, ModelEvent, ModelRequest,
+    ModelStream, Notification, Outcome, Registry, Result, SessionBuilder, Tool, ToolCall,
+    ToolContext, ToolHost, ToolLoadout, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -40,11 +42,43 @@ impl Tool for FixtureTool {
     fn is_model_declarable(&self) -> bool {
         self.0 != "script_only"
     }
+    fn direct_call_error(&self, name: &str, loadout: &ToolLoadout<'_>) -> Option<String> {
+        if self.0 == "a_panicking_advisor" && matches!(name, "boom" | "mistyped") {
+            panic!("advisor failed");
+        }
+        if self.0 != "advisor" || name != "mistyped" {
+            return None;
+        }
+        assert!(loadout.declared.contains("advisor"));
+        assert!(!loadout.declared.contains("script_only"));
+        assert!(
+            loadout
+                .callable
+                .iter()
+                .any(|tool| tool.name == "script_only")
+        );
+        Some("Use plain for this operation".into())
+    }
+    fn reaches_tools(&self) -> bool {
+        self.0 == "probe"
+    }
     fn script_output_schema(&self) -> Option<Arc<Value>> {
         (self.0 != "plain").then(|| Arc::new(json!({"type":"string","title":self.0})))
     }
     async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
         Outcome::Succeeded("ok".into())
+    }
+    async fn invoke_with_host(
+        &self,
+        arguments: Value,
+        context: ToolContext,
+        _: Option<&ExtensionState>,
+        host: Arc<dyn ToolHost>,
+    ) -> Outcome {
+        if self.0 == "probe" {
+            return Outcome::Succeeded(host.call("mistyped", json!({})).await.tool_content());
+        }
+        self.invoke(arguments, context).await
     }
 }
 struct UnusedModel;
@@ -204,4 +238,186 @@ fn metadata_tracks_replacement_and_retain_without_stale_owners() {
     assert_eq!(registry.script_output_schemas().len(), 1);
     assert_eq!(registry.script_output_schemas()["new"]["title"], "new");
     assert_eq!(registry.registered_tool("new").as_ref(), Some(&info[1]));
+}
+
+struct AdviceModel(bool);
+
+#[async_trait::async_trait]
+impl Model for AdviceModel {
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        const UNAVAILABLE: &str = "Tool did not start: tool is not registered or advertised";
+        let result = |id: &str| {
+            request.messages.iter().find_map(|message| match message {
+                Message::Tool {
+                    call_id, content, ..
+                } if call_id == id => Some(content.as_str()),
+                _ => None,
+            })
+        };
+        let events = if let Some(direct) = result("mistyped") {
+            let expected = if self.0 {
+                "Tool did not start: Use plain for this operation"
+            } else {
+                UNAVAILABLE
+            };
+            assert_eq!(direct, expected);
+            assert_eq!(result("boom"), Some(UNAVAILABLE));
+            assert_eq!(result("probe"), Some(UNAVAILABLE));
+            assert_eq!(result("plain"), Some("ok"));
+            vec![
+                Ok(ModelEvent::Text("done".into())),
+                Ok(ModelEvent::Complete {
+                    calls: vec![],
+                    usage: None,
+                }),
+            ]
+        } else {
+            assert_eq!(
+                request.tools.iter().any(|tool| tool.name == "advisor"),
+                self.0
+            );
+            let calls = ["mistyped", "boom", "probe", "plain"]
+                .into_iter()
+                .map(|name| ToolCall {
+                    id: name.into(),
+                    name: name.into(),
+                    arguments: "{}".into(),
+                })
+                .collect();
+            vec![Ok(ModelEvent::Complete { calls, usage: None })]
+        };
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn advertised_tool_can_explain_missing_direct_calls_without_intercepting_nested_calls() {
+    for advisor_active in [true, false] {
+        let mut registry = Registry::default();
+        registry
+            .register(extension(
+                "fixtures",
+                vec!["advisor", "plain", "probe", "script_only"],
+                None,
+            ))
+            .unwrap();
+        if !advisor_active {
+            registry
+                .set_active_tools(["plain".into(), "probe".into()])
+                .unwrap();
+        }
+        let mut session = SessionBuilder::new(Arc::new(AdviceModel(advisor_active)), "fixture")
+            .registry(registry)
+            .in_memory()
+            .unwrap();
+        assert_eq!(session.prompt("Try the tools").await.unwrap(), "done");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_advisor_reports_an_error_and_keeps_dispatching() {
+    let mut session = SessionBuilder::new(Arc::new(AdviceModel(true)), "fixture")
+        .extension(extension("broken", vec!["a_panicking_advisor"], None))
+        .unwrap()
+        .extension(extension(
+            "fixtures",
+            vec!["advisor", "plain", "probe", "script_only"],
+            None,
+        ))
+        .unwrap()
+        .in_memory()
+        .unwrap();
+    let mut diagnostics = Vec::new();
+    let reply = session
+        .prompt_with_observer("Try the tools", &mut |event| {
+            if let Notification::ExtensionLifecycleError {
+                extension,
+                event,
+                message,
+            } = event
+            {
+                diagnostics.push((extension.to_owned(), event, message.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "done");
+    assert_eq!(
+        diagnostics,
+        vec![
+            (
+                "broken".to_owned(),
+                "direct_call_error",
+                "advisor failed".to_owned()
+            );
+            2
+        ]
+    );
+}
+
+struct PanickingDeclarationProjection;
+
+impl Extension for PanickingDeclarationProjection {
+    fn id(&self) -> &str {
+        "broken-projection"
+    }
+
+    fn update_tool_declarations_with_request_inputs(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        _: Option<&ExtensionState>,
+        _: Option<&BTreeSet<String>>,
+    ) -> ExtensionResult<()> {
+        // Reusing a partially updated projection would let the inactive advisor answer.
+        tools.push(FixtureTool("advisor").spec());
+        panic!("declaration projection failed");
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_projection_reports_an_error_and_keeps_dispatching() {
+    let mut registry = Registry::default();
+    registry
+        .register(extension(
+            "fixtures",
+            vec!["advisor", "plain", "probe", "script_only"],
+            None,
+        ))
+        .unwrap();
+    registry
+        .register(Arc::new(PanickingDeclarationProjection))
+        .unwrap();
+    registry
+        .set_active_tools(["plain".into(), "probe".into()])
+        .unwrap();
+    let mut session = SessionBuilder::new(Arc::new(AdviceModel(false)), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+    let mut diagnostics = Vec::new();
+    let reply = session
+        .prompt_with_observer("Try the tools", &mut |event| {
+            if let Notification::ExtensionLifecycleError {
+                extension,
+                event,
+                message,
+            } = event
+            {
+                diagnostics.push((extension.to_owned(), event, message.to_owned()));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, "done");
+    assert_eq!(
+        diagnostics,
+        vec![
+            (
+                "broken-projection".to_owned(),
+                "update_tool_declarations_with_request_inputs",
+                "declaration projection failed".to_owned()
+            );
+            2
+        ]
+    );
 }

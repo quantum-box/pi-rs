@@ -17,13 +17,60 @@ pub(super) enum TurnPreparation {
     ArgumentRejected(String),
 }
 
+const TOOL_UNAVAILABLE: &str = "tool is not registered or advertised";
+
 enum TurnNormalized {
     Ready {
         tool: Arc<RegisteredTool>,
         args: serde_json::Value,
     },
+    Unavailable,
     Skipped(String),
     ArgumentRejected(String),
+}
+
+impl TurnPreparation {
+    fn with_refreshed_tool(
+        self,
+        registry: &Registry,
+        decision: Option<&crate::ToolDecisionSnapshot>,
+    ) -> Result<Self> {
+        let Self::Ready {
+            tool,
+            args,
+            context,
+            state,
+            guard,
+        } = self
+        else {
+            return Ok(self);
+        };
+        // Preserve the prepared and authorized arguments when swapping the catalog.
+        let Some(replacement) = registry.tool(&tool.spec.name).filter(|replacement| {
+            replacement.owner == tool.owner
+                && replacement.spec == tool.spec
+                && replacement.tool.is_model_declarable()
+        }) else {
+            return Ok(Self::Skipped(
+                "tool changed during catalog discovery".into(),
+            ));
+        };
+        if let Some(decision) = decision
+            && turn_is_strict(decision, &tool.spec.name)?
+            && turn_recovery_identity(&replacement)? != turn_recovery_identity(&tool)?
+        {
+            return Err(Error::Session(
+                "constrained tool recovery identity changed during catalog discovery".into(),
+            ));
+        }
+        Ok(Self::Ready {
+            tool: replacement,
+            args,
+            context,
+            state,
+            guard,
+        })
+    }
 }
 
 const TOOL_TIMEOUT_SETTLEMENT_WINDOW: Duration = Duration::from_millis(250);
@@ -867,6 +914,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: vec![invocation.clone()],
                     advertised_tools: vec![spec.name],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -931,6 +979,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancellation,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -944,8 +993,293 @@ mod strict_argument_tests {
                 &mut observer,
                 None,
             )
-            .await;
+            .await
+            .map(|update| {
+                assert!(
+                    update.is_none(),
+                    "static fixtures must not refresh the catalog"
+                );
+            });
         (result, session, invocation, tool)
+    }
+
+    #[tokio::test]
+    async fn nested_mcp_dispatch_rechecks_withdrawal_after_authorization() {
+        const TARGET: &str = "mcp__docs__shared_01234567";
+        const PEER: &str = "mcp__other__read";
+        const COMPETITOR: &str = "mcp__docs__v2__info";
+        const OWNER: &str = "mcp-docs";
+        const DENIAL: &str = "denied by fixture policy";
+
+        type Calls = Arc<Mutex<Vec<&'static str>>>;
+
+        #[derive(Clone)]
+        struct RecordingTool {
+            owner: &'static str,
+            name: &'static str,
+            calls: Calls,
+        }
+
+        impl crate::Extension for RecordingTool {
+            fn id(&self) -> &str {
+                self.owner
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(self.clone())]
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for RecordingTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: self.name.into(),
+                    description: "Records each invocation".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                self.calls.lock().unwrap().push(self.name);
+                Outcome::Succeeded(self.name.into())
+            }
+        }
+
+        #[derive(Clone)]
+        struct ScriptFixture {
+            source: PendingToolNamespace,
+            competitor: PendingToolNamespace,
+            authorizing: CancellationToken,
+            published: CancellationToken,
+            late_tool: bool,
+            deny: bool,
+            calls: Calls,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::RegistryRefresher for ScriptFixture {
+            async fn refresh(&self, _: &Registry) -> Result<Option<crate::RegistryUpdate>> {
+                Ok(None)
+            }
+
+            fn pending_tool_namespaces(
+                &self,
+                _: &Registry,
+                caller: &str,
+            ) -> Vec<PendingToolNamespace> {
+                if caller == "codemode" {
+                    vec![self.source.clone(), self.competitor.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+
+            fn withdrawn_script_mcp_tools(&self, current: &Registry) -> BTreeSet<String> {
+                // As in the live catalog, a withdrawal belongs to the registered owner.
+                if self.published.is_cancelled()
+                    && current
+                        .registered_tool(TARGET)
+                        .is_none_or(|tool| tool.extension_id == OWNER)
+                {
+                    BTreeSet::from([TARGET.into()])
+                } else {
+                    BTreeSet::new()
+                }
+            }
+
+            async fn wait_for_tool_namespace(
+                &self,
+                current: &Registry,
+                namespace: &PendingToolNamespace,
+            ) -> crate::ExtensionResult<ResolvedToolNamespace> {
+                let (owner, name) = if namespace == &self.competitor {
+                    self.authorizing.cancelled().await;
+                    ("mcp-docs__v2", COMPETITOR)
+                } else {
+                    assert_eq!(namespace, &self.source);
+                    (OWNER, TARGET)
+                };
+                let mut registry = current.clone();
+                registry
+                    .register(Arc::new(RecordingTool {
+                        owner,
+                        name,
+                        calls: self.calls.clone(),
+                    }))
+                    .map_err(|error| error.to_string())?;
+                if namespace == &self.competitor {
+                    self.published.cancel();
+                }
+                Ok(ResolvedToolNamespace {
+                    registry,
+                    extension_id: owner.into(),
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Extension for ScriptFixture {
+            fn id(&self) -> &str {
+                "codemode"
+            }
+
+            fn tools(&self) -> Vec<Arc<dyn crate::Tool>> {
+                vec![Arc::new(self.clone())]
+            }
+
+            async fn tool_call(
+                &self,
+                name: &str,
+                _: &mut serde_json::Value,
+                _: &ToolContext,
+                _: Option<&crate::ExtensionState>,
+            ) -> crate::ExtensionResult<Decision> {
+                if name == TARGET {
+                    self.authorizing.cancel();
+                    self.published.cancelled().await;
+                    if self.deny {
+                        return Ok(Decision::Deny(DENIAL.into()));
+                    }
+                }
+                Ok(Decision::Allow)
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Tool for ScriptFixture {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    name: "codemode".into(),
+                    description: "Runs a nested call alongside namespace discovery".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+
+            async fn invoke(&self, _: serde_json::Value, _: ToolContext) -> Outcome {
+                unreachable!("fixture requires a tool host")
+            }
+
+            async fn invoke_with_host(
+                &self,
+                _: serde_json::Value,
+                context: ToolContext,
+                _: Option<&crate::ExtensionState>,
+                host: Arc<dyn ToolHost>,
+            ) -> Outcome {
+                // The live script runs discovery independently of the nested dispatch lane.
+                let (result, catalog) = tokio::join!(
+                    async {
+                        if self.late_tool {
+                            host.call_pending_tool_exact(
+                                &self.source,
+                                TARGET,
+                                json!({}),
+                                context.cancellation.clone(),
+                            )
+                            .await
+                        } else {
+                            host.call(TARGET, json!({})).await
+                        }
+                    },
+                    host.wait_for_tool_namespace(&self.competitor, context.cancellation.clone()),
+                );
+                assert_eq!(catalog.unwrap().tools[0].name, COMPETITOR);
+                assert_eq!(
+                    host.call(PEER, json!({})).await,
+                    Outcome::Succeeded(PEER.into()),
+                );
+                result
+            }
+        }
+
+        for (late_tool, owner, deny) in [
+            (false, OWNER, false),
+            (true, OWNER, false),
+            (false, "other-extension", false),
+            (false, OWNER, true),
+        ] {
+            let fixture = Arc::new(ScriptFixture {
+                source: PendingToolNamespace::new("mcp__docs".into(), vec![]),
+                competitor: PendingToolNamespace::new("mcp__docs__v2".into(), vec![]),
+                authorizing: CancellationToken::new(),
+                published: CancellationToken::new(),
+                late_tool,
+                deny,
+                calls: Arc::default(),
+            });
+            let mut registry = Registry::default();
+            registry.register(fixture.clone()).unwrap();
+            registry
+                .register(Arc::new(RecordingTool {
+                    owner: "mcp-other",
+                    name: PEER,
+                    calls: fixture.calls.clone(),
+                }))
+                .unwrap();
+            if !late_tool {
+                registry
+                    .register(Arc::new(RecordingTool {
+                        owner,
+                        name: TARGET,
+                        calls: fixture.calls.clone(),
+                    }))
+                    .unwrap();
+            }
+            registry.set_refresher(fixture.clone());
+
+            let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+            let invocation =
+                recorded_turn(&mut session, crate::Tool::spec(fixture.as_ref()), false);
+            let agent = Agent {
+                model: &FixtureModel,
+                model_name: "model",
+                registry: &registry,
+                system_prompt: "",
+                limits: Limits::default(),
+            };
+            let scope = DispatchScope {
+                cancellation: &CancellationToken::new(),
+                advertised: &HashSet::from(["codemode".into()]),
+                request_tool_inputs: &RequestToolInputs::new(),
+                depth: 0,
+                call_count: Arc::new(AtomicUsize::new(0)),
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                agent.dispatch_turn::<String>(
+                    &mut session,
+                    &[invocation],
+                    &scope,
+                    &mut ExtensionStates::new(),
+                    &mut |_| {},
+                    None,
+                ),
+            )
+            .await
+            .expect("the nested call and discovery must settle")
+            .unwrap();
+
+            let expected = if deny {
+                Outcome::Skipped(DENIAL.into())
+            } else if owner == OWNER {
+                Outcome::Skipped(format!("no callable tool named {TARGET}"))
+            } else {
+                Outcome::Succeeded(TARGET.into())
+            };
+            let nested = session
+                .operations()
+                .into_iter()
+                .find(|(invocation, _)| invocation.call.name == TARGET)
+                .expect("the scheduler must record the nested call");
+            assert!(matches!(nested.1, OperationState::Finished(outcome) if outcome == expected));
+            let expected_calls = if deny || owner == OWNER {
+                vec![PEER]
+            } else {
+                vec![TARGET, PEER]
+            };
+            assert_eq!(*fixture.calls.lock().unwrap(), expected_calls);
+        }
     }
 
     #[tokio::test]
@@ -1010,6 +1344,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &CancellationToken::new(),
             advertised: &HashSet::from(["usage_tool".into()]),
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1373,6 +1708,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -1397,6 +1733,7 @@ mod strict_argument_tests {
         let scope = DispatchScope {
             cancellation: &cancel,
             advertised: &advertised,
+            request_tool_inputs: &RequestToolInputs::new(),
             depth: 0,
             call_count: Arc::new(AtomicUsize::new(0)),
         };
@@ -1533,6 +1870,7 @@ mod strict_argument_tests {
                         content: String::new(),
                         invocations: calls.clone(),
                         advertised_tools: specs.iter().map(|spec| spec.name.clone()).collect(),
+                        request_tool_inputs: Default::default(),
                         max_output_tokens: 10,
                     }),
                 })
@@ -1556,6 +1894,7 @@ mod strict_argument_tests {
             let scope = DispatchScope {
                 cancellation: &cancel,
                 advertised: &advertised,
+                request_tool_inputs: &RequestToolInputs::new(),
                 depth: 0,
                 call_count: Arc::new(AtomicUsize::new(0)),
             };
@@ -1898,6 +2237,7 @@ mod strict_argument_tests {
                     content: String::new(),
                     invocations: calls.clone(),
                     advertised_tools: vec!["read".into(), "fallback".into()],
+                    request_tool_inputs: Default::default(),
                     max_output_tokens: 10,
                 }),
             })
@@ -2183,9 +2523,7 @@ impl Agent<'_> {
             .tool(&call.name)
             .filter(|_| advertised.contains(&call.name))
         else {
-            return Ok(TurnNormalized::Skipped(
-                "tool is not registered or advertised".into(),
-            ));
+            return Ok(TurnNormalized::Unavailable);
         };
         let validated = decision
             .map(|decision| {
@@ -2270,12 +2608,21 @@ impl Agent<'_> {
     ) -> Result<TurnPreparation> {
         let (tool, mut args) = match normalized {
             TurnNormalized::Ready { tool, args } => (tool, args),
+            TurnNormalized::Unavailable => {
+                return Ok(TurnPreparation::Skipped(TOOL_UNAVAILABLE.into()));
+            }
             TurnNormalized::Skipped(reason) => return Ok(TurnPreparation::Skipped(reason)),
             TurnNormalized::ArgumentRejected(output) => {
                 return Ok(TurnPreparation::ArgumentRejected(output));
             }
         };
         let call = &invocation.call;
+        if !nested && registry.script_mcp_tool_is_withdrawn(&call.name) {
+            return Ok(TurnPreparation::Skipped(format!(
+                "no callable tool named {}",
+                call.name
+            )));
+        }
         let cancellation = cancel.child_token();
         let guard = cancellation.clone().drop_guard();
         let context = ToolContext {
@@ -2520,6 +2867,7 @@ impl Agent<'_> {
 // The scheduler owns all operation metadata for one model tool turn. Tool futures
 // send events back; only this loop is allowed to mutate the journal or state.
 struct TurnCall {
+    registry: Option<Arc<Registry>>,
     invocation: Invocation,
     parent: Option<String>,
     lane: Option<Uuid>,
@@ -2561,7 +2909,7 @@ enum TurnEvent {
     Prepared(
         usize,
         Result<TurnPreparation>,
-        Vec<(String, &'static str, String)>,
+        Option<Box<crate::RegistryUpdate>>,
     ),
     Begin(usize, TurnPreparation),
     Ran(
@@ -2707,7 +3055,7 @@ impl Agent<'_> {
         states: &mut ExtensionStates,
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
-    ) -> Result<()> {
+    ) -> Result<Option<crate::RegistryUpdate>> {
         let turn_decision = if scope.depth == 0 {
             turn_active_decision(session, invocations)?.map(Arc::new)
         } else {
@@ -2752,17 +3100,26 @@ impl Agent<'_> {
         let mut lanes = HashMap::<Option<Uuid>, TurnLane>::new();
         let mut snapshots = HashMap::<Uuid, ReplySnapshot>::new();
         let mut nested_groups = HashMap::<usize, (Vec<usize>, bool)>::new();
-        let all_tools: HashSet<String> = self.registry.tool_snapshot().keys().cloned().collect();
-        let specs = Arc::new(self.registry.tool_specs());
-        let script_output_schemas = Arc::new(self.registry.script_output_schemas());
-        let script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
-        let script_tool_original_names = Arc::new(self.registry.script_tool_original_names());
+        let mut dispatch_registry = Arc::new(self.registry.clone());
+        let call_registry = |call: &TurnCall, dispatch_registry: &Arc<Registry>| {
+            call.registry.as_ref().unwrap_or(dispatch_registry).clone()
+        };
+        let mut all_tools: HashSet<String> =
+            self.registry.tool_snapshot().keys().cloned().collect();
+        let mut specs = Arc::new(self.registry.tool_specs());
+        let mut script_output_schemas = Arc::new(self.registry.script_output_schemas());
+        let mut script_tool_namespaces = Arc::new(self.registry.script_tool_namespaces());
+        let mut script_tool_original_names = Arc::new(self.registry.script_tool_original_names());
+        let mut script_tool_pre_registration_names =
+            Arc::new(self.registry.script_tool_pre_registration_names());
+        let mut catalog_update: Option<crate::RegistryUpdate> = None;
         let mut first_error = None;
         let mut error_origin = None;
         for invocation in invocations {
             let index = calls.len();
             positions.insert(invocation.operation_id, index);
             calls.push(TurnCall {
+                registry: None,
                 invocation: invocation.clone(),
                 parent: None,
                 lane: None,
@@ -2784,20 +3141,31 @@ impl Agent<'_> {
         // Root calls are a fixed model-provided list. Match the original
         // dispatch contract by preparing each fixed group before starting any
         // member; dynamically arriving nested calls are never batched here.
-        let mut root_groups = VecDeque::<Vec<usize>>::new();
+        let refreshes_catalog = |index: usize| {
+            let name = &invocations[index].call.name;
+            scope.depth == 0
+                && advertised.contains(name)
+                && self.registry.refreshes_before_call(name)
+        };
+        let mut root_groups = VecDeque::<(Vec<usize>, bool)>::new();
         let mut start = 0;
         while start < invocations.len() {
             let mut end = start + 1;
-            if calls[start].parallel {
-                while end < invocations.len() && end - start < 8 && calls[end].parallel {
+            let refresh = refreshes_catalog(start);
+            if calls[start].parallel && !refresh {
+                while end < invocations.len()
+                    && end - start < 8
+                    && calls[end].parallel
+                    && !refreshes_catalog(end)
+                {
                     end += 1;
                 }
             }
-            root_groups.push_back((start..end).collect());
+            root_groups.push_back(((start..end).collect(), refresh));
             start = end;
         }
         loop {
-            while root_groups.front().is_some_and(|group| {
+            while root_groups.front().is_some_and(|(group, _)| {
                 group
                     .iter()
                     .all(|&index| matches!(calls[index].phase, TurnPhase::Finished))
@@ -2863,7 +3231,7 @@ impl Agent<'_> {
                     if lane_id.is_none()
                         && !root_groups
                             .front()
-                            .is_some_and(|group| group.contains(&index))
+                            .is_some_and(|(group, _)| group.contains(&index))
                     {
                         break;
                     }
@@ -2914,10 +3282,12 @@ impl Agent<'_> {
                     if !parallel {
                         writes.insert(index);
                     }
-                    let registry = self.registry.clone();
+                    let registry = call_registry(&calls[index], &dispatch_registry);
                     let state_snapshot = states.clone();
                     let advertised = if calls[index].depth == 0 {
                         advertised.clone()
+                    } else if calls[index].registry.is_some() {
+                        HashSet::from([calls[index].invocation.call.name.clone()])
                     } else {
                         all_tools.clone()
                     };
@@ -2956,7 +3326,10 @@ impl Agent<'_> {
                             let mut collect = |event: Notification<'_>| if let Notification::ExtensionLifecycleError { extension, event, message } = event { errors.push((extension.to_owned(), event, message.to_owned())); };
                             tokio::select! { biased; _ = cancel.cancelled() => {}, _ = crate::lifecycle::notify_with_host(&registry, event, &state_snapshot, model_timeout, &mut collect, hook_host) => {} }
                         }
-                        let result = Self::turn_normalize(&registry, tool_timeout, &invocation, &advertised, &cancel, decision.as_deref()).await;
+                        let result = Self::turn_normalize(
+                            &registry, tool_timeout, &invocation, &advertised, &cancel,
+                            decision.as_deref(),
+                        ).await;
                         TurnEvent::Normalized(index, result, errors)
                     }.boxed());
                     if !parallel {
@@ -2965,7 +3338,7 @@ impl Agent<'_> {
                 }
             }
             if !fatal
-                && let Some(group) = root_groups.front()
+                && let Some((group, _)) = root_groups.front()
                 && group.iter().all(|&index| {
                     matches!(calls[index].phase, TurnPhase::Prepared(_))
                         && (!polling || calls[index].parallel)
@@ -3127,7 +3500,7 @@ impl Agent<'_> {
                 };
                 let mut reply = *reply;
                 let argument_rejected = calls[index].argument_rejected;
-                let registry = self.registry.clone();
+                let registry = call_registry(&calls[index], &dispatch_registry);
                 let snapshot = states.clone();
                 let invocation = calls[index].invocation.clone();
                 let cancel = calls[index].cancellation.clone();
@@ -3208,7 +3581,10 @@ impl Agent<'_> {
                         let index = calls.len();
                         positions.insert(invocation.operation_id, index);
                         snapshots.insert(invocation.operation_id, request.snapshot);
-                        calls.push(TurnCall { parallel: self.registry.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead), polled: false, argument_rejected: false, origin: ToolResultOrigin::default(), invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
+                        let registry = request.registry;
+                        let registered = registry.as_deref().unwrap_or(&dispatch_registry);
+                        let parallel = registered.tool(&invocation.call.name).is_some_and(|tool| tool.tool.execution() == ToolExecution::ParallelRead);
+                        calls.push(TurnCall { registry, parallel, polled: false, argument_rejected: false, origin: ToolResultOrigin::default(), invocation, parent, lane, cancellation: request.cancellation, depth: request.depth, call_count: request.call_count, reply: Some(request.reply), phase: TurnPhase::Queued });
                         lanes.entry(lane).or_default().calls.push_back(index);
                         group_indices.push(index);
                     }
@@ -3228,22 +3604,77 @@ impl Agent<'_> {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         match normalized {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
+                            Ok(TurnNormalized::Unavailable) => {
+                                let call = &calls[index];
+                                let name = &call.invocation.call.name;
+                                // Dispatch uses the request's declarations. Advice uses the refreshed
+                                // catalog and loadout changes committed by earlier calls in this reply.
+                                let advice = if call.depth == 0
+                                    && !scope.advertised.contains(name)
+                                    && !call.cancellation.is_cancelled()
+                                {
+                                    dispatch_registry.missing_tool_error(
+                                        name,
+                                        scope.advertised,
+                                        specs.as_slice(),
+                                        states,
+                                        scope.request_tool_inputs,
+                                        observer,
+                                    )
+                                } else {
+                                    None
+                                };
+                                calls[index].phase = TurnPhase::Prepared(TurnPreparation::Skipped(
+                                    advice.unwrap_or_else(|| TOOL_UNAVAILABLE.into()),
+                                ));
+                            }
                             Ok(normalized) => {
-                                let registry = self.registry.clone(); let snapshot = states.clone();
+                                let registry = call_registry(&calls[index], &dispatch_registry); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
                                 let nested = calls[index].lane.is_some();
+                                let refresh = !nested
+                                    && root_groups.front().is_some_and(|(_, refresh)| *refresh);
+                                let model_timeout = self.limits.model_timeout;
+                                let decision = turn_decision.clone();
                                 let future = async move {
-                                    let result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host), nested).await;
-                                    TurnEvent::Prepared(index, result, Vec::new())
+                                    let mut result = Self::turn_finish_preparation(&registry, timeout, &invocation, normalized, &snapshot, &cancel, Some(hook_host), nested).await;
+                                    let mut catalog = None;
+                                    if refresh && let Ok(TurnPreparation::Ready { args, .. }) = &result {
+                                        match tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => Err(Error::Cancelled),
+                                            update = registry.refreshed_before_call(&invocation.call.name, args, model_timeout) => update,
+                                        } {
+                                            Ok(Some(mut update)) => {
+                                                update.registry.isolate_tool_runtime();
+                                                result = result.and_then(|prepared| {
+                                                    prepared.with_refreshed_tool(&update.registry, decision.as_deref())
+                                                });
+                                                catalog = Some(Box::new(update));
+                                            }
+                                            Ok(None) => {}
+                                            Err(error) => result = Err(error),
+                                        }
+                                    }
+                                    TurnEvent::Prepared(index, result, catalog)
                                 }.boxed();
                                 let started = start_turn_future(future).await;
                                 futures.push(started);
                             }
                         }
                     }
-                    TurnEvent::Prepared(index, prepared, errors) => {
-                        for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
+                    TurnEvent::Prepared(index, prepared, update) => {
+                        if let Some(update) = update {
+                            all_tools = update.registry.tool_snapshot().keys().cloned().collect();
+                            specs = Arc::new(update.registry.tool_specs());
+                            script_output_schemas = Arc::new(update.registry.script_output_schemas());
+                            script_tool_namespaces = Arc::new(update.registry.script_tool_namespaces());
+                            script_tool_original_names = Arc::new(update.registry.script_tool_original_names());
+                            script_tool_pre_registration_names = Arc::new(update.registry.script_tool_pre_registration_names());
+                            dispatch_registry = Arc::new(update.registry.clone());
+                            catalog_update = Some(*update);
+                        }
                         match prepared {
                             Err(error) => { let reason = error.to_string(); if !(matches!(error, Error::Cancelled) && calls[index].lane.is_some() && calls[index].cancellation.is_cancelled() && !scope.cancellation.is_cancelled()) { record_turn_error(&mut first_error, &mut error_origin, index, error); } calls[index].phase = TurnPhase::NotStarted(reason); }
                             Ok(prepared) => { calls[index].phase = TurnPhase::Prepared(prepared); }
@@ -3266,6 +3697,16 @@ impl Agent<'_> {
                                     calls[index].phase = TurnPhase::NotStarted("turn stopped before dispatch".into());
                                     continue;
                                 }
+                                let registry = call_registry(&calls[index], &dispatch_registry);
+                                // The live selection can change while authorization is pending.
+                                let name = &calls[index].invocation.call.name;
+                                let prepared = if matches!(&prepared, TurnPreparation::Ready { .. })
+                                    && registry.script_mcp_tool_is_withdrawn(name)
+                                {
+                                    TurnPreparation::Skipped(format!("no callable tool named {name}"))
+                                } else {
+                                    prepared
+                                };
                                 let ran = matches!(&prepared, TurnPreparation::Ready { .. });
                                 calls[index].argument_rejected = matches!(&prepared, TurnPreparation::ArgumentRejected(_));
                                 if let TurnPreparation::Ready { tool, args, .. } = &prepared {
@@ -3291,7 +3732,7 @@ impl Agent<'_> {
                                 let (updates, mut progress_input) = mpsc::channel::<TurnProgress>(32);
                                 let (finish_progress, mut finish_signal) = oneshot::channel();
                                 let progress_output = progress_output.clone();
-                                let progress_registry = self.registry.clone();
+                                let progress_registry = call_registry(&calls[index], &dispatch_registry);
                                 let progress_states = states.clone();
                                 let bounded_progress_hooks = matches!(&prepared, TurnPreparation::Ready { tool, .. } if tool.tool.bounds_progress_hooks());
                                 let progress_timeout = self.limits.model_timeout;
@@ -3355,9 +3796,45 @@ impl Agent<'_> {
                                     parent_tool_call_id: calls[index].parent.clone(),
                                     settlement: Arc::default(),
                                 };
-                                let host = Arc::new(NestedHost { user_messages: user_messages.clone(), classifier: self.registry.classifier.clone(), ui: ui.clone(), requests: requests.clone(), specs: specs.clone(), script_output_schemas: script_output_schemas.clone(), script_tool_namespaces: script_tool_namespaces.clone(), script_tool_original_names: script_tool_original_names.clone(), parent_operation: calls[index].invocation.operation_id, cancellation, depth: calls[index].depth, call_count: calls[index].call_count.clone(), progress: Some(reporter.clone()) });
+                                let (specs, script_output_schemas, script_tool_namespaces, script_tool_original_names, script_tool_pre_registration_names) = if calls[index].registry.is_some() {
+                                    (
+                                        Arc::new(registry.tool_specs()),
+                                        Arc::new(registry.script_output_schemas()),
+                                        Arc::new(registry.script_tool_namespaces()),
+                                        Arc::new(registry.script_tool_original_names()),
+                                        Arc::new(registry.script_tool_pre_registration_names()),
+                                    )
+                                } else {
+                                    (
+                                        specs.clone(),
+                                        script_output_schemas.clone(),
+                                        script_tool_namespaces.clone(),
+                                        script_tool_original_names.clone(),
+                                        script_tool_pre_registration_names.clone(),
+                                    )
+                                };
+                                let classifier = registry.classifier.clone();
+                                let omit = registry.omit_default_tool_timeout;
+                                let pending_tools = PendingToolScope::for_caller(registry, &calls[index].invocation.call.name);
+                                let host = Arc::new(NestedHost {
+                                    user_messages: user_messages.clone(),
+                                    classifier,
+                                    ui: ui.clone(),
+                                    requests: requests.clone(),
+                                    pending_tools,
+                                    specs,
+                                    script_output_schemas,
+                                    script_tool_namespaces,
+                                    script_tool_original_names,
+                                    script_tool_pre_registration_names,
+                                    parent_operation: calls[index].invocation.operation_id,
+                                    cancellation,
+                                    depth: calls[index].depth,
+                                    call_count: calls[index].call_count.clone(),
+                                    progress: Some(reporter.clone()),
+                                });
                                 let cancel = calls[index].cancellation.clone(); let programmatic = calls[index].depth > 0;
-                                let omit = self.registry.omit_default_tool_timeout; let timeout = self.limits.tool_timeout;
+                                let timeout = self.limits.tool_timeout;
                                 calls[index].phase = TurnPhase::Running;
                                 futures.push(async move {
                                     let invoke = async move {
@@ -3389,7 +3866,7 @@ impl Agent<'_> {
                         if let Outcome::Pending { reference } = &reply.outcome
                             && calls[index].lane.is_none()
                             && let Some(decision) = turn_decision.as_ref()
-                            && let Some(tool) = self.registry.tool(&calls[index].invocation.call.name)
+                            && let Some(tool) = dispatch_registry.tool(&calls[index].invocation.call.name)
                             && !tool.tool.can_poll()
                             && turn_is_strict(decision, &tool.spec.name)?
                         {
@@ -3401,20 +3878,28 @@ impl Agent<'_> {
                     TurnEvent::Transformed(index, reply, duration, errors, replaced) => {
                         for (extension,event,message) in &errors { observer(Notification::ExtensionLifecycleError { extension, event, message }); }
                         let allow_event_metadata = !calls[index].argument_rejected && !replaced;
-                        let finished = reply.and_then(|reply| self.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
+                        let registry = call_registry(&calls[index], &dispatch_registry);
+                        let dispatcher = Agent {
+                            registry: &registry,
+                            model: self.model,
+                            model_name: self.model_name,
+                            system_prompt: self.system_prompt,
+                            limits: self.limits.clone(),
+                        };
+                        let finished = reply.and_then(|reply| dispatcher.finish_tool(session, &calls[index].invocation, reply, states, observer, Some(&snapshots), allow_event_metadata, duration));
                         let outcome = session.operations().into_iter().find_map(|(invocation,state)| if invocation.operation_id == calls[index].invocation.operation_id { if let OperationState::Finished(outcome) = state { Some(outcome) } else { None } } else { None }).unwrap_or_else(|| Outcome::Unknown("tool produced no durable result".into()));
                         if matches!(&finished, Err(Error::PendingOperation(_)))
                             && let Outcome::Pending { reference } = &outcome
                             && !calls[index].polled
-                            && self.registry.tool(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
+                            && registry.tool(&calls[index].invocation.call.name).is_some_and(|tool| tool.tool.can_poll())
                         {
-                            let registry = self.registry.clone(); let snapshot = states.clone();
+                            let snapshot = states.clone();
                             let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone();
                             let timeout = self.limits.tool_timeout; let model_timeout = self.limits.model_timeout; let reference = reference.clone();
                             let parent = calls[index].parent.clone();
                             let pending_outcome = outcome.clone();
                             let hook_host = lifecycle_host.clone();
-                            let recorded = turn_poll_snapshot(session, self.registry, &invocation);
+                            let recorded = turn_poll_snapshot(session, &registry, &invocation);
                             calls[index].phase = TurnPhase::Polling;
                             calls[index].polled = true;
                             let future = async move {
@@ -3437,7 +3922,7 @@ impl Agent<'_> {
                         }
                         if let Err(error) = finished { record_turn_error(&mut first_error, &mut error_origin, index, error); }
                         calls[index].phase = TurnPhase::Notifying;
-                        let registry = self.registry.clone(); let snapshot = states.clone(); let timeout = self.limits.model_timeout;
+                        let snapshot = states.clone(); let timeout = self.limits.model_timeout;
                         let invocation = calls[index].invocation.clone(); let parent = calls[index].parent.clone();
                         let notify_end = observe_tools && !calls[index].polled;
                         let hook_host = lifecycle_host.clone();
@@ -3466,7 +3951,7 @@ impl Agent<'_> {
                         match result {
                             Ok((tool, args)) => {
                                 calls[index].origin = ToolResultOrigin::for_tool(tool.tool.as_ref());
-                                let registry = self.registry.clone(); let snapshot = states.clone();
+                                let registry = call_registry(&calls[index], &dispatch_registry); let snapshot = states.clone();
                                 let invocation = calls[index].invocation.clone(); let cancel = calls[index].cancellation.clone(); let timeout = self.limits.tool_timeout;
                                 let hook_host = lifecycle_host.clone();
                                 let future = async move {
@@ -3533,7 +4018,7 @@ impl Agent<'_> {
         }
         match first_error {
             Some(error) => Err(error),
-            None => Ok(()),
+            None => Ok(catalog_update),
         }
     }
 }

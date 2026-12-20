@@ -6,8 +6,11 @@ use cap_std::fs::Dir;
 use pi_rs::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::package_filter::normalize_filter_path;
-use crate::package_pattern::is_literal_theme_source;
+use crate::package_filter::{normalize_filter_path, resolve_filter_pattern};
+use crate::package_pattern::{
+    ResourceMatcher, comparable_path, extension_url_contains, has_extglob, has_path_glob,
+    is_literal_theme_source, relative_path,
+};
 
 pub const MAX_PACKAGE_MANIFEST_BYTES: u64 = 1024 * 1024;
 
@@ -211,13 +214,28 @@ pub fn resource_patterns(pi: &Value, name: &str) -> Result<Vec<String>> {
         .unwrap_or_default();
     validate_resource_pattern_entries(
         patterns.iter().map(String::as_str).filter(|pattern| {
-            // Positive file URLs are checked individually after parsing their path.
-            name != "themes"
-                || (!pattern.starts_with("file://") && !is_literal_theme_source(pattern))
+            if name == "themes" {
+                // Positive file URLs are checked individually after parsing their path.
+                return !pattern.starts_with("file://") && !is_literal_theme_source(pattern);
+            }
+            // Validate glob sources and overrides, but do not parse the
+            // punctuation in a literal extension file URL as glob syntax.
+            name != "extensions" || literal_extension_file_url(pattern).is_none()
         }),
         false,
     )?;
     Ok(patterns)
+}
+
+fn literal_extension_file_url(source: &str) -> Option<PathBuf> {
+    // An unescaped '?' starts the query. Only a written '*' in the path
+    // denotes a glob. Percent-encoded punctuation names a literal file.
+    let authority_and_path = source.strip_prefix("file://")?.split(['?', '#']).next()?;
+    let start = authority_and_path.find(['/', '\\'])?;
+    if authority_and_path[start..].contains('*') {
+        return None;
+    }
+    pi_rs_file_url::to_file_path(source).ok()
 }
 
 /// Resolve an explicit theme source using its manifest spelling.
@@ -312,6 +330,177 @@ pub fn resource_glob(
         .build()
 }
 
+/// Order selected executables by their first manifest source without changing membership.
+#[doc(hidden)]
+pub fn order_manifest_extensions<T>(
+    entries: &mut [T],
+    root: &Path,
+    patterns: &[String],
+    settings_filtered: bool,
+    home: impl Fn() -> Option<PathBuf>,
+    path_of: impl Fn(&T) -> &Path,
+) {
+    order_manifest_extensions_with_filter_root(
+        entries,
+        root,
+        None,
+        patterns,
+        settings_filtered,
+        home,
+        path_of,
+    );
+}
+
+pub(crate) fn order_manifest_extensions_with_filter_root<T>(
+    entries: &mut [T],
+    root: &Path,
+    filter_root: Option<&Path>,
+    patterns: &[String],
+    settings_filtered: bool,
+    home: impl Fn() -> Option<PathBuf>,
+    path_of: impl Fn(&T) -> &Path,
+) {
+    let sources: Vec<_> = patterns
+        .iter()
+        .filter(|pattern| !pattern.starts_with(['!', '+', '-']))
+        .filter_map(|source| {
+            // A positive file URL names a literal path, including any decoded
+            // glob punctuation. It can order candidates below a named directory.
+            if let Some(path) = literal_extension_file_url(source) {
+                return Some((Some(normalize_filter_path(&comparable_path(&path))), None));
+            }
+            // Plain sources are package-relative under a literal "~" directory.
+            // Home expansion applies to the overrides below.
+            let (pattern, absolute) = resolve_filter_pattern(source, false, || None).ok()?;
+            let is_extglob = has_extglob(&pattern);
+            let literal = (!has_path_glob(&pattern) && !is_extglob)
+                .then(|| normalize_filter_path(&root.join(&pattern)));
+            Some((literal, Some((pattern, absolute || is_extglob))))
+        })
+        .collect();
+    if sources.is_empty() {
+        return;
+    }
+    let matchers: Vec<_> = sources
+        .iter()
+        .map(|(literal, pattern)| {
+            let matcher = pattern.as_ref().map(|(pattern, full_match)| {
+                (
+                    pattern,
+                    *full_match,
+                    ResourceMatcher::new(pattern, false, true),
+                )
+            });
+            (literal.as_deref(), matcher)
+        })
+        .collect();
+
+    // Settings filters consume the manifest list with force-included entries
+    // restored at the end. Default loading walks the source list.
+    let override_patterns = if settings_filtered { patterns } else { &[] };
+    let overrides: Vec<_> = override_patterns
+        .iter()
+        .filter_map(|rule| {
+            let (pattern, exact) = if let Some(pattern) = rule.strip_prefix('!') {
+                (pattern, false)
+            } else {
+                (rule.strip_prefix('+')?, true)
+            };
+            let (resolved, absolute) = resolve_filter_pattern(pattern, exact, &home).ok()?;
+            Some((pattern, exact, resolved, absolute))
+        })
+        .collect();
+    let override_matchers: Vec<_> = overrides
+        .iter()
+        .map(|(pattern, exact, resolved, absolute)| {
+            (
+                *pattern,
+                *exact,
+                *absolute,
+                // Ordering uses filter glob visibility, including explicit dots.
+                ResourceMatcher::new(resolved, *exact, false),
+            )
+        })
+        .collect();
+    let lexical_root = normalize_filter_path(root);
+    let comparison_root = comparable_path(root);
+    let filter_root = filter_root
+        .filter(|_| {
+            override_matchers
+                .iter()
+                .any(|(_, _, absolute, _)| *absolute)
+        })
+        .map(normalize_filter_path);
+
+    entries.sort_by_cached_key(|entry| {
+        let path = path_of(entry);
+        let lexical = normalize_filter_path(path);
+        let lexical_comparison = comparable_path(&lexical);
+        // Glob expansion skips hidden paths. An exact source can still place
+        // a hidden executable at its declared position.
+        let visible = lexical
+            .strip_prefix(&lexical_root)
+            .ok()
+            .is_none_or(|relative| {
+                relative
+                    .components()
+                    .all(|part| !part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            });
+        // Prefer actual manifest sources before the native basename and stem
+        // fallbacks, so a root file does not claim an explicitly listed namesake.
+        let position = matchers
+            .iter()
+            .position(|(literal, matcher)| match (literal, matcher) {
+                (Some(literal), None) => extension_url_contains(&lexical_comparison, literal),
+                (Some(literal), _) => lexical.starts_with(literal),
+                (None, Some((_, true, matcher))) if visible => matcher.matches(path, root),
+                (None, Some((_, false, matcher))) if visible => lexical
+                    .ancestors()
+                    .take_while(|ancestor| *ancestor != root)
+                    .any(|ancestor| matcher.matches_relative_glob(ancestor, root)),
+                _ => false,
+            })
+            .or_else(|| {
+                matchers.iter().position(|(_, matcher)| {
+                    matcher.as_ref().is_some_and(|(pattern, _, matcher)| {
+                        matcher.matches(path, root) || extension_stem_matches(path, pattern)
+                    })
+                })
+            });
+        // Use the approved source spelling for absolute overrides on files
+        // inside the installed root. The original path supplies the source position.
+        let alias = filter_root.as_deref().and_then(|filter_root| {
+            let comparison = comparable_path(path);
+            relative_path(path, root, &comparison, &comparison_root).map(|relative| {
+                (
+                    normalize_filter_path(&filter_root.join(relative)),
+                    filter_root,
+                )
+            })
+        });
+        let matches_override = |exact| {
+            override_matchers
+                .iter()
+                .any(|(pattern, is_exact, absolute, matcher)| {
+                    *is_exact == exact
+                        && (matcher.matches(path, root)
+                            || extension_stem_matches(path, pattern)
+                            || (*absolute
+                                && alias
+                                    .as_ref()
+                                    .is_some_and(|(path, root)| matcher.matches(path, root))))
+                })
+        };
+        // Keep source order within both groups, including lexical order
+        // within each glob and the existing order of native-only candidates.
+        (
+            matches_override(true) && matches_override(false),
+            position.unwrap_or(sources.len()),
+            position.map(|_| path.as_os_str().to_owned()),
+        )
+    });
+}
+
 /// Match the native extension name in addition to its relative path.
 pub fn extension_stem_matches(path: &Path, pattern: &str) -> bool {
     path.file_stem().is_some_and(|stem| stem == pattern)
@@ -380,6 +569,134 @@ pub fn select_resource_with_includes(
         included = false;
     }
     included
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod extension_url_tests {
+    use super::*;
+
+    #[test]
+    fn validates_brackets_in_positive_extension_file_urls() {
+        let source = "file:///C:/pkg/extensions/a[.exe";
+        let with_brace = "file:///C:/pkg/extensions/b{.exe";
+        let patterns = json!({"extensions": [source, with_brace]});
+        assert_eq!(
+            resource_patterns(&patterns, "extensions").unwrap(),
+            [source, with_brace]
+        );
+        assert!(resource_patterns(&json!({"prompts": [source]}), "prompts").is_err());
+
+        for pattern in [
+            "extensions/a?[.exe",
+            "!file:///C:/pkg/extensions/a[.exe",
+            "file:///C:/pkg/extensions/a*[.exe",
+            "file:///C:/pkg/extensions/a[%2Fbad.exe",
+        ] {
+            let result = resource_patterns(&json!({"extensions": [pattern]}), "extensions");
+            assert!(result.is_err(), "{pattern}: {result:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_url_escapes_distinguish_a_literal_star_from_a_glob() {
+        let root = Path::new("/pkg");
+        let literal = root.join("extensions/a*");
+        let sibling = root.join("extensions/a1");
+        let other = root.join("extensions/z");
+        for (name, expected) in [
+            ("a*", [&literal, &sibling, &other]),
+            ("a%2A", [&literal, &other, &sibling]),
+        ] {
+            let mut entries = [&other, &sibling, &literal];
+            let patterns = [
+                format!("file:///pkg/extensions/{name}"),
+                "extensions/z".into(),
+                "extensions/*".into(),
+            ];
+            order_manifest_extensions(
+                &mut entries,
+                root,
+                &patterns,
+                false,
+                || None,
+                |p| p.as_path(),
+            );
+            assert_eq!(entries, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn unescaped_star_in_extension_file_url_keeps_glob_order() {
+        let base = "file:///C:/pkg";
+        let root = pi_rs_file_url::to_file_path(base).unwrap();
+        let mut entries = ["extensions/z.exe", "extensions/a1.exe"].map(|path| root.join(path));
+        let patterns = [
+            format!("{base}/extensions/a*.exe"),
+            "extensions/z.exe".into(),
+            "extensions/*".into(),
+        ];
+        order_manifest_extensions(
+            &mut entries,
+            &root,
+            &patterns,
+            false,
+            || None,
+            PathBuf::as_path,
+        );
+        assert_eq!(
+            entries,
+            ["extensions/a1.exe", "extensions/z.exe"].map(|path| root.join(path))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extension_url_comparison_keeps_the_case_of_directories_and_files() {
+        let source = Path::new(r"\\server\share\pkg\extensions");
+        assert!(extension_url_contains(
+            Path::new(r"\\SERVER\Share\pkg\extensions\one.exe"),
+            source
+        ));
+        for path in [
+            r"\\server\Share\Pkg\extensions\one.exe",
+            r"\\server\other\pkg\extensions\one.exe",
+            r"\\other\share\pkg\extensions\one.exe",
+            r"\\server\share\pkg\extensions-old\one.exe",
+        ] {
+            assert!(!extension_url_contains(Path::new(path), source));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extension_file_urls_order_safe_verbatim_paths() {
+        for (root, url) in [
+            (r"\\?\C:\pkg", "file:///C:/pkg"),
+            (r"\\?\UNC\server\share\pkg", "file://server/share/pkg"),
+            (r"\\?\UNC\SERVER\Share\pkg", "file://server/share/pkg"),
+        ] {
+            let root = Path::new(root);
+            let first = root.join(r"extensions\a[1].exe");
+            let later = root.join(r"extensions\z.exe");
+            let verbatim_only = root.join(r"extensions\unsafe.exe.");
+            let mut entries = [later.clone(), verbatim_only.clone(), first.clone()];
+            let patterns = [
+                format!("{url}/extensions/a%5B1%5D.exe"),
+                format!("{url}/extensions/unsafe.exe."),
+                "extensions/z.exe".into(),
+            ];
+            order_manifest_extensions(
+                &mut entries,
+                root,
+                &patterns,
+                false,
+                || None,
+                PathBuf::as_path,
+            );
+            assert_eq!(entries, [first, later, verbatim_only], "{url}");
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

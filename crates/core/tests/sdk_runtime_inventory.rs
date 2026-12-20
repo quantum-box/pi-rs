@@ -1,16 +1,19 @@
 use pi_rs_core::{
-    Error, Extension, Model, ModelEvent, ModelRequest, ModelStream, Outcome, Registry,
-    RegistryRefresher, RegistryUpdate, Result, SessionBuilder, SessionEvent, Tool, ToolCall,
-    ToolContext, ToolInventoryPhase, ToolSpec,
+    Decision, Error, Extension, ExtensionResult, ExtensionState, Message, Model, ModelEvent,
+    ModelRequest, ModelStream, Outcome, Registry, RegistryRefresher, RegistryUpdate, Result,
+    SessionBuilder, SessionEvent, Tool, ToolCall, ToolContext, ToolInventoryPhase, ToolSpec,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
+use tokio::sync::Notify;
 
 struct VersionedExtension(&'static str);
 impl Extension for VersionedExtension {
@@ -58,17 +61,30 @@ impl RegistryRefresher for Refresh {
         }))
     }
 }
-struct Script(Mutex<Vec<ModelRequest>>);
+struct Script {
+    requests: Mutex<Vec<ModelRequest>>,
+    tool_name: &'static str,
+}
+
+impl Script {
+    fn new(tool_name: &'static str) -> Self {
+        Self {
+            requests: Mutex::new(Vec::new()),
+            tool_name,
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Model for Script {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-        let mut requests = self.0.lock().unwrap();
+        let mut requests = self.requests.lock().unwrap();
         requests.push(request);
         let events = if requests.len() == 1 {
             vec![ModelEvent::Complete {
                 calls: vec![ToolCall {
                     id: "call".into(),
-                    name: "fixture".into(),
+                    name: self.tool_name.into(),
                     arguments: "{}".into(),
                 }],
                 usage: None,
@@ -96,7 +112,7 @@ async fn runtime_events_report_actual_request_and_dispatch_registries() {
         .unwrap();
     registry.set_active_tools(["fixture".into()]).unwrap();
     registry.set_refresher(refresh.clone());
-    let model = Arc::new(Script(Mutex::new(vec![])));
+    let model = Arc::new(Script::new("fixture"));
     let mut session = SessionBuilder::new(model.clone(), "fixture")
         .registry(registry)
         .in_memory()
@@ -160,7 +176,7 @@ async fn runtime_events_report_actual_request_and_dispatch_registries() {
         assert_eq!(inactive.spec.name, "hidden");
         assert!(!inactive.active);
     }
-    let requests = model.0.lock().unwrap();
+    let requests = model.requests.lock().unwrap();
     assert_eq!(requests[0].tools.len(), 1);
     assert_eq!(requests[0].tools[0].description, "/request");
     assert!(requests[1].messages.iter().any(|m| matches!(m, pi_rs_core::Message::Tool {content, is_error: false, ..} if content == "/dispatch")));
@@ -179,7 +195,7 @@ async fn failed_refresh_emits_no_selected_inventory() {
         .register(Arc::new(VersionedExtension("/configured")))
         .unwrap();
     registry.set_refresher(Arc::new(Fails));
-    let mut session = SessionBuilder::new(Arc::new(Script(Mutex::new(vec![]))), "fixture")
+    let mut session = SessionBuilder::new(Arc::new(Script::new("fixture")), "fixture")
         .registry(registry)
         .in_memory()
         .unwrap();
@@ -208,7 +224,7 @@ async fn failed_dispatch_refresh_does_not_report_dispatch_inventory() {
         .register(Arc::new(VersionedExtension("/configured")))
         .unwrap();
     registry.set_refresher(Arc::new(FailsOnDispatch(AtomicUsize::new(0))));
-    let mut session = SessionBuilder::new(Arc::new(Script(Mutex::new(vec![]))), "fixture")
+    let mut session = SessionBuilder::new(Arc::new(Script::new("fixture")), "fixture")
         .registry(registry)
         .in_memory()
         .unwrap();
@@ -221,4 +237,137 @@ async fn failed_dispatch_refresh_does_not_report_dispatch_inventory() {
         }
     }
     assert_eq!(phases, [ToolInventoryPhase::RequestPreparation]);
+}
+
+const MCP_TOOL: &str = "mcp__fixture__read";
+
+#[derive(Default)]
+struct AuthorizationGate {
+    entered: Notify,
+    release: Notify,
+    withdrawn: AtomicBool,
+    allowed: AtomicBool,
+    invoked: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RegistryRefresher for AuthorizationGate {
+    async fn refresh(&self, _: &Registry) -> Result<Option<RegistryUpdate>> {
+        Ok(None)
+    }
+
+    fn withdrawn_script_mcp_tools(&self, _: &Registry) -> BTreeSet<String> {
+        if self.withdrawn.load(Ordering::SeqCst) {
+            BTreeSet::from([MCP_TOOL.to_owned()])
+        } else {
+            BTreeSet::new()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GatedMcpTool(Arc<AuthorizationGate>);
+
+#[async_trait::async_trait]
+impl Extension for GatedMcpTool {
+    fn id(&self) -> &str {
+        "gated-mcp"
+    }
+
+    fn tools(&self) -> Vec<Arc<dyn Tool>> {
+        vec![Arc::new(self.clone())]
+    }
+
+    async fn before_tool(
+        &self,
+        name: &str,
+        _: &Value,
+        _: &ToolContext,
+        _: Option<&ExtensionState>,
+    ) -> ExtensionResult<Decision> {
+        assert_eq!(name, MCP_TOOL);
+        self.0.entered.notify_one();
+        self.0.release.notified().await;
+        self.0.allowed.store(true, Ordering::SeqCst);
+        Ok(Decision::Allow)
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for GatedMcpTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: MCP_TOOL.into(),
+            description: "Read from the fixture catalog".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+
+    fn is_mcp_tool(&self) -> bool {
+        true
+    }
+
+    async fn invoke(&self, _: Value, _: ToolContext) -> Outcome {
+        self.0.invoked.store(true, Ordering::SeqCst);
+        Outcome::Succeeded("fixture tool ran".into())
+    }
+}
+
+#[tokio::test]
+async fn sdk_skips_mcp_tool_withdrawn_while_authorization_waits() {
+    let gate = Arc::new(AuthorizationGate::default());
+    let mut registry = Registry::default();
+    registry
+        .register(Arc::new(GatedMcpTool(gate.clone())))
+        .unwrap();
+    registry.set_refresher(gate.clone());
+    let model = Arc::new(Script::new(MCP_TOOL));
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .registry(registry)
+        .in_memory()
+        .unwrap();
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        let prompt = session.prompt("Read from the fixture");
+        tokio::pin!(prompt);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            result = &mut prompt => panic!("prompt finished before authorization began: {result:?}"),
+        }
+        // Withdraw the live name while the request's advertised tool is awaiting permission.
+        gate.withdrawn.store(true, Ordering::SeqCst);
+        gate.release.notify_one();
+        prompt.await
+    })
+    .await
+    .expect("the authorization gate and prompt must settle")
+    .unwrap();
+
+    assert_eq!(answer, "done");
+    assert!(
+        gate.allowed.load(Ordering::SeqCst),
+        "the hook must allow the call"
+    );
+    assert!(
+        !gate.invoked.load(Ordering::SeqCst),
+        "the withdrawn tool ran"
+    );
+
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[0].tools.iter().any(|tool| tool.name == MCP_TOOL));
+    let result = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                call_id,
+                content,
+                is_error,
+                ..
+            } if call_id == "call" => Some((content.as_str(), *is_error)),
+            _ => None,
+        });
+    let expected = format!("Tool did not start: no callable tool named {MCP_TOOL}");
+    assert_eq!(result, Some((expected.as_str(), true)));
 }

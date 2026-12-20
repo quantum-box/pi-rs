@@ -789,6 +789,10 @@ impl DynamicAutocomplete {
             .is_some_and(|pending| pending.refreshing_file_menu)
     }
 
+    pub(super) fn discard_buffered_input(&mut self) {
+        self.input.clear();
+    }
+
     pub(super) fn has_file_selection(&self) -> bool {
         self.file_confirmation_pending()
             || self.menu.as_ref().is_some_and(|menu| menu.has_files)
@@ -2683,6 +2687,50 @@ mod tests {
         // The same key arriving after the reply bypasses the pending queue.
         assert_eq!(view.dynamic_autocomplete.defer_input(x.clone()), Some(x));
         assert!(view.dynamic_autocomplete.next_input().is_none());
+    }
+
+    #[test]
+    fn fullscreen_external_editor_discards_autocomplete_typeahead() {
+        use clap::Parser;
+
+        let args = Cli::parse_from(["pi", "--offline"]);
+        let mut view = View::default();
+        view.editor.replace("#".into());
+        let draft = view.autocomplete_draft();
+        let id = set_pending(
+            &mut view,
+            AutocompleteCall::ApplyCompletion {
+                draft,
+                prefix: "#".into(),
+                item: UiAutocompleteItem {
+                    value: "#right".into(),
+                    label: None,
+                    description: None,
+                },
+            },
+        );
+        let shortcut = Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        for event in [
+            shortcut.clone(),
+            enter.clone(),
+            Event::Paste("queued".into()),
+        ] {
+            assert!(view.dynamic_autocomplete.defer_input(event).is_none());
+        }
+        let result = json!({"id":id,"reply":{
+            "type":"edit","start":0,"end":1,"text":"#right","cursor":6,
+        }});
+        assert!(view.receive_dynamic_autocomplete(&args, None, &result));
+        assert_eq!(view.editor.text, "#right");
+
+        assert_eq!(view.dynamic_autocomplete.next_input(), Some(shortcut));
+        view.dynamic_autocomplete.discard_buffered_input();
+        assert_eq!(view.dynamic_autocomplete.next_input(), None);
+        assert_eq!(
+            view.dynamic_autocomplete.defer_input(enter.clone()),
+            Some(enter)
+        );
     }
 
     #[test]

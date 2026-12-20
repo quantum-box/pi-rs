@@ -25,6 +25,43 @@ struct ModelStub {
 }
 struct ClaimPassHook(Option<Arc<std::sync::atomic::AtomicUsize>>, bool);
 
+struct FailCancelAfter {
+    unexpected: Arc<std::sync::atomic::AtomicUsize>,
+    completed_leaf: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+#[async_trait]
+impl crate::extension::Hook for FailCancelAfter {
+    async fn before_tool(
+        &self,
+        call: &crate::extension::ToolCall,
+        ctx: &crate::extension::Context<'_>,
+    ) -> Result<crate::extension::BeforeTool, String> {
+        ClaimPassHook(None, false).before_tool(call, ctx).await
+    }
+
+    async fn after_tool(
+        &self,
+        call: &crate::extension::ToolCall,
+        _: &Value,
+        _: &crate::extension::Context<'_>,
+    ) -> Result<Option<Value>, String> {
+        if call.name == "leaf"
+            && let Some(completed) = &self.completed_leaf
+        {
+            // This child completes normally before the parent wakes.
+            completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
+        if matches!(call.name.as_str(), "root" | "leaf") {
+            self.unexpected
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("abort hook failed".into());
+        }
+        Ok(None)
+    }
+}
+
 #[async_trait]
 impl crate::extension::Hook for ClaimPassHook {
     async fn before_tool(
@@ -642,7 +679,11 @@ impl DurableAsyncTool for AsyncTool {
                 host.report_progress(tool_progress("parked progress"))
                     .await?;
             }
-            let child = host.start_child("key", child_name, json!({})).await?;
+            let child_arguments = arguments
+                .get("child_arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let child = host.start_child("key", child_name, child_arguments).await?;
             if self.early {
                 return Ok(DurableToolStep::Complete(Outcome::Succeeded(
                     self.name.into(),
@@ -659,6 +700,7 @@ struct ClaimFixtureTool {
     inner: AsyncTool,
     changed: Arc<std::sync::atomic::AtomicBool>,
     drop_subject: bool,
+    subject_calls: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 #[async_trait]
 impl Tool for ClaimFixtureTool {
@@ -677,6 +719,9 @@ impl Tool for ClaimFixtureTool {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if let Some(calls) = &self.subject_calls {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.drop_subject {
             assert_eq!(arguments["path"], "parked/normalized");
             return Err("parked subject unavailable".into());
@@ -702,6 +747,203 @@ impl DurableAsyncTool for ClaimFixtureTool {
             .await
     }
 }
+#[tokio::test]
+async fn ordinary_child_cancel_retries_busy_commit_without_recomputing_subject() {
+    use crate::task::{TaskOwner, WaitFor};
+    use crate::task_scheduler::hook_fence_test_hook;
+    use crate::task_store::TaskStore;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let entered = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut registry = Registry::default();
+    let child = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(ClaimFixtureTool {
+            inner: AsyncTool {
+                name: "leaf",
+                child: None,
+                gate: Some(entered.clone()),
+                early: false,
+            },
+            changed: Arc::new(AtomicBool::new(false)),
+            drop_subject: false,
+            subject_calls: Some(calls.clone()),
+        }),
+        "leaf",
+        1,
+        vec![],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let parent = register_conversation_replay_safe_durable_tool(
+        &mut registry,
+        Arc::new(AsyncTool {
+            name: "root",
+            child: Some("leaf"),
+            gate: None,
+            early: false,
+        }),
+        "root",
+        1,
+        vec![child.clone()],
+        ReplaySafeAuthorization::host_attests_replay_safe(),
+    )
+    .unwrap();
+    let mut scheduler = Scheduler::open(
+        &path,
+        Options {
+            model: Arc::new(ModelStub {
+                arguments: json!({"child_arguments": {"path": "from-intent"}}).to_string(),
+            }),
+            tools: vec![parent.register(), child.register()],
+            restart_limit: 4,
+            max_turns: 4,
+            uncertain_policy: UncertainPolicy::RequireReconciliation,
+        },
+    )
+    .unwrap();
+    let driver = scheduler.start_tasks(registry).unwrap();
+    let conversation = scheduler
+        .create_conversation(Config {
+            model: "test".into(),
+            system_prompt: String::new(),
+            max_output_tokens: 100,
+        })
+        .unwrap();
+    scheduler.submit(conversation, None, "work".into()).unwrap();
+
+    let store = durable_store::Store::open(&path).unwrap();
+    let tasks = TaskStore::new(&store);
+    let child_id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if entered.load(Ordering::SeqCst) {
+                let records = tasks.list().unwrap();
+                if let Some(parent) = records.iter().find(|record| {
+                    record.task.owner() == &TaskOwner::Conversation(conversation)
+                        && matches!(record.task.state(), TaskState::Waiting(WaitFor::Tasks(_)))
+                }) && let Some(child) = records.iter().find(|record| {
+                    record.task.owner() == &TaskOwner::Task(parent.task.id())
+                        && record.task.state() == &TaskState::Running
+                }) {
+                    break child.task.id();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent did not park with a running child");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let count = calls.clone();
+    let (writer_tx, writer_rx) = tokio::sync::oneshot::channel();
+    hook_fence_test_hook::install(child_id, "cutoff-subject-commit", move || {
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        let writer = rusqlite::Connection::open(path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(writer_tx.send(writer).is_ok());
+    });
+    let (busy_tx, busy_rx) = tokio::sync::oneshot::channel();
+    hook_fence_test_hook::install(child_id, "abort-busy", move || {
+        let _ = busy_tx.send(());
+    });
+    driver.request_abort(child_id).unwrap();
+    let writer = tokio::time::timeout(Duration::from_secs(10), writer_rx)
+        .await
+        .expect("child did not reach its terminal commit")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), busy_rx)
+        .await
+        .expect("terminal commit did not encounter the competing writer")
+        .unwrap();
+    assert_eq!(
+        tasks.load(child_id).unwrap().unwrap().task.state(),
+        &TaskState::Running
+    );
+    tokio::task::spawn_blocking(move || writer.execute_batch("ROLLBACK"))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let child = tokio::time::timeout(
+        Duration::from_secs(10),
+        driver.wait_for_task(child_id, &pi_rs_core::CancellationToken::new()),
+    )
+    .await
+    .expect("child did not settle after writer release")
+    .unwrap();
+    assert_eq!(child.state(), &TaskState::Cancelled);
+    assert_eq!(
+        child.nested_cutoff_subject(),
+        Some(&Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("from-intent"),
+        )])))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    driver.shutdown().unwrap();
+    scheduler.shutdown().await.unwrap();
+}
+
+const BUSY_RECEIPT_ATTEMPTS: usize = 3;
+
+fn contend_for_cancel_receipt(
+    task: uuid::Uuid,
+    db: &std::path::Path,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    contend_for_checked_write(
+        task,
+        db,
+        crate::task_scheduler::on_conversation_receipt_before_commit,
+    )
+}
+
+type WriteBoundary = fn(uuid::Uuid, Box<dyn FnOnce() + Send>);
+
+fn contend_for_checked_write(
+    task: uuid::Uuid,
+    db: &std::path::Path,
+    before_write: WriteBoundary,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn keep_writer(
+        task: uuid::Uuid,
+        writer: rusqlite::Connection,
+        attempts: Arc<AtomicUsize>,
+        before_write: WriteBoundary,
+    ) {
+        before_write(
+            task,
+            Box::new(move || {
+                let already_attempted = attempts.fetch_add(1, Ordering::SeqCst);
+                if already_attempted == BUSY_RECEIPT_ATTEMPTS {
+                    writer.execute_batch("ROLLBACK").unwrap();
+                } else {
+                    keep_writer(task, writer, attempts, before_write);
+                }
+            }),
+        );
+    }
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let db = db.to_owned();
+    before_write(
+        task,
+        Box::new(move || {
+            let writer = rusqlite::Connection::open(db).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            attempts.fetch_add(1, Ordering::SeqCst);
+            keep_writer(task, writer, attempts, before_write);
+        }),
+    );
+    observed
+}
+
 async fn exercise_conversation_park_claim(case: &str) {
     exercise_conversation_park_claim_with_late_publication(case, false, false, false, false).await;
 }
@@ -716,6 +958,32 @@ async fn exercise_conversation_park_claim_with_late_publication(
         DurableParkCancel, register_conversation_unsafe_durable_tool_with_park_cancel,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let retry_final_unhooked_receipt = case == "nested_claim_actual_final_abort_busy";
+    let retry_final_park_receipt =
+        retry_final_unhooked_receipt || case == "nested_claim_actual_selected_final_abort_busy";
+    let retry_final_woken_receipt = matches!(
+        case,
+        "selection_hook_woken_live_final_abort_busy" | "dispatch_woken_live_final_abort_busy"
+    );
+    let substitute_final_park_receipt = case == "nested_claim_actual_selected_final_abort_foreign";
+    let final_abort = retry_final_park_receipt
+        || retry_final_woken_receipt
+        || substitute_final_park_receipt
+        || matches!(
+            case,
+            "nested_claim_actual_selected_final_abort" | "selection_hook_woken_live_final_abort"
+        );
+    let case = match case {
+        "dispatch_woken_live_final_abort_busy" => "dispatch_woken_live_abort",
+        "nested_claim_actual_final_abort_busy" => "nested_claim_actual",
+        "nested_claim_actual_selected_final_abort"
+        | "nested_claim_actual_selected_final_abort_busy"
+        | "nested_claim_actual_selected_final_abort_foreign" => "nested_claim_actual_selected",
+        "selection_hook_woken_live_final_abort" | "selection_hook_woken_live_final_abort_busy" => {
+            "selection_hook_woken_live"
+        }
+        _ => case,
+    };
     #[derive(Clone)]
     struct Cancel(
         Arc<AtomicUsize>,
@@ -955,6 +1223,8 @@ async fn exercise_conversation_park_claim_with_late_publication(
     let gate = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let after_calls = Arc::new(AtomicUsize::new(0));
+    let completed_leaf =
+        (final_abort && case == "selection_hook_woken_live").then(|| Arc::new(AtomicUsize::new(0)));
     let callback_scheduler = Arc::new(std::sync::Mutex::new(None));
     let selected = std::env::var_os("PI_TEST_NESTED_UNHOOKED").is_none()
         && matches!(
@@ -986,7 +1256,12 @@ async fn exercise_conversation_park_claim_with_late_publication(
             .install_identified(
                 crate::extension::Extension {
                     name: "policy".into(),
-                    hooks: vec![if matches!(
+                    hooks: vec![if final_abort {
+                        Arc::new(FailCancelAfter {
+                            unexpected: after_calls.clone(),
+                            completed_leaf: completed_leaf.clone(),
+                        }) as Arc<dyn crate::extension::Hook>
+                    } else if matches!(
                         case,
                         "selection_hook_woken_schema" | "selection_hook_output_schema"
                     ) {
@@ -1115,12 +1390,14 @@ async fn exercise_conversation_park_claim_with_late_publication(
     let drop_parked_subject = (case == "nested_claim_actual_selected" && late_publication)
         || (case == "nested_claim_actual_selected_kill_parent"
             && std::env::var_os("PI_TEST_NESTED_CANCEL_SUBJECT_WARNING").is_some());
+    let subject_calls = Arc::new(AtomicUsize::new(0));
     let leaf_tool: Arc<dyn DurableAsyncTool> =
-        if case == "nested_claim_actual_busy_spec" || drop_parked_subject {
+        if case == "nested_claim_actual_busy_spec" || drop_parked_subject || final_abort {
             Arc::new(ClaimFixtureTool {
                 inner: leaf_base,
                 changed: leaf_spec_changed.clone(),
                 drop_subject: drop_parked_subject,
+                subject_calls: final_abort.then(|| subject_calls.clone()),
             })
         } else {
             Arc::new(leaf_base)
@@ -1231,7 +1508,7 @@ async fn exercise_conversation_park_claim_with_late_publication(
             arguments: "{}".into(),
         }),
         tools: registered_tools,
-        restart_limit: 4,
+        restart_limit: if final_abort { 1 } else { 4 },
         max_turns: 4,
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
@@ -1620,6 +1897,62 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     .unwrap();
             });
         }
+        let receipt_attempts =
+            retry_final_park_receipt.then(|| contend_for_cancel_receipt(root_id, &path));
+        let nested_receipt_attempts =
+            retry_final_unhooked_receipt.then(|| contend_for_cancel_receipt(child_id, &path));
+        let unhooked_settlements = retry_final_unhooked_receipt.then(|| {
+            [child_id, root_id].map(|id| {
+                let path = path.clone();
+                let calls = calls.clone();
+                let receipt_key =
+                    format!("durable/replay-safe-async/{id}/conversation-park-cancel-receipt")
+                        .into_bytes();
+                let observed_key = receipt_key.clone();
+                let (observed, settlement) = tokio::sync::oneshot::channel();
+                crate::task_scheduler::on_conversation_cancel_settlement(id, move || {
+                    let store = durable_store::Store::open(path).unwrap();
+                    let running = crate::task_store::TaskStore::new(&store)
+                        .load(id)
+                        .unwrap()
+                        .unwrap();
+                    let receipt = store.get(&observed_key).unwrap().unwrap();
+                    observed
+                        .send((running, receipt.version, calls.load(Ordering::SeqCst)))
+                        .unwrap();
+                });
+                (id, receipt_key, settlement)
+            })
+        });
+        let foreign_receipt_saved = substitute_final_park_receipt.then(|| {
+            let path = path.clone();
+            let (saved, observed) = tokio::sync::oneshot::channel();
+            crate::task_scheduler::on_conversation_receipt_before_commit(root_id, move || {
+                let store = durable_store::Store::open(path).unwrap();
+                let child_key = format!(
+                    "durable/replay-safe-async/{child_id}/conversation-park-cancel-receipt"
+                );
+                let foreign = store.get(child_key.as_bytes()).unwrap().unwrap();
+                let root_key =
+                    format!("durable/replay-safe-async/{root_id}/conversation-park-cancel-receipt")
+                        .into_bytes();
+                store
+                    .commit(
+                        &[durable_store::Check {
+                            key: root_key.clone(),
+                            expected: durable_store::Expected::Missing,
+                        }],
+                        &[durable_store::Mutation::Put {
+                            key: root_key,
+                            value: foreign.value,
+                        }],
+                    )
+                    .unwrap();
+                saved.send(()).unwrap();
+            });
+            observed
+        });
+        let subjects_before_abort = subject_calls.load(Ordering::SeqCst);
         if case == "nested_claim_parent"
             || case == "nested_claim_actual"
             || case == "nested_claim_actual_selected"
@@ -1727,6 +2060,37 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     .is_none()
             );
         }
+        if let Some(observed) = foreign_receipt_saved {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                observed.await.unwrap();
+                while !driver.has_pending_task(root_id) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let report = driver.shutdown_with_pending().unwrap();
+            assert!(report.failure().is_none());
+            let known = report
+                .pending()
+                .iter()
+                .filter_map(|pending| pending.completed())
+                .find_map(|completed| completed.known_conversation_cancel())
+                .unwrap();
+            assert_eq!(known.claim().task, root_id);
+            assert_eq!(
+                known.commit_state(),
+                crate::task_scheduler::KnownCancelCommitState::Stale
+            );
+            assert_eq!(
+                tasks.load(root_id).unwrap().unwrap().task.state(),
+                &TaskState::Running
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
+            return;
+        }
         if case == "nested_claim_parent"
             || case == "nested_claim_actual"
             || case == "nested_claim_actual_selected"
@@ -1814,7 +2178,127 @@ async fn exercise_conversation_park_claim_with_late_publication(
                     }
                 );
             }
-            if case == "nested_claim_actual_selected" {
+            if let Some(settlements) = unhooked_settlements {
+                use crate::task_scheduler::{
+                    ConversationCancelReceipt, conversation_cancel_terminal_key,
+                    nested_cancel_terminal_checks, read_conversation_cancel_claim,
+                    validate_conversation_cancel_receipt,
+                };
+                use durable_store::{Check, Expected};
+
+                let attempts = [nested_receipt_attempts.unwrap(), receipt_attempts.unwrap()];
+                let mut checks = Vec::new();
+                // Final unhooked cancellation settles directly from the checked receipt.
+                for (index, ((id, receipt_key, mut settlement), attempts)) in
+                    settlements.into_iter().zip(attempts).enumerate()
+                {
+                    assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
+                    let (running, receipt_version, callback_count) = settlement.try_recv().unwrap();
+                    assert_eq!(callback_count, index + 1);
+                    assert_eq!(running.task.state(), &TaskState::Running);
+                    assert!(running.task.is_final_abort_attempt());
+
+                    let entry = store.get(&receipt_key).unwrap().unwrap();
+                    assert_eq!(entry.version, receipt_version);
+                    let receipt: ConversationCancelReceipt =
+                        serde_json::from_slice(&entry.value).unwrap();
+                    let (claim, claim_check) = read_conversation_cancel_claim(
+                        &store,
+                        id,
+                        running.task.attempt_id().unwrap(),
+                        receipt.claim.claim_id,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    validate_conversation_cancel_receipt(&receipt, &claim).unwrap();
+                    assert_eq!(&claim.checkpoint, running.task.checkpoint());
+                    assert_eq!(Some(claim.kind.as_str()), running.task.kind());
+                    assert_eq!(claim.definition_version, running.task.definition_version());
+                    assert_eq!(receipt.version, 1);
+                    assert_eq!(receipt.result, "callback returned");
+                    assert!(receipt.after_result.is_none());
+                    assert!(receipt.abort_result.is_none());
+                    assert!(receipt.nested_subject.is_none());
+
+                    let terminal = tasks.load(id).unwrap().unwrap();
+                    let mut expected = running.task;
+                    expected.cancel().unwrap();
+                    expected.set_nested_cancel_subject(None);
+                    assert_eq!(terminal.task, expected);
+                    let task_key = crate::task_store::key(id);
+                    let receipt_commit = store
+                        .commit_for_version(&receipt_key, receipt_version)
+                        .unwrap()
+                        .unwrap();
+                    let terminal_commit = store
+                        .commit_for_version(&task_key, terminal.version)
+                        .unwrap()
+                        .unwrap();
+                    assert!(receipt_commit < terminal_commit);
+                    checks.extend([
+                        claim_check,
+                        Check {
+                            key: receipt_key,
+                            expected: Expected::Version(receipt_version),
+                        },
+                        Check {
+                            key: task_key,
+                            expected: Expected::Version(terminal.version),
+                        },
+                        Check {
+                            key: conversation_cancel_terminal_key(id),
+                            expected: Expected::Missing,
+                        },
+                    ]);
+                }
+                let child = tasks.load(child_id).unwrap().unwrap();
+                let (child_checks, _identity) = nested_cancel_terminal_checks(
+                    &store,
+                    &child,
+                    &recovery_registry,
+                    store.put_version().unwrap(),
+                    None,
+                )
+                .unwrap();
+                checks.extend(child_checks);
+                store.commit(&checks, &[]).unwrap();
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
+            } else if final_abort {
+                if let Some(attempts) = receipt_attempts {
+                    assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
+                }
+                for id in [child_id, root_id] {
+                    let task = tasks.load(id).unwrap().unwrap();
+                    let (receipt, checks) =
+                        crate::task_scheduler::parked_terminal_receipt_checks(&store, &task)
+                            .unwrap();
+                    assert_eq!(receipt.version, 3);
+                    assert!(receipt.after_result.is_none());
+                    assert!(receipt.abort_result.is_some());
+                    assert!(receipt.nested_subject.is_none());
+                    assert!(task.task.nested_cancel_subject().is_none());
+                    store.commit(&checks, &[]).unwrap();
+                }
+                scheduler.schedule(conversation);
+                tokio::time::timeout(Duration::from_secs(10), scheduler.wait(conversation))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let state = scheduler.conversation(conversation).unwrap();
+                assert!(state.messages.iter().any(|message| {
+                    matches!(message, Message::Tool { content, .. } if content.contains("Tool root was aborted"))
+                }));
+                assert!(state.tool_results.iter().any(|result| {
+                    result.is_error
+                        && result
+                            .diagnostics
+                            .iter()
+                            .any(|diagnostic| diagnostic.code.as_deref() == Some("aborted"))
+                }));
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(subject_calls.load(Ordering::SeqCst), subjects_before_abort);
+            } else if case == "nested_claim_actual_selected" {
                 let child = tasks.load(child_id).unwrap().unwrap();
                 let (receipt, checks) =
                     crate::task_scheduler::parked_terminal_receipt_checks(&store, &child).unwrap();
@@ -2020,6 +2504,12 @@ async fn exercise_conversation_park_claim_with_late_publication(
         })
         .await
         .unwrap();
+        if let Some(completed) = &completed_leaf {
+            assert_eq!(completed.load(Ordering::SeqCst), 1);
+            assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+        }
+        let receipt_attempts =
+            retry_final_woken_receipt.then(|| contend_for_cancel_receipt(root_id, &path));
         let abort_result = tokio::time::timeout(
             Duration::from_secs(10),
             scheduler.abort_and_wait(conversation),
@@ -2030,13 +2520,50 @@ async fn exercise_conversation_park_claim_with_late_publication(
             abort_result.is_err(),
             "the interrupted outcome still requires reconciliation"
         );
+        if let Some(attempts) = receipt_attempts {
+            assert_eq!(attempts.load(Ordering::SeqCst), BUSY_RECEIPT_ATTEMPTS + 1);
+        }
         let current = driver.get(root_id).unwrap().unwrap();
         std::fs::write(
             dir.join("live-result"),
             serde_json::to_vec(&(calls.load(Ordering::SeqCst), current)).unwrap(),
         )
         .unwrap();
+        if final_abort {
+            let entry = store
+                .get(&crate::task_scheduler::woken_conversation_receipt_key(
+                    root_id,
+                ))
+                .unwrap()
+                .unwrap();
+            let receipt: crate::task_scheduler::WokenConversationCancelReceipt =
+                serde_json::from_slice(&entry.value).unwrap();
+            assert_eq!(receipt.version, 1);
+            assert_eq!(receipt.claim.task, root_id);
+            assert_eq!(receipt.result, "callback returned");
+            assert!(receipt.after_result.is_none());
+            assert!(receipt.snapshot_version.is_none());
+            assert!(receipt.nested_subject.is_none());
+            assert!(
+                store
+                    .get(&crate::task_store::callback_start_key(root_id))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                store
+                    .get(&crate::conversation_signal::callback_start_key(
+                        conversation
+                    ))
+                    .unwrap()
+                    .is_none()
+            );
+        }
         if case == "selection_hook_woken_live" {
+            if final_abort {
+                assert_eq!(completed_leaf.as_ref().unwrap().load(Ordering::SeqCst), 1);
+                assert_eq!(after_calls.load(Ordering::SeqCst), 0);
+            }
             std::fs::write(
                 dir.join("selected-live-result"),
                 format!(
@@ -6554,10 +7081,18 @@ async fn woken_production_callback_and_receipt_survive_process_kill() {
 #[tokio::test]
 async fn woken_live_abort_worker() {
     if std::env::var_os("PI_TEST_WOKEN_LIVE_DIR").is_some() {
-        let case = if std::env::var_os("PI_TEST_SELECTED_WOKEN_LIVE").is_some() {
-            "selection_hook_woken_live"
-        } else {
-            "dispatch_woken_live_abort"
+        let case = match std::env::var_os("PI_TEST_WOKEN_LIVE_MODE").as_deref() {
+            Some(mode) if mode == std::ffi::OsStr::new("unhooked-final-busy") => {
+                "dispatch_woken_live_final_abort_busy"
+            }
+            Some(mode) if mode == std::ffi::OsStr::new("final-busy") => {
+                "selection_hook_woken_live_final_abort_busy"
+            }
+            Some(mode) if mode == std::ffi::OsStr::new("final") => {
+                "selection_hook_woken_live_final_abort"
+            }
+            Some(_) => "selection_hook_woken_live",
+            None => "dispatch_woken_live_abort",
         };
         exercise_conversation_park_claim(case).await;
     }
@@ -7531,6 +8066,26 @@ async fn selected_woken_after_receipt_kill_reopens_blocked_with_result() {
 
 #[tokio::test]
 async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
+    exercise_woken_live_abort("1").await;
+}
+
+#[tokio::test]
+async fn final_selected_woken_live_abort_skips_after_and_stays_blocked() {
+    exercise_woken_live_abort("final").await;
+}
+
+#[tokio::test]
+async fn final_selected_woken_live_abort_preserves_receipt_after_repeated_contention() {
+    exercise_woken_live_abort("final-busy").await;
+}
+
+#[tokio::test]
+async fn final_unhooked_woken_live_abort_preserves_receipt_after_repeated_contention() {
+    exercise_woken_live_abort("unhooked-final-busy").await;
+}
+
+async fn exercise_woken_live_abort(mode: &'static str) {
+    let final_abort = mode != "1";
     use std::process::{Command, Stdio};
     let dir = tempfile::tempdir().unwrap();
     let status = tokio::task::spawn_blocking({
@@ -7543,7 +8098,7 @@ async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
                     "--nocapture",
                 ])
                 .env("PI_TEST_WOKEN_LIVE_DIR", &dir)
-                .env("PI_TEST_SELECTED_WOKEN_LIVE", "1")
+                .env("PI_TEST_WOKEN_LIVE_MODE", mode)
                 .env("PI_TEST_CHECKPOINT_PROGRESS", "woken")
                 .env("PI_TEST_CONVERSATION_RECEIPT_KILL_DIR", &dir)
                 .env("PI_CONV_ASYNC_KILL_WAKE", dir.join("wake"))
@@ -7564,13 +8119,14 @@ async fn selected_woken_live_abort_runs_after_but_stays_blocked() {
         serde_json::from_slice(&std::fs::read(dir.path().join("live-result")).unwrap()).unwrap();
     assert_eq!(calls, 1);
     assert!(matches!(task.state(), TaskState::Failed(_)));
+    if mode == "unhooked-final-busy" {
+        return;
+    }
     let value = std::fs::read_to_string(dir.path().join("selected-live-result")).unwrap();
-    assert!(
-        value.starts_with("1 ")
-            && value.contains("after cancel")
-            && value.contains("reconciliation"),
-        "{value}"
-    );
+    let expected_count = usize::from(!final_abort);
+    assert!(value.starts_with(&format!("{expected_count} ")), "{value}");
+    assert_eq!(value.contains("after cancel"), !final_abort, "{value}");
+    assert!(value.contains("reconciliation"), "{value}");
 }
 
 #[tokio::test]
@@ -7823,6 +8379,26 @@ async fn nested_production_cancel_deep_unsafe_chain() {
 #[tokio::test]
 async fn nested_production_cancel_allows_parent_cancel() {
     exercise_conversation_park_claim("nested_claim_actual").await;
+}
+
+#[tokio::test]
+async fn final_selected_park_cancel_skips_after_and_subject() {
+    exercise_conversation_park_claim("nested_claim_actual_selected_final_abort").await;
+}
+
+#[tokio::test]
+async fn final_selected_park_cancel_settles_after_repeated_receipt_writer_contention() {
+    exercise_conversation_park_claim("nested_claim_actual_selected_final_abort_busy").await;
+}
+
+#[tokio::test]
+async fn final_unhooked_park_cancel_retries_receipt_without_reinvoking_callbacks() {
+    exercise_conversation_park_claim("nested_claim_actual_final_abort_busy").await;
+}
+
+#[tokio::test]
+async fn final_selected_park_cancel_rejects_another_tasks_receipt() {
+    exercise_conversation_park_claim("nested_claim_actual_selected_final_abort_foreign").await;
 }
 
 #[tokio::test]
@@ -8119,6 +8695,7 @@ async fn exercise_nested_parent_receipt_recovery(mode: &str, child_cut: bool) {
             inner: leaf_tool,
             changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             drop_subject: true,
+            subject_calls: None,
         })
     } else {
         Arc::new(leaf_tool)
@@ -11067,6 +11644,18 @@ impl Tool for NestedWokenFixture {
         &self,
         arguments: &Value,
     ) -> pi_rs_core::ExtensionResult<Option<serde_json::Map<String, Value>>> {
+        if self.name == "child" && self.directory.join("count-woken-subjects").exists() {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.directory.join("woken-subject-calls"))
+                .map_err(|e| e.to_string())?;
+            writeln!(file, "called").map_err(|e| e.to_string())?;
+            while self.directory.join("pause-woken-subject").exists() {
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        }
         if arguments["path"] == "nested/normalized" && self.name == "files__child" {
             return Err("namespace subject unavailable".into());
         }
@@ -11341,7 +11930,11 @@ async fn nested_woken_evidence_worker() {
             arguments: "{}".into(),
         }),
         tools: vec![root.register(), child.register(), leaf.register()],
-        restart_limit: 4,
+        restart_limit: if dir.join("woken-subject-budget-two").exists() {
+            2
+        } else {
+            4
+        },
         max_turns: 4,
         uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
@@ -11410,6 +12003,92 @@ async fn nested_woken_evidence_worker() {
             );
         }
         return;
+    }
+    let busy = dir.join("contend-woken-recovery").exists();
+    let graph_write = std::fs::read_to_string(dir.join("woken-recovery-graph-write")).ok();
+    if (busy || graph_write.is_some())
+        && !dir.join("woken-recovery-busy-observed").exists()
+        && !dir.join("woken-recovery-graph-written").exists()
+    {
+        use crate::task_scheduler::{hook_fence_test_hook, woken_conversation_claim_key};
+
+        let path = dir.join("db");
+        let store = durable_store::Store::open(&path).unwrap();
+        let child = crate::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                store
+                    .get(&woken_conversation_claim_key(record.task.id()))
+                    .unwrap()
+                    .is_some()
+            })
+            .expect("missing interrupted woken claim");
+
+        let child_id = child.task.id();
+        if let Some(graph_write) = graph_write {
+            let target = if graph_write == "related" {
+                nested_woken_root_conversation(&store)
+            } else {
+                assert_eq!(graph_write, "unrelated");
+                scheduler
+                    .create_conversation(Config {
+                        model: "test".into(),
+                        system_prompt: String::new(),
+                        max_output_tokens: 100,
+                    })
+                    .unwrap()
+            };
+            let observed = dir.join("woken-recovery-graph-written");
+            hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
+                let version = rewrite_nested_woken_conversation(&store, target);
+                std::fs::write(observed, format!("{target} {version}")).unwrap();
+            });
+        } else {
+            drop(store);
+            let observed = dir.join("woken-recovery-busy-observed");
+            hook_fence_test_hook::install(child_id, "woken-recovery-settlement", move || {
+                let connection = rusqlite::Connection::open(path).unwrap();
+                connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+                hook_fence_test_hook::install(child_id, "woken-recovery-busy", move || {
+                    connection.execute_batch("ROLLBACK").unwrap();
+                    std::fs::write(observed, b"busy").unwrap();
+                });
+            });
+        }
+    }
+    let subject_reservation_retried = dir.join("woken-subject-reservation-retried");
+    if dir.join("contend-woken-subject-reservation").exists()
+        && !subject_reservation_retried.exists()
+        && std::env::var_os("PI_TEST_NESTED_WOKEN_RESUME").is_some()
+    {
+        let path = dir.join("db");
+        let store = durable_store::Store::open(&path).unwrap();
+        let child = crate::task_store::TaskStore::new(&store)
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|record| {
+                matches!(record.task.owner(), crate::task::TaskOwner::Task(_))
+                    && !record.task.replay_safe()
+                    && record.task.state() == &TaskState::Running
+            })
+            .expect("missing interrupted woken child");
+        let attempts = contend_for_checked_write(child.task.id(), &path, |task, hook| {
+            crate::task_scheduler::hook_fence_test_hook::install(
+                task,
+                "woken-subject-reservation",
+                hook,
+            );
+        });
+        crate::task_scheduler::on_conversation_receipt_before_commit(child.task.id(), move || {
+            assert_eq!(
+                attempts.load(std::sync::atomic::Ordering::SeqCst),
+                BUSY_RECEIPT_ATTEMPTS + 1
+            );
+            publish_ready_marker(subject_reservation_retried, b"ready");
+        });
     }
     let _driver = scheduler.start_tasks(registry).unwrap();
     if dir.join("pending-control").exists()
@@ -12561,21 +13240,172 @@ async fn nested_woken_owned_graph_mark_requires_ancestor_fence() {
 #[cfg(unix)]
 #[tokio::test]
 async fn nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(false).await;
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::Live).await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn selected_nested_woken_live_receipt_settles_without_restart() {
-    exercise_nested_woken_live_receipt(true).await;
+    exercise_nested_woken_live_receipt(true, NestedWokenSettlement::Live).await;
 }
 
-async fn exercise_nested_woken_live_receipt(selected: bool) {
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_nested_woken_subject_reservation_retries_busy_writer() {
+    exercise_nested_woken_live_receipt(true, NestedWokenSettlement::LiveWithBusySubjectReservation)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_subject_survives_recovery_without_after() {
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::Recover).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_retries_busy_commit_without_recomputing_subject() {
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::RecoverWithBusyWriter).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_skips_subject_after_interrupted_attempt_exhausts_budget() {
+    exercise_nested_woken_live_receipt(false, NestedWokenSettlement::RecoverAfterSubjectCrash)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_keeps_subject_only_for_unrelated_graph_write() {
+    for related in [false, true] {
+        exercise_nested_woken_live_receipt(
+            false,
+            NestedWokenSettlement::RecoverAfterGraphWrite { related },
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_subject_crash() {
+    exercise_nested_woken_live_receipt(
+        false,
+        NestedWokenSettlement::RecoverAfterSubjectCrashWithEvidenceChange,
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn nested_woken_recovery_does_not_reevaluate_changed_evidence_after_live_subject_crash() {
+    exercise_nested_woken_live_receipt(
+        false,
+        NestedWokenSettlement::LiveSubjectCrash {
+            change_evidence: true,
+        },
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn selected_nested_woken_subject_is_not_repeated_after_live_subject_crash() {
+    for change_evidence in [false, true] {
+        exercise_nested_woken_live_receipt(
+            true,
+            NestedWokenSettlement::LiveSubjectCrash { change_evidence },
+        )
+        .await;
+    }
+}
+
+fn nested_woken_root_conversation(store: &durable_store::Store) -> uuid::Uuid {
+    crate::task_store::TaskStore::new(store)
+        .list()
+        .unwrap()
+        .into_iter()
+        .find_map(|record| match record.task.owner() {
+            crate::task::TaskOwner::Conversation(conversation) => Some(*conversation),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn rewrite_nested_woken_conversation(store: &durable_store::Store, id: uuid::Uuid) -> u64 {
+    use durable_store::{Check, Expected, Mutation};
+
+    let key = format!("runtime/conversation/{id}").into_bytes();
+    let entry = store.get(&key).unwrap().unwrap();
+    store
+        .commit(
+            &[Check {
+                key: key.clone(),
+                expected: Expected::Version(entry.version),
+            }],
+            &[Mutation::Put {
+                key: key.clone(),
+                value: entry.value,
+            }],
+        )
+        .unwrap();
+    let version = store.get(&key).unwrap().unwrap().version;
+    assert!(version > entry.version);
+    version
+}
+
+enum NestedWokenSettlement {
+    Live,
+    LiveWithBusySubjectReservation,
+    Recover,
+    RecoverWithBusyWriter,
+    RecoverAfterSubjectCrash,
+    RecoverAfterGraphWrite { related: bool },
+    RecoverAfterSubjectCrashWithEvidenceChange,
+    LiveSubjectCrash { change_evidence: bool },
+}
+
+async fn exercise_nested_woken_live_receipt(selected: bool, settlement: NestedWokenSettlement) {
+    use NestedWokenSettlement::*;
+
+    let contend_recovery = matches!(settlement, RecoverWithBusyWriter);
+    let contend_subject_reservation = matches!(settlement, LiveWithBusySubjectReservation);
+    let small_budget = matches!(settlement, RecoverWithBusyWriter | RecoverAfterSubjectCrash);
+    let live_subject_crash = matches!(settlement, LiveSubjectCrash { .. });
+    let changed_after_crash = matches!(
+        settlement,
+        RecoverAfterSubjectCrashWithEvidenceChange
+            | LiveSubjectCrash {
+                change_evidence: true
+            }
+    );
+    let interrupt_subject =
+        matches!(settlement, RecoverAfterSubjectCrash) || live_subject_crash || changed_after_crash;
+    let graph_write = match settlement {
+        RecoverAfterGraphWrite { related } => Some(related),
+        _ => None,
+    };
+    let count_subjects =
+        small_budget || graph_write.is_some() || interrupt_subject || contend_subject_reservation;
+    let keep_subject = !interrupt_subject && graph_write != Some(true);
+    // The selected path evaluates its subject before writing the after receipt.
+    let selected_pre_receipt_crash = selected && live_subject_crash;
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("observe-subject"), b"yes").unwrap();
+    if count_subjects {
+        std::fs::write(dir.path().join("count-woken-subjects"), b"yes").unwrap();
+    }
+    if small_budget {
+        std::fs::write(dir.path().join("woken-subject-budget-two"), b"yes").unwrap();
+    }
     if selected {
         std::fs::write(dir.path().join("selected-mode"), b"yes").unwrap();
     }
-    let launch = |resume: bool| {
+    if contend_subject_reservation {
+        std::fs::write(dir.path().join("contend-woken-subject-reservation"), b"yes").unwrap();
+    }
+    let launch = |resume: bool, hold_receipt: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -12588,9 +13418,12 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
                 .env("PI_TEST_NESTED_WOKEN_RESUME", "1")
                 .env("PI_TEST_WOKEN_REAL", "1");
         }
+        if hold_receipt {
+            command.env("PI_TEST_WOKEN_HOLD_AFTER_RECEIPT", dir.path());
+        }
         command.spawn().unwrap()
     };
-    let mut initial = launch(false);
+    let mut initial = launch(false, false);
     tokio::time::timeout(Duration::from_secs(20), async {
         while !dir.path().join("nested-woken").exists() {
             assert!(initial.try_wait().unwrap().is_none());
@@ -12615,11 +13448,86 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         assert!(!child.task.abort_requested());
         assert_eq!(child.task.state(), &crate::task::TaskState::Running);
     }
-    let mut resumed = launch(true);
-    let (child_id, interrupted) = tokio::time::timeout(Duration::from_secs(5), async {
+    if !live_subject_crash && !matches!(settlement, Live | LiveWithBusySubjectReservation) {
+        let mut stopped = launch(true, true);
+        let saved = tokio::time::timeout(Duration::from_secs(10), async {
+            while !dir.path().join("woken-receipt").exists() {
+                assert!(stopped.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stopped.kill().unwrap();
+        stopped.wait().unwrap();
+        saved.expect("nested woken receipt did not reach the recovery boundary");
+    }
+    if contend_recovery {
+        std::fs::write(dir.path().join("contend-woken-recovery"), b"yes").unwrap();
+    }
+    if let Some(related) = graph_write {
+        std::fs::write(
+            dir.path().join("woken-recovery-graph-write"),
+            if related { "related" } else { "unrelated" },
+        )
+        .unwrap();
+    }
+    if interrupt_subject {
+        let pause = dir.path().join("pause-woken-subject");
+        std::fs::write(&pause, b"yes").unwrap();
+        let mut stopped = launch(true, false);
+        let entered = tokio::time::timeout(Duration::from_secs(10), async {
+            while !std::fs::read(dir.path().join("woken-subject-calls"))
+                .is_ok_and(|calls| calls == b"called\n")
+            {
+                assert!(stopped.try_wait().unwrap().is_none());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        stopped.kill().unwrap();
+        stopped.wait().unwrap();
+        entered.expect("worker did not enter woken subject evaluation");
+        if selected_pre_receipt_crash || changed_after_crash {
+            let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+            if selected_pre_receipt_crash {
+                let records = crate::task_store::TaskStore::new(&store).list().unwrap();
+                let child = records
+                    .iter()
+                    .find(|record| {
+                        matches!(record.task.owner(), crate::task::TaskOwner::Task(_))
+                            && record.task.woken_interrupted_attempt().is_some()
+                    })
+                    .expect("missing woken cleanup attempt");
+                let id = child.task.id();
+                let attempt = child.task.attempt_id().unwrap();
+                let key = format!(
+                    "durable/checkpointable-cancel-subject/{id}/{attempt}/recovery-attempts"
+                );
+                let reservation = store.get(key.as_bytes()).unwrap().unwrap();
+                let reservation: Value = serde_json::from_slice(&reservation.value).unwrap();
+                assert!(reservation["selected_woken_claim"].is_string());
+                assert!(
+                    store
+                        .get(&crate::task_scheduler::woken_conversation_receipt_key(id))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            if changed_after_crash {
+                rewrite_nested_woken_conversation(&store, nested_woken_root_conversation(&store));
+            }
+        }
+        std::fs::remove_file(pause).unwrap();
+    }
+    // Opening the store can take a write lock. Set up the reader before the
+    // child deliberately holds the writer, then poll using read queries only.
+    let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+    let mut resumed = launch(true, false);
+    // A contended write waits for SQLite's busy timeout before the retry.
+    let terminal_timeout = Duration::from_secs(if contend_recovery { 20 } else { 5 });
+    let (child_id, interrupted) = tokio::time::timeout(terminal_timeout, async {
         loop {
             assert!(resumed.try_wait().unwrap().is_none());
-            let store = durable_store::Store::open(dir.path().join("db")).unwrap();
             let records = crate::task_store::TaskStore::new(&store).list().unwrap();
             let root = records
                 .iter()
@@ -12629,11 +13537,10 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
                     .iter()
                     .find(|r| r.task.owner() == &crate::task::TaskOwner::Task(root.task.id()))
             }) {
-                let receipt = format!(
-                    "durable/replay-safe-async/{}/conversation-woken-cancel-receipt-v1",
-                    child.task.id()
-                );
-                if let Some(receipt) = store.get(receipt.as_bytes()).unwrap()
+                let receipt = store
+                    .get(&crate::task_scheduler::woken_conversation_receipt_key(child.task.id()))
+                    .unwrap();
+                if (selected_pre_receipt_crash || receipt.is_some())
                     && matches!(child.task.state(), crate::task::TaskState::Failed(_))
                     && root.is_some_and(|root| root.task.is_terminal())
                 {
@@ -12641,9 +13548,56 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
                         root.unwrap().task.state(),
                         crate::task::TaskState::Succeeded(_)
                     ));
-                    let receipt: Value = serde_json::from_slice(&receipt.value).unwrap();
+                    if selected_pre_receipt_crash {
+                        assert!(receipt.is_none());
+                        assert!(
+                            store
+                                .get(&crate::task_scheduler::woken_conversation_terminal_key(child.task.id()))
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert!(matches!(
+                            child.task.state(),
+                            crate::task::TaskState::Failed(reason) if reason.contains("reconciliation required")
+                        ));
+                        assert!(child.task.nested_cancel_subject().is_none());
+                        assert!(child.task.nested_cutoff_subject().is_none());
+                        break (child.task.id(), child.task.woken_interrupted_attempt().unwrap());
+                    }
+                    let receipt: Value = serde_json::from_slice(&receipt.unwrap().value).unwrap();
                     assert_eq!(receipt["version"], if selected { 2 } else { 1 });
                     assert_eq!(!receipt["after_result"].is_null(), selected);
+                    let expected = Ok(serde_json::Map::from_iter([(
+                        "path".into(),
+                        json!("nested/normalized"),
+                    )]));
+                    if selected {
+                        assert_eq!(child.task.nested_cancel_subject(), Some(&expected));
+                        assert!(child.task.nested_cutoff_subject().is_none());
+                    } else {
+                        assert_eq!(
+                            child.task.nested_cutoff_subject(),
+                            keep_subject.then_some(&expected)
+                        );
+                        assert!(child.task.nested_cancel_subject().is_none());
+                        assert!(receipt["nested_subject"].is_null());
+                    }
+                    if count_subjects {
+                        assert_eq!(child.task.restart_limit(), if small_budget { 2 } else { 4 });
+                        let attempt = receipt["claim"]["cleanup_attempt"].as_str().unwrap();
+                        let key = format!(
+                            "durable/checkpointable-cancel-subject/{}/{attempt}/recovery-attempts",
+                            child.task.id(),
+                        );
+                        let budget = store.get(key.as_bytes()).unwrap().unwrap();
+                        let reservation: Value = serde_json::from_slice(&budget.value).unwrap();
+                        if selected {
+                            assert_eq!(reservation["selected_woken_claim"], receipt["claim"]["claim_id"]);
+                            assert_eq!(reservation["snapshot_version"], receipt["snapshot_version"]);
+                        } else {
+                            assert_eq!(reservation["attempts"], 1);
+                        }
+                    }
                     break (
                         child.task.id(),
                         child.task.woken_interrupted_attempt().unwrap(),
@@ -12667,11 +13621,22 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
     });
     resumed.kill().unwrap();
     resumed.wait().unwrap();
+    drop(store);
     let store = durable_store::Store::open(dir.path().join("db")).unwrap();
     let terminal = crate::task_store::TaskStore::new(&store)
         .load(child_id)
         .unwrap()
         .unwrap();
+    if !selected {
+        let expected = Ok(serde_json::Map::from_iter([(
+            "path".into(),
+            json!("nested/normalized"),
+        )]));
+        assert_eq!(
+            terminal.task.nested_cutoff_subject(),
+            keep_subject.then_some(&expected)
+        );
+    }
     let boundary = store.put_version().unwrap();
     let wake_checks = crate::async_task_tool::unsafe_park_proof::woken_terminal_checks(
         &store,
@@ -12721,7 +13686,7 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         crate::task::TaskState::Failed(_)
     ));
     drop(reopened);
-    let mut second_reopen = launch(true);
+    let mut second_reopen = launch(true, false);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(second_reopen.try_wait().unwrap().is_none());
     second_reopen.kill().unwrap();
@@ -12730,6 +13695,39 @@ async fn exercise_nested_woken_live_receipt(selected: bool) {
         std::fs::read_to_string(dir.path().join("nested-cancelled")).unwrap(),
         "called\n"
     );
+    if contend_recovery {
+        assert!(dir.path().join("woken-recovery-busy-observed").exists());
+    }
+    if let Some(related) = graph_write {
+        let observation =
+            std::fs::read_to_string(dir.path().join("woken-recovery-graph-written")).unwrap();
+        let (id, version) = observation.split_once(' ').unwrap();
+        let store = durable_store::Store::open(dir.path().join("db")).unwrap();
+        let key = format!("runtime/conversation/{id}");
+        let entry = store.get(key.as_bytes()).unwrap().unwrap();
+        if !related {
+            assert_eq!(entry.version, version.parse::<u64>().unwrap());
+        }
+    }
+    if count_subjects {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("woken-subject-calls")).unwrap(),
+            "called\n"
+        );
+    }
+    if contend_subject_reservation {
+        assert!(
+            dir.path()
+                .join("woken-subject-reservation-retried")
+                .exists()
+        );
+    }
+    if selected_pre_receipt_crash || contend_subject_reservation {
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("child-after")).unwrap(),
+            "called\n"
+        );
+    }
 }
 
 #[cfg(unix)]

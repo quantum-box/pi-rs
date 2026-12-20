@@ -4,7 +4,8 @@ use super::{
     DurableTaskHost, DurableTaskResult, DurableToolProgress, DurableToolResume, DurableToolStep,
     DurableWait, ToolIdentity,
 };
-use crate::task::{Checkpoint, Task, WaitFor};
+use crate::document::OwnedChildReadError;
+use crate::task::{Checkpoint, Task, WaitFor, validate_registry_wait};
 use crate::task_scheduler::{AdmissionHandle, Handler, Scheduler, Step};
 use crate::task_tool::{NestedTaskResult, TaskTool};
 use pi_rs_core::{Outcome, Tool, ToolContext, ToolSpec};
@@ -322,6 +323,7 @@ fn register_with_policy(
         children: names,
         hook: hook.map(|(_, hook)| ExecutorHook::Single(hook)),
         replay_safe,
+        restart_after,
         block_results,
         unavailable,
         park_cancel: park_cancel.map(|(_, callback, retry, _)| (callback, retry)),
@@ -483,6 +485,16 @@ pub(super) fn register_conversation_candidate(
     };
     let has_hook = hook.is_some();
     let has_conversation_cancel = conversation_cancel.is_some();
+    let code_mode_children = if spec.name == "codemode" {
+        tool.code_mode_host()
+            .map(|foreground| crate::task_tool::CodeModeChildren {
+                advisor: tool.clone(),
+                tools: names.values().cloned().collect(),
+                foreground,
+            })
+    } else {
+        None
+    };
     let handler: Arc<dyn Handler> = Arc::new(Executor {
         stateful,
         tool: tool.clone(),
@@ -492,6 +504,7 @@ pub(super) fn register_conversation_candidate(
         children: names,
         hook: hook.map(ExecutorHook::Selected),
         replay_safe,
+        restart_after: false,
         block_results: has_hook,
         unavailable: false,
         park_cancel: None,
@@ -502,6 +515,7 @@ pub(super) fn register_conversation_candidate(
     let mut adapter = TaskTool::new(spec, kind, replay_safe, version, handler)
         .with_deferred_arguments()
         .with_script_discovery(tool.as_ref());
+    adapter.code_mode_children = code_mode_children;
     if has_hook {
         adapter = adapter.with_conversation_hooks(
             selection.clone().ok_or("missing selection")?,
@@ -524,12 +538,171 @@ struct ParkCheckpoint {
     checkpoint: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     park_attempt: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reported_metadata: Option<ReportedMetadata>,
+}
+
+pub(crate) fn park_subject_result_matches(
+    task: &Task,
+    attempt: uuid::Uuid,
+    arguments: &serde_json::Value,
+    result: &[u8],
+) -> bool {
+    let Ok(park) = serde_json::from_value::<ParkCheckpoint>(task.checkpoint().data.clone()) else {
+        return false;
+    };
+    let matching_version = match (park.version, park.park_attempt) {
+        (1, None) => true,
+        (2, Some(saved)) => saved == attempt,
+        _ => false,
+    };
+    matching_version
+        && park.arguments == *arguments
+        && matches!(
+            serde_json::from_slice::<DurableToolStep>(result),
+            Ok(DurableToolStep::Park { checkpoint, .. }) if park.checkpoint == checkpoint
+        )
 }
 
 fn parked_task_woke(task: &Task) -> bool {
     task.ended_children().is_some()
         || (task.replay_safe()
             && (task.registry_wake().is_some() || task.code_mode_submission_woke()))
+}
+
+/// Records which committed park supplied the arguments for an undispatched wake.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RestartParkSubjectIntent {
+    pub(crate) wake_attempt: uuid::Uuid,
+    park_attempt: uuid::Uuid,
+    intent_version: u64,
+    result_version: u64,
+}
+
+pub(crate) struct RestartParkSubjectEvidence {
+    pub(crate) proof: RestartParkSubjectIntent,
+    pub(crate) dispatch: Task,
+    pub(crate) checks: Vec<durable_store::Check>,
+}
+
+pub(crate) fn restart_park_subject_evidence(
+    store: &durable_store::Store,
+    task: &Task,
+    wake_attempt: uuid::Uuid,
+) -> Result<Option<RestartParkSubjectEvidence>, durable_store::Error> {
+    use crate::task::{TaskOwner, TaskState};
+    use durable_store::{Check, Expected};
+
+    if wake_attempt.is_nil()
+        || !task.replay_safe()
+        || !task.is_task_tool()
+        || !matches!(task.owner(), TaskOwner::Task(_))
+        || task.checkpoint().phase != "replay-safe-async-wait"
+        || (!task.holds_restart_cleanup()
+            && (task.state() != &TaskState::Running
+                || task.abort_requested()
+                || task.attempt_id() != Some(wake_attempt)
+                || !parked_task_woke(task)))
+    {
+        return Ok(None);
+    }
+    let Ok(park) = serde_json::from_value::<ParkCheckpoint>(task.checkpoint().data.clone()) else {
+        return Ok(None);
+    };
+    let Some(park_attempt) = park
+        .park_attempt
+        .filter(|id| !id.is_nil() && *id != wake_attempt)
+    else {
+        return Ok(None);
+    };
+    if park.version != 2 {
+        return Ok(None);
+    }
+    let wake_key = format!(
+        "durable/replay-safe-async/{}/{wake_attempt}/intent",
+        task.id()
+    )
+    .into_bytes();
+    if store.get(&wake_key)?.is_some() || store.first_commit_for_key(&wake_key)?.is_some() {
+        return Ok(None);
+    }
+
+    let intent_key = format!(
+        "durable/replay-safe-async/{}/{park_attempt}/intent",
+        task.id()
+    )
+    .into_bytes();
+    let mut result_key = intent_key.clone();
+    result_key.extend_from_slice(b"/result");
+    let (Some(intent_entry), Some(result_entry)) =
+        (store.get(&intent_key)?, store.get(&result_key)?)
+    else {
+        return Ok(None);
+    };
+    let Ok(intent) = serde_json::from_slice::<Task>(&intent_entry.value) else {
+        return Ok(None);
+    };
+    if intent.id() != task.id()
+        || intent.owner() != task.owner()
+        || intent.kind() != task.kind()
+        || intent.definition_version() != task.definition_version()
+        || intent.input() != task.input()
+        || intent.restart_limit() != task.restart_limit()
+        || !intent.replay_safe()
+        || !intent.is_task_tool()
+        || intent.state() != &TaskState::Running
+        || intent.abort_requested()
+        || intent.attempt_id() != Some(park_attempt)
+        || intent.checkpoint().data.get("arguments") != Some(&park.arguments)
+        || !serde_json::from_slice::<DurableToolStep>(&result_entry.value).is_ok_and(
+            |result| matches!(result, DurableToolStep::Park { checkpoint, .. } if checkpoint == park.checkpoint),
+        )
+    {
+        return Ok(None);
+    }
+
+    // The original park result must have committed with this task.
+    let (Some(intent_commit), Some(result_commit)) = (
+        store.commit_for_version(&intent_key, intent_entry.version)?,
+        crate::task_scheduler::replay_safe_subject_result_commit(
+            store,
+            task.id(),
+            &result_key,
+            result_entry.version,
+        )?,
+    ) else {
+        return Ok(None);
+    };
+    if intent_commit >= result_commit
+        || store.first_commit_for_key(&intent_key)? != Some(intent_commit)
+    {
+        return Ok(None);
+    }
+
+    Ok(Some(RestartParkSubjectEvidence {
+        proof: RestartParkSubjectIntent {
+            wake_attempt,
+            park_attempt,
+            intent_version: intent_entry.version,
+            result_version: result_entry.version,
+        },
+        dispatch: intent,
+        checks: vec![
+            Check {
+                key: wake_key,
+                expected: Expected::MissingUnchangedSince(result_entry.version),
+            },
+            Check {
+                key: intent_key,
+                expected: Expected::Version(intent_entry.version),
+            },
+            Check {
+                key: result_key,
+                expected: Expected::Version(result_entry.version),
+            },
+        ],
+    }))
 }
 
 pub(crate) fn park_cancel_provenance_checks(
@@ -625,9 +798,288 @@ struct HookCheckpoint {
     outcome: Option<Outcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    invalid_execution_park: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    invalid_park_progress: Option<ReportedMetadata>,
 }
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportedMetadata {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present_details",
+        skip_serializing_if = "Option::is_none"
+    )]
+    details: Option<serde_json::Value>,
+    diagnostics: Vec<crate::runtime::ToolDiagnostic>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    diagnostics_truncated: bool,
+}
+
+const MAX_REPORTED_DIAGNOSTICS: usize = 30;
+
+impl ReportedMetadata {
+    fn is_empty(&self) -> bool {
+        self.details.is_none() && self.diagnostics.is_empty() && !self.diagnostics_truncated
+    }
+
+    fn from_report(report: &DurableToolProgress) -> Self {
+        Self {
+            details: report.details.clone(),
+            diagnostics: report.diagnostics.clone(),
+            diagnostics_truncated: false,
+        }
+    }
+
+    fn merge(&self, newer: Self) -> Result<Self, String> {
+        let mut diagnostics = if newer.diagnostics_truncated {
+            // An omitted diagnostic separates the newer suffix from older reports.
+            Vec::new()
+        } else {
+            self.diagnostics.clone()
+        };
+        diagnostics.extend(newer.diagnostics);
+        let mut merged = Self {
+            details: newer.details.or_else(|| self.details.clone()),
+            diagnostics,
+            diagnostics_truncated: self.diagnostics_truncated || newer.diagnostics_truncated,
+        };
+        let excess = merged
+            .diagnostics
+            .len()
+            .saturating_sub(MAX_REPORTED_DIAGNOSTICS);
+        if excess != 0 {
+            merged.diagnostics.drain(..excess);
+            merged.diagnostics_truncated = true;
+        }
+        // Keep the latest details and as much of the newest diagnostic suffix as fits.
+        while !merged.diagnostics.is_empty()
+            && serde_json::to_vec(&merged)
+                .map_err(|error| error.to_string())?
+                .len()
+                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        {
+            merged.diagnostics.remove(0);
+            merged.diagnostics_truncated = true;
+        }
+        merged.validate()?;
+        Ok(merged)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !valid_reported_diagnostics(&self.diagnostics)
+            || serde_json::to_vec(self)
+                .map_err(|error| error.to_string())?
+                .len()
+                > super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        {
+            return Err("invalid checkpointable progress metadata".into());
+        }
+        Ok(())
+    }
+}
+
+/// Older v1 wakes did not copy the completed park attempt into the reservation.
+fn unlinked_v1_park_attempt(
+    store: &durable_store::Store,
+    task: uuid::Uuid,
+    wake_commit: u64,
+) -> Result<Option<(uuid::Uuid, u64)>, durable_store::Error> {
+    use durable_store::Error;
+
+    // A committed park writes Waiting with its result. The wake and execution
+    // reservation each write the task before dispatch writes its intent.
+    // Inspect only that position. Extra writes can hide the park, and a
+    // different park needs its own intervening reservation and settlement.
+    let task_key = crate::task_store::key(task);
+    let mut park_commit = wake_commit;
+    for _ in 0..3 {
+        let Some(commit) = store.previous_commit_for_key(&task_key, park_commit)? else {
+            return Ok(None);
+        };
+        park_commit = commit;
+    }
+
+    let prefix = format!("durable/replay-safe-async/{task}/");
+    let keys = match store.scoped_put_keys_at_commit(prefix.as_bytes(), park_commit) {
+        Ok(keys) => keys,
+        Err(Error::InvalidSnapshot | Error::DocumentFrameTooLarge) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let [key] = keys.as_slice() else {
+        return Ok(None);
+    };
+    let Some(raw) = key
+        .strip_prefix(prefix.as_bytes())
+        .and_then(|key| key.strip_suffix(b"/intent/result"))
+    else {
+        return Ok(None);
+    };
+    let Ok(attempt) = uuid::Uuid::try_parse_ascii(raw) else {
+        return Ok(None);
+    };
+    Ok((raw == attempt.hyphenated().to_string().as_bytes()).then_some((attempt, park_commit)))
+}
+
+/// Follow recorded wake intents back through legacy parks. Each hop must
+/// identify the exact earlier attempt and its original committed park result.
+fn legacy_park_metadata(
+    store: &durable_store::Store,
+    task: &Task,
+    wake_intent_key: &[u8],
+) -> Result<ReportedMetadata, String> {
+    use crate::task::TaskState;
+
+    let storage_error = |error: durable_store::Error| error.to_string();
+    let mut metadata = ReportedMetadata::default();
+    let Some(mut wake_commit) = store
+        .first_commit_for_key(wake_intent_key)
+        .map_err(storage_error)?
+    else {
+        return Ok(metadata);
+    };
+    let mut wake = task.clone();
+    while wake.checkpoint().phase == "replay-safe-async-wait" && parked_task_woke(&wake) {
+        let Ok(park) = serde_json::from_value::<ParkCheckpoint>(wake.checkpoint().data.clone())
+        else {
+            break;
+        };
+        if let Some(saved) = park.reported_metadata {
+            saved.validate()?;
+            return saved.merge(metadata);
+        }
+        let (attempt, unlinked_commit) = match wake.waking_park_attempt().or(park.park_attempt) {
+            Some(attempt) => (attempt, None),
+            None if park.version == 1 => {
+                let Some((attempt, commit)) =
+                    unlinked_v1_park_attempt(store, task.id(), wake_commit)
+                        .map_err(storage_error)?
+                else {
+                    break;
+                };
+                (attempt, Some(commit))
+            }
+            None => break,
+        };
+        if attempt.is_nil()
+            || Some(attempt) == wake.attempt_id()
+            || park
+                .park_attempt
+                .is_some_and(|recorded| recorded != attempt)
+        {
+            break;
+        }
+
+        let intent_key =
+            format!("durable/replay-safe-async/{}/{attempt}/intent", task.id()).into_bytes();
+        let mut result_key = intent_key.clone();
+        result_key.extend_from_slice(b"/result");
+        let (Some(intent_entry), Some(result)) = (
+            store.get(&intent_key).map_err(storage_error)?,
+            store.get(&result_key).map_err(storage_error)?,
+        ) else {
+            break;
+        };
+        let Ok(intent) = serde_json::from_slice::<Task>(&intent_entry.value) else {
+            break;
+        };
+        if intent.id() != task.id()
+            || intent.owner() != task.owner()
+            || intent.kind() != task.kind()
+            || intent.definition_version() != task.definition_version()
+            || intent.input() != task.input()
+            || !intent.is_task_tool()
+            || !intent.replay_safe()
+            || intent.state() != &TaskState::Running
+            || intent.abort_requested()
+            || intent.attempt_id() != Some(attempt)
+            || (unlinked_commit.is_some()
+                && intent.checkpoint().data.get("arguments") != Some(&park.arguments))
+            || !park_subject_result_matches(&wake, attempt, &park.arguments, &result.value)
+        {
+            break;
+        }
+
+        let (Some(intent_commit), Some(result_commit)) = (
+            store
+                .commit_for_version(&intent_key, intent_entry.version)
+                .map_err(storage_error)?,
+            crate::task_scheduler::replay_safe_subject_result_commit(
+                store,
+                task.id(),
+                &result_key,
+                result.version,
+            )
+            .map_err(storage_error)?,
+        ) else {
+            break;
+        };
+        if !(intent_commit < result_commit && result_commit < wake_commit)
+            || unlinked_commit.is_some_and(|commit| commit != result_commit)
+            || store
+                .first_commit_for_key(&intent_key)
+                .map_err(storage_error)?
+                != Some(intent_commit)
+        {
+            break;
+        }
+
+        let progress_key = super::durable_progress_key(task.id(), attempt);
+        if let Some(report) = store.get(&progress_key).map_err(storage_error)?
+            && let Some(commit) = store
+                .commit_for_version(&progress_key, report.version)
+                .map_err(storage_error)?
+            && intent_commit < commit
+            && commit < result_commit
+        {
+            let report = decode_durable_progress(&report.value)?;
+            metadata = ReportedMetadata::from_report(&report).merge(metadata)?;
+        }
+        wake = intent;
+        wake_commit = intent_commit;
+    }
+    Ok(metadata)
+}
+
+fn deserialize_present_details<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
+impl HookCheckpoint {
+    fn size_limit(&self) -> usize {
+        // Execution arguments and reported metadata have independent budgets.
+        if self.invalid_park_progress.is_some() {
+            65536 + super::MAX_CHECKPOINTABLE_PROGRESS_BYTES
+        } else {
+            65536
+        }
+    }
+}
+
+fn decode_after_checkpoint(data: &serde_json::Value) -> Result<HookCheckpoint, String> {
+    let checkpoint: HookCheckpoint =
+        serde_json::from_value(data.clone()).map_err(|_| "invalid after checkpoint")?;
+    if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > checkpoint.size_limit() {
+        return Err("after checkpoint exceeds limit".into());
+    }
+    if checkpoint.invalid_execution_park && checkpoint.host_error.as_deref() != Some("invalid_park")
+    {
+        return Err("invalid execution park checkpoint".into());
+    }
+    if let Some(progress) = &checkpoint.invalid_park_progress
+        && (!checkpoint.invalid_execution_park || progress.validate().is_err())
+    {
+        return Err("invalid execution park progress".into());
+    }
+    Ok(checkpoint)
+}
+
 pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
     let data = serde_json::to_value(HookCheckpoint {
         version: 1,
@@ -636,7 +1088,9 @@ pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
             "Invalid tool arguments: invalid checkpointable arguments".into(),
         )),
         host_error: Some("invalid_arguments".into()),
+        invalid_execution_park: false,
         diagnostics: Vec::new(),
+        invalid_park_progress: None,
     })
     .map_err(|error| error.to_string())?;
     Ok(Checkpoint {
@@ -647,11 +1101,85 @@ pub(crate) fn invalid_raw_checkpoint() -> Result<Checkpoint, String> {
 pub(crate) fn after_checkpoint_evidence(
     data: &serde_json::Value,
 ) -> Result<super::ReplaySafeAfterEvidence, String> {
-    if serde_json::to_vec(data).map_err(|e| e.to_string())?.len() > 65536 {
-        return Err("after checkpoint exceeds limit".into());
+    checked_after_checkpoint_evidence(data).map(|(evidence, _)| evidence)
+}
+
+pub(crate) fn after_checkpoint_has_execution(task: &Task) -> bool {
+    checked_after_checkpoint_evidence(&task.checkpoint().data).is_ok_and(
+        |(evidence, invalid_execution_park)| {
+            matches!(evidence, super::ReplaySafeAfterEvidence::ToolOutcome(_))
+                || (invalid_execution_park && task.replay_safe())
+        },
+    )
+}
+
+/// Older schedulers held an executed invalid park as a successful transition.
+pub(crate) fn held_invalid_park_failure_reason(task: &Task) -> Option<String> {
+    use crate::task::{TaskOwner, TaskState};
+
+    let TaskState::Completing(value) = task.state() else {
+        return None;
+    };
+    if !task.is_task_tool()
+        || !task.replay_safe()
+        || !matches!(task.owner(), TaskOwner::Task(_))
+        || task.retains_task_children_on_success()
+        || task.retired_attempt_id().is_none()
+        || task.checkpoint().phase != "replay-safe-async-after"
+        || task
+            .checkpoint()
+            .data
+            .get("invalid_execution_park")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+    {
+        return None;
     }
-    let checkpoint: HookCheckpoint =
-        serde_json::from_value(data.clone()).map_err(|_| "invalid after checkpoint")?;
+    let (
+        super::ReplaySafeAfterEvidence::HostError {
+            code,
+            outcome: Outcome::Failed(reason),
+        },
+        true,
+    ) = checked_after_checkpoint_evidence(&task.checkpoint().data).ok()?
+    else {
+        return None;
+    };
+    let DurableTaskResult::Rich { task_content_v1 } =
+        serde_json::from_value::<DurableTaskResult>(value.clone()).ok()?
+    else {
+        return None;
+    };
+    let diagnostic = crate::runtime::ToolDiagnostic {
+        severity: crate::runtime::DiagnosticSeverity::Error,
+        code: Some(code),
+        message: bounded_diagnostic(&reason),
+    };
+    validate_content_hook_result(&task_content_v1, Some(&diagnostic), false).ok()?;
+    Some(reason)
+}
+
+/// Match the result saved in the transaction that advanced the execution to after.
+pub(crate) fn replay_safe_after_result_matches(task: &Task, result: &[u8]) -> bool {
+    match checked_after_checkpoint_evidence(&task.checkpoint().data) {
+        Ok((super::ReplaySafeAfterEvidence::ToolOutcome(outcome), false)) => matches!(
+            serde_json::from_slice::<DurableToolStep>(result),
+            Ok(DurableToolStep::Complete(saved)) if saved == outcome
+        ),
+        Ok((super::ReplaySafeAfterEvidence::HostError { .. }, true)) => {
+            // A rejected park stores the host checkpoint as evidence. There
+            // is no committed Tool outcome or wait for that execution.
+            serde_json::from_slice::<Checkpoint>(result)
+                .is_ok_and(|saved| saved == *task.checkpoint())
+        }
+        _ => false,
+    }
+}
+
+fn checked_after_checkpoint_evidence(
+    data: &serde_json::Value,
+) -> Result<(super::ReplaySafeAfterEvidence, bool), String> {
+    let checkpoint = decode_after_checkpoint(data)?;
     if checkpoint.version != 1
         || !checkpoint.arguments.is_object()
         || serde_json::to_vec(&checkpoint.arguments)
@@ -672,9 +1200,12 @@ pub(crate) fn after_checkpoint_evidence(
                 "blocked" | "invalid_arguments" | "invalid_park" | "tool_unavailable"
             ) && matches!(outcome, Outcome::Failed(_)) =>
         {
-            Ok(super::ReplaySafeAfterEvidence::HostError { code, outcome })
+            Ok((
+                super::ReplaySafeAfterEvidence::HostError { code, outcome },
+                checkpoint.invalid_execution_park,
+            ))
         }
-        None => Ok(super::ReplaySafeAfterEvidence::ToolOutcome(outcome)),
+        None => Ok((super::ReplaySafeAfterEvidence::ToolOutcome(outcome), false)),
         _ => Err("invalid host error checkpoint".into()),
     }
 }
@@ -851,7 +1382,7 @@ fn validate_content_result(result: &crate::extension::ToolBlockResult) -> Result
 }
 
 fn valid_reported_diagnostics(diagnostics: &[crate::runtime::ToolDiagnostic]) -> bool {
-    diagnostics.len() <= 30
+    diagnostics.len() <= MAX_REPORTED_DIAGNOSTICS
         && diagnostics.iter().all(|diagnostic| {
             diagnostic.message.len() <= 4096
                 && diagnostic
@@ -945,6 +1476,14 @@ impl ReportedProgress {
                 .saturating_add(window.dropped_lines as u64);
         }
         result
+    }
+}
+
+fn cancelled_tool_diagnostic() -> crate::runtime::ToolDiagnostic {
+    crate::runtime::ToolDiagnostic {
+        severity: crate::runtime::DiagnosticSeverity::Error,
+        code: Some("aborted".into()),
+        message: "Tool was aborted".into(),
     }
 }
 
@@ -1165,6 +1704,7 @@ struct Executor {
     children: HashMap<String, Arc<TaskTool>>,
     hook: Option<ExecutorHook>,
     replay_safe: bool,
+    restart_after: bool,
     block_results: bool,
     unavailable: bool,
     park_cancel: Option<(Arc<dyn DurableParkCancel>, bool)>,
@@ -1295,6 +1835,7 @@ struct Host<'a, 'b> {
     cancellation: &'a pi_rs_core::CancellationToken,
     admission: &'a AdmissionHandle<'a>,
     progress: Mutex<ReportedProgress>,
+    parked_metadata: ReportedMetadata,
     output_limits: crate::output::OutputLimits,
 }
 
@@ -1707,6 +2248,15 @@ impl DurableTaskHost for Host<'_, '_> {
             return Ok(None);
         }
         let task = docs.get_owned_child(child.task_id())?;
+        if let Some(value) = task.nested_tool_failure_result() {
+            let DurableTaskResult::Rich { task_content_v1 } = serde_json::from_value(value.clone())
+                .map_err(|_| "invalid nested failure result")?
+            else {
+                return Err("missing rich nested failure result".into());
+            };
+            validate_content_result(&task_content_v1)?;
+            return Ok(Some(AsyncTaskResult::Rich(task_content_v1)));
+        }
         if !task.replay_safe()
             && task
                 .kind()
@@ -1820,7 +2370,10 @@ impl DurableTaskHost for Host<'_, '_> {
                 .await?
                 .read_nested_park_cancel_subject(child.task_id());
         }
-        Ok(task.nested_tool_subject().cloned())
+        Ok(task
+            .nested_cutoff_subject()
+            .or_else(|| task.nested_tool_subject())
+            .cloned())
     }
 
     async fn wait_child_result(
@@ -2055,27 +2608,57 @@ impl Host<'_, '_> {
         })
     }
 
-    fn validate_wait(&self, calls: &[AsyncTaskCall]) -> Result<Vec<uuid::Uuid>, String> {
+    fn validate_wait(
+        &self,
+        calls: &[AsyncTaskCall],
+    ) -> Result<Vec<uuid::Uuid>, WaitValidationError> {
         if calls.is_empty() || calls.len() > 256 {
-            return Err("invalid wait size".into());
+            return Err(WaitValidationError::Invalid("invalid wait size"));
         }
         // Wait validation runs after runtime.block_on returns. Acquire
         // documents before started children, as in start_child.
-        let mut docs = self.docs.blocking_lock()?;
-        let started = self.started.lock().map_err(|e| e.to_string())?;
+        let mut docs = self
+            .docs
+            .blocking_lock()
+            .map_err(WaitValidationError::Host)?;
+        let started = self
+            .started
+            .lock()
+            .map_err(|e| WaitValidationError::Host(e.to_string()))?;
         let mut seen = HashSet::new();
         let mut ids = Vec::with_capacity(calls.len());
         for call in calls {
             let id = call.task_id();
             if !call.0.belongs_to(self.task.id()) || !seen.insert(id) {
-                return Err("wait must name distinct direct children".into());
+                return Err(WaitValidationError::Invalid(
+                    "wait must name distinct direct children",
+                ));
             }
             if !started.contains(&id) {
-                docs.get_owned_child(id)?;
+                docs.read_owned_child(id).map_err(|error| match error {
+                    OwnedChildReadError::Invalid(reason) => WaitValidationError::Invalid(reason),
+                    OwnedChildReadError::Load(error) => {
+                        WaitValidationError::Host(error.to_string())
+                    }
+                })?;
             }
             ids.push(id);
         }
         Ok(ids)
+    }
+}
+
+enum WaitValidationError {
+    Invalid(&'static str),
+    Host(String),
+}
+
+impl From<WaitValidationError> for String {
+    fn from(error: WaitValidationError) -> Self {
+        match error {
+            WaitValidationError::Invalid(reason) => reason.into(),
+            WaitValidationError::Host(reason) => reason,
+        }
     }
 }
 
@@ -2088,11 +2671,7 @@ impl Executor {
         memo: &ConversationAbortMemo<'_, '_>,
     ) -> Result<serde_json::Value, String> {
         self.bounded_hook_arguments(&arguments)?;
-        let stored_gate = crate::runtime::ToolDiagnostic {
-            severity: crate::runtime::DiagnosticSeverity::Error,
-            code: Some("aborted".into()),
-            message: "Tool was aborted".into(),
-        };
+        let stored_gate = cancelled_tool_diagnostic();
         let gate = match memo.claim {
             ConversationAbortClaim::Parked(_) => crate::runtime::ToolDiagnostic {
                 message: bounded_diagnostic(&format!(
@@ -2189,7 +2768,18 @@ impl Executor {
         code: &str,
         reason: &str,
     ) -> Result<Step, String> {
+        self.host_result_checkpoint_for_phase(args, code, reason, None)
+    }
+
+    fn host_result_checkpoint_for_phase(
+        &self,
+        args: serde_json::Value,
+        code: &str,
+        reason: &str,
+        invalid_park_progress: Option<ReportedMetadata>,
+    ) -> Result<Step, String> {
         self.bounded_hook_arguments(&args)?;
+        let invalid_execution_park = invalid_park_progress.is_some();
         if !matches!(
             code,
             "blocked" | "invalid_arguments" | "invalid_park" | "tool_unavailable"
@@ -2205,19 +2795,25 @@ impl Executor {
         let reason = &reason[..end];
         let message = match code {
             "blocked" => format!("Tool call blocked: {reason}"),
+            "invalid_park" if invalid_execution_park => {
+                format!("Tool returned an invalid park: {reason}")
+            }
             "invalid_park" => format!("Tool call cannot wait at its gates: {reason}"),
             "tool_unavailable" => format!("Tool {reason} is not available"),
             _ => format!("Invalid tool arguments: {reason}"),
         };
-        let data = serde_json::to_value(HookCheckpoint {
+        let checkpoint = HookCheckpoint {
             version: 1,
             arguments: args,
             outcome: Some(Outcome::Failed(message)),
             host_error: Some(code.into()),
+            invalid_execution_park,
             diagnostics: Vec::new(),
-        })
-        .map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
+            invalid_park_progress: invalid_park_progress.filter(|progress| !progress.is_empty()),
+        };
+        let limit = checkpoint.size_limit();
+        let data = serde_json::to_value(checkpoint).map_err(|e| e.to_string())?;
+        if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > limit {
             return Err("host result checkpoint too large".into());
         }
         Ok(Step::Continue(Checkpoint {
@@ -2396,7 +2992,9 @@ impl Executor {
             arguments: call.arguments,
             outcome: None,
             host_error: None,
+            invalid_execution_park: false,
             diagnostics: Vec::new(),
+            invalid_park_progress: None,
         })
         .map_err(|e| e.to_string())?;
         if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
@@ -2407,12 +3005,25 @@ impl Executor {
             data,
         }))
     }
+    fn uses_nested_invalid_park_after(&self, task: &Task, admission: &AdmissionHandle<'_>) -> bool {
+        self.replay_safe
+            && matches!(&self.hook, Some(ExecutorHook::Selected(_)))
+            && admission.is_conversation_checkpointable()
+            && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+    }
+
     fn nested_subject(
         &self,
         task: &Task,
         arguments: &serde_json::Value,
     ) -> Option<pi_rs_core::NestedToolSubject> {
         if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return None;
+        }
+        // The final abort attempt must be able to settle without re-entering
+        // a callback that could have interrupted a previous abort. Restart
+        // cleanup has its own limit and still uses the verified dispatch.
+        if task.is_final_abort_attempt() {
             return None;
         }
         Some(
@@ -2450,6 +3061,32 @@ impl Executor {
         }
     }
 
+    fn stage_after_subject(
+        &self,
+        task: &Task,
+        docs: &mut crate::document::TaskDocuments<'_>,
+        arguments: &serde_json::Value,
+        admission: &AdmissionHandle<'_>,
+        cancel: &pi_rs_core::CancellationToken,
+    ) -> Result<(), HookFenceError> {
+        if !matches!(task.owner(), crate::task::TaskOwner::Task(_)) {
+            return Ok(());
+        }
+        let verified;
+        let arguments = if self.replay_safe && admission.is_conversation_checkpointable() {
+            let Some((saved, checks)) = admission.after_subject_arguments()? else {
+                return Ok(());
+            };
+            docs.stage_after_subject_checks(checks);
+            verified = saved;
+            &verified
+        } else {
+            arguments
+        };
+        self.stage_nested_subject(task, docs, arguments, admission, cancel);
+        Ok(())
+    }
+
     fn after_blocks(
         &self,
         task: &Task,
@@ -2462,7 +3099,9 @@ impl Executor {
             arguments: args,
             outcome,
             host_error,
+            invalid_execution_park,
             mut diagnostics,
+            invalid_park_progress,
             ..
         } = stored;
         let outcome = outcome.ok_or("missing completed outcome")?;
@@ -2492,6 +3131,19 @@ impl Executor {
                 );
             }
             _ => (),
+        }
+        if let Some(progress) = invalid_park_progress {
+            if let Some(details) = progress.details {
+                extra.insert("details".into(), details);
+            }
+            diagnostics.extend(progress.diagnostics);
+            if progress.diagnostics_truncated {
+                diagnostics.push(crate::runtime::ToolDiagnostic {
+                    severity: crate::runtime::DiagnosticSeverity::Warn,
+                    code: Some("truncated".into()),
+                    message: "Earlier tool progress diagnostics were omitted".into(),
+                });
+            }
         }
         let required = if let Some(code) = &host_error {
             let Outcome::Failed(message) = &outcome else {
@@ -2667,8 +3319,14 @@ impl Executor {
             value => value,
         }
         .ok_or("rich result exceeds size limit")?;
-        if host_error.is_none() {
-            self.stage_nested_subject(task, docs, &args, admission, cancel);
+        if host_error.is_none() || invalid_execution_park {
+            self.stage_after_subject(task, docs, &args, admission, cancel)?;
+        }
+        if invalid_execution_park {
+            let Outcome::Failed(reason) = outcome else {
+                return Err("invalid execution park outcome".into());
+            };
+            docs.stage_nested_tool_failure(reason);
         }
         Ok(Step::Succeed(value))
     }
@@ -2681,8 +3339,7 @@ impl Executor {
         cancel: &pi_rs_core::CancellationToken,
     ) -> Result<Step, HookFenceError> {
         admission.replay_safe_durable_check(cancel)?;
-        let stored: HookCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
-            .map_err(|_| "invalid after checkpoint")?;
+        let stored = decode_after_checkpoint(&task.checkpoint().data)?;
         if stored.version != 1 {
             return Err("invalid after checkpoint version".into());
         }
@@ -2690,7 +3347,10 @@ impl Executor {
         if self.unavailable != (stored.host_error.as_deref() == Some("tool_unavailable")) {
             return Err("unavailable checkpoint identity mismatch".into());
         }
-        if stored.host_error.is_none() {
+        if stored.invalid_execution_park && !self.uses_nested_invalid_park_after(task, admission) {
+            return Err("invalid execution park checkpoint".into());
+        }
+        if stored.host_error.is_none() || stored.invalid_execution_park {
             self.validate_hook_arguments(&stored.arguments)?;
         }
         if stored.host_error.as_deref().is_some_and(|code| {
@@ -2795,10 +3455,37 @@ impl Executor {
             return Err("hook result too large".into());
         }
         if stored.host_error.is_none() {
-            self.stage_nested_subject(task, docs, &stored.arguments, admission, cancel);
+            self.stage_after_subject(task, docs, &stored.arguments, admission, cancel)?;
         }
         Ok(Step::Succeed(value))
     }
+    fn restart_subject_arguments(&self, dispatch: &Task) -> Option<serde_json::Value> {
+        let checkpoint = dispatch.checkpoint();
+        let arguments = match checkpoint.phase.as_str() {
+            "replay-safe-async-prepared" => {
+                let stored: HookCheckpoint =
+                    serde_json::from_value(checkpoint.data.clone()).ok()?;
+                if stored.version != 1 || stored.outcome.is_some() || stored.host_error.is_some() {
+                    return None;
+                }
+                stored.arguments
+            }
+            "replay-safe-async-wait" if parked_task_woke(dispatch) => {
+                let stored: ParkCheckpoint =
+                    serde_json::from_value(checkpoint.data.clone()).ok()?;
+                if !matches!(stored.version, 1 | 2)
+                    || (stored.version == 2 && stored.park_attempt.is_none_or(|id| id.is_nil()))
+                {
+                    return None;
+                }
+                stored.arguments
+            }
+            _ => return None,
+        };
+        self.validate_hook_arguments(&arguments).ok()?;
+        Some(arguments)
+    }
+
     fn run_with_restart_cleanup(
         &self,
         task: &Task,
@@ -2811,7 +3498,7 @@ impl Executor {
         {
             return Err("restart hook identity changed".into());
         }
-        if let Some(value) = admission.restart_hook_receipt(self, None)? {
+        if let Some(value) = admission.restart_hook_receipt(self, None, None)? {
             super::validate_restart_after_result(&value)?;
             return Ok(Step::Succeed(serde_json::Value::Null));
         }
@@ -2897,7 +3584,28 @@ impl Executor {
         {
             return Err("restart hook identity changed during execution".into());
         }
-        admission.restart_hook_receipt(self, Some(&value))?;
+        let dispatch = admission.restart_subject_dispatch();
+        let subject = if let Some(dispatch) = dispatch.as_ref()
+            && let Some(arguments) = self.restart_subject_arguments(dispatch)
+        {
+            let subject = self.nested_subject(task, &arguments);
+            if !self
+                .identity
+                .matches(self.tool.as_ref(), &self.implementation, self.version)
+            {
+                return Err("restart hook identity changed during subject computation".into());
+            }
+            subject.map(|subject| (dispatch, subject))
+        } else {
+            None
+        };
+        admission.restart_hook_receipt(
+            self,
+            Some(&value),
+            subject
+                .as_ref()
+                .map(|(dispatch, subject)| (*dispatch, self.identity.spec.name.as_str(), subject)),
+        )?;
         #[cfg(test)]
         {
             let hook = restart_receipt_hooks().lock().unwrap().remove(&task.id());
@@ -2951,6 +3659,23 @@ impl Handler for Executor {
         }
         Ok(lease)
     }
+    fn nested_cutoff_subject(
+        &self,
+        task: &Task,
+        arguments: &serde_json::Value,
+    ) -> Option<pi_rs_core::NestedToolSubject> {
+        if !self
+            .identity
+            .matches(self.tool.as_ref(), &self.implementation, self.version)
+            || !arguments.is_object()
+            || !jsonschema::validator_for(&self.identity.spec.parameters)
+                .is_ok_and(|schema| schema.is_valid(arguments))
+        {
+            return None;
+        }
+        self.nested_subject(task, arguments)
+    }
+
     fn requires_park_cancel_claim(&self) -> bool {
         self.park_cancel.is_some()
     }
@@ -3139,26 +3864,17 @@ impl Handler for Executor {
                             after_result,
                             nested_subject: None,
                         };
-                        if let Some(check) = check.as_ref() {
-                            admission
-                                .store_woken_conversation_cancel_receipt_and_after(
-                                    self,
-                                    &receipt,
-                                    &_identity_lease,
-                                    expected,
-                                    &marker,
-                                    check,
-                                )
-                                .map_err(|e| e.to_string())?;
-                        } else {
-                            admission.store_woken_conversation_cancel_receipt(
+                        admission
+                            .store_woken_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 &marker,
-                            )?;
-                        }
+                                check.as_ref(),
+                                false,
+                            )
+                            .map_err(|e| e.to_string())?;
                         std::fs::write(
                             std::path::Path::new(&dir).join("woken-receipt.tmp"),
                             b"saved",
@@ -3286,7 +4002,9 @@ impl Handler for Executor {
                             "woken cancellation outcome unknown; reconciliation required".into(),
                         );
                     }
-                    let after = if self.block_results {
+                    let final_abort = task.is_final_abort_attempt();
+                    let skip_after = self.block_results && final_abort;
+                    let after = if self.block_results && !skip_after {
                         (if nested {
                             admission.nested_conversation_cancel_hook_snapshot()
                         } else {
@@ -3319,7 +4037,7 @@ impl Handler for Executor {
                         Ok((result, check)) => (Some(result), Some(check)),
                         Err(_) => (None, None),
                     };
-                    let receipt = crate::task_scheduler::WokenConversationCancelReceipt {
+                    let mut receipt = crate::task_scheduler::WokenConversationCancelReceipt {
                         version: if after_result.is_some() { 2 } else { 1 },
                         claim: claim.clone(),
                         result: "callback returned".into(),
@@ -3327,34 +4045,46 @@ impl Handler for Executor {
                             durable_store::Expected::Version(v) => Some(v),
                             _ => None,
                         }),
-                        nested_subject: if after_result.is_some() {
-                            self.nested_subject(task, &after_arguments)
-                        } else {
-                            None
-                        },
+                        nested_subject: None,
                         after_result,
                     };
-                    let saved = match snapshot.as_ref() {
-                        Some(check) => admission.store_woken_conversation_cancel_receipt_and_after(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                            check,
-                        ),
-                        None => admission
-                            .store_woken_conversation_cancel_receipt(
+                    let reservation = if nested && let Some(check) = snapshot.as_ref() {
+                        admission
+                            .reserve_woken_conversation_cancel_subject(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 &marker,
+                                check,
                             )
-                            .map_err(crate::task_scheduler::HookFenceError::Other),
+                            .map(|()| {
+                                receipt.nested_subject =
+                                    self.nested_subject(task, &after_arguments);
+                            })
+                    } else {
+                        Ok(())
                     };
+                    let graph_start_boundary =
+                        admission.cancel_receipt_boundary(graph_start_boundary, final_abort)?;
+                    let receipt_admission =
+                        admission.with_graph_start_boundary(graph_start_boundary);
+                    let saved = reservation.and_then(|()| {
+                        receipt_admission.store_woken_conversation_cancel_completion(
+                            self,
+                            &receipt,
+                            &_identity_lease,
+                            expected,
+                            &marker,
+                            snapshot.as_ref(),
+                            final_abort,
+                        )
+                    });
                     if let Err(error) = saved {
-                        if let Some(snapshot) = snapshot {
+                        if snapshot.is_some()
+                            || skip_after
+                            || final_abort && matches!(error, HookFenceError::WriteLockBusy)
+                        {
                             let state = match error {
                                 crate::task_scheduler::HookFenceError::WriteLockBusy => {
                                     crate::task_scheduler::KnownCancelCommitState::Busy
@@ -3508,29 +4238,32 @@ impl Handler for Executor {
                         result: result.into(),
                         after_result,
                         nested_subject: None,
+                        abort_result: None,
                     };
                     if let Some(check) = snapshot_check.as_ref() {
                         if admission
-                            .store_nested_conversation_cancel_receipt_and_after(
+                            .store_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 b"wrong-marker",
-                                check,
+                                Some(check),
+                                true,
                             )
                             .is_ok()
                         {
                             return Err("substituted nested marker accepted".into());
                         }
                         admission
-                            .store_nested_conversation_cancel_receipt_and_after(
+                            .store_conversation_cancel_completion(
                                 self,
                                 &receipt,
                                 &_identity_lease,
                                 expected,
                                 &marker,
-                                check,
+                                Some(check),
+                                true,
                             )
                             .map_err(|e| e.to_string())?;
                     } else {
@@ -3588,6 +4321,7 @@ impl Handler for Executor {
                             result: "test evidence only".into(),
                             after_result: None,
                             nested_subject: None,
+                            abort_result: None,
                         };
                         // A substituted marker must not write a receipt or remove either marker.
                         if admission
@@ -3649,6 +4383,7 @@ impl Handler for Executor {
                         result: "test evidence only".into(),
                         after_result: None,
                         nested_subject: None,
+                        abort_result: None,
                     };
                     if admission
                         .read_live_conversation_cancel_receipt(
@@ -3814,7 +4549,10 @@ impl Handler for Executor {
                         "conversation cancel outcome unknown; reconciliation required".into(),
                     );
                 }
-                let (after_result, snapshot_check) = if self.block_results {
+                // Keep the at-most-once callback and its fences on the final
+                // abort attempt, but leave out the selected hook and subject.
+                let skip_after = self.block_results && task.is_final_abort_attempt();
+                let (after_result, snapshot_check) = if self.block_results && !skip_after {
                     let after = (if nested {
                         admission.nested_conversation_cancel_hook_snapshot()
                     } else {
@@ -3849,6 +4587,7 @@ impl Handler for Executor {
                                 result: "callback returned".into(),
                                 after_result: None,
                                 nested_subject: None,
+                                abort_result: None,
                             };
                             let saved = if nested {
                                 admission.store_nested_conversation_cancel_receipt_and_retire(
@@ -3892,58 +4631,69 @@ impl Handler for Executor {
                 } else {
                     (None, None)
                 };
+                let abort_result = if skip_after {
+                    let mut gate = cancelled_tool_diagnostic();
+                    gate.message = bounded_diagnostic(&format!(
+                        "Tool {} was aborted",
+                        self.identity.spec.name
+                    ));
+                    let (mut result, truncation) = cancelled_tool_content(task, admission, &gate)?;
+                    // Match the canonical diagnostic used by receipt readers.
+                    *result.diagnostics.last_mut().expect("abort diagnostic") =
+                        cancelled_tool_diagnostic();
+                    result.diagnostics.extend(truncation);
+                    Some(
+                        serde_json::to_value(DurableTaskResult::Rich {
+                            task_content_v1: result,
+                        })
+                        .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
                 let receipt = crate::task_scheduler::ConversationCancelReceipt {
-                    version: if after_result.is_some() { 2 } else { 1 },
+                    version: if skip_after {
+                        3
+                    } else if after_result.is_some() {
+                        2
+                    } else {
+                        1
+                    },
                     claim: _claim,
                     result: "callback returned".into(),
                     nested_subject: self.nested_subject(task, &after_arguments),
                     after_result,
+                    abort_result,
                 };
-                let saved = match (nested, snapshot_check.as_ref()) {
-                    (true, Some(check)) => admission
-                        .store_nested_conversation_cancel_receipt_and_after(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                            check,
-                        ),
-                    (false, Some(check)) => admission.store_conversation_cancel_receipt_and_after(
-                        self,
-                        &receipt,
-                        &_identity_lease,
-                        expected,
-                        &marker,
-                        check,
-                    ),
-                    (true, None) => admission
-                        .store_nested_conversation_cancel_receipt_and_retire(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                        )
-                        .map_err(crate::task_scheduler::HookFenceError::Other),
-                    (false, None) => admission
-                        .store_conversation_cancel_receipt_and_retire(
-                            self,
-                            &receipt,
-                            &_identity_lease,
-                            expected,
-                            &marker,
-                        )
-                        .map_err(crate::task_scheduler::HookFenceError::Other),
-                };
+                let final_unhooked_abort = receipt.is_final_unhooked_completion(task);
+                let graph_start_boundary = admission.cancel_receipt_boundary(
+                    graph_start_boundary,
+                    skip_after || final_unhooked_abort,
+                )?;
+                let receipt_admission = admission.with_graph_start_boundary(graph_start_boundary);
+                let saved = receipt_admission.store_conversation_cancel_completion(
+                    self,
+                    &receipt,
+                    &_identity_lease,
+                    expected,
+                    &marker,
+                    snapshot_check.as_ref(),
+                    nested,
+                );
                 if let Err(error) = saved {
-                    if let Some(check) = snapshot_check {
+                    // Retain the ordinary final receipt only when publication
+                    // was blocked before its transaction began.
+                    if snapshot_check.is_some()
+                        || skip_after
+                        || final_unhooked_abort
+                            && matches!(error, crate::task_scheduler::HookFenceError::WriteLockBusy)
+                    {
                         retained = Some(crate::task_scheduler::AbortRun::KnownConversationCancel(
                             crate::task_scheduler::KnownConversationCancel::from_receipt(
                                 receipt,
                                 marker,
                                 _identity_lease,
-                                check,
+                                snapshot_check,
                                 nested,
                                 match error {
                                     crate::task_scheduler::HookFenceError::WriteLockBusy => {
@@ -4305,6 +5055,8 @@ impl Handler for Executor {
         };
         #[cfg(test)]
         crash_test_boundary(&self.tool.spec().name, task.id(), "intent");
+        let carries_park_metadata = self.uses_nested_invalid_park_after(task, admission);
+        let mut parked_metadata = ReportedMetadata::default();
         let (resume, saved_args) = match task.checkpoint().phase.as_str() {
             "initial" => (
                 DurableToolResume {
@@ -4316,7 +5068,11 @@ impl Handler for Executor {
             "replay-safe-async-prepared" if self.hook.is_some() => {
                 let stored: HookCheckpoint = serde_json::from_value(task.checkpoint().data.clone())
                     .map_err(|_| "invalid hook checkpoint")?;
-                if stored.version != 1 || stored.outcome.is_some() || stored.host_error.is_some() {
+                if stored.version != 1
+                    || stored.outcome.is_some()
+                    || stored.host_error.is_some()
+                    || stored.invalid_execution_park
+                {
                     return Err("invalid prepared hook checkpoint".into());
                 }
                 (
@@ -4334,6 +5090,15 @@ impl Handler for Executor {
                     || (stored.version == 2 && stored.park_attempt.is_none())
                 {
                     return Err("unsupported durable checkpoint version".into());
+                }
+                if carries_park_metadata {
+                    if let Some(metadata) = stored.reported_metadata {
+                        metadata.validate()?;
+                        parked_metadata = metadata;
+                    } else {
+                        parked_metadata =
+                            legacy_park_metadata(admission.owner_store(), task, &intent)?;
+                    }
                 }
                 (
                     DurableToolResume {
@@ -4375,6 +5140,7 @@ impl Handler for Executor {
             cancellation,
             admission,
             progress: Mutex::new(ReportedProgress::default()),
+            parked_metadata,
             output_limits,
         };
         let mut pending_state = None;
@@ -4418,6 +5184,7 @@ impl Handler for Executor {
                 }
                 return Err("normalized arguments do not match schema".into());
             }
+            admission.record_cancel_subject_arguments(cancellation, &args).await?;
             let context = ToolContext {
                 operation_id: task.id(),
                 cancellation: cancellation.clone(),
@@ -4487,14 +5254,12 @@ impl Handler for Executor {
         {
             return Err("tool identity changed during execution".into());
         }
-        if serde_json::to_vec(&result)
+        let oversized = serde_json::to_vec(&result)
             .map_err(|e| e.to_string())?
             .len()
-            > 65536
-        {
-            return Err("durable result too large".into());
-        }
-        let mut successful_diagnostics = if admission.is_conversation_checkpointable()
+            > 65536;
+        let mut successful_diagnostics = if !oversized
+            && admission.is_conversation_checkpointable()
             && matches!(
                 &result,
                 DurableToolStep::Complete(
@@ -4513,9 +5278,11 @@ impl Handler for Executor {
         } else {
             Vec::new()
         };
-        let step = match &result {
+        let mut invalid_wait = false;
+        let step: Result<Step, String> = (|| match &result {
+            _ if oversized => Err("durable result too large".into()),
             DurableToolStep::Complete(Outcome::Pending { .. } | Outcome::Unknown(_)) => {
-                return Err("uncertain tool outcome requires reconciliation".into());
+                Err("uncertain tool outcome requires reconciliation".into())
             }
             DurableToolStep::Complete(outcome) if self.hook.is_some() => {
                 let data = serde_json::to_value(HookCheckpoint {
@@ -4523,28 +5290,39 @@ impl Handler for Executor {
                     arguments: args.clone(),
                     outcome: Some(outcome.clone()),
                     host_error: None,
+                    invalid_execution_park: false,
                     diagnostics: if self.block_results {
                         std::mem::take(&mut successful_diagnostics)
                     } else {
                         Vec::new()
                     },
+                    invalid_park_progress: None,
                 })
                 .map_err(|e| e.to_string())?;
                 if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
                     return Err("after checkpoint too large".into());
                 }
-                Step::Continue(Checkpoint {
+                Ok(Step::Continue(Checkpoint {
                     phase: "replay-safe-async-after".into(),
                     data,
-                })
+                }))
             }
-            DurableToolStep::Complete(outcome) => {
-                Step::Succeed(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
-            }
+            DurableToolStep::Complete(outcome) => Ok(Step::Succeed(
+                serde_json::to_value(outcome).map_err(|e| e.to_string())?,
+            )),
             DurableToolStep::Park { checkpoint, wait } => {
                 let condition = match wait {
-                    DurableWait::All(calls) => WaitFor::Tasks(host.validate_wait(calls)?),
-                    DurableWait::Any(calls) => WaitFor::TasksAny(host.validate_wait(calls)?),
+                    DurableWait::All(calls) | DurableWait::Any(calls) => {
+                        let children = host.validate_wait(calls).map_err(|error| {
+                            invalid_wait = matches!(error, WaitValidationError::Invalid(_));
+                            String::from(error)
+                        })?;
+                        if matches!(wait, DurableWait::All(_)) {
+                            WaitFor::Tasks(children)
+                        } else {
+                            WaitFor::TasksAny(children)
+                        }
+                    }
                     DurableWait::CodeMode(calls) => host.code_mode_wait(calls, None)?,
                     DurableWait::CodeModeRegistry {
                         calls,
@@ -4563,6 +5341,10 @@ impl Handler for Executor {
                         if !self.replay_safe {
                             return Err("registry waits require a replay-safe tool".into());
                         }
+                        validate_registry_wait(*observed, *until_millis).map_err(|_| {
+                            invalid_wait = true;
+                            "invalid registry wait"
+                        })?;
                         WaitFor::RegistryChange {
                             observed: *observed,
                             until_millis: *until_millis,
@@ -4578,7 +5360,7 @@ impl Handler for Executor {
                 let proven_park = (self.park_cancel.is_some()
                     || self._conversation_cancel.is_some())
                     && !legacy_fixture;
-                let data = serde_json::to_value(ParkCheckpoint {
+                let mut park = ParkCheckpoint {
                     version: if proven_park { 2 } else { 1 },
                     arguments: args.clone(),
                     checkpoint: checkpoint.clone(),
@@ -4587,20 +5369,72 @@ impl Handler for Executor {
                     } else {
                         None
                     },
-                })
-                .map_err(|e| e.to_string())?;
-                if serde_json::to_vec(&data).map_err(|e| e.to_string())?.len() > 65536 {
+                    reported_metadata: None,
+                };
+                if serde_json::to_vec(&park).map_err(|e| e.to_string())?.len() > 65536 {
                     return Err("durable checkpoint too large".into());
                 }
-                Step::Wait {
+                // Adding restart provenance must not reduce the existing checkpoint budget.
+                if self.restart_after
+                    && !legacy_fixture
+                    && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                {
+                    park.version = 2;
+                    park.park_attempt = Some(task.attempt_id().ok_or("missing park attempt")?);
+                }
+                if carries_park_metadata {
+                    // Persist the bounded metadata with the park, even on a silent wake.
+                    // Its budget is independent of the arguments and tool checkpoint.
+                    let progress = host.progress.lock().map_err(|error| error.to_string())?;
+                    let reported = ReportedMetadata::from_report(&progress.replacement);
+                    park.reported_metadata = Some(host.parked_metadata.merge(reported)?);
+                }
+                let data = serde_json::to_value(park).map_err(|e| e.to_string())?;
+                Ok(Step::Wait {
                     checkpoint: Checkpoint {
                         phase: "replay-safe-async-wait".into(),
                         data,
                     },
                     condition,
                     children: vec![],
-                }
+                })
             }
+        })();
+        let step = match step {
+            Err(reason)
+                if matches!(result, DurableToolStep::Park { .. })
+                    && matches!(task.owner(), crate::task::TaskOwner::Task(_))
+                    && !cancellation.is_cancelled() =>
+            {
+                let docs = host.docs.into_inner()?;
+                if invalid_wait && carries_park_metadata {
+                    // A rejected park cannot commit the effects staged for that park.
+                    docs.discard_staged();
+                    let progress = host
+                        .progress
+                        .into_inner()
+                        .map_err(|error| error.to_string())?
+                        .replacement;
+                    let step = self.host_result_checkpoint_for_phase(
+                        args,
+                        "invalid_park",
+                        &reason,
+                        Some(
+                            host.parked_metadata
+                                .merge(ReportedMetadata::from_report(&progress))?,
+                        ),
+                    )?;
+                    let Step::Continue(checkpoint) = &step else {
+                        return Err("invalid after checkpoint step".into());
+                    };
+                    docs.stage_checkpointable_durable_result(intent, checkpoint)?;
+                    return Ok(step);
+                }
+                // The tool reached intent. Retain its subject with the failure.
+                self.stage_nested_subject(task, docs, &args, admission, cancellation);
+                return Ok(Step::Fail(reason));
+            }
+            step => step?,
         };
         let docs = host.docs.into_inner()?;
         if matches!(step, Step::Succeed(_)) && args.is_object() {
@@ -4638,6 +5472,236 @@ impl Handler for Executor {
 #[cfg(test)]
 mod evidence_tests {
     use super::*;
+
+    #[test]
+    fn combined_progress_keeps_latest_details_and_clips_to_the_existing_byte_limit() {
+        use crate::runtime::{DiagnosticSeverity, ToolDiagnostic};
+
+        let diagnostic = |code: &str| ToolDiagnostic {
+            severity: DiagnosticSeverity::Warn,
+            code: Some(code.into()),
+            message: "x".repeat(4096),
+        };
+        let parked = DurableToolProgress {
+            diagnostics: vec![diagnostic("oldest"), diagnostic("recent_park")],
+            ..Default::default()
+        };
+        let woken = DurableToolProgress {
+            details: Some(serde_json::json!("y".repeat(23 * 1024))),
+            diagnostics: vec![diagnostic("wake")],
+            ..Default::default()
+        };
+        for report in [&parked, &woken] {
+            let encoded = serde_json::to_vec(report).unwrap();
+            validate_durable_progress(report, encoded.len()).unwrap();
+        }
+
+        let retained = ReportedMetadata::from_report(&parked)
+            .merge(ReportedMetadata::from_report(&woken))
+            .unwrap();
+        retained.validate().unwrap();
+        assert_eq!(retained.details, woken.details);
+        assert!(retained.diagnostics_truncated);
+        assert_eq!(
+            retained.diagnostics,
+            vec![diagnostic("recent_park"), diagnostic("wake")]
+        );
+    }
+
+    #[test]
+    fn legacy_silent_repark_recovers_only_progress_linked_by_retained_intents_and_results() {
+        exercise_legacy_silent_repark(true);
+    }
+
+    #[test]
+    fn unlinked_v1_silent_repark_recovers_progress_from_the_original_park_commit() {
+        exercise_legacy_silent_repark(false);
+    }
+
+    fn exercise_legacy_silent_repark(linked: bool) {
+        use crate::async_task_tool::durable_progress_key;
+        use crate::runtime::{DiagnosticSeverity, ToolDiagnostic};
+        use crate::task::{RegistryWake, TaskOwner};
+        use crate::task_store::{TaskStore, key};
+        use durable_store::{Mutation, Store};
+        use serde_json::json;
+        use uuid::Uuid;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("tasks");
+        let store = Store::open(&path).unwrap();
+        let id = Uuid::new_v4();
+        let observed = Uuid::new_v4();
+        let arguments = json!({"path": "fixture/file"});
+        let mut task = Task::new(
+            id,
+            TaskOwner::Task(Uuid::new_v4()),
+            Checkpoint {
+                phase: "replay-safe-async-prepared".into(),
+                data: json!({"version": 1, "arguments": arguments}),
+            },
+            3,
+        )
+        .unwrap()
+        .registered("fixture".into(), true)
+        .into_task_tool();
+        let put = |key, value| Mutation::Put { key, value };
+        let report = DurableToolProgress {
+            details: Some(json!({"stage": "before first park"})),
+            diagnostics: vec![ToolDiagnostic {
+                severity: DiagnosticSeverity::Warn,
+                code: Some("earlier".into()),
+                message: "reported before the first park".into(),
+            }],
+            ..Default::default()
+        };
+        let persisted = |task: &Task, old_schema: bool| {
+            let mut value = serde_json::to_value(task).unwrap();
+            if old_schema {
+                // The old reservation cleared retired_attempt_id without
+                // copying it to a waking_park_attempt field.
+                value.as_object_mut().unwrap().remove("waking_park_attempt");
+            }
+            serde_json::to_vec(&value).unwrap()
+        };
+        let park_without_result = if linked {
+            "silent repark"
+        } else {
+            "first park"
+        };
+        let mut missing_result_key = Vec::new();
+        for checkpoint in ["first park", "silent repark"] {
+            let attempt = Uuid::new_v4();
+            task.start_attempt(attempt).unwrap();
+            let running = task.clone();
+            store
+                .commit(&[], &[put(key(id), persisted(&running, !linked))])
+                .unwrap();
+            let mut intent_key =
+                format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
+            store
+                .commit(
+                    &[],
+                    &[put(intent_key.clone(), persisted(&running, !linked))],
+                )
+                .unwrap();
+            if checkpoint == "first park" {
+                store
+                    .commit(
+                        &[],
+                        &[put(
+                            durable_progress_key(id, attempt),
+                            serde_json::to_vec(&report).unwrap(),
+                        )],
+                    )
+                    .unwrap();
+            } else {
+                // The latest row for this task can belong to an interrupted
+                // attempt. It is not the silent park's report.
+                let unrelated = DurableToolProgress {
+                    details: Some(json!("unrelated execution")),
+                    ..Default::default()
+                };
+                store
+                    .commit(
+                        &[],
+                        &[put(
+                            durable_progress_key(id, Uuid::new_v4()),
+                            serde_json::to_vec(&unrelated).unwrap(),
+                        )],
+                    )
+                    .unwrap();
+            }
+
+            let legacy = if checkpoint == "first park" || !linked {
+                json!({"version": 1, "arguments": arguments, "checkpoint": checkpoint})
+            } else {
+                json!({
+                    "version": 2,
+                    "arguments": arguments,
+                    "checkpoint": checkpoint,
+                    "park_attempt": attempt,
+                })
+            };
+            task.advance(Checkpoint {
+                phase: "replay-safe-async-wait".into(),
+                data: legacy,
+            })
+            .unwrap();
+            task.wait(WaitFor::RegistryChange {
+                observed,
+                until_millis: 100,
+            })
+            .unwrap();
+            task.record_completed_attempt(&running).unwrap();
+            let result = DurableToolStep::Park {
+                checkpoint: json!(checkpoint),
+                wait: DurableWait::RegistryChange {
+                    observed,
+                    until_millis: 100,
+                },
+            };
+            intent_key.extend_from_slice(b"/result");
+            store
+                .commit(
+                    &[],
+                    &[
+                        put(key(id), persisted(&task, !linked)),
+                        put(intent_key.clone(), serde_json::to_vec(&result).unwrap()),
+                    ],
+                )
+                .unwrap();
+            if checkpoint == park_without_result {
+                missing_result_key = intent_key;
+            }
+            if checkpoint == "first park" {
+                task.wake().unwrap();
+                task.set_registry_wake(RegistryWake::Published);
+                store
+                    .commit(&[], &[put(key(id), persisted(&task, !linked))])
+                    .unwrap();
+            }
+        }
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        let mut task = TaskStore::new(&store).load(id).unwrap().unwrap().task;
+        task.wake().unwrap();
+        task.set_registry_wake(RegistryWake::Published);
+        store
+            .commit(&[], &[put(key(id), persisted(&task, false))])
+            .unwrap();
+        let attempt = Uuid::new_v4();
+        task.start_attempt(attempt).unwrap();
+        store
+            .commit(&[], &[put(key(id), persisted(&task, false))])
+            .unwrap();
+        let wake_key = format!("durable/replay-safe-async/{id}/{attempt}/intent").into_bytes();
+        store
+            .commit(&[], &[put(wake_key.clone(), persisted(&task, false))])
+            .unwrap();
+
+        let recovered = legacy_park_metadata(&store, &task, &wake_key).unwrap();
+        assert_eq!(recovered.details, report.details);
+        assert_eq!(recovered.diagnostics, report.diagnostics);
+        assert!(!recovered.diagnostics_truncated);
+
+        // The earlier report still exists, but part of its park evidence
+        // is missing. The unrelated report must remain excluded.
+        store
+            .commit(
+                &[],
+                &[Mutation::Delete {
+                    key: missing_result_key,
+                }],
+            )
+            .unwrap();
+        assert!(
+            legacy_park_metadata(&store, &task, &wake_key)
+                .unwrap()
+                .is_empty()
+        );
+    }
     #[test]
     fn park_cancel_rejects_persisted_registry_wake_after_abort() {
         use crate::task::{RegistryWake, TaskOwner};
@@ -4680,6 +5744,7 @@ mod evidence_tests {
                     arguments: argument,
                     checkpoint,
                     park_attempt: Some(park_attempt),
+                    reported_metadata: None,
                 })
                 .unwrap(),
             })
@@ -4752,7 +5817,9 @@ mod evidence_tests {
                 arguments: serde_json::json!({}),
                 outcome: Some(outcome),
                 host_error: host_error.map(str::to_owned),
+                invalid_execution_park: false,
                 diagnostics: Vec::new(),
+                invalid_park_progress: None,
             })
             .unwrap()
         };

@@ -1,9 +1,10 @@
 use crate::runtime::time as platform_time;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{
     Arc, RwLock,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Duration;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -501,9 +502,13 @@ where
         ),
     }
     tokio::pin!(future);
+    let live_model = session.live_model.clone();
     'callback: loop {
         tokio::select! {
             biased;
+            control = crate::LiveModelControl::ready(live_model.as_ref()) => {
+                control.commit_pending(session, observer);
+            }
             result = &mut future => break Ok(result),
             request = async {
                 tokio::select! {
@@ -696,6 +701,146 @@ pub enum ToolExecution {
     ExternalJob,
 }
 
+/// A specific discovery attempt that can add tools during a script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingToolNamespace {
+    pub name: String,
+    pub aliases: Vec<String>,
+    attempt: Uuid,
+}
+
+impl PendingToolNamespace {
+    pub fn new(name: String, aliases: Vec<String>) -> Self {
+        Self {
+            name,
+            aliases,
+            attempt: Uuid::new_v4(),
+        }
+    }
+}
+
+/// The callable declarations published for one namespace.
+#[derive(Clone, Debug, Default)]
+pub struct ScriptToolCatalog {
+    pub tools: Vec<ToolSpec>,
+    pub output_schemas: BTreeMap<String, Arc<Value>>,
+    /// Exact registered aliases whose shortened names omit the namespace prefix.
+    pub detached_names: BTreeSet<String>,
+    /// Registered names mapped to their original declarations when renamed at registration.
+    /// Used for exact scoped matches and to detect unresolved flat-name collisions.
+    pub pre_registration_names: BTreeMap<String, String>,
+    /// Additional terms for ranked search. These are never callable aliases.
+    pub search_names: BTreeMap<String, String>,
+}
+
+/// Resolve a member within an already selected script tool namespace.
+#[doc(hidden)]
+pub fn resolve_script_tool_member<'a, T>(
+    owner: &str,
+    member: &str,
+    tools: impl Iterator<Item = (&'a str, Option<&'a str>, T)> + Clone,
+) -> ExtensionResult<Option<T>> {
+    let prefix = format!("{owner}__");
+    let exact = tools
+        .clone()
+        .find(|(name, _, _)| name.strip_prefix(&prefix).unwrap_or(name) == member);
+    if let Some((_, _, tool)) = exact {
+        return Ok(Some(tool));
+    }
+    let ambiguous = || format!("ambiguous tool {prefix}{member}");
+    let mut original = tools
+        .clone()
+        .filter(|(_, name, _)| name.and_then(|name| name.strip_prefix(&prefix)) == Some(member));
+    if let Some((name, _, tool)) = original.next() {
+        if original.any(|(other, _, _)| other != name) {
+            return Err(ambiguous());
+        }
+        return Ok(Some(tool));
+    }
+
+    let comparable = |name: &str| {
+        name.to_lowercase()
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+    };
+    let mut selected = tools
+        .filter_map(|(registered, _, tool)| {
+            Some((registered.strip_prefix(&prefix)?, registered, tool))
+        })
+        .collect::<Vec<_>>();
+    let mut rest = member;
+    // A known child namespace takes precedence over a collapsed loose spelling.
+    while let Some((part, tail)) = rest.split_once("__") {
+        let wanted = comparable(part);
+        let parents = selected
+            .iter()
+            .filter_map(|(name, _, _)| name.split_once("__").map(|(parent, _)| parent));
+        let parent = if parents.clone().any(|parent| parent == part) {
+            part
+        } else {
+            let mut matching = parents.filter(|parent| comparable(parent) == wanted);
+            let Some(first) = matching.next() else { break };
+            if matching.any(|parent| parent != first) {
+                return Err(ambiguous());
+            }
+            first
+        };
+        selected.retain_mut(|(name, _, _)| {
+            if let Some((prefix, suffix)) = name.split_once("__")
+                && prefix == parent
+            {
+                *name = suffix;
+                true
+            } else {
+                false
+            }
+        });
+        rest = tail;
+        if let Some(index) = selected.iter().position(|(name, _, _)| *name == rest) {
+            return Ok(Some(selected.swap_remove(index).2));
+        }
+    }
+    let wanted = comparable(rest);
+    let mut folded = selected
+        .into_iter()
+        .filter(|(name, _, _)| comparable(name) == wanted);
+    let Some((_, registered, tool)) = folded.next() else {
+        return Ok(None);
+    };
+    if folded.any(|(_, other, _)| other != registered) {
+        return Err(ambiguous());
+    }
+    Ok(Some(tool))
+}
+
+#[doc(hidden)]
+pub const MAX_NESTED_ARGUMENT_BYTES: usize = 1024 * 1024;
+pub(crate) const NESTED_ARGUMENT_SIZE_ERROR: &str = "nested tool arguments exceed size limit";
+
+pub(crate) fn nested_tool_arguments_exceed_limit(arguments: &Value) -> bool {
+    serde_json::to_writer(JsonSizeLimit(MAX_NESTED_ARGUMENT_BYTES), arguments).is_err()
+}
+
+pub(crate) struct JsonSizeLimit(pub(crate) usize);
+impl std::io::Write for JsonSizeLimit {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(bytes.len())
+            .ok_or(std::io::ErrorKind::WriteZero)?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub type PendingToolResolution<'a> =
+    futures_util::future::BoxFuture<'a, ExtensionResult<(&'a PendingToolNamespace, &'a str)>>;
+
 /// Internal model tool invoked by the Code Mode model API.
 #[doc(hidden)]
 pub const CODE_MODE_MODEL_OPERATION: &str = "pi_model_operation";
@@ -879,6 +1024,79 @@ pub trait ToolHost: Send + Sync {
     }
     /// Registered script tool names mapped to their namespaces (e.g. `mcp__docs`).
     fn script_tool_namespaces(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+    /// Discovery attempts available to this script, captured at its start.
+    fn pending_tool_namespaces(&self) -> Vec<PendingToolNamespace> {
+        Vec::new()
+    }
+    /// Published MCP names withdrawn from live scripts by the current selection.
+    fn withdrawn_script_mcp_tools(&self) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+    /// Read an attempt's published tools without waiting. An empty catalog is
+    /// a settled namespace with no callable tools.
+    fn ready_tool_namespace(
+        &self,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ScriptToolCatalog>> {
+        Ok(None)
+    }
+    /// Wait for the named attempt and return its published declarations.
+    async fn wait_for_tool_namespace(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _cancellation: CancellationToken,
+    ) -> ExtensionResult<ScriptToolCatalog> {
+        Err("pending tool namespaces are unavailable".into())
+    }
+    /// Wait for the named attempt and dispatch a member through the normal
+    /// nested tool path. Pass a member without the namespace separator, or an
+    /// exact shortened alias returned in that attempt's catalog.
+    async fn call_pending_tool(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _member: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("pending tool namespaces are unavailable".into())
+    }
+    /// Dispatch a full published name from the given attempt's current catalog.
+    /// The host must check exact spelling and ownership in the dispatch registry.
+    #[doc(hidden)]
+    async fn call_pending_tool_exact(
+        &self,
+        _namespace: &PendingToolNamespace,
+        _name: &str,
+        _arguments: Value,
+        _cancellation: CancellationToken,
+    ) -> Outcome {
+        Outcome::Skipped("exact pending tool dispatch is unavailable".into())
+    }
+    /// Resolve a namespace and a full published name before exact dispatch.
+    /// Hosts with a shared attempt budget must admit the call once before polling.
+    #[doc(hidden)]
+    async fn call_pending_tool_with_resolution<'a>(
+        &self,
+        arguments: Value,
+        cancellation: CancellationToken,
+        resolve: PendingToolResolution<'a>,
+    ) -> Outcome {
+        if nested_tool_arguments_exceed_limit(&arguments) {
+            return Outcome::Skipped(NESTED_ARGUMENT_SIZE_ERROR.into());
+        }
+        match resolve.await {
+            Ok((namespace, name)) => {
+                self.call_pending_tool_exact(namespace, name, arguments, cancellation)
+                    .await
+            }
+            Err(error) => Outcome::Skipped(error),
+        }
+    }
+    /// Names before registration collision handling, keyed by the published names.
+    #[doc(hidden)]
+    fn script_tool_pre_registration_names(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
     /// Original tool names for search, keyed by the published names exposed to scripts.
@@ -1084,6 +1302,15 @@ pub trait ToolHost: Send + Sync {
     }
 }
 
+/// The native tool loadout at the time of a missing direct call.
+pub struct ToolLoadout<'a> {
+    /// Effective declarations from the committed tool selection and the request.
+    /// This can include tools activated after the model request was sent.
+    pub declared: &'a HashSet<String>,
+    /// Tools available to the native nested tool host, before tool-specific restrictions.
+    pub callable: &'a [ToolSpec],
+}
+
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
@@ -1104,6 +1331,11 @@ pub trait Tool: Send + Sync {
     fn script_tool_namespace(&self) -> Option<String> {
         None
     }
+    /// The namespace-local declaration before a registered name was assigned.
+    #[doc(hidden)]
+    fn script_pre_registration_name(&self) -> Option<&str> {
+        None
+    }
     /// Original name to index when the public tool name had to be shortened.
     fn script_tool_original_name(&self) -> Option<String> {
         None
@@ -1117,10 +1349,21 @@ pub trait Tool: Send + Sync {
     fn is_model_declarable(&self) -> bool {
         true
     }
+    /// Optionally explain a missing direct model call while this tool is in the effective declaration set.
+    /// The first answer in tool-name order replaces the default diagnostic.
+    /// This callback does not authorize or dispatch the missing call.
+    fn direct_call_error(&self, _name: &str, _loadout: &ToolLoadout<'_>) -> Option<String> {
+        None
+    }
     /// Whether this tool's input schema comes from an MCP tool declaration.
     fn is_mcp_tool(&self) -> bool {
         false
     }
+    /// Whether this tool resolves pending namespaces through its ToolHost.
+    fn resolves_pending_tool_namespaces(&self) -> bool {
+        false
+    }
+
     /// Whether this registered implementation is the MCP resource-read adapter.
     #[doc(hidden)]
     fn is_mcp_resource_reader(&self) -> bool {
@@ -2563,6 +2806,50 @@ pub trait Extension: Send + Sync {
         self.before_request(request, purpose, state).await
     }
 
+    /// Names whose presence before this extension's request hook can affect its
+    /// declaration projection, including names added by earlier request hooks.
+    fn tool_declaration_inputs(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Apply a pure change to the effective tool declarations using committed state.
+    /// Missing-call diagnostics run these projections in registration order, without
+    /// running request hooks. Share this projection with the request hook when the
+    /// declaration change also applies to requests.
+    fn update_tool_declarations(
+        &self,
+        _tools: &mut Vec<ToolSpec>,
+        _state: Option<&ExtensionState>,
+    ) -> ExtensionResult<()> {
+        Ok(())
+    }
+
+    /// Apply the projection for diagnostics. The request inputs contain the opted-in
+    /// names seen before this extension's original request hook ran. An empty
+    /// set means none were present. A missing entry means no inputs were recorded.
+    /// If a projection fails, the call receives the standard unavailable result.
+    /// A panic also emits an extension error.
+    fn update_tool_declarations_with_request_inputs(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        state: Option<&ExtensionState>,
+        _request_inputs: Option<&BTreeSet<String>>,
+    ) -> ExtensionResult<()> {
+        self.update_tool_declarations(tools, state)
+    }
+
+    /// Project declarations for diagnostics when tools can arrive after the request.
+    /// The default runs the same projection as a diagnostic without arrivals.
+    fn update_tool_declarations_with_publications(
+        &self,
+        tools: &mut Vec<ToolSpec>,
+        state: Option<&ExtensionState>,
+        request_inputs: Option<&BTreeSet<String>>,
+        _published: &PublishedScriptLoadout,
+    ) -> ExtensionResult<()> {
+        self.update_tool_declarations_with_request_inputs(tools, state, request_inputs)
+    }
+
     /// Opt in to transforming the complete message list after context hooks.
     fn handles_context_with_system(&self) -> bool {
         false
@@ -2892,15 +3179,104 @@ pub struct RegistryUpdate {
     pub system_prompt: Option<String>,
 }
 
+/// A published namespace projected onto the caller's registry.
+pub struct ResolvedToolNamespace {
+    pub registry: Registry,
+    pub extension_id: String,
+}
+
+/// An MCP tool published to scripts after the direct dispatch snapshot.
+pub struct PublishedScriptTool {
+    pub spec: ToolSpec,
+    pub model_declarable: bool,
+    /// Selected for direct declaration before applying the request projections.
+    pub model_selected: bool,
+}
+
+/// Published tools and the subset eligible for the tool-search declaration projection.
+#[derive(Default)]
+pub struct PublishedScriptLoadout {
+    /// Published tools keyed by their registered name.
+    pub tools: BTreeMap<String, PublishedScriptTool>,
+    /// Published names in tool-search catalog order.
+    pub searchable: Vec<String>,
+}
+
 /// Refresh runtime tool definitions at model-request boundaries.
 #[async_trait::async_trait]
 pub trait RegistryRefresher: Send + Sync {
     async fn refresh(&self, current: &Registry) -> Result<Option<RegistryUpdate>>;
 
+    fn pending_tool_namespaces(
+        &self,
+        _current: &Registry,
+        _caller: &str,
+    ) -> Vec<PendingToolNamespace> {
+        Vec::new()
+    }
+
+    /// Read tools already published to scripts for missing direct call diagnostics.
+    /// This must not wait for a connection, publish pending tools, or change the registry.
+    fn published_script_tools(&self, _current: &Registry) -> Vec<PublishedScriptTool> {
+        Vec::new()
+    }
+
+    /// Read the diagnostic loadout from one publication snapshot without refreshing.
+    fn published_script_loadout(&self, current: &Registry) -> PublishedScriptLoadout {
+        PublishedScriptLoadout {
+            tools: self
+                .published_script_tools(current)
+                .into_iter()
+                .map(|tool| (tool.spec.name.clone(), tool))
+                .collect(),
+            searchable: Vec::new(),
+        }
+    }
+
+    /// Published names removed by live MCP selection, including from older request snapshots.
+    fn withdrawn_script_mcp_tools(&self, _current: &Registry) -> BTreeSet<String> {
+        BTreeSet::new()
+    }
+
+    fn ready_tool_namespace(
+        &self,
+        _current: &Registry,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<Option<ResolvedToolNamespace>> {
+        Ok(None)
+    }
+
+    async fn wait_for_tool_namespace(
+        &self,
+        _current: &Registry,
+        _namespace: &PendingToolNamespace,
+    ) -> ExtensionResult<ResolvedToolNamespace> {
+        Err("pending tool namespaces are unavailable".into())
+    }
+
     /// Refresh before executing calls from a model reply.
     /// A host can retire obsolete tools while preserving the request's tool identities.
     async fn refresh_for_dispatch(&self, current: &Registry) -> Result<Option<RegistryUpdate>> {
         self.refresh(current).await
+    }
+
+    /// Prepare or wait for optional discovery before the model catalog refresh.
+    async fn wait_for_model(&self, _budget: Duration) {}
+
+    /// Whether this call needs a new catalog at its position in the tool turn.
+    fn refreshes_before_call(&self, _current: &Registry, _name: &str) -> bool {
+        false
+    }
+
+    /// Refresh using the arguments that will actually reach the tool.
+    async fn refresh_before_call(
+        &self,
+        _current: &Registry,
+        _name: &str,
+        _arguments: &Value,
+        _budget: Duration,
+    ) -> Result<Option<RegistryUpdate>> {
+        Ok(None)
     }
 }
 
@@ -2912,6 +3288,18 @@ pub trait AuthorizedToolPreview: Send + Sync {
     /// Hosts can use a lighter presentation for calls within a parent's execution deadline.
     async fn preview_nested(&self, owner: &str, name: &str, args: &Value, context: &ToolContext) {
         self.preview(owner, name, args, context).await;
+    }
+}
+
+/// Notifications for live MCP declaration changes.
+#[doc(hidden)]
+pub struct McpRegistrationChanges(tokio::sync::watch::Receiver<()>);
+
+impl McpRegistrationChanges {
+    /// Wait for a change, returning false if the registry runtime closed.
+    /// Cancelling this wait leaves any unseen change available to the next wait.
+    pub async fn changed(&mut self) -> bool {
+        self.0.changed().await.is_ok()
     }
 }
 
@@ -3012,6 +3400,18 @@ impl Registry {
     /// MCP server declarations in registration order.
     pub fn registered_mcp_servers(&self) -> Vec<crate::RegisteredMcpServer> {
         self.mcp_servers.snapshot()
+    }
+
+    /// Watch changes to the live MCP server declarations on this registry.
+    ///
+    /// ```compile_fail
+    /// let registry = pi_rs_core::Registry::default();
+    /// let changes = registry.subscribe_mcp_registration_changes();
+    /// let _guard = changes.borrow();
+    /// ```
+    #[doc(hidden)]
+    pub fn subscribe_mcp_registration_changes(&self) -> McpRegistrationChanges {
+        McpRegistrationChanges(self.mcp_servers.subscribe_registration_changes())
     }
 
     pub(crate) fn isolate_mcp_runtime(&mut self) {
@@ -4209,9 +4609,41 @@ impl Registry {
         }
     }
 
+    pub(crate) fn refresher(&self) -> Option<&Arc<dyn RegistryRefresher>> {
+        self.refresher.as_ref()
+    }
+
+    pub(crate) async fn wait_for_model(&self, budget: Duration) {
+        if let Some(refresher) = &self.refresher {
+            refresher.wait_for_model(budget).await;
+        }
+    }
+
     pub(crate) async fn refreshed_for_dispatch(&self) -> Result<Option<RegistryUpdate>> {
         match &self.refresher {
             Some(refresher) => refresher.refresh_for_dispatch(self).await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn refreshes_before_call(&self, name: &str) -> bool {
+        self.refresher
+            .as_ref()
+            .is_some_and(|refresher| refresher.refreshes_before_call(self, name))
+    }
+
+    pub(crate) async fn refreshed_before_call(
+        &self,
+        name: &str,
+        arguments: &Value,
+        budget: Duration,
+    ) -> Result<Option<RegistryUpdate>> {
+        match &self.refresher {
+            Some(refresher) => {
+                refresher
+                    .refresh_before_call(self, name, arguments, budget)
+                    .await
+            }
             None => Ok(None),
         }
     }
@@ -4532,6 +4964,18 @@ impl Registry {
             .collect()
     }
 
+    pub(crate) fn script_tool_pre_registration_names(&self) -> BTreeMap<String, String> {
+        self.tool_snapshot()
+            .iter()
+            .filter_map(|(name, registered)| {
+                registered
+                    .tool
+                    .script_pre_registration_name()
+                    .map(|original| (name.clone(), original.to_owned()))
+            })
+            .collect()
+    }
+
     /// Return each registered tool's owner and model-advertisement status.
     /// The result is ordered by tool name and includes inactive tools.
     pub fn registered_tool_info(&self) -> Vec<RegisteredToolInfo> {
@@ -4567,9 +5011,151 @@ impl Registry {
             .is_some_and(|tool| tool.tool.reaches_tools())
     }
 
+    /// Whether the registered tool opts into namespace-by-namespace discovery.
+    pub fn tool_resolves_pending_namespaces(&self, name: &str) -> bool {
+        self.tool(name)
+            .is_some_and(|tool| tool.tool.resolves_pending_tool_namespaces())
+    }
+
     pub(crate) fn tool_is_model_declarable(&self, name: &str) -> bool {
         self.tool(name)
             .is_some_and(|tool| tool.tool.is_model_declarable())
+    }
+
+    fn withdrawn_script_mcp_tools(&self) -> BTreeSet<String> {
+        self.refresher().map_or_else(BTreeSet::new, |refresher| {
+            refresher.withdrawn_script_mcp_tools(self)
+        })
+    }
+
+    pub(crate) fn script_mcp_tool_is_withdrawn(&self, name: &str) -> bool {
+        name.starts_with("mcp__") && self.withdrawn_script_mcp_tools().contains(name)
+    }
+
+    pub(crate) fn missing_tool_error(
+        &self,
+        name: &str,
+        advertised: &HashSet<String>,
+        callable: &[ToolSpec],
+        states: &ExtensionStates,
+        request_tool_inputs: &BTreeMap<String, BTreeSet<String>>,
+        observer: &mut crate::Observer<'_>,
+    ) -> Option<String> {
+        // Codemode can publish a catalog while the turn still holds its earlier snapshots.
+        let withdrawn = self.withdrawn_script_mcp_tools();
+        if withdrawn.contains(name) {
+            return None;
+        }
+
+        let tools = self.tool_snapshot();
+        let mut published = self
+            .refresher()
+            .map_or_else(PublishedScriptLoadout::default, |refresher| {
+                refresher.published_script_loadout(self)
+            });
+        published
+            .tools
+            .retain(|name, _| !tools.contains_key(name) && !withdrawn.contains(name));
+        published
+            .searchable
+            .retain(|name| published.tools.contains_key(name));
+        let mut projected: Vec<_> = tools
+            .iter()
+            .filter(|(name, tool)| !withdrawn.contains(*name) && self.tool_is_active(name, tool))
+            .map(|(_, tool)| tool.spec.clone())
+            .chain(
+                published
+                    .tools
+                    .values()
+                    .filter(|tool| tool.model_selected)
+                    .map(|tool| tool.spec.clone()),
+            )
+            .collect();
+        if !published.tools.is_empty() {
+            projected.sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        for extension in &self.extensions {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                extension.update_tool_declarations_with_publications(
+                    &mut projected,
+                    states.get(extension.id()),
+                    request_tool_inputs.get(extension.id()),
+                    &published,
+                )
+            }));
+            match result {
+                Ok(result) => result.ok()?,
+                Err(payload) => {
+                    let message = payload
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| payload.downcast_ref::<&str>().copied())
+                        .unwrap_or("tool declaration projection panicked");
+                    observer(crate::Notification::ExtensionLifecycleError {
+                        extension: extension.id(),
+                        event: "update_tool_declarations_with_request_inputs",
+                        message,
+                    });
+                    return None;
+                }
+            }
+        }
+        // Keep declarations added to the actual request by SDK request hooks.
+        // Request-level removals do not change the committed tool selection.
+        let declared = projected
+            .into_iter()
+            .map(|spec| spec.name)
+            .chain(advertised.iter().cloned())
+            .filter(|name| !withdrawn.contains(name))
+            .filter(|name| {
+                tools
+                    .get(name)
+                    .is_some_and(|tool| tool.tool.is_model_declarable())
+                    || published
+                        .tools
+                        .get(name)
+                        .is_some_and(|tool| tool.model_declarable)
+            })
+            .collect();
+        let live_callable;
+        let callable = if withdrawn.is_empty() && published.tools.is_empty() {
+            callable
+        } else {
+            live_callable = callable
+                .iter()
+                .filter(|tool| !withdrawn.contains(&tool.name))
+                .chain(published.tools.values().map(|tool| &tool.spec))
+                .cloned()
+                .collect::<Vec<_>>();
+            live_callable.as_slice()
+        };
+        let loadout = ToolLoadout {
+            declared: &declared,
+            callable,
+        };
+        tools
+            .iter()
+            .filter(|(name, _)| declared.contains(*name))
+            .find_map(|(_, tool)| {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    tool.tool.direct_call_error(name, &loadout)
+                })) {
+                    Ok(advice) => advice,
+                    Err(payload) => {
+                        let message = payload
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| payload.downcast_ref::<&str>().copied())
+                            .unwrap_or("tool diagnostic callback panicked");
+                        observer(crate::Notification::ExtensionLifecycleError {
+                            extension: &tool.owner,
+                            event: "direct_call_error",
+                            message,
+                        });
+                        None
+                    }
+                }
+            })
     }
 
     fn tool_info(&self, name: &str, tool: &RegisteredTool) -> RegisteredToolInfo {

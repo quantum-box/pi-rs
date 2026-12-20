@@ -5,11 +5,13 @@ use pi_rs::{
     CancellationToken, Error, ExtensionUi, Result, UiComponentAction, UiComponentSpan, UiRequest,
     UiResponse,
 };
-use pi_rs_workbench::mcp::{McpExtension, ServerConfig};
+use pi_rs_workbench::mcp::{McpExtension, McpStartupConnection, ServerConfig};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Clone, Subcommand)]
 pub enum McpCommand {
@@ -544,11 +546,224 @@ pub fn auto_enable_codemode(args: &Cli) -> Result<bool> {
 #[derive(Default)]
 pub(super) struct Discovery {
     pub connected: Vec<Arc<McpExtension>>,
+    pub background: BTreeMap<String, BackgroundDiscovery>,
     pub sign_in: Vec<PendingSignIn>,
     pub skipped_disabled: BTreeSet<String>,
     pub inspection: Vec<Inspection>,
     pub configured_namespaces: BTreeSet<String>,
     failed: bool,
+}
+
+pub(super) const STARTUP_WAIT_LIMIT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct StartupExposure {
+    pub direct: bool,
+    pub codemode: bool,
+    pub deferred: bool,
+}
+
+impl StartupExposure {
+    pub fn from_config(config: &ServerConfig) -> Self {
+        let mut exposure = Self::default();
+        for value in std::iter::once(config.exposure.as_deref().unwrap_or("codemode"))
+            .chain(config.tool_exposure.values().map(String::as_str))
+        {
+            match value {
+                "codemode" | "codemode-deferred" => exposure.codemode = true,
+                "deferred" => exposure.deferred = true,
+                "hidden" | "off" => {}
+                _ => exposure.direct = true,
+            }
+        }
+        exposure
+    }
+}
+
+pub(super) type BackgroundResult = std::result::Result<Arc<McpExtension>, Arc<Error>>;
+
+pub(super) struct BackgroundDiscovery {
+    pub namespace: pi_rs::PendingToolNamespace,
+    pub config: ServerConfig,
+    // A declared server can be replaced while this attempt is still running.
+    pub(super) declaration: Option<Value>,
+    pub(super) reconnecting: bool,
+    exposure_override: Option<String>,
+    outcome: tokio::sync::watch::Receiver<Option<BackgroundResult>>,
+    cancel: CancellationToken,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl BackgroundDiscovery {
+    fn start(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        interactive: bool,
+        wait_for_close: impl Future<Output = Result<()>> + Send + 'static,
+    ) -> Self {
+        let task_config = config.clone();
+        Self::spawn(name.clone(), config, false, move |startup| async move {
+            let result = async {
+                wait_for_close.await?;
+                connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
+            }
+            .await;
+            if let Err(error) = &result
+                && !matches!(error, Error::Cancelled)
+                && !(interactive && matches!(error, Error::AuthorizationRequired { .. }))
+            {
+                eprintln!("MCP {name}: {}", startup_diagnostic(&name, error));
+            }
+            result
+        })
+    }
+
+    pub(super) fn reconnect(
+        args: Cli,
+        name: String,
+        config: ServerConfig,
+        wait_for_close: impl std::future::Future<Output = Result<()>> + Send + 'static,
+    ) -> Self {
+        let task_config = config.clone();
+        Self::spawn(name.clone(), config, true, |startup| async move {
+            wait_for_close.await?;
+            connect_for_discovery(&args, &name, &task_config, None, Some(startup)).await
+        })
+    }
+
+    pub(super) fn spawn<F>(
+        name: String,
+        config: ServerConfig,
+        reconnecting: bool,
+        connect: impl FnOnce(Arc<McpStartupConnection>) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: std::future::Future<Output = Result<McpExtension>> + Send + 'static,
+    {
+        let namespace = pi_rs::PendingToolNamespace::new(
+            pi_rs_workbench::mcp::tool_namespace(&name),
+            vec![name],
+        );
+        let task_namespace = namespace.clone();
+        let (sender, outcome) = tokio::sync::watch::channel(None);
+        let cancel = CancellationToken::new();
+        let cancelled = cancel.clone();
+        let task = tokio::spawn(async move {
+            if let Some(result) = connect_until_cancelled(&cancelled, connect).await {
+                let result =
+                    result.map(|server| Arc::new(server.with_startup_namespace(task_namespace)));
+                sender.send_replace(Some(result.map_err(Arc::new)));
+            }
+        });
+        Self {
+            namespace,
+            config,
+            declaration: None,
+            reconnecting,
+            exposure_override: None,
+            outcome,
+            cancel,
+            task: Some(task),
+        }
+    }
+
+    pub fn set_exposure(&mut self, exposure: &str) {
+        self.config.exposure = Some(exposure.into());
+        self.exposure_override = Some(exposure.into());
+    }
+
+    pub fn result(&self) -> Option<BackgroundResult> {
+        let result = self.outcome.borrow().clone();
+        let result = result.or_else(|| {
+            if self.outcome.has_changed().is_ok() {
+                return None;
+            }
+            Some(self.outcome.borrow().clone().unwrap_or_else(|| {
+                Err(Arc::new(Error::Config(
+                    "MCP startup task ended unexpectedly".into(),
+                )))
+            }))
+        });
+        result.map(|result| {
+            result.map(|server| match &self.exposure_override {
+                Some(exposure) => Arc::new(server.with_exposure(exposure.clone())),
+                None => server,
+            })
+        })
+    }
+
+    pub fn readiness(&self) -> impl std::future::Future<Output = ()> + Send + use<> {
+        let mut outcome = self.outcome.clone();
+        async move {
+            let _ = outcome.wait_for(Option::is_some).await;
+        }
+    }
+
+    pub fn direct_readiness(&self) -> Option<impl std::future::Future<Output = ()> + Send + use<>> {
+        StartupExposure::from_config(&self.config)
+            .direct
+            .then(|| self.readiness())
+    }
+
+    pub(super) fn close(mut self) -> impl Future<Output = ()> + Send {
+        self.cancel.cancel();
+        let task = self.task.take().expect("MCP startup task");
+        async move {
+            let _ = task.await;
+            if let Some(Ok(server)) = self.result() {
+                server.close_unpublished().await;
+            }
+        }
+    }
+}
+
+impl Drop for BackgroundDiscovery {
+    fn drop(&mut self) {
+        if self.task.is_some() {
+            // Let the startup task run its cleanup even when its observer is
+            // dropped. Explicit shutdown still joins it in close().
+            self.cancel.cancel();
+        }
+    }
+}
+
+// Keep transport URLs, credential values and server-supplied errors out of the manager.
+pub(super) fn startup_diagnostic(name: &str, error: &Error) -> &'static str {
+    match error {
+        Error::AuthorizationRequired { .. } => "MCP server requires sign-in.",
+        Error::Io(error) => match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                "The MCP executable or working directory was not found."
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "Permission denied while starting the MCP server."
+            }
+            _ => "An I/O error occurred while connecting to the MCP server.",
+        },
+        Error::Config(message) => {
+            let prefix = format!("MCP {name} ");
+            let stage = message.strip_prefix(&prefix).unwrap_or(message);
+            if stage == "Previous MCP connection did not close in time." {
+                "Previous MCP connection did not close in time."
+            } else if stage.starts_with("initialization timed out") {
+                "MCP initialization timed out."
+            } else if stage.starts_with("initialization failed") {
+                "The MCP server could not complete initialization."
+            } else if stage.starts_with("tool discovery timed out") {
+                "MCP tool discovery timed out."
+            } else if stage.starts_with("tool discovery failed") {
+                "The MCP server did not return its tool list."
+            } else if stage.starts_with("OAuth connection failed")
+                || stage.starts_with("provider authentication failed")
+            {
+                "Authentication failed while connecting to the MCP server."
+            } else {
+                "MCP connection setup failed. Check the server configuration."
+            }
+        }
+        _ => "MCP server connection failed.",
+    }
 }
 
 #[derive(Clone)]
@@ -586,6 +801,7 @@ pub(super) async fn discover(
     report: bool,
     interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
+    foreground_extensions: &BTreeSet<&str>,
 ) -> Result<Discovery> {
     if !mcp_enabled(args)? {
         return Ok(Discovery::default());
@@ -606,11 +822,16 @@ pub(super) async fn discover(
     let mut discovery = discover_servers(
         args,
         servers,
-        report,
-        interactive,
         share_services,
         configuration_errors,
-        false,
+        DiscoveryOptions {
+            report,
+            interactive,
+            declared: false,
+            allow_background: !report && !require_complete,
+            foreground_extensions,
+        },
+        |_| std::future::ready(Ok(())),
     )
     .await?;
     discovery.configured_namespaces = configured_namespaces;
@@ -618,13 +839,18 @@ pub(super) async fn discover(
     Ok(discovery)
 }
 
-pub(super) async fn discover_registered(
+pub(super) async fn discover_registered<F>(
     args: &Cli,
     registered: &[pi_rs::RegisteredMcpServer],
     configured_namespaces: &BTreeSet<String>,
     interactive: bool,
     share_services: Option<&super::runtime::ShareServices<'_>>,
-) -> Result<Discovery> {
+    allow_background: bool,
+    wait_for_close: impl Fn(&str) -> F,
+) -> Result<Discovery>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     if !mcp_enabled(args)? {
         return Ok(Discovery::default());
     }
@@ -632,11 +858,16 @@ pub(super) async fn discover_registered(
     discover_servers(
         args,
         servers,
-        false,
-        interactive,
         share_services,
         Vec::new(),
-        true,
+        DiscoveryOptions {
+            report: false,
+            interactive,
+            declared: true,
+            allow_background: allow_background && share_services.is_none(),
+            foreground_extensions: &BTreeSet::new(),
+        },
+        wait_for_close,
     )
     .await
 }
@@ -691,15 +922,31 @@ fn uses_host_mcp_credentials(config: &Value) -> bool {
         || reference(&config["oauth"]["clientSecret"])
 }
 
-async fn discover_servers(
-    args: &Cli,
-    servers: BTreeMap<String, Value>,
+struct DiscoveryOptions<'a> {
     report: bool,
     interactive: bool,
+    declared: bool,
+    allow_background: bool,
+    foreground_extensions: &'a BTreeSet<&'a str>,
+}
+
+async fn discover_servers<F>(
+    args: &Cli,
+    servers: BTreeMap<String, Value>,
     share_services: Option<&super::runtime::ShareServices<'_>>,
     configuration_errors: Vec<String>,
-    declared: bool,
-) -> Result<Discovery> {
+    DiscoveryOptions {
+        report,
+        interactive,
+        declared,
+        allow_background,
+        foreground_extensions,
+    }: DiscoveryOptions<'_>,
+    wait_for_close: impl Fn(&str) -> F,
+) -> Result<Discovery>
+where
+    F: Future<Output = Result<()>> + Send + 'static,
+{
     let require_complete = share_services.is_some();
     if !configuration_errors.is_empty() && require_complete {
         return Err(Error::Config(format!(
@@ -740,7 +987,7 @@ async fn discover_servers(
             );
             continue;
         }
-        if !normalized.insert(normalized_name) {
+        if !normalized.insert(normalized_name.clone()) {
             failed = true;
             if report {
                 output(
@@ -751,6 +998,7 @@ async fn discover_servers(
             }
             continue;
         }
+        let declaration = (declared && allow_background).then(|| value.clone());
         let config = match serde_json::from_value::<ServerConfig>(value) {
             Ok(config) => config,
             Err(error) => {
@@ -771,9 +1019,33 @@ async fn discover_servers(
             }
             continue;
         }
+        let wait_for_close = wait_for_close(&name);
+        if allow_background {
+            let id = format!("mcp-{normalized_name}");
+            if args.disable_extension.contains(&id) {
+                discovery.skipped_disabled.insert(id);
+                continue;
+            }
+            if !foreground_extensions.contains(id.as_str()) {
+                let mut attempt = BackgroundDiscovery::start(
+                    args.clone(),
+                    name.clone(),
+                    config,
+                    interactive,
+                    wait_for_close,
+                );
+                attempt.declaration = declaration;
+                discovery.background.insert(name, attempt);
+                continue;
+            }
+        }
         let args = args.clone();
         pending.push(async move {
-            let result = connect_for_discovery(&args, &name, &config, share_services).await;
+            let result = async {
+                wait_for_close.await?;
+                connect_for_discovery(&args, &name, &config, share_services, None).await
+            }
+            .await;
             (name, config, result)
         });
     }
@@ -817,8 +1089,45 @@ async fn discover_servers(
     Ok(discovery)
 }
 
-pub(super) async fn connect(args: &Cli, name: &str, server: &ServerConfig) -> Result<McpExtension> {
-    connect_for_discovery(args, name, server, None).await
+pub(super) async fn connect(
+    args: &Cli,
+    name: &str,
+    server: &ServerConfig,
+    cancel: &CancellationToken,
+) -> Result<McpExtension> {
+    connect_until_cancelled(cancel, |startup| {
+        connect_for_discovery(args, name, server, None, Some(startup))
+    })
+    .await
+    .unwrap_or(Err(Error::Cancelled))
+}
+
+async fn connect_until_cancelled<F>(
+    cancel: &CancellationToken,
+    connect: impl FnOnce(Arc<McpStartupConnection>) -> F,
+) -> Option<Result<McpExtension>>
+where
+    F: Future<Output = Result<McpExtension>>,
+{
+    let startup = Arc::new(McpStartupConnection::new(cancel.clone()));
+    let result = {
+        let mut connect = std::pin::pin!(connect(startup.clone()));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // HTTP startup handles cancellation and closes any session before returning.
+                if startup.initializing_http() {
+                    let _ = connect.await;
+                }
+                None
+            }
+            result = &mut connect => Some(result),
+        }
+    };
+    if !matches!(&result, Some(Ok(_))) {
+        startup.close().await;
+    }
+    result
 }
 
 async fn connect_for_discovery(
@@ -826,6 +1135,7 @@ async fn connect_for_discovery(
     name: &str,
     server: &ServerConfig,
     share_services: Option<&super::runtime::ShareServices<'_>>,
+    startup: Option<Arc<McpStartupConnection>>,
 ) -> Result<McpExtension> {
     use pi_rs_workbench::mcp::TokenResolver;
     let resolver: Option<TokenResolver> = server.auth.as_ref().map(|auth| {
@@ -869,13 +1179,14 @@ async fn connect_for_discovery(
             }) as futures_util::future::BoxFuture<'static, Result<Option<String>>>
         }) as TokenResolver
     });
-    McpExtension::connect_with_owned_stdio(
+    McpExtension::connect_with_startup_tracking(
         name,
         server,
         &args.workspace,
         resolver,
         Some(super::http_proxy::configured_mcp(&args.settings)?),
         share_services.map(|services| &services.processes),
+        startup,
     )
     .await
 }
@@ -1021,7 +1332,7 @@ async fn list_json(args: &Cli) -> Result<()> {
             if !enabled {
                 return (report, false);
             }
-            match connect(&args, &name, &config).await {
+            match connect(&args, &name, &config, &CancellationToken::new()).await {
                 Ok(connection) => {
                     let tools = connection.remote_tool_names();
                     report["state"] = json!("connected");
@@ -1121,6 +1432,18 @@ pub(super) struct Inspection {
 impl Inspection {
     pub(super) fn is_extension(&self) -> bool {
         self.scope == InspectionScope::Extension
+    }
+
+    pub(super) fn show_startup_status(&mut self, status: &'static str, diagnostic: Option<&str>) {
+        if self.status == "disconnected" {
+            self.status = status;
+            if let Some(diagnostic) = diagnostic {
+                if !self.description.is_empty() {
+                    self.description.push('\n');
+                }
+                self.description.push_str(diagnostic);
+            }
+        }
     }
 }
 
@@ -1483,17 +1806,26 @@ pub(super) async fn edit_manager_config(
     Ok(updated)
 }
 
-pub(super) async fn inspect_servers(
-    configured: &[Inspection],
+#[derive(Default)]
+pub(super) struct ManagerView {
+    page: usize,
+    list_order: Vec<String>,
+    server: Option<String>,
+    submenu: Option<ManagerSubmenu>,
+    dialog: Option<super::extension_ui::LiveManagerDialog>,
+}
+
+enum ManagerSubmenu {
+    Tools(usize),
+    Exposure,
+}
+
+pub(super) fn apply_connection_status(
+    entries: &mut [Inspection],
     connected: &[Arc<McpExtension>],
     pending: &BTreeMap<String, PendingSignIn>,
-    selected: Option<(&str, &str)>,
-    project_trusted: bool,
-    ui: &dyn ExtensionUi,
-    cancel: &CancellationToken,
-) -> Result<Option<ManagerRequest>> {
-    let mut entries = configured.to_vec();
-    for entry in &mut entries {
+) {
+    for entry in entries {
         if let Some(server) = connected
             .iter()
             .find(|server| server.server_name == entry.name)
@@ -1522,9 +1854,38 @@ pub(super) async fn inspect_servers(
             entry.oauth = Some(ManagerAction::SignIn);
         }
     }
+}
+
+pub(super) async fn inspect_servers(
+    view: &mut ManagerView,
+    mut entries: Vec<Inspection>,
+    selected: Option<(&str, &str)>,
+    project_trusted: bool,
+    ui: &super::extension_ui::Broker,
+    cancel: &CancellationToken,
+) -> Result<Option<ManagerRequest>> {
     // Put disconnected and invalid entries first, as the Pi manager does.
-    entries
-        .sort_by_key(|entry| !matches!(entry.status, "disconnected" | "invalid" | "needs sign-in"));
+    entries.sort_by_key(|entry| {
+        !matches!(
+            entry.status,
+            "disconnected" | "failed" | "invalid" | "needs sign-in"
+        )
+    });
+    // Keep each server on its current page until the user leaves the list.
+    if view.server.is_none() && view.dialog.is_some() {
+        let positions: BTreeMap<_, _> = view
+            .list_order
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.as_str(), index))
+            .collect();
+        entries.sort_by_key(|entry| {
+            positions
+                .get(entry.name.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+    }
     let options = entries
         .iter()
         .map(|entry| {
@@ -1545,26 +1906,42 @@ pub(super) async fn inspect_servers(
             vec!["No MCP servers configured.".into()],
             None,
             false,
+            &mut view.dialog,
             ui,
             cancel,
         )
         .await?;
         return Ok(None);
     }
-    let mut page = 0;
-    let mut resume =
-        selected.and_then(|(name, _)| entries.iter().position(|entry| entry.name == name));
+    let names: Vec<_> = entries.iter().map(|entry| entry.name.clone()).collect();
     loop {
-        let index = match resume.take() {
-            Some(index) => index,
-            None => {
-                match select_inspection("MCP servers", &options, &mut page, ui, cancel).await? {
-                    Some(index) => index,
-                    None => return Ok(None),
-                }
+        let index = if let Some(name) = &view.server
+            && let Some(index) = names.iter().position(|entry| entry == name)
+        {
+            index
+        } else {
+            if view.server.take().is_some() {
+                view.dialog = None;
+                view.submenu = None;
             }
+            view.list_order.clone_from(&names);
+            let Some(index) = select_inspection(
+                "MCP servers",
+                &options,
+                &names,
+                &mut view.page,
+                &mut view.dialog,
+                ui,
+                cancel,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            index
         };
         let entry = &entries[index];
+        view.server = Some(entry.name.clone());
         let enabled = entry
             .config
             .as_ref()
@@ -1576,7 +1953,7 @@ pub(super) async fn inspect_servers(
             format!("Tools · {}", entry.tools.len()),
         ];
         if !entry.description.is_empty() {
-            lines.push(entry.description.clone());
+            lines.extend(entry.description.lines().map(str::to_owned));
         }
         if let Some((name, message)) = selected
             && entry.name == name
@@ -1584,24 +1961,59 @@ pub(super) async fn inspect_servers(
             lines.push(message.into());
         }
         loop {
+            let config = entry.config.as_ref();
+            if let Some(submenu) = &mut view.submenu {
+                match submenu {
+                    ManagerSubmenu::Tools(page) => {
+                        let title = format!("MCP tools · {}", entry.name);
+                        let _ = select_inspection(
+                            &title,
+                            &entry.tools,
+                            &[],
+                            page,
+                            &mut view.dialog,
+                            ui,
+                            cancel,
+                        )
+                        .await?;
+                    }
+                    ManagerSubmenu::Exposure => {
+                        if let Some(config) = config
+                            && let Some(exposure) =
+                                choose_exposure(entry, &mut view.dialog, ui, cancel).await?
+                        {
+                            view.submenu = None;
+                            return Ok(Some(ManagerRequest {
+                                name: entry.name.clone(),
+                                config: config.clone(),
+                                scope: entry.scope,
+                                action: ManagerAction::SetExposure(exposure),
+                            }));
+                        }
+                    }
+                }
+                view.submenu = None;
+            }
             let action = show_inspection(
                 format!("MCP server · {}", entry.name),
                 lines.clone(),
                 Some(entry),
                 project_trusted && entry.scope == InspectionScope::Global,
+                &mut view.dialog,
                 ui,
                 cancel,
             )
             .await?;
             match (action.as_str(), entry.config.as_ref()) {
-                ("tools", _) => {
-                    let title = format!("MCP tools · {}", entry.name);
-                    let mut tool_page = 0;
-                    let _ =
-                        select_inspection(&title, &entry.tools, &mut tool_page, ui, cancel).await?;
-                }
-                ("oauth", Some(config)) => {
-                    if let Some(action) = entry.oauth {
+                ("tools", _) => view.submenu = Some(ManagerSubmenu::Tools(0)),
+                (value @ ("sign-in" | "sign-out"), Some(config)) => {
+                    if let Some(action) = entry.oauth
+                        && matches!(
+                            (value, action),
+                            ("sign-in", ManagerAction::SignIn)
+                                | ("sign-out", ManagerAction::SignOut)
+                        )
+                    {
                         return Ok(Some(ManagerRequest {
                             name: entry.name.clone(),
                             config: config.clone(),
@@ -1610,17 +2022,10 @@ pub(super) async fn inspect_servers(
                         }));
                     }
                 }
-                ("exposure", Some(config))
+                ("exposure", Some(_))
                     if enabled == Some(true) && entry.scope != InspectionScope::Extension =>
                 {
-                    if let Some(exposure) = choose_exposure(entry, ui, cancel).await? {
-                        return Ok(Some(ManagerRequest {
-                            name: entry.name.clone(),
-                            config: config.clone(),
-                            scope: entry.scope,
-                            action: ManagerAction::SetExposure(exposure),
-                        }));
-                    }
+                    view.submenu = Some(ManagerSubmenu::Exposure);
                 }
                 ("reconnect" | "toggle" | "toggle-project", Some(config))
                     if action == "reconnect" || entry.scope != InspectionScope::Extension =>
@@ -1643,12 +2048,14 @@ pub(super) async fn inspect_servers(
                 _ => break,
             }
         }
+        view.server = None;
     }
 }
 
 async fn choose_exposure(
     entry: &Inspection,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<Option<&'static str>> {
     let mut choices = [
@@ -1664,7 +2071,8 @@ async fn choose_exposure(
         format!("{name}{current} · {description}")
     });
     let title = format!("Exposure of {}", entry.name);
-    let Some(index) = select_inspection(&title, &labels, &mut 0, ui, cancel).await? else {
+    let Some(index) = select_inspection(&title, &labels, &[], &mut 0, dialog, ui, cancel).await?
+    else {
         return Ok(None);
     };
     let chosen = choices[index].0;
@@ -1676,7 +2084,8 @@ async fn show_inspection(
     lines: Vec<String>,
     entry: Option<&Inspection>,
     project_toggle: bool,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<String> {
     let mut actions = vec![UiComponentAction {
@@ -1695,20 +2104,20 @@ async fn show_inspection(
         .and_then(|entry| entry.config.as_ref())
         .map(|config| config.enabled != Some(false));
     if let Some(action) = entry.and_then(|entry| entry.oauth) {
-        let (key, label) = if matches!(action, ManagerAction::SignIn) {
-            ("i", "Sign in")
+        let (key, value, label) = if matches!(action, ManagerAction::SignIn) {
+            ("i", "sign-in", "Sign in")
         } else {
-            ("o", "Sign out")
+            ("o", "sign-out", "Sign out")
         };
         actions.push(UiComponentAction {
             key: key.into(),
-            value: "oauth".into(),
+            value: value.into(),
             label: Some(label.into()),
         });
     }
     let can_edit = entry.is_some_and(|entry| entry.scope != InspectionScope::Extension);
     if enabled == Some(true) {
-        if entry.is_some_and(|entry| entry.status != "disabled") {
+        if entry.is_some_and(|entry| !matches!(entry.status, "disabled" | "connecting")) {
             actions.push(UiComponentAction {
                 key: "r".into(),
                 value: "reconnect".into(),
@@ -1753,7 +2162,7 @@ async fn show_inspection(
         timeout: None,
     };
     let response = ui
-        .request(request, cancel.clone())
+        .manager_dialog(dialog, request, &[], cancel)
         .await
         .map_err(|error| Error::Config(format!("MCP inspector UI failed: {error}")))?;
     Ok(match response {
@@ -1765,14 +2174,17 @@ async fn show_inspection(
 async fn select_inspection(
     title: &str,
     items: &[String],
+    keys: &[String],
     page: &mut usize,
-    ui: &dyn ExtensionUi,
+    dialog: &mut Option<super::extension_ui::LiveManagerDialog>,
+    ui: &super::extension_ui::Broker,
     cancel: &CancellationToken,
 ) -> Result<Option<usize>> {
     // Leave room for both pagination actions in the native dialog.
     const PAGE_SIZE: usize = 126;
     const PREVIOUS: &str = "← Previous page";
     const NEXT: &str = "Next page →";
+    *page = (*page).min(items.len().saturating_sub(1) / PAGE_SIZE);
     loop {
         let start = *page * PAGE_SIZE;
         let end = (start + PAGE_SIZE).min(items.len());
@@ -1783,14 +2195,21 @@ async fn select_inspection(
         if end < items.len() {
             options.push(NEXT.into());
         }
+        let mut page_keys = Vec::new();
+        if !keys.is_empty() {
+            page_keys.extend_from_slice(&keys[start..end]);
+            page_keys.extend_from_slice(&options[end - start..]);
+        }
         let response = ui
-            .request(
+            .manager_dialog(
+                dialog,
                 UiRequest::Select {
                     title: title.into(),
                     options,
                     timeout: None,
                 },
-                cancel.clone(),
+                &page_keys,
+                cancel,
             )
             .await
             .map_err(|error| Error::Config(format!("MCP inspector UI failed: {error}")))?;
@@ -1798,7 +2217,8 @@ async fn select_inspection(
             UiResponse::Text(value) if value == PREVIOUS && *page > 0 => *page -= 1,
             UiResponse::Text(value) if value == NEXT && end < items.len() => *page += 1,
             UiResponse::Text(value) => {
-                return Ok(items[start..end]
+                let values = if keys.is_empty() { items } else { keys };
+                return Ok(values[start..end]
                     .iter()
                     .position(|item| item == &value)
                     .map(|index| start + index));
@@ -1814,7 +2234,7 @@ pub async fn command(args: &Cli, command: McpCommand) -> Result<()> {
             return list_json(args).await;
         }
         McpCommand::List { json: false } => {
-            let discovery = discover(args, true, false, None).await?;
+            let discovery = discover(args, true, false, None, &BTreeSet::new()).await?;
             for connection in discovery.connected {
                 connection.close().await;
             }

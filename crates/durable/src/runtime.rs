@@ -2086,7 +2086,19 @@ fn record_tool_result(
     index: usize,
     operation_id: Uuid,
     outcome: &Outcome,
+    diagnostics: Vec<ToolDiagnostic>,
+) -> Result<(), Error> {
+    record_tool_result_with_error_code(c, calls, index, operation_id, outcome, diagnostics, None)
+}
+
+fn record_tool_result_with_error_code(
+    c: &mut Conversation,
+    calls: &[ToolCall],
+    index: usize,
+    operation_id: Uuid,
+    outcome: &Outcome,
     mut diagnostics: Vec<ToolDiagnostic>,
+    error_code: Option<&str>,
 ) -> Result<(), Error> {
     let call = calls
         .get(index)
@@ -2115,11 +2127,11 @@ fn record_tool_result(
     };
     let mut derived_indices = Vec::new();
     if let Outcome::Failed(reason) | Outcome::Skipped(reason) = outcome {
-        let code = if matches!(outcome, Outcome::Skipped(_)) {
+        let code = error_code.unwrap_or(if matches!(outcome, Outcome::Skipped(_)) {
             "tool_skipped"
         } else {
             "tool_failed"
-        };
+        });
         derived_indices.push(diagnostics.len());
         diagnostics.push(ToolDiagnostic {
             severity: DiagnosticSeverity::Error,
@@ -5462,6 +5474,13 @@ fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
     format!("runtime/display-fork-origin/{child}").into_bytes()
 }
 
+#[derive(Clone, Copy)]
+enum CheckpointableAncestors<'a> {
+    Live,
+    Terminal(&'a std::collections::HashSet<Uuid>),
+    CancellationDrain,
+}
+
 pub struct Harness {
     pub(crate) owner: Arc<OwnedStore>,
     merged_source: Option<Arc<MergedSourceLease>>,
@@ -6186,12 +6205,16 @@ pub(crate) fn validate_allowed_tools(names: &Option<Vec<String>>) -> Result<(), 
     Ok(())
 }
 
+fn tool_enabled(c: &Conversation, name: &str) -> bool {
+    c.allowed_tools
+        .as_ref()
+        .is_none_or(|names| names.iter().any(|n| n == name))
+        && !c.tool_filters.excluded.iter().any(|n| n == name)
+}
+
 fn model_tool_selected(c: &Conversation, name: &str) -> bool {
     caller_allowed(c, name, true)
-        && c.allowed_tools
-            .as_ref()
-            .is_none_or(|names| names.iter().any(|n| n == name))
-        && !c.tool_filters.excluded.iter().any(|n| n == name)
+        && tool_enabled(c, name)
         && match &c.model_tools {
             Some(names) => names.iter().any(|n| n == name),
             None => {
@@ -6222,6 +6245,13 @@ pub(crate) fn default_subagent_tools(options: &Options) -> Vec<String> {
     allowed.sort();
     allowed.dedup();
     allowed
+}
+
+fn visible_code_mode_tool(name: &str) -> bool {
+    !matches!(
+        name,
+        "codemode" | "tool_search" | pi_rs_core::CODE_MODE_MODEL_OPERATION
+    )
 }
 
 impl crate::session_transaction::SessionTransaction<'_> {
@@ -8004,6 +8034,91 @@ impl Harness {
         }
         Ok(specs)
     }
+    /// Called only when preparing a model-issued call that cannot dispatch.
+    fn script_only_hint(
+        &self,
+        c: &Conversation,
+        tools: &HashMap<String, RegisteredTool>,
+        name: &str,
+    ) -> Option<String> {
+        if !visible_code_mode_tool(name)
+            || name.starts_with("pi.codemode.")
+            || (tools.contains_key(name) && model_tool_selected(c, name))
+            || !model_tool_selected(c, "codemode")
+        {
+            return None;
+        }
+
+        let codemode = &tools.get("codemode")?.tool;
+        let (advisor, callable) = if let Some(adapter) = crate::task_tool::lookup(codemode) {
+            self.validate_checkpointable_selection(c, &adapter).ok()?;
+            let advisor = adapter.code_mode_children.as_ref()?.advisor.clone();
+            let driver = self.task_driver.lock().ok()?.as_ref()?.upgrade()?;
+            // Checkpointable Code Mode dispatch uses the parent's child catalog.
+            // Conversation tool filters govern the parent and direct dispatch.
+            (advisor, driver.code_mode_script_tools(&adapter, name)?)
+        } else {
+            let target = tools.get(name)?;
+            if !caller_allowed(c, name, false)
+                || crate::tool_search::is_search(&target.tool)
+                || crate::task_tool::lookup(&target.tool).is_some()
+            {
+                return None;
+            }
+            let mut callable: Vec<_> = tools
+                .iter()
+                .filter(|(name, tool)| {
+                    caller_allowed(c, name, false) && !crate::tool_search::is_search(&tool.tool)
+                })
+                .map(|(_, tool)| tool.tool.spec())
+                .collect();
+            callable.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+            (codemode.clone(), callable)
+        };
+
+        let declared = tools
+            .keys()
+            .filter(|name| model_tool_selected(c, name))
+            .cloned()
+            .collect();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            advisor.direct_call_error(
+                name,
+                &pi_rs_core::ToolLoadout {
+                    declared: &declared,
+                    callable: &callable,
+                },
+            )
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn record_unavailable_tool(
+        &self,
+        c: &mut Conversation,
+        tools: &HashMap<String, RegisteredTool>,
+        calls: &[ToolCall],
+        index: usize,
+        operation_id: Uuid,
+    ) -> Result<(), Error> {
+        let call = calls
+            .get(index)
+            .ok_or_else(|| Error::Invalid("invalid tool result index".into()))?;
+        let hint = self.script_only_hint(c, tools, &call.name);
+        let error_code = hint.as_ref().map(|_| "tool_unavailable");
+        let reason = hint.unwrap_or_else(|| "tool unavailable".into());
+        record_tool_result_with_error_code(
+            c,
+            calls,
+            index,
+            operation_id,
+            &Outcome::Skipped(reason),
+            Vec::new(),
+            error_code,
+        )
+    }
+
     fn supports_blocks(&self, c: &Conversation) -> bool {
         c.provider_adapter
             .as_ref()
@@ -17771,7 +17886,7 @@ impl Harness {
             false,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -17802,7 +17917,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17842,7 +17957,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             Some((*conversation, edge.version)),
         )?);
         let root = tasks
@@ -17859,7 +17974,7 @@ impl Harness {
             true,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )?);
         Ok(checks)
@@ -17880,7 +17995,23 @@ impl Harness {
             registry,
             false,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
+        )
+    }
+
+    /// Versioned ownership evidence for an ordinary cancellation subject.
+    /// Allows completing ancestors that are draining cancelled children.
+    pub(crate) fn checkpointable_nested_cutoff_conversation_checks(
+        &self,
+        task: &crate::task::Task,
+        registry: &crate::task_scheduler::Registry,
+    ) -> Result<(Uuid, Vec<Check>), Error> {
+        self.checkpointable_nested_cancel_checks_inner(
+            task,
+            registry,
+            false,
+            false,
+            CheckpointableAncestors::CancellationDrain,
         )
     }
 
@@ -17897,7 +18028,7 @@ impl Harness {
             registry,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17914,13 +18045,13 @@ impl Harness {
             registry,
             true,
             false,
-            authenticated_ancestors,
+            CheckpointableAncestors::Terminal(authenticated_ancestors),
         )
     }
 
     /// Provisional binding for an interrupted running child before abort is marked.
-    /// The caller must atomically fence the original wake proof and graph abort.
-    pub(crate) fn checkpointable_nested_woken_candidate_checks(
+    /// Commit these checks with the original execution evidence and the recovery transition.
+    pub(crate) fn checkpointable_nested_running_conversation_checks(
         &self,
         task: &crate::task::Task,
         registry: &crate::task_scheduler::Registry,
@@ -17930,7 +18061,7 @@ impl Harness {
             registry,
             false,
             true,
-            &Default::default(),
+            CheckpointableAncestors::Live,
         )
     }
 
@@ -17940,7 +18071,7 @@ impl Harness {
         registry: &crate::task_scheduler::Registry,
         terminal: bool,
         candidate: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
     ) -> Result<(Uuid, Vec<Check>), Error> {
         if task.abort_requested() == candidate
             || task.state()
@@ -17979,13 +18110,7 @@ impl Harness {
         let mut checks = self.checkpointable_cancel_root_capability_checks(conversation)?;
         checks.extend(ancestry_checks);
         checks.extend(self.checkpointable_conversation_checks_inner(
-            task,
-            registry,
-            !candidate,
-            false,
-            terminal,
-            authenticated_ancestors,
-            None,
+            task, registry, !candidate, false, terminal, ancestors, None,
         )?);
         Ok((conversation, checks))
     }
@@ -18041,7 +18166,7 @@ impl Harness {
             true,
             true,
             false,
-            &Default::default(),
+            CheckpointableAncestors::Live,
             None,
         )
     }
@@ -18054,7 +18179,7 @@ impl Harness {
         cleanup: bool,
         allow_failed_root: bool,
         allow_cancelled_child: bool,
-        authenticated_ancestors: &std::collections::HashSet<Uuid>,
+        ancestors: CheckpointableAncestors<'_>,
         allowed_owned_edge: Option<(Uuid, u64)>,
     ) -> Result<Vec<Check>, Error> {
         let store = self.owner.store();
@@ -18062,6 +18187,7 @@ impl Harness {
         let mut next = task.id();
         let mut seen = std::collections::HashSet::new();
         let mut checks = Vec::new();
+        let mut aborted_tool_child = false;
         loop {
             if !seen.insert(next) {
                 return Err(Error::Invalid("checkpointable ownership cycle".into()));
@@ -18070,6 +18196,19 @@ impl Harness {
                 .load(next)
                 .map_err(|e| Error::Invalid(format!("task load: {e}")))?
                 .ok_or_else(|| Error::Invalid("checkpointable owner missing".into()))?;
+            let draining_ancestor = next != task.id()
+                && matches!(ancestors, CheckpointableAncestors::CancellationDrain)
+                && match stored.task.state() {
+                    crate::task::TaskState::CompletingFailed(_) => stored.task.abort_requested(),
+                    crate::task::TaskState::Completing(_) => {
+                        aborted_tool_child
+                            && stored.task.is_task_tool()
+                            && !stored.task.retains_task_children_on_success()
+                    }
+                    _ => false,
+                };
+            let authenticated_terminal =
+                matches!(ancestors, CheckpointableAncestors::Terminal(ids) if ids.contains(&next));
             if (next == task.id() && stored.task != *task)
                 || (!stored.task.replay_safe()
                     && !registry.is_conversation_checkpointable_task(&stored.task))
@@ -18085,10 +18224,11 @@ impl Harness {
                             stored.task.state(),
                             crate::task::TaskState::Cancelled | crate::task::TaskState::Failed(_)
                         )
-                        && authenticated_ancestors.contains(&next)))
+                        && authenticated_terminal))
                 || (stored.task.is_completing()
                     && !(stored.task.retains_task_children_on_success()
-                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_))))
+                        && matches!(stored.task.state(), crate::task::TaskState::Completing(_)))
+                    && !draining_ancestor)
                 || stored.task.is_background()
             {
                 return Err(Error::Invalid("checkpointable owner unavailable".into()));
@@ -18101,6 +18241,7 @@ impl Harness {
                 store,
                 &crate::task::TaskOwner::Task(next),
             )?);
+            aborted_tool_child = stored.task.is_task_tool() && stored.task.abort_requested();
             match stored.task.owner() {
                 crate::task::TaskOwner::Task(parent) => next = *parent,
                 crate::task::TaskOwner::Conversation(id) => {
@@ -23728,7 +23869,7 @@ impl Harness {
         }
         if matches!(expected.task.owner(), crate::task::TaskOwner::Task(_)) {
             let (conversation, ancestry_checks) =
-                self.checkpointable_nested_woken_candidate_checks(&expected.task, registry)?;
+                self.checkpointable_nested_running_conversation_checks(&expected.task, registry)?;
             // The nested binding traverses the ancestor task chain and reads
             // its conversation. Callers must fence that conversation alongside
             // the owned descendants before this graph mark may commit.
@@ -25190,12 +25331,13 @@ impl Harness {
                     serde_json::from_slice(&entry.value)?;
                 crate::task_scheduler::validate_conversation_cancel_receipt(&receipt, &claim)
                     .map_err(Error::Invalid)?;
-                if receipt.version != 2 {
+                if !receipt.matches_hook_selection(&child.task, true) {
                     return Err(Error::Invalid("cancel after result missing".into()));
                 }
                 let value = receipt
                     .after_result
-                    .ok_or_else(|| Error::Invalid("cancel after result missing".into()))?;
+                    .or(receipt.abort_result)
+                    .ok_or_else(|| Error::Invalid("cancel result missing".into()))?;
                 let crate::async_task_tool::DurableTaskResult::Rich {
                     task_content_v1: result,
                 } = serde_json::from_value(value)
@@ -28264,12 +28406,35 @@ impl Harness {
                             operation_id: Uuid::new_v4(),
                             wake: None,
                         };
-                    } else if let Some(reg) = self
-                        .resolved_tools(&c)?
-                        .get(&calls[index].name)
-                        .filter(|_| model_tool_selected(&c, &calls[index].name))
-                    {
+                    } else {
+                        let tools = self.resolved_tools(&c)?;
                         let operation_id = Uuid::new_v4();
+                        let Some(reg) = tools
+                            .get(&calls[index].name)
+                            .filter(|_| model_tool_selected(&c, &calls[index].name))
+                        else {
+                            self.record_unavailable_tool(
+                                &mut c,
+                                &tools,
+                                &calls,
+                                index,
+                                operation_id,
+                            )?;
+                            self.append_tool_with_status(
+                                &mut c,
+                                &calls,
+                                index,
+                                operation_id,
+                                "tool unavailable".into(),
+                            )?;
+                            c.phase = Phase::Tools {
+                                turns,
+                                calls,
+                                index: index + 1,
+                            };
+                            self.save(&c, Expected::Version(version))?;
+                            continue;
+                        };
                         if reg.replay == ReplayPolicy::Unsafe
                             && !matches!(
                                 crate::nested_identity::execution_lease(&reg.tool),
@@ -28386,28 +28551,6 @@ impl Harness {
                                 };
                             }
                         }
-                    } else {
-                        let operation_id = Uuid::new_v4();
-                        record_tool_result(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            &Outcome::Skipped("tool unavailable".into()),
-                            Vec::new(),
-                        )?;
-                        self.append_tool_with_status(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            "tool unavailable".into(),
-                        )?;
-                        c.phase = Phase::Tools {
-                            turns,
-                            calls,
-                            index: index + 1,
-                        };
                     }
                     self.save(&c, Expected::Version(version))?;
                 }
@@ -28474,14 +28617,7 @@ impl Harness {
                         }
                         let arguments = pi_rs_core::parse_tool_arguments(&call.arguments)
                             .unwrap_or(serde_json::Value::Null);
-                        record_tool_result(
-                            &mut c,
-                            &calls,
-                            index,
-                            operation_id,
-                            &Outcome::Skipped("tool unavailable".into()),
-                            Vec::new(),
-                        )?;
+                        self.record_unavailable_tool(&mut c, &tools, &calls, index, operation_id)?;
                         c.phase = Phase::ToolFinished {
                             turns,
                             calls,
@@ -47399,12 +47535,12 @@ mod scheduler_tests {
                     )
                     .unwrap();
                 let (candidate_conversation, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 assert_eq!(candidate_conversation, id);
                 h.owner.store().commit(&candidate_checks, &[]).unwrap();
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(
+                    h.checkpointable_nested_running_conversation_checks(
                         &candidate,
                         &Registry::default()
                     )
@@ -47430,7 +47566,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 let (_, candidate_checks) = h
-                    .checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    .checkpointable_nested_running_conversation_checks(&candidate, &registry)
                     .unwrap();
                 running.task.request_abort().unwrap();
                 tasks
@@ -47442,7 +47578,7 @@ mod scheduler_tests {
                     Err(durable_store::Error::Conflict { .. })
                 ));
                 assert!(
-                    h.checkpointable_nested_woken_candidate_checks(&candidate, &registry)
+                    h.checkpointable_nested_running_conversation_checks(&candidate, &registry)
                         .is_err()
                 );
                 assert!(

@@ -5424,14 +5424,13 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
 #[cfg(unix)]
 #[test]
-fn shutdown_cancels_prompt_mcp_refresh_and_saves_steer() {
+fn shutdown_cancels_prompt_mcp_discovery_and_saves_steer() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let model = loopback_model(root);
-    let gate = root.join("refresh-entered");
+    let gate = root.join("discovery-entered");
     let server = r#"
 import json, pathlib, sys
-lists = 0
 for line in sys.stdin:
     request = json.loads(line)
     if request["method"] == "initialize":
@@ -5441,11 +5440,8 @@ for line in sys.stdin:
             "serverInfo": {"name": "fixture", "version": "1"},
         }
     elif request["method"] == "tools/list":
-        lists += 1
-        if lists > 1:
-            pathlib.Path(sys.argv[1]).touch()
-            continue
-        result = {"tools": [{"name": "sample", "inputSchema": {"type": "object"}}]}
+        pathlib.Path(sys.argv[1]).touch()
+        continue
     else:
         continue
     print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
@@ -5453,7 +5449,7 @@ for line in sys.stdin:
     std::fs::write(
         root.join("mcp.json"),
         json!({"mcpServers":{"fixture":{
-            "command":"python3","args":["-c",server,gate.to_str().unwrap()],"timeout":60
+            "command":"python3","args":["-c",server,gate.to_str().unwrap()],"timeout":60,"exposure":"direct"
         }}})
         .to_string(),
     )
@@ -5478,14 +5474,14 @@ for line in sys.stdin:
     wait_for_callback_file(
         root,
         "MCP tools/list",
-        "refresh-entered",
+        "discovery-entered",
         Duration::from_secs(20),
     );
 
     rpc.send(json!({"type":"steer","id":"steer","message":"save this steer"}));
     rpc.send(json!({"type":"shutdown","id":"shutdown"}));
-    // The fixture never replies to the refresh. Require the journal reply
-    // within the five-second shutdown grace, even with the MCP request held.
+    // The fixture holds initial direct discovery. Require the journal reply
+    // within the five-second shutdown grace.
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut prompt_seen = false;
     let mut steer_seen = false;
@@ -5493,7 +5489,7 @@ for line in sys.stdin:
         let event = rpc
             .events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("MCP refresh held prompt or steer through shutdown");
+            .expect("MCP discovery held prompt or steer through shutdown");
         assert_ne!(event["type"], "agent_start", "{event}");
         if event["type"] != "response" {
             continue;
@@ -5529,6 +5525,168 @@ for line in sys.stdin:
     }
     assert!(rpc.child.wait().unwrap().success());
     let saved = pi_rs::Session::snapshot(&session).unwrap();
+    let queued = saved.queued_inputs();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].input.kind, pi_rs::InputKind::Steer);
+    assert_eq!(queued[0].input.content, "save this steer");
+    model.set_nonblocking(true).unwrap();
+    assert_eq!(
+        model.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_cancels_startup_trigger_waiting_for_direct_mcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let extension = startup_discovery_hook(root);
+    let session = root.join("session.jsonl");
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+    std::fs::write(
+        root.join("models.json"),
+        json!({"providers":{"fixture":{
+            "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
+            "models":[{"id":"fixture-model","reasoning":true,"thinkingLevelMap":{"low":"low","high":"high"}}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let server = r#"
+import json, pathlib, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request["method"] == "initialize":
+        result = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "fixture", "version": "1"},
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    elif request["method"] == "tools/list":
+        pathlib.Path(sys.argv[1]).touch()
+"#;
+    std::fs::write(
+        root.join("mcp.json"),
+        json!({"mcpServers":{"fixture":{
+            "command":"python3","args":["-c",server,root.join("tools-list-entered")],
+            "timeout":60,"exposure":"direct"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut rpc = Rpc::start_configured(
+        root,
+        false,
+        true,
+        &[
+            "--offline",
+            "--no-skills",
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-model",
+            "--thinking",
+            "low",
+            "--model-timeout-secs",
+            "60",
+            "--session",
+            session.to_str().unwrap(),
+            "--extension",
+            extension.to_str().unwrap(),
+        ],
+    );
+    wait_for_callback_file(
+        root,
+        "startup resource hook",
+        "discovery-started",
+        Duration::from_secs(20),
+    );
+    wait_for_callback_file(
+        root,
+        "initial MCP tools/list",
+        "tools-list-entered",
+        Duration::from_secs(20),
+    );
+    std::fs::write(root.join("release-discovery"), "").unwrap();
+
+    // Only the startup trigger can own an operation. A live selection has to
+    // reach its journal owner while the first tools/list remains unanswered.
+    let state = json!({"type":"get_state","id":"startup-state"});
+    let deadline = Instant::now() + Duration::from_secs(4);
+    rpc.send(state.clone());
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("startup trigger did not service a live selection during MCP discovery");
+        assert!(
+            !matches!(
+                event["type"].as_str(),
+                Some("agent_start" | "agent_settled")
+            ),
+            "{event}"
+        );
+        match event["id"].as_str() {
+            Some("startup-state") => {
+                assert_eq!(event["success"], true, "{event}");
+                if event["data"]["isStreaming"] == true {
+                    rpc.send(
+                        json!({"type":"set_thinking_level","id":"live-selection","level":"high"}),
+                    );
+                } else {
+                    rpc.send(state.clone());
+                }
+            }
+            Some("live-selection") => {
+                assert_eq!(event["success"], true, "{event}");
+                break;
+            }
+            _ => {}
+        }
+    }
+    let waiting = pi_rs::Session::snapshot(&session).unwrap();
+    let trigger = waiting
+        .pending_custom_trigger()
+        .expect("pending startup trigger");
+    assert_eq!(
+        waiting.model_selection().unwrap().1.as_deref(),
+        Some("high")
+    );
+
+    rpc.send(json!({"type":"steer","id":"steer","message":"save this steer"}));
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        let event = rpc
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("startup MCP wait held steer through shutdown");
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "response" {
+            assert_eq!(event["id"], "steer", "{event}");
+            assert_eq!(event["success"], true, "{event}");
+            assert_eq!(event["data"]["disposition"], "queued", "{event}");
+            break;
+        }
+    }
+    loop {
+        let event = rpc.next();
+        assert_ne!(event["type"], "agent_start", "{event}");
+        if event["type"] == "response" {
+            assert_eq!(
+                event,
+                json!({"type":"response","command":"shutdown","id":"shutdown","success":true})
+            );
+            break;
+        }
+    }
+    assert!(rpc.child.wait().unwrap().success());
+
+    let saved = pi_rs::Session::snapshot(&session).unwrap();
+    assert_eq!(saved.pending_custom_trigger(), Some(trigger));
     let queued = saved.queued_inputs();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].input.kind, pi_rs::InputKind::Steer);
@@ -5995,6 +6153,175 @@ fn rpc_abort_during_prestart_compaction_migration_publishes_the_admitted_image()
 #[test]
 fn rpc_prestart_migration_failure_settles_the_admitted_image_without_abort() {
     shutdown_during_run_hook("migrate_error_precompact_only", true);
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_history_leaves_finalized_image_preflight_pending_until_prompt() {
+    use pi_rs::{Event, InputKind, QueueMode, Record, RunState, Session};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNoaGgAAAMEAYFL09IQAAAAAElFTkSuQmCC";
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let journal = root.join("pending-image.jsonl");
+    let listener = loopback_model_with_input(root, &["text", "image"]);
+    let run_id = uuid::Uuid::new_v4();
+    let saved_text = "saved image prompt";
+    let next_text = "new text prompt";
+
+    let mut session = Session::open(&journal).unwrap();
+    session.set_working_directory(root).unwrap();
+    for kind in [InputKind::Steer, InputKind::FollowUp] {
+        session.set_queue_mode(kind, QueueMode::OneAtATime).unwrap();
+    }
+    let last = session.records().last().unwrap();
+    let mut checkpoint = Record {
+        id: last.id + 1,
+        parent: Some(last.id),
+        version: last.version,
+        timestamp: None,
+        run_id: Some(run_id),
+        event: Event::SourceEntry {
+            format: "pi-rs:initial-images-v2".into(),
+            entry: json!([{"mimeType":"image/png","data":PNG}]),
+        },
+    };
+    drop(session);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&journal)
+        .unwrap();
+    writeln!(file, "{}", serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    checkpoint.parent = Some(checkpoint.id);
+    checkpoint.id += 1;
+    checkpoint.event = Event::Run {
+        state: RunState::Running,
+        initial: Some(saved_text.into()),
+    };
+    writeln!(file, "{}", serde_json::to_string(&checkpoint).unwrap()).unwrap();
+    drop(file);
+    assert_eq!(
+        Session::snapshot(&journal)
+            .unwrap()
+            .pending_before_agent_start_run(),
+        Some(run_id)
+    );
+
+    let args = [
+        "--offline",
+        "--no-extensions",
+        "--no-tools",
+        "--provider",
+        "fixture",
+        "--model",
+        "fixture-model",
+        "--session",
+        journal.to_str().unwrap(),
+    ];
+    let read_history = || {
+        let before = std::fs::read(&journal).unwrap();
+        let mut rpc = Rpc::start_inner(root, false, &args);
+        rpc.send(json!({"type":"get_messages","id":"history","includeNative":true}));
+        let response = rpc.next();
+        assert_eq!(response["id"], "history", "{response}");
+        assert_eq!(response["success"], true, "{response}");
+        // Inspect the controller while stdin is open, before EOF can stop a worker.
+        let child_pid = rpc_child_pid(&rpc);
+        assert_eq!(child_pid, None, "get_messages started a child process");
+        drop(rpc.input.take());
+        assert!(rpc.child.wait().unwrap().success());
+        assert_eq!(
+            rpc.events.recv_timeout(Duration::from_secs(5)).unwrap_err(),
+            mpsc::RecvTimeoutError::Disconnected
+        );
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        response["data"].clone()
+    };
+
+    let history = read_history();
+    assert_eq!(history["messages"], json!([]));
+    assert_eq!(history["nativeMessages"], json!([]));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    listener.set_nonblocking(false).unwrap();
+
+    let server = std::thread::spawn(move || {
+        for contains_new_prompt in [false, true] {
+            let (socket, request) = read_loopback_request(&listener);
+            let messages = request["messages"].to_string();
+            assert_eq!(messages.matches(saved_text).count(), 1, "{request}");
+            assert_eq!(messages.matches(PNG).count(), 1, "{request}");
+            assert_eq!(
+                messages.contains(next_text),
+                contains_new_prompt,
+                "{request}"
+            );
+            write_loopback_response(
+                socket,
+                "200 OK",
+                "text/event-stream",
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ),
+            );
+        }
+    });
+
+    let mut rpc = Rpc::start_inner(root, false, &args);
+    rpc.send(json!({"type":"prompt","id":"next","message":next_text}));
+    let mut settled = 0;
+    let mut acknowledged = false;
+    while settled < 2 || !acknowledged {
+        let event = rpc.next();
+        if event["id"] == "next" {
+            assert_eq!(event["data"]["disposition"], "started", "{event}");
+            acknowledged = true;
+        } else if event["type"] == "agent_settled" {
+            assert_eq!(event["aborted"], false, "{event}");
+            settled += 1;
+        }
+    }
+    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+    assert_eq!(rpc.response("shutdown")["success"], true);
+    assert!(rpc.child.wait().unwrap().success());
+    server.join().unwrap();
+
+    let session = Session::snapshot(&journal).unwrap();
+    assert_eq!(session.pending_before_agent_start_run(), None);
+    assert_eq!(
+        session
+            .records()
+            .iter()
+            .filter(|record| {
+                record.run_id == Some(run_id)
+                    && matches!(record.event, Event::ModelRequested { .. })
+            })
+            .count(),
+        1
+    );
+    let history = read_history();
+    let users: Vec<_> = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| &message["content"])
+        .collect();
+    assert_eq!(
+        users,
+        [
+            &json!([
+                {"type":"text","text":saved_text},
+                {"type":"image","mimeType":"image/png","data":PNG},
+            ]),
+            &json!([{"type":"text","text":next_text}]),
+        ]
+    );
 }
 
 #[cfg(unix)]
@@ -6876,15 +7203,60 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
     server.join().unwrap();
 }
 
-#[test]
-fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
-    use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
+fn mcp_selection_usage_hook(root: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
 
-    // No list-change subscription: the client refreshes before provider
-    // requests and again before dispatching a returned tool call.
-    for (gate, pipelined_shutdown) in [(2, false), (3, false), (4, false), (4, true)] {
+    let extension = root.join("mcp-selection-usage.py");
+    std::fs::write(
+        &extension,
+        r#"#!/usr/bin/env python3
+import json, os, pathlib, sys
+if "--pi-rs-extension-v1" in sys.argv:
+    request = json.load(sys.stdin)
+    result = None
+    if request["type"] == "describe":
+        result = {"id":"mcp-selection-usage","dependencies":[],"commands":[],"tools":[],
+                  "lifecycle_hook":True,"model_selection_hook":True,"lifecycle_host_calls":True}
+    elif request["type"] == "before_tool":
+        result = {"allow":True,"reason":None}
+    elif request["type"] in ("context", "before_request"):
+        result = request["request"]
+    print(json.dumps({"version":1,"response":{"Ok":result}}))
+else:
+    frame = json.loads(sys.stdin.readline())
+    event = frame["request"]["event"]
+    if event["type"] == "thinking_level_select":
+        assert event == {"type":"thinking_level_select","previousLevel":"low","level":"high"}, event
+        assert frame["has_usage_records"]
+        usage = {"input":2,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":5,
+                 "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}}
+        record = {"kind":"fixture","provider":"fixture","model":"child",
+                  "note":"thinking during MCP discovery","usage":usage}
+        print(json.dumps({"type":"append_usage","record":record}), flush=True)
+        assert json.loads(sys.stdin.readline()) == {"Ok":None}
+        (pathlib.Path(os.environ["PI_RS_HOME"]) / "usage-acknowledged").touch()
+    print(json.dumps({"type":"complete","response":{"Ok":None}}), flush=True)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&extension, std::fs::Permissions::from_mode(0o755)).unwrap();
+    extension
+}
+
+#[test]
+fn rpc_thinking_and_shutdown_during_mcp_discovery() {
+    use std::net::TcpListener;
+
+    // Initial direct discovery can hold the prompt. Once the catalog is
+    // published, a stalled recheck must allow the model and built-in tools to run.
+    for (resume, pipelined_shutdown, stalled_recheck) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let gate = if stalled_recheck { 2 } else { 1 };
         let dir = tempfile::tempdir().unwrap();
         let mcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let model = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6892,7 +7264,8 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         std::fs::write(
             dir.path().join("mcp.json"),
             json!({"mcpServers":{"fixture":{
-                "url":format!("http://{}/mcp",mcp.local_addr().unwrap()),"oauth":false,"timeout":60
+                "url":format!("http://{}/mcp",mcp.local_addr().unwrap()),
+                "oauth":false,"timeout":60,"exposure":"direct"
             }}})
             .to_string(),
         )
@@ -6903,31 +7276,71 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
         }}}).to_string()).unwrap();
         let (blocked, waiting) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
-        let posts = Arc::new(AtomicUsize::new(0));
-        let model_posts = posts.clone();
-        let resume = gate == 3;
-        let model_thread = (gate == 4 || resume).then(|| std::thread::spawn(move || {
-            let (socket, input) = read_loopback_request(&model);
+        let completes = resume || stalled_recheck;
+        // Keep the post-publication listing blocked through the tool turn.
+        let read_content = "built-in read during MCP recheck";
+        let probe = if stalled_recheck {
+            std::fs::write(dir.path().join("fixture.txt"), read_content).unwrap();
+            Some((
+                "read",
+                "read-during-recheck",
+                json!({"path":"fixture.txt"}),
+                read_content,
+            ))
+        } else if resume && cfg!(unix) {
+            Some((
+                "bash",
+                "shell-after-discovery",
+                json!({"command":r#"printf '%s/%s/%s' "$PI_PROVIDER" "$PI_MODEL" "$PI_REASONING_LEVEL""#}),
+                "fixture/fixture-thinking/high",
+            ))
+        } else {
+            None
+        };
+        let model_thread = completes.then(|| std::thread::spawn(move || {
+            let (mut socket, input) = read_loopback_request(&model);
             assert_eq!(input["reasoning_effort"], if resume { "high" } else { "low" });
-            if resume {
-                write_loopback_response(socket, "200 OK", "text/event-stream", concat!(
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"updated\"},\"finish_reason\":null}]}\n\n",
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-                    "data: [DONE]\n\n"
-                ));
-                return;
-            }
-            model_posts.fetch_add(1, Ordering::SeqCst);
-            write_loopback_response(
-                socket,
-                "200 OK",
-                "text/event-stream",
-                concat!(
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
-                    "data: [DONE]\n\n"
-                ),
+            let expected = if resume {
+                "mcp__fixture__updated"
+            } else {
+                "mcp__fixture__sample"
+            };
+            assert!(
+                input["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == expected),
+                "missing MCP tool {expected} from model request: {input}"
             );
+            if let Some((tool, id, arguments, expected_output)) = probe {
+                let chunk = json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":id,"type":"function",
+                    "function":{"name":tool,"arguments":arguments.to_string()}
+                }]}, "finish_reason":null}]});
+                let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                write_loopback_response(
+                    socket,
+                    "200 OK",
+                    "text/event-stream",
+                    &format!("data: {chunk}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                );
+                let (next_socket, next) = read_loopback_request(&model);
+                assert!(
+                    next["messages"].as_array().unwrap().iter().any(|message| {
+                        message["role"] == "tool"
+                            && message["tool_call_id"] == id
+                            && message["content"].to_string().contains(expected_output)
+                    }),
+                    "missing {tool} result containing {expected_output:?}: {next}"
+                );
+                socket = next_socket;
+            }
+            write_loopback_response(socket, "200 OK", "text/event-stream", concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"updated\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ));
         }));
         let mcp_thread = std::thread::spawn(move || {
             let mut lists = 0;
@@ -6940,12 +7353,17 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                     Some("tools/list") => {
                         lists += 1;
                         if lists == gate {
-                            blocked.send(posts.load(Ordering::SeqCst)).unwrap();
+                            blocked.send(()).unwrap();
                             if released.recv_timeout(Duration::from_secs(15)).is_err() || !resume {
                                 break;
                             }
                         }
-                        json!({"tools":[{"name":"sample","description":"Example","inputSchema":{"type":"object"}}]})
+                        let name = if lists == gate && resume {
+                            "updated"
+                        } else {
+                            "sample"
+                        };
+                        json!({"tools":[{"name":name,"description":"Example","inputSchema":{"type":"object"}}]})
                     }
                     _ => {
                         write_loopback_response(socket, "202 Accepted", "application/json", "");
@@ -6964,49 +7382,72 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             }
         });
         let session = dir.path().join("session.jsonl");
-        let mut rpc = Rpc::start_configured(
-            dir.path(),
-            false,
-            true,
-            &[
-                "--offline",
-                "--no-skills",
-                "--endpoint",
-                &endpoint,
-                "--provider",
-                "fixture",
-                "--model",
-                "fixture-thinking",
-                "--thinking",
-                "low",
-                "--session",
-                session.to_str().unwrap(),
-            ],
-        );
+        #[cfg(unix)]
+        let extension =
+            (!pipelined_shutdown && !stalled_recheck).then(|| mcp_selection_usage_hook(dir.path()));
+        #[cfg(not(unix))]
+        let extension: Option<std::path::PathBuf> = None;
+        let mut args = vec![
+            "--offline",
+            "--no-skills",
+            "--endpoint",
+            &endpoint,
+            "--provider",
+            "fixture",
+            "--model",
+            "fixture-thinking",
+            "--thinking",
+            "low",
+            "--session",
+            session.to_str().unwrap(),
+        ];
+        if stalled_recheck {
+            args.extend(["--model-timeout-secs", "2"]);
+        }
+        if let Some(extension) = &extension {
+            args.extend([
+                "--tool-timeout-secs",
+                "1",
+                "--extension",
+                extension.to_str().unwrap(),
+            ]);
+        }
+        let mut rpc = Rpc::start_configured(dir.path(), false, true, &args);
         rpc.send(json!({"type":"prompt","id":"prompt","message":"run a tool"}));
-        let count = waiting
-            .recv_timeout(Duration::from_secs(7))
+        waiting
+            .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|error| {
                 panic!(
-                    "MCP listing {gate} did not reach gate: {error}; {:?}",
+                    "MCP listing {gate}, stalled recheck {stalled_recheck} did not reach gate: {error}; {:?}",
                     rpc.events
                         .try_iter()
                         .filter(|e| e["type"] == "error")
                         .collect::<Vec<_>>()
                 )
             });
-        assert_eq!(
-            count,
-            usize::from(gate == 4),
-            "unexpected model dispatch count for listing {gate}"
-        );
-        rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        if extension.is_some() {
+            // An unrelated write is already queued when the selection hook asks to record usage.
+            rpc.send(json!({"type":"set_session_name","id":"rename","name":"wait for MCP"}));
+        }
+        if !stalled_recheck {
+            rpc.send(json!({"type":"set_thinking_level","id":"thinking","level":"high"}));
+        }
         if pipelined_shutdown {
             rpc.send(json!({"type":"shutdown","id":"shutdown"}));
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let wait_limit = if stalled_recheck {
+            Duration::from_millis(3500)
+        } else {
+            Duration::from_secs(5)
+        };
+        let deadline = Instant::now() + wait_limit;
         let mut thinking = false;
         let mut saved = false;
+        let mut usage_appended = false;
+        let mut answered = false;
+        let mut read_completed = false;
+        let mut last_message = Value::Null;
+        let mut check_usage = extension.is_some();
         let result = loop {
             let event = match rpc
                 .events
@@ -7025,19 +7466,83 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
                 assert_eq!(event["success"], true, "{event}");
                 assert!(saved, "selection acknowledged before it was recorded");
                 thinking = true;
-                if resume {
-                    release.send(()).unwrap();
-                } else if !pipelined_shutdown {
-                    rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                if extension.is_none() {
+                    if resume {
+                        release.send(()).unwrap();
+                    } else if !pipelined_shutdown {
+                        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    }
                 }
             }
-            if resume && event["type"] == "agent_settled" {
-                assert!(thinking, "{event}");
+            if event["id"] == "prompt" && completes {
+                assert_eq!(event["success"], true, "{event}");
+                assert_eq!(event["data"]["disposition"], "started", "{event}");
+            }
+            if event["type"] == "message_end"
+                || event["type"] == "error"
+                || event["type"] == "extension_error"
+            {
+                last_message = event.clone();
+            }
+            answered |= event["type"] == "message_end"
+                && event["message"]["role"] == "assistant"
+                && event["message"]["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|block| block["text"] == "updated"));
+            if stalled_recheck && event["type"] == "tool_execution_end" {
+                assert_eq!(event["toolCallId"], "read-during-recheck", "{event}");
+                assert_eq!(event["toolName"], "read", "{event}");
+                assert_eq!(event["isError"], false, "{event}");
+                read_completed = true;
+            }
+            if check_usage {
+                assert_ne!(event["type"], "extension_error", "{event}");
+                assert_ne!(
+                    event["id"], "rename",
+                    "rename overtook MCP discovery: {event}"
+                );
+                assert_ne!(event["id"], "prompt", "prompt left MCP discovery: {event}");
+                assert_ne!(event["type"], "agent_settled", "{event}");
+                usage_appended |= event["type"] == "entry_appended"
+                    && event["entry"]["type"] == "usage"
+                    && event["entry"]["note"] == "thinking during MCP discovery";
+                if thinking && usage_appended {
+                    let acknowledged = dir.path().join("usage-acknowledged");
+                    while !acknowledged.exists() {
+                        assert!(
+                            Instant::now() < deadline,
+                            "append_usage was not acknowledged"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let journal = pi_rs::Session::snapshot(&session).unwrap();
+                    assert_eq!(
+                        journal.name(),
+                        None,
+                        "rename was persisted before MCP finished"
+                    );
+                    assert_eq!(thinking_mcp_usage_count(&journal), 1);
+                    check_usage = false;
+                    if resume {
+                        release.send(()).unwrap();
+                    } else {
+                        rpc.send(json!({"type":"shutdown","id":"shutdown"}));
+                    }
+                }
+            }
+            if completes && event["type"] == "agent_settled" {
+                assert!(thinking || stalled_recheck, "{event}");
+                assert!(
+                    answered,
+                    "MCP listing {gate}, stalled recheck {stalled_recheck}, read completed {read_completed} settled without the model answer: {event}, last message {last_message}"
+                );
+                assert!(!stalled_recheck || read_completed, "read did not complete");
                 assert_eq!(event["aborted"], false, "{event}");
                 rpc.send(json!({"type":"shutdown","id":"shutdown"}));
             }
             if event["type"] == "response" && event["id"] == "shutdown" {
-                assert!(thinking, "shutdown overtook selection");
+                assert!(thinking || stalled_recheck, "shutdown overtook selection");
+                assert!(!check_usage, "shutdown overtook the usage acknowledgement");
                 assert_eq!(event["success"], true, "{event}");
                 break Ok(());
             }
@@ -7052,16 +7557,29 @@ fn rpc_thinking_and_shutdown_during_mcp_catalog_refresh() {
             model_thread.join().unwrap();
         }
         assert!(rpc.child.wait().unwrap().success());
+        let journal = pi_rs::Session::snapshot(&session).unwrap();
         assert_eq!(
-            pi_rs::Session::snapshot(&session)
-                .unwrap()
-                .model_selection()
-                .unwrap()
-                .1
-                .as_deref(),
-            Some("high")
+            journal.model_selection().unwrap().1.as_deref(),
+            Some(if stalled_recheck { "low" } else { "high" })
         );
+        if extension.is_some() {
+            assert_eq!(thinking_mcp_usage_count(&journal), 1);
+            if resume {
+                assert_eq!(journal.name(), Some("wait for MCP"));
+            }
+        }
     }
+}
+
+fn thinking_mcp_usage_count(journal: &pi_rs::Session) -> usize {
+    journal
+        .records()
+        .iter()
+        .filter(|entry| {
+            matches!(&entry.event, pi_rs::Event::UsageRecorded { record }
+                if record.note.as_deref() == Some("thinking during MCP discovery"))
+        })
+        .count()
 }
 
 #[cfg(unix)]
@@ -7087,21 +7605,57 @@ impl Drop for PausedWorker {
     }
 }
 
-#[cfg(unix)]
-fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+#[cfg(target_os = "macos")]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent = rpc.child.id().try_into().unwrap();
+    let mut child: libc::pid_t = 0;
+    let buffer_size = std::mem::size_of_val(&child) as libc::c_int;
+    // A one-PID buffer suffices. libproc returns zero on both error and no match.
+    let count = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listchildpids(parent, std::ptr::from_mut(&mut child).cast(), buffer_size)
+    };
+    match count {
+        1 => Some(child),
+        0 if std::io::Error::last_os_error().raw_os_error() == Some(0) => None,
+        _ => panic!(
+            "could not list RPC children: {}",
+            std::io::Error::last_os_error()
+        ),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn rpc_child_pid(rpc: &Rpc) -> Option<i32> {
+    let parent_pid = rpc.child.id();
     let children = Command::new("pgrep")
         .arg("-P")
-        .arg(rpc.child.id().to_string())
+        .arg(parent_pid.to_string())
         .output()
-        .unwrap();
-    assert!(children.status.success());
-    let pid: i32 = std::str::from_utf8(&children.stdout)
+        .expect("run pgrep to find RPC child processes");
+    if children.status.code() == Some(1) && children.stdout.is_empty() && children.stderr.is_empty()
+    {
+        return None;
+    }
+    assert!(
+        children.status.success(),
+        "pgrep -P {parent_pid} failed ({}): {}",
+        children.status,
+        String::from_utf8_lossy(&children.stderr)
+    );
+    let pid = std::str::from_utf8(&children.stdout)
         .unwrap()
         .lines()
         .next()
-        .unwrap()
+        .expect("pgrep reported a match without a PID")
         .parse()
         .unwrap();
+    Some(pid)
+}
+
+#[cfg(unix)]
+fn pause_rpc_worker(rpc: &Rpc) -> PausedWorker {
+    let pid = rpc_child_pid(rpc).expect("RPC worker process");
     assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
     PausedWorker(pid)
 }

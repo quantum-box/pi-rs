@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,8 @@ def version_rejection(request):
 
 
 def stdio(case, trace_path):
+    if case == "restart_stubborn" and os.name == "posix":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open(trace_path, "a", encoding="utf-8", buffering=1) as trace:
         print(f"spawn:{os.getpid()}", file=trace)
         initialized = False
@@ -90,7 +93,9 @@ def stdio(case, trace_path):
             if method == "initialize":
                 initialized = True
             if method == "server/discover":
-                if case == "version_reject" or (case == "version_restart" and initialized):
+                if case == "version_reject" or (
+                    initialized and case in {"version_restart", "restart_eof", "restart_stubborn"}
+                ):
                     response = version_rejection(request)
                 if case == "version_mismatch":
                     response["result"]["supportedVersions"] = ["2025-11-25"]
@@ -98,6 +103,19 @@ def stdio(case, trace_path):
                 print(json.dumps(response), flush=True)
             if case == "restart" and method == "initialize":
                 return
+            if case == "restart_stubborn" and initialized and method == "server/discover":
+                # This instance refuses to read stdin again after rejecting discovery.
+                time.sleep(10)
+                print("stall expired", file=trace)
+                return
+        if case == "restart_eof" and initialized:
+            # A shutdown notification larger than the pipe must drain before
+            # the old server can finish releasing its state and exit.
+            print(json.dumps({
+                "jsonrpc": "2.0", "method": "notifications/message",
+                "params": {"level": "info", "data": "x" * (2 * 1024 * 1024)},
+            }), flush=True)
+            print("stdin-eof", file=trace)
 
 
 def run_cli(cli, root, entries):
@@ -202,6 +220,8 @@ def check_stdio(cli, root):
         "invalid_result": ("invalid_result", {}, auto, True, 1),
         "wrong_id": ("wrong_id", {}, ["initialize"], False, 1),
         "restart": ("restart", {}, auto, True, 2),
+        "restart_eof": ("restart_eof", {}, ["initialize", "server/discover", "stdin-eof", *discovery], True, 2),
+        "restart_stubborn": ("restart_stubborn", {}, ["initialize", "server/discover", *discovery], True, 2),
         "explicit_auto": ("restart", {"protocol": "auto"}, ["initialize"], False, 1),
         "disconnect": ("disconnect", {}, ["initialize"], False, 1),
     }
@@ -219,7 +239,10 @@ def check_stdio(cli, root):
         pids, methods = read_stdio_trace(root / name)
         assert len(set(pids)) == launches, (name, pids, methods)
         assert_case(reports, name, methods, expected, connected)
-        if name in {"restart", "version_restart"}:
+        if name == "restart_eof":
+            events = (root / name).read_text(encoding="utf-8").splitlines()
+            assert events.index("stdin-eof") < events.index(f"spawn:{pids[1]}"), events
+        if name in {"restart", "version_restart", "restart_eof", "restart_stubborn"}:
             assert_stopped(pids)
 
 

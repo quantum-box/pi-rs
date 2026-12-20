@@ -11,7 +11,7 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use pi_rs::{ImageContent, Message, ModelRequest, ModelResourceReaderOrigin, Outcome};
-use pi_rs_workbench::mcp::McpToolNames;
+use pi_rs_workbench::mcp::McpToolNameOwners;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -118,7 +118,7 @@ struct ToolOrigin<'a> {
 pub(super) fn project_tool_results<'a>(
     request: &mut ModelRequest,
     registered: impl IntoIterator<Item = (&'a str, &'a str, &'a str, bool)>,
-    assigned: &McpToolNames,
+    assigned: &McpToolNameOwners,
 ) {
     let files = FileReaders::from_request(request);
     let owners: BTreeMap<_, _> = registered
@@ -788,7 +788,7 @@ mod tests {
                 false,
             ),
         ];
-        project_tool_results(&mut request, registered, &McpToolNames::default());
+        project_tool_results(&mut request, registered, &McpToolNameOwners::default());
         assert_eq!(request.messages[2], original.messages[2]);
         assert_eq!(request.messages[1], Message::Tool {
             call_id: "mcp".into(),
@@ -797,7 +797,7 @@ mod tests {
             is_structured: Some(false),
         });
         let once = request.messages.clone();
-        project_tool_results(&mut request, registered, &McpToolNames::default());
+        project_tool_results(&mut request, registered, &McpToolNameOwners::default());
         assert_eq!(once, request.messages);
     }
 
@@ -842,7 +842,7 @@ mod tests {
             (long, "docs__v2", "read_resource", true),
         ];
         let project = |mut request: ModelRequest, registered: Vec<(&str, &str, &str, bool)>| {
-            project_tool_results(&mut request, registered, &McpToolNames::default());
+            project_tool_results(&mut request, registered, &McpToolNameOwners::default());
             let Message::Tool { content, .. } = &request.messages[1] else {
                 unreachable!()
             };
@@ -934,7 +934,7 @@ mod tests {
         project_tool_results(
             &mut request,
             [(name, "fixture", "read_resource", false)],
-            &McpToolNames::default(),
+            &McpToolNameOwners::default(),
         );
         assert_eq!(request.messages, original);
 
@@ -957,7 +957,7 @@ mod tests {
             };
             calls[0].arguments = arguments.into();
             let original = request.messages.clone();
-            project_tool_results(&mut request, [], &McpToolNames::default());
+            project_tool_results(&mut request, [], &McpToolNameOwners::default());
             assert_eq!(request.messages, original);
         }
         for (tool, data) in [
@@ -1003,7 +1003,7 @@ mod tests {
                 calls[0].arguments = arguments.into();
                 let original = request.messages.clone();
                 for registered in [None, reader] {
-                    project_tool_results(&mut request, registered, &McpToolNames::default());
+                    project_tool_results(&mut request, registered, &McpToolNameOwners::default());
                     assert_eq!(request.messages, original, "{tool} {arguments}");
                 }
             }
@@ -1064,7 +1064,7 @@ mod tests {
                 },
             ],
         };
-        project_tool_results(&mut request, [], &McpToolNames::default());
+        project_tool_results(&mut request, [], &McpToolNameOwners::default());
         assert_eq!(
             request.messages[1],
             Message::Tool {
@@ -1097,7 +1097,7 @@ mod tests {
                         }
                     }
                 }
-                project_tool_results(&mut request, self.current, &McpToolNames::default());
+                project_tool_results(&mut request, self.current, &McpToolNameOwners::default());
                 let results = request
                     .messages
                     .into_iter()
@@ -1399,7 +1399,7 @@ mod tests {
                     Some(expected)
                 );
 
-                project_tool_results(&mut request, [], &McpToolNames::default());
+                project_tool_results(&mut request, [], &McpToolNameOwners::default());
                 let (_, content) = tools(&request.messages);
                 if self.application {
                     assert_eq!(content, self.body);

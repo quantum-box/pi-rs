@@ -2082,6 +2082,7 @@ enum StagedSignalStatus {
 struct StagedSignals {
     batch: OwnedBatch,
     nested_tool_subject: Option<pi_rs_core::NestedToolSubject>,
+    nested_tool_failure_reason: Option<String>,
     keys: HashMap<(uuid::Uuid, String, String), StagedSignalStatus>,
     equivalent_self_versions: HashSet<u64>,
     canonical_self_version: Option<u64>,
@@ -2094,6 +2095,7 @@ impl StagedSignals {
                 mutations: Vec::new(),
             },
             nested_tool_subject: None,
+            nested_tool_failure_reason: None,
             keys: HashMap::new(),
             equivalent_self_versions: HashSet::new(),
             canonical_self_version: None,
@@ -2403,6 +2405,14 @@ struct TaskDocumentBinding {
     dirty: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OwnedChildReadError {
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error(transparent)]
+    Load(#[from] crate::task_store::Error),
+}
+
 /// Checked document operations at one invocation-wide immutable revision.
 /// Staged values are visible to later reads. A staged new document has version
 /// zero; existing staged documents retain their original version until commit.
@@ -2588,6 +2598,10 @@ pub(crate) struct PreparedTaskDocuments {
 impl DetachedTaskDocuments {
     pub(crate) fn take_nested_tool_subject(&mut self) -> Option<pi_rs_core::NestedToolSubject> {
         self.signals.nested_tool_subject.take()
+    }
+
+    pub(crate) fn nested_tool_failure_reason(&self) -> Option<&str> {
+        self.signals.nested_tool_failure_reason.as_deref()
     }
 
     /// Prepare only against the same unchanged running attempt. Same-value
@@ -2973,9 +2987,18 @@ impl<'a> TaskDocuments<'a> {
         self.signals.batch.mutations.push(mutation);
         Ok(())
     }
+
+    pub(crate) fn stage_after_subject_checks(&mut self, checks: Vec<Check>) {
+        self.signals.batch.checks.extend(checks);
+    }
+
     pub(crate) fn stage_nested_tool_subject(&mut self, subject: pi_rs_core::NestedToolSubject) {
         debug_assert!(matches!(self.task.owner(), crate::task::TaskOwner::Task(_)));
         self.signals.nested_tool_subject = Some(subject);
+    }
+
+    pub(crate) fn stage_nested_tool_failure(&mut self, reason: String) {
+        self.signals.nested_tool_failure_reason = Some(reason);
     }
 
     pub(crate) fn stage_checkpointable_result_diagnostics(
@@ -3029,13 +3052,11 @@ impl<'a> TaskDocuments<'a> {
         Ok(())
     }
     /// Discard a handler's staged work without performing further storage I/O.
-    /// A panicked invocation must still be able to publish its failure even
-    /// when the handler left a conflict or staged input in this context.
-    pub(crate) fn discard_staged(self) -> Self {
-        Self {
+    pub(crate) fn discard_staged(&mut self) {
+        *self = Self {
             store: self.store,
             input_validator: self.input_validator,
-            task: self.task,
+            task: self.task.clone(),
             revision: self.revision,
             acquired: HashSet::new(),
             definitions: HashMap::new(),
@@ -3057,7 +3078,7 @@ impl<'a> TaskDocuments<'a> {
             keyed_child_handlers: HashMap::new(),
             reads: HashMap::new(),
             writes: HashMap::new(),
-        }
+        };
     }
 
     /// Detach only from the actual store owner and the handler's reservation.
@@ -4150,10 +4171,15 @@ impl<'a> TaskDocuments<'a> {
     /// that version. Repeated reads use the same snapshot. This does not read
     /// children staged for creation in the current uncommitted invocation.
     pub fn get_owned_child(&mut self, id: uuid::Uuid) -> Result<crate::task::Task, String> {
+        self.read_owned_child(id).map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn read_owned_child(
+        &mut self,
+        id: uuid::Uuid,
+    ) -> Result<crate::task::Task, OwnedChildReadError> {
         if !self.child_reads.contains_key(&id) {
-            let child = crate::task_store::TaskStore::new(self.store)
-                .load(id)
-                .map_err(|e| e.to_string())?;
+            let child = crate::task_store::TaskStore::new(self.store).load(id)?;
             let expected = child
                 .as_ref()
                 .map_or(Expected::Missing, |child| Expected::Version(child.version));
@@ -4175,9 +4201,9 @@ impl<'a> TaskDocuments<'a> {
         }
         let child = self.child_reads[&id]
             .as_ref()
-            .ok_or("owned child missing")?;
+            .ok_or(OwnedChildReadError::Invalid("owned child missing"))?;
         if child.task.owner() != &crate::task::TaskOwner::Task(self.task.id()) {
-            return Err("task is not a direct child".into());
+            return Err(OwnedChildReadError::Invalid("task is not a direct child"));
         }
         Ok(child.task.clone())
     }
@@ -5193,6 +5219,26 @@ mod nested_entry_tests {
             Err(Error::Store(durable_store::Error::Conflict { .. }))
         ));
         assert!(Documents::new(&db).get(&address).unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_child_record_is_a_lookup_failure() {
+        let db = Store::memory().unwrap();
+        let parent = task(1, TaskOwner::Conversation(Uuid::from_u128(9)));
+        let id = Uuid::from_u128(2);
+        db.commit(
+            &[],
+            &[Mutation::Put {
+                key: crate::task_store::key(id),
+                value: b"{".to_vec(),
+            }],
+        )
+        .unwrap();
+        let mut docs = TaskDocuments::new(&db, &parent).unwrap();
+        assert!(matches!(
+            docs.read_owned_child(id),
+            Err(OwnedChildReadError::Load(crate::task_store::Error::Json(_)))
+        ));
     }
 
     #[test]
@@ -6276,6 +6322,7 @@ mod detached_task_documents_tests {
                     mutations: docs.signals.batch.mutations.clone(),
                 },
                 nested_tool_subject: docs.signals.nested_tool_subject.clone(),
+                nested_tool_failure_reason: docs.signals.nested_tool_failure_reason.clone(),
                 keys: docs.signals.keys.clone(),
                 equivalent_self_versions: docs.signals.equivalent_self_versions.clone(),
                 canonical_self_version: docs.signals.canonical_self_version,

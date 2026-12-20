@@ -162,8 +162,101 @@ struct Terminal {
     appearance_notifications: bool,
     #[cfg(unix)]
     keyboard: KeyboardProtocol,
+    raw_mode: Option<RawTerminalMode>,
     #[cfg(unix)]
     _suspend_signal: Option<SuspendSignal>,
+}
+
+struct RawTerminalMode {
+    active: bool,
+    discard_replay_input: bool,
+    #[cfg(windows)]
+    original: u32,
+}
+
+#[cfg(windows)]
+fn console_input_mode() -> std::io::Result<crossterm_winapi::ConsoleMode> {
+    Ok(crossterm_winapi::ConsoleMode::from(
+        crossterm_winapi::Handle::current_in_handle()?,
+    ))
+}
+
+impl RawTerminalMode {
+    fn enter() -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let original = console_input_mode()?.mode()?;
+        terminal::enable_raw_mode()?;
+        Ok(Self {
+            active: true,
+            discard_replay_input: false,
+            #[cfg(windows)]
+            original,
+        })
+    }
+
+    fn restore(&mut self) -> std::io::Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        // Discard input once at the replay boundary, before enabling echo.
+        // Restore the mode even if discarding input fails or replay unwinds.
+        let discarded = if std::mem::take(&mut self.discard_replay_input) {
+            discard_terminal_input()
+        } else {
+            Ok(())
+        };
+        #[cfg(windows)]
+        console_input_mode()?.set_mode(self.original)?;
+        #[cfg(not(windows))]
+        terminal::disable_raw_mode()?;
+        self.active = false;
+        discarded
+    }
+
+    fn run_editor_replay(mut self, replay: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.discard_replay_input = true;
+        let replayed = replay();
+        let restored = self.restore().map_err(Error::from);
+        replayed.and(restored)
+    }
+}
+
+impl Drop for RawTerminalMode {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+fn discard_terminal_input() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+
+        // Match Crossterm's choice of terminal when stdin is redirected.
+        let tty;
+        let fd = if std::io::stdin().is_terminal() {
+            libc::STDIN_FILENO
+        } else {
+            tty = std::fs::File::open("/dev/tty")?;
+            tty.as_raw_fd()
+        };
+        while unsafe { libc::tcflush(fd, libc::TCIFLUSH) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        let input = crossterm_winapi::Handle::current_in_handle()?;
+        if unsafe { windows_sys::Win32::System::Console::FlushConsoleInputBuffer((*input).cast()) }
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -259,7 +352,7 @@ impl Terminal {
     ) -> Result<Self> {
         #[cfg(unix)]
         let suspend_signal = SuspendSignal::install()?;
-        terminal::enable_raw_mode()?;
+        let raw_mode = RawTerminalMode::enter()?;
         #[cfg(any(unix, windows))]
         let initial_colors = previous_colors.is_none();
         let mut guard = Self {
@@ -272,6 +365,7 @@ impl Terminal {
             appearance_notifications: false,
             #[cfg(unix)]
             keyboard: KeyboardProtocol::Probing,
+            raw_mode: Some(raw_mode),
             #[cfg(unix)]
             _suspend_signal: Some(suspend_signal),
         };
@@ -618,7 +712,6 @@ impl Drop for Terminal {
         } else {
             let _ = execute!(std::io::stdout(), Print("\r\n"));
         }
-        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -728,6 +821,8 @@ struct RegularState {
     region_height: usize,
     started: bool,
     redraw: bool,
+    // The external editor handoff replaced the regular screen and its scrollback.
+    editor_transcript: bool,
     layout: Option<RegularLayout>,
 }
 
@@ -2467,6 +2562,30 @@ impl View {
         let request: pi_rs::UiRequest = serde_json::from_value(value.clone())?;
         request.validate().map_err(Error::Config)?;
         crate::ui::dialog::Dialog::validate_keys(&request)?;
+        if let Some(keys) = value.get("mcp_option_keys") {
+            let keys: Vec<String> = serde_json::from_value(keys.clone())?;
+            let valid = match &request {
+                pi_rs::UiRequest::Select { options, .. } => {
+                    keys.is_empty() || keys.len() == options.len()
+                }
+                pi_rs::UiRequest::Custom { .. } => keys.is_empty(),
+                _ => false,
+            };
+            if !valid {
+                return Err(Error::Config("invalid MCP manager dialog update".into()));
+            }
+            if value["update"] == true {
+                if let Some(dialog) = self.dialogs.iter_mut().find(|dialog| dialog.id == id) {
+                    dialog.update_manager(request, keys);
+                }
+            } else {
+                let mut dialog = crate::ui::dialog::Dialog::new(id, request.clone());
+                dialog.update_manager(request, keys);
+                self.search = None;
+                self.dialogs.push_back(dialog);
+            }
+            return Ok(None);
+        }
         match request {
             pi_rs::UiRequest::Notify { message, .. } => self.append(&message),
             pi_rs::UiRequest::SetStatus { key, text } => {
@@ -6772,7 +6891,7 @@ render_call_id: None,
         }
     }
 
-    fn replay_transcript(&mut self, args: &Cli, theme: &Theme) -> Result<()> {
+    fn replay_transcript(&mut self, args: &Cli, theme: &Theme, for_editor: bool) -> Result<()> {
         let color_mode = ColorMode::resolve(args.settings.terminal_true_color());
         self.graphics.reset();
         let output = TranscriptOptions {
@@ -6783,15 +6902,34 @@ render_call_id: None,
         };
         let (width, height) = terminal::size()?;
         let width = usize::from(width.max(1));
-        let mut out = std::io::stdout().lock();
-        queue!(out, MoveToColumn(0), Print("\r\n"))?;
-        for entry in &self.lines {
-            for line in entry.render(theme, width, self.expand_tools, !self.hide_thinking, output) {
-                line.draw(&mut out, width, color_mode)?;
-                self.graphics
-                    .paint_history(&line, &mut out, usize::from(height))?;
-                queue!(out, Print("\r\n"))?;
+        let expand_tools = self.expand_tools;
+        let show_thinking = !self.hide_thinking;
+        let render_entry =
+            |entry: &Entry| entry.render(theme, width, expand_tools, show_thinking, output);
+        let mut live = Vec::new();
+        if for_editor {
+            // Only render conversation rows. Drafts and dialog values may be private.
+            live.extend(self.render_live_markdown(args, theme, width, true));
+            if !self.streaming.is_empty() {
+                live.extend(self.render_live_markdown(args, theme, width, false));
             }
+            for entry in self.streaming_tool_entries() {
+                live.extend(render_entry(&entry));
+            }
+        }
+        let mut out = std::io::stdout().lock();
+        if for_editor || self.regular.editor_transcript {
+            self.regular.editor_transcript = for_editor;
+            self.graphics.purge_regular_transcript(&mut out)?;
+        } else {
+            queue!(out, MoveToColumn(0), Print("\r\n"))?;
+        }
+        for line in self.lines.iter().flat_map(render_entry).chain(live) {
+            line.draw(&mut out, width, color_mode)?;
+            self.graphics
+                .paint_history(&line, &mut out, usize::from(height))?;
+            // Raw mode can disable output processing. Supply both CR and LF.
+            queue!(out, Print("\r\n"))?;
         }
         out.flush()?;
         Ok(())
@@ -6901,7 +7039,8 @@ render_call_id: None,
         }
         let stale_iterm2 = self.graphics.regular_image_protocol() == Some(images::Protocol::Iterm2)
             && self.graphics.protocol() != Some(images::Protocol::Iterm2);
-        let redraw = stale_iterm2
+        let redraw = self.regular.editor_transcript
+            || stale_iterm2
             || (!self.regular.started && !self.regular.live_prefix.is_empty())
             || (self.regular.layout.is_some()
                 && (self.regular.redraw
@@ -7147,6 +7286,7 @@ render_call_id: None,
         self.regular.started = true;
         self.write_radius_url_copy(&mut out)?;
         out.finish()?;
+        self.regular.editor_transcript = false;
         let scrollback = if committing {
             &pending
         } else {
@@ -10053,8 +10193,11 @@ async fn run_terminal(
                 {
                     external_editor = open_external_editor(
                         &args,
+                        &theme,
                         &mut view,
                         &mut _terminal,
+                        #[cfg(any(unix, windows))]
+                        &mut input,
                         #[cfg(any(unix, windows))]
                         &mut editor_colors,
                         true,
@@ -10937,8 +11080,11 @@ async fn run_terminal(
                     "app.editor.external" => {
                         external_editor = open_external_editor(
                             &args,
+                            &theme,
                             &mut view,
                             &mut _terminal,
+                            #[cfg(any(unix, windows))]
+                            &mut input,
                             #[cfg(any(unix, windows))]
                             &mut editor_colors,
                             false,
@@ -11277,7 +11423,7 @@ async fn run_terminal(
     if args.tui_mode != Some(TuiMode::Regular)
         && args.settings.string("fullscreenExitOutput") != Some("resume-hint")
     {
-        view.replay_transcript(&args, &theme)?;
+        view.replay_transcript(&args, &theme, false)?;
     }
     if !args.no_session
         && args.session.is_file()
@@ -14434,12 +14580,26 @@ struct RunningExternalEditor {
     file: ExternalEditorFile,
     target: ExternalEditorTarget,
     cancelled: bool,
+    #[cfg(windows)]
+    _input_mode: EditorInputMode,
     #[cfg(unix)]
     terminal_state: Option<EditorTerminalState>,
     #[cfg(unix)]
     pty: Option<editor_pty::EditorPty>,
     #[cfg(unix)]
     drain_deadline: Option<Instant>,
+}
+
+// The child shares the console input mode. Restore it before Terminal::enter
+// can save any changes left behind by an editor that exits without cleanup.
+#[cfg(windows)]
+struct EditorInputMode(u32);
+
+#[cfg(windows)]
+impl Drop for EditorInputMode {
+    fn drop(&mut self) {
+        let _ = console_input_mode().and_then(|mode| mode.set_mode(self.0));
+    }
 }
 
 // The editor shares Pi's foreground process group. Capture terminal settings
@@ -14569,6 +14729,8 @@ impl RunningExternalEditor {
             None
         };
         #[cfg(windows)]
+        let input_mode = EditorInputMode(console_input_mode()?.mode()?);
+        #[cfg(windows)]
         let child = {
             let mut wrapped = process_wrap::std::CommandWrap::from(process);
             wrapped.wrap(process_wrap::std::JobObject);
@@ -14583,6 +14745,8 @@ impl RunningExternalEditor {
             file,
             target,
             cancelled: false,
+            #[cfg(windows)]
+            _input_mode: input_mode,
             #[cfg(unix)]
             terminal_state,
             #[cfg(unix)]
@@ -14710,24 +14874,13 @@ fn cancel_running_extension_editor(
 
 fn open_external_editor(
     args: &Cli,
+    theme: &Theme,
     view: &mut View,
     terminal: &mut Option<Terminal>,
+    #[cfg(any(unix, windows))] input: &mut crate::ui::input::Reader,
     #[cfg(any(unix, windows))] editor_colors: &mut Option<ColorQueries>,
     dialog: bool,
 ) -> Result<Option<RunningExternalEditor>> {
-    if args.tui_mode == Some(TuiMode::Regular) {
-        view.finish_regular()?;
-    }
-    #[cfg(any(unix, windows))]
-    {
-        *editor_colors = terminal.as_mut().map(|terminal| {
-            let mut colors = std::mem::take(&mut terminal.colors);
-            colors.disable_after_handoff();
-            colors
-        });
-    }
-    drop(terminal.take());
-    EXTERNAL_EDITOR_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
     let (target, text) = if dialog {
         let local = view.local_editor.is_some();
         let dialog = view.dialog().expect("active editor dialog");
@@ -14747,7 +14900,42 @@ fn open_external_editor(
         std::env::var("VISUAL").ok().as_deref(),
         std::env::var("EDITOR").ok().as_deref(),
     );
-    match RunningExternalEditor::start(&command, &text, target) {
+    if args.tui_mode == Some(TuiMode::Regular) {
+        view.finish_regular()?;
+    }
+    #[cfg(any(unix, windows))]
+    {
+        *editor_colors = terminal.as_mut().map(|terminal| {
+            let mut colors = std::mem::take(&mut terminal.colors);
+            colors.disable_after_handoff();
+            colors
+        });
+    }
+    // Leave the alternate screen while retaining raw mode through the replay.
+    // Keystrokes arriving during a slow write must not echo into the transcript.
+    let replay_mode = terminal
+        .as_mut()
+        .filter(|terminal| terminal.alternate)
+        .and_then(|terminal| terminal.raw_mode.take());
+    drop(terminal.take());
+    let replay = if let Some(mode) = replay_mode {
+        // The terminal flush cannot reach decoded events or keys held while
+        // an extension applied a completion.
+        #[cfg(any(unix, windows))]
+        input.discard_buffered_input();
+        view.dynamic_autocomplete.discard_buffered_input();
+        let result = mode.run_editor_replay(|| view.replay_transcript(args, theme, true));
+        if super::process::TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(None);
+        }
+        result
+    } else {
+        Ok(())
+    };
+    match replay.and_then(|()| {
+        EXTERNAL_EDITOR_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+        RunningExternalEditor::start(&command, &text, target)
+    }) {
         Ok(editor) => Ok(Some(editor)),
         Err(error) => {
             finish_external_editor(
@@ -17644,6 +17832,89 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn editor_replay_restores_terminal_after_write_error_and_unwind() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        const CHILD: &str = "PI_RS_TEST_EDITOR_REPLAY_RESTORE";
+        if std::env::var_os(CHILD).is_some() {
+            let modes = || {
+                let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
+                assert_eq!(unsafe { libc::tcgetattr(0, state.as_mut_ptr()) }, 0);
+                let state = unsafe { state.assume_init() };
+                // As in the suspend tests, compare persistent modes. macOS
+                // can set PENDIN when it returns to canonical input.
+                let flags = state.c_lflag;
+                #[cfg(target_os = "macos")]
+                let flags = flags & !libc::PENDIN;
+                (state.c_iflag, state.c_oflag, flags, state.c_cc, state.c_cflag)
+            };
+            let original = modes();
+            assert_ne!(original.2 & libc::ECHO, 0);
+
+            let result = super::RawTerminalMode::enter()
+                .unwrap()
+                .run_editor_replay(|| {
+                    assert_eq!(modes().2 & libc::ECHO, 0);
+                    let mut output = std::fs::File::open("/dev/null").unwrap();
+                    output.write_all(b"transcript row\r\n")?;
+                    Ok(())
+                });
+            assert!(matches!(result, Err(pi_rs::Error::Io(error))
+                if error.raw_os_error() == Some(libc::EBADF)));
+            assert_eq!(modes(), original);
+
+            let panic = std::panic::catch_unwind(|| {
+                super::RawTerminalMode::enter()
+                    .unwrap()
+                    .run_editor_replay(|| {
+                        assert_eq!(modes().2 & libc::ECHO, 0);
+                        panic!("transcript renderer panicked")
+                    })
+            })
+            .unwrap_err();
+            assert_eq!(
+                panic.downcast_ref::<&str>(),
+                Some(&"transcript renderer panicked")
+            );
+            assert_eq!(modes(), original);
+            return;
+        }
+
+        let (mut master, mut slave) = (-1, -1);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let _master = unsafe { std::fs::File::from_raw_fd(master) };
+        let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "interactive::tests::editor_replay_restores_terminal_after_write_error_and_unwind",
+            ])
+            .env(CHILD, "1")
+            .stdin(slave)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn foreground_editor_receives_interrupt_without_killing_parent() {
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd};
@@ -18504,6 +18775,65 @@ mod tests {
         std::fs::write(&program, "#!/bin/sh\nprintf corrupted > \"$1\"\nexit 1\n").unwrap();
         assert!(super::run_external_editor(program.to_str().unwrap(), &mut editor).is_err());
         assert_eq!(editor.text, "edited\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_external_editor_restores_windows_console_input_mode() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::{
+            Console::{
+                ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_WINDOW_INPUT,
+            },
+            Threading::CREATE_NEW_CONSOLE,
+        };
+
+        const CHILD: &str = "PI_RS_TEST_EDITOR_CONSOLE_MODE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "interactive::tests::failed_external_editor_restores_windows_console_input_mode",
+                ])
+                .env(CHILD, "1")
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        // Open the isolated console's input buffer, even with redirected stdio.
+        let input_mode = super::console_input_mode().unwrap();
+        let cooked = ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT;
+        input_mode
+            .set_mode(input_mode.mode().unwrap() | cooked | ENABLE_WINDOW_INPUT)
+            .unwrap();
+        let original = input_mode.mode().unwrap();
+
+        let mut editor = super::RunningExternalEditor::start(
+            "cmd.exe /d /c exit /b 1 & rem",
+            "draft",
+            super::ExternalEditorTarget::Main,
+        )
+        .unwrap();
+        let status = editor.child.inner_mut().wait().unwrap();
+        assert_eq!(status.code(), Some(1));
+        // Simulate the raw mode left in the shared input buffer by a failed editor.
+        crossterm::terminal::enable_raw_mode().unwrap();
+        assert_eq!(input_mode.mode().unwrap() & cooked, 0);
+        drop(editor);
+
+        assert_eq!(input_mode.mode().unwrap(), original);
+        // The resumed TUI must also return the same settings to the shell.
+        drop(super::RawTerminalMode::enter().unwrap());
+        assert_eq!(input_mode.mode().unwrap(), original);
     }
 
     #[cfg(windows)]
@@ -27183,6 +27513,7 @@ exit {exit}
             appearance_notifications: false,
             #[cfg(unix)]
             keyboard: super::KeyboardProtocol::Disabled,
+            raw_mode: None,
             #[cfg(unix)]
             _suspend_signal: None,
         };
