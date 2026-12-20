@@ -682,7 +682,11 @@ including authorization from `modelOverrides`, require an exact model ID.
 Multiple configured or advertised spellings also require an exact ID. The
 CLI supports partial IDs and display names after checking literal IDs. If the
 complete reference has no match, a valid thinking suffix is parsed and the
-same lookup runs on the base ID.
+same lookup runs on the base ID. If neither ID resolves on a Qwen relay,
+[Pi’s custom model fallback](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/core/model-resolver.ts#L513-L518)
+keeps the suffix in the model ID when `--thinking` is explicit. For example,
+`--model relay-only:low --thinking off` sends `relay-only:low`. Omitting
+`--thinking` sends `relay-only` and requests `low`.
 These rules also apply with an explicit `--provider`. The explicit
 `--endpoint` flag takes precedence over model URLs. A CLI key is bound to
 the resolved endpoint before discovery and is held back while the route is

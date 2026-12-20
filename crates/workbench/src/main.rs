@@ -1852,7 +1852,10 @@ impl Cli {
             text = base;
         }
         Ok(ExplicitQwenRelayChoice {
-            choice: literal_choice(unqualified(reference, provider.id()), true)?,
+            choice: literal_choice(
+                unqualified(reference, provider.id()),
+                !self.thinking_explicit,
+            )?,
             relay_override: None,
             retired_lookup: None,
         })

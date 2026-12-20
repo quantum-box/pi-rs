@@ -13640,6 +13640,35 @@ fn qwen_token_plan_relay_only_replaces_a_saved_model_after_catalog_confirmation(
 }
 
 #[test]
+fn qwen_relay_unlisted_model_keeps_its_tag_with_explicit_thinking() {
+    for (thinking, expected) in [(Some("off"), "relay-only:low"), (None, "relay-only")] {
+        let root = tempfile::tempdir().unwrap();
+        // Exercise custom endpoint fallback when the local catalog cannot be read.
+        std::fs::write(root.path().join("models.json"), "{").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let mut flags = vec![
+            "--provider",
+            "qwen-token-plan-individual",
+            "--endpoint",
+            endpoint.as_str(),
+            "--api-key",
+            "fixture",
+            "--model",
+            "relay-only:low",
+        ];
+        if let Some(level) = thinking {
+            flags.extend(["--thinking", level]);
+        }
+        let (_, _, body) = qwen_relay_print_request(root.path(), &flags, listener, &["qwen4-max"]);
+        assert_eq!(body["model"], expected, "{flags:?}: {body}");
+    }
+}
+
+#[test]
 fn qwen_relay_explicit_model_prefers_exact_tag_to_thinking_suffix() {
     let provider = "qwen-token-plan-individual";
     let base = "qwen4-max-preview";
