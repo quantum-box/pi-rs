@@ -4516,6 +4516,12 @@ matches. Saving an unrestricted selection removes the user-level
 matches leaves the scope intact. Ctrl+P cycles through scoped models
 that are still available in the refreshed OpenRouter catalog, even if the
 scope picker was never opened.
+If a relay adds an ID whose spelling matches a selected model plus its
+thinking suffix, the new ID stays unchecked. A missing original model
+appears once as unavailable. On save, a suffix that would select the new
+ID on restart is omitted, following [Pi's row ID persistence](https://github.com/earendil-works/pi/blob/1611429a23604ce4db5ec4c977dfbd5397b528c1/packages/coding-agent/src/modes/interactive/interactive-mode.ts#L5816-L5823).
+The current session keeps its thinking level. Other patterns keep their
+suffixes on disk.
 In a short terminal the search field,
 caret and selected row take precedence over error feedback and key hints. Confirming or saving a
 row uses its exact provider and model ID, including tags that resemble

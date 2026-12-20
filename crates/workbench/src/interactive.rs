@@ -11818,9 +11818,15 @@ fn model_scope_enabled(args: &Cli, models: &[String]) -> Vec<String> {
                 .filter(|id| available.contains(id.as_str()))
                 .collect();
             if matches.is_empty() {
-                // Use the unavailable pattern once, including its thinking
-                // suffix. A retained ID must not add a second enabled row.
-                enabled.push(pattern.clone());
+                // A missing ID with a thinking suffix may now spell the ID
+                // of a different, available model. Only that model's own
+                // selection should put a check beside its row.
+                let missing = args
+                    .model_scope_matches
+                    .get(pattern)
+                    .and_then(|choices| choices.first())
+                    .filter(|_| available.contains(pattern.as_str()));
+                enabled.push(missing.map_or_else(|| pattern.clone(), ScopedChoice::qualified));
             } else if let Some(last) = remaining.iter().rposition(|id| matches.contains(id)) {
                 enabled.extend_from_slice(&remaining[..=last]);
                 remaining = &remaining[last + 1..];
@@ -12976,7 +12982,22 @@ fn model_scope_patterns(args: &Cli) -> Vec<String> {
 }
 
 fn save_model_scope(args: &mut Cli, picker: &mut Picker, path: &Path) {
-    let patterns = model_scope_patterns(args);
+    let mut patterns = model_scope_patterns(args);
+    // Pi restores an exact ID before trying a thinking suffix. If a new
+    // literal ID would steal this choice on restart, save the selected row
+    // ID as Pi does. Keep the session's thinking level until it ends.
+    if let Some((catalog, enabled)) = picker.model_scope() {
+        for pattern in &mut patterns {
+            if catalog.contains(pattern)
+                && !enabled.contains(pattern)
+                && let Some(choice) = args.model_scope.iter().find(|choice| {
+                    choice.thinking.is_some() && choice.pattern() == *pattern
+                })
+            {
+                *pattern = choice.qualified();
+            }
+        }
+    }
     // A refresh can make saved patterns cover the whole current catalog.
     // The session patterns record whether the scope is still restricted.
     let result = if patterns.is_empty() && !picker.model_scope_cleared() {
@@ -24026,9 +24047,105 @@ exit {exit}
         assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
 
         view.adopt_openrouter_catalog(&mut args);
-        let picker = view.picker.as_ref().unwrap();
+        let picker = view.picker.as_mut().unwrap();
         assert_eq!(picker.model_scope().unwrap().1, [QWEN]);
         assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+
+        // The next session resolves literal IDs before thinking suffixes.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        args.settings =
+            crate::config::Settings::load_from_paths(directory.path(), false, &path).unwrap();
+        let save = keys.first_binding("app.models.save").unwrap();
+        assert!(matches!(
+            picker.input(save, &keys),
+            Input::UpdateModelScope { save: true }
+        ));
+        save_model_scope(&mut args, picker, &path);
+        assert_eq!(scope(&args), [QWEN_WITH_LEVEL]);
+        let saved = crate::config::Settings::load_from_paths(directory.path(), false, &path)
+            .unwrap()
+            .strings("enabledModels");
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(saved, &catalogs);
+        assert_eq!(args.model_scope.len(), 1);
+        assert_eq!(args.model_scope[0].qualified(), QWEN);
+    }
+
+    #[test]
+    fn scoped_model_picker_keeps_a_missing_choice_separate_from_a_literal_thinking_id() {
+        use super::*;
+        use crate::model_selection::catalogs_from_references;
+        use clap::Parser;
+
+        const ANCHOR: &str = "openai/gpt-6.2-sol";
+        const BASE: &str = "qwen-token-plan-individual/qwen3.6-flash";
+        const LITERAL: &str = "qwen-token-plan-individual/qwen3.6-flash:low";
+
+        let mut args = Cli::parse_from(["pi", "--offline"]);
+        args.model_profiles = crate::model_profiles::Profiles::parse(&json!({
+            "providers": {
+                "qwen-token-plan-individual": {"baseUrl": "https://relay.example/v1"}
+            }
+        }))
+        .unwrap();
+        let mut view = View {
+            available_models: [ANCHOR, BASE].map(str::to_owned).to_vec(),
+            ..View::default()
+        };
+        let catalogs = catalogs_from_references(&args, &view.available_models);
+        args.resolve_model_scope(vec![ANCHOR.into(), LITERAL.into()], &catalogs);
+        assert_eq!(args.model_scope[1].qualified(), BASE);
+        assert_eq!(args.model_scope[1].thinking.as_deref(), Some("low"));
+        view.open_cached_model_picker(&args, &ModelListIntent::Scope);
+
+        view.available_models.retain(|id| id != BASE);
+        view.available_models.push(LITERAL.into());
+        args.model_profiles = args
+            .model_profiles
+            .with_openrouter_catalog(Some(&json!({"openai/gpt-6.2-sol": {}})))
+            .unwrap();
+        view.adopt_openrouter_catalog(&mut args);
+
+        let picker = view.picker.as_mut().unwrap();
+        let (catalog, _) = picker.model_scope().unwrap();
+        assert!(!catalog.iter().any(|id| id == BASE));
+        assert!(catalog.iter().any(|id| id == LITERAL));
+
+        let keys = Keys::default();
+        let lines = picker.render(&Theme::system(), 100, 20, &keys);
+        assert_eq!(
+            lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .filter(|span| span.strikethrough && span.text == BASE)
+                .count(),
+            1,
+            "the missing choice should have one unavailable row"
+        );
+        let literal = lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| !span.strikethrough && span.text == "qwen3.6-flash:low")
+            })
+            .expect("the advertised literal should have its own row");
+        assert!(!literal.spans.iter().any(|span| span.text == "✓ "));
+
+        assert!(matches!(picker.selected(), Some(Selection::Model(id)) if id == ANCHOR));
+        let enter = keys.first_binding("tui.select.confirm").unwrap();
+        assert!(matches!(
+            picker.input(enter, &keys),
+            Input::UpdateModelScope { save: false }
+        ));
+        update_model_scope(&mut args, picker);
+        assert!(
+            args.model_scope
+                .iter()
+                .all(|choice| !matches!(choice.qualified().as_str(), ANCHOR | LITERAL)),
+            "disabling the anchor must not select the literal model"
+        );
     }
 
     #[test]
