@@ -6627,7 +6627,9 @@ impl<'agent> Agent<'agent> {
         observer: &mut Observer<'_>,
         mut inputs: Option<&mut mpsc::Receiver<T>>,
     ) -> Result<PreparedAttempt<'a>> {
-        let mut fit_window = if self.model.fit_output_to_context(&request.model) {
+        // Like upstream pi, a summary always shrinks its output to the room the
+        // older context leaves instead of failing on the full allowance.
+        let mut fit_window = if !retain_reply || self.model.fit_output_to_context(&request.model) {
             self.context_capacity(&request, cancel).await?
         } else {
             None
