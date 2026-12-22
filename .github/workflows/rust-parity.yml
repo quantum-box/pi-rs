@@ -64,8 +64,175 @@ jobs:
           RUSTFLAGS: --cfg reqwest_unstable
         run: cargo +stable test --locked --manifest-path fixtures/reqwest-http3/Cargo.toml
 
+  # Pull requests test the crates pion selects, on Linux, split across runners.
+  # Every test on every platform runs on pushes to main and on dispatch.
+  pr-plan:
+    name: PR test plan
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      cargo-args: ${{ steps.plan.outputs.cargo-args }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: quantum-box/pion@ecffa7483268ccc100df08377bf3a911d0acc197 # v0.2.0
+        with:
+          version: v0.2.0
+      - name: Select crates
+        id: plan
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          plan=$(bash .github/scripts/pr-test-plan.sh "$PR_BASE")
+          packages=${plan#packages=}
+          echo "$plan" >> "$GITHUB_OUTPUT"
+          printf 'cargo-args=%s\n' "$(jq -r 'map("-p " + .) | join(" ")' <<<"$packages")" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Crates under test'
+            jq -r 'if length == 0 then "None: no crate is affected." else .[] | "- " + . end' <<<"$packages"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  pr-build:
+    name: Linux test build and lint
+    needs: pr-plan
+    # Pushes to main build the whole workspace only to save the cache that pull
+    # requests restore.
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'push' ||
+      needs.pr-plan.outputs.packages != '' && needs.pr-plan.outputs.packages != '[]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      # Every shard unpacks all test binaries, so keep them small enough for
+      # a hosted runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+      CARGO_PROFILE_TEST_STRIP: debuginfo
+      PACKAGES: ${{ needs.pr-plan.outputs.cargo-args || '--workspace' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --component clippy --component rustfmt
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cmd-format: rustup run 1.89.0 {0}
+          prefix-key: v1-rust-linux-pr
+          shared-key: pr-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest@0.9.104
+      - name: Check formatting
+        run: cargo +1.89.0 fmt --all -- --check
+      - name: Lint selected crates
+        run: cargo +1.89.0 clippy --locked $PACKAGES --all-features --all-targets -- -D warnings
+      - name: Build test binaries
+        run: cargo +1.89.0 nextest archive --locked $PACKAGES --all-features --archive-file nextest.tar.zst
+      - name: Report disk use
+        run: du -sh target nextest.tar.zst && df -h .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: nextest-archive
+          path: nextest.tar.zst
+          retention-days: 1
+          compression-level: 0
+      # nextest does not run documentation tests or examples.
+      - name: Run documentation tests
+        if: github.event_name == 'pull_request'
+        run: cargo +1.89.0 test --locked $PACKAGES --all-features --doc
+      - name: Test native SDK host example
+        if: github.event_name == 'pull_request' && contains(fromJSON(needs.pr-plan.outputs.packages), 'pi-rs')
+        run: cargo +1.89.0 test --locked --example native_sdk_host
+      - name: Test Ollama SDK example
+        if: github.event_name == 'pull_request' && contains(fromJSON(needs.pr-plan.outputs.packages), 'pi-rs-ollama')
+        run: cargo +1.89.0 test --locked -p pi-rs-ollama --example sdk_chat
+
+  pr-tests:
+    name: PR tests (${{ matrix.shard }}/6)
+    needs: [pr-plan, pr-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUSTUP_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest@0.9.104
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nextest-archive
+      # One test at a time on each runner: CLI fixtures have per-request deadlines.
+      - name: Run this shard
+        run: |
+          df -h .
+          cargo nextest run --archive-file nextest.tar.zst \
+            --extract-to . --extract-overwrite --workspace-remap . \
+            --test-threads=1 --no-fail-fast --no-tests=pass \
+            --partition hash:${{ matrix.shard }}/6
+
+  pr-durable-terminal:
+    name: PR Durable fork in a real terminal
+    needs: pr-plan
+    if: >-
+      contains(fromJSON(needs.pr-plan.outputs.packages), 'pi-rs-durable') ||
+      contains(fromJSON(needs.pr-plan.outputs.packages), 'pi-rs-workbench')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cmd-format: rustup run 1.89.0 {0}
+          prefix-key: v1-rust-linux-lines
+          shared-key: native-ubuntu
+          save-if: false
+      - name: Test Durable fork in a real terminal
+        run: |
+          cargo +1.89.0 build --locked -p pi-rs-durable --features text-cli --bin pi-rs-durable
+          export PI_RS_RUN_DURABLE_PTY=1
+          export PI_RS_TEST_DURABLE_BIN="$GITHUB_WORKSPACE/target/debug/pi-rs-durable"
+          for name in durable_real_companion_tree_fork_preserves_regular_scrollback \
+            durable_real_companion_tree_fork_preserves_image; do
+            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+              grep -Fx "$name: test"
+            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact "$name"
+          done
+
   native:
     name: Native tests (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     # A cold macOS job can take 103 minutes before adding MCP discovery.
     # Allow for the serial MCP suite, terminal checks and SDK examples.
@@ -97,6 +264,8 @@ jobs:
           cmd-format: rustup run 1.89.0 {0}
           # Keep the old full-debug artifacts out of the Linux target directory.
           prefix-key: ${{ runner.os == 'Linux' && 'v1-rust-linux-lines' || 'v0-rust' }}
+          # The pull request Durable terminal job restores the Linux cache.
+          shared-key: native-${{ runner.os == 'Linux' && 'ubuntu' || matrix.os }}
       - name: Check formatting
         run: cargo +1.89.0 fmt --all -- --check
       - name: Check all targets
