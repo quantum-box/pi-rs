@@ -4523,7 +4523,6 @@ impl<'agent> Agent<'agent> {
                     active
                         .limits
                         .output_tokens_per_request
-                        .min(512)
                         .min(remaining_output / 2)
                 } else {
                     0
@@ -4978,7 +4977,7 @@ impl<'agent> Agent<'agent> {
                     .extensions
                     .iter()
                     .any(|extension| extension.handles_before_summary_compaction());
-                let summary_budget = max_output_tokens.min(512).min(remaining_output / 2);
+                let summary_budget = max_output_tokens.min(remaining_output / 2);
                 let summary_minimum = if route.is_some() {
                     selected_agent.model.minimum_output_tokens()
                 } else {
@@ -5637,7 +5636,6 @@ impl<'agent> Agent<'agent> {
         let summary_budget = self
             .limits
             .output_tokens_per_request
-            .min(512)
             .min(self.limits.output_tokens_per_run / 2);
         let model_summary_available = self.limits.model_requests > 1
             && summary_budget >= self.model.minimum_output_tokens().max(1);
@@ -5877,7 +5875,7 @@ impl<'agent> Agent<'agent> {
             return Ok(());
         }
         let output_limit = if requests_used < self.limits.model_requests && output_used.is_some() {
-            self.limits.output_tokens_per_request.min(512).min(
+            self.limits.output_tokens_per_request.min(
                 self.limits
                     .output_tokens_per_run
                     .saturating_sub(output_used.unwrap_or_default().min(u64::from(u32::MAX)) as u32),
@@ -16200,6 +16198,89 @@ mod tree_tests {
                 .iter()
                 .any(|record| matches!(record.event, Event::Compacted { .. }))
         );
+    }
+
+    #[tokio::test]
+    async fn threshold_compaction_summary_uses_full_request_budget() {
+        struct SummaryBudgetModel {
+            summary_limits: std::sync::Mutex<Vec<u32>>,
+        }
+        #[async_trait::async_trait]
+        impl Model for SummaryBudgetModel {
+            async fn stream(&self, request: ModelRequest) -> Result<crate::ModelStream> {
+                let is_summary = request
+                    .messages
+                    .last()
+                    .is_some_and(|message| matches!(message, Message::User { content } if content.contains("Summarize only this older conversation")));
+                if is_summary {
+                    self.summary_limits
+                        .lock()
+                        .unwrap()
+                        .push(request.max_output_tokens);
+                    return Ok(Box::pin(futures_util::stream::iter(vec![
+                        Ok(ModelEvent::Text("summary".into())),
+                        Ok(ModelEvent::Complete {
+                            calls: vec![],
+                            usage: None,
+                        }),
+                    ])));
+                }
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(ModelEvent::Text("answer".into())),
+                    Ok(ModelEvent::Complete {
+                        calls: vec![],
+                        usage: None,
+                    }),
+                ])))
+            }
+        }
+        let model = SummaryBudgetModel {
+            summary_limits: std::sync::Mutex::new(Vec::new()),
+        };
+        let agent = Agent {
+            model: &model,
+            model_name: "fixture",
+            registry: &Registry::default(),
+            system_prompt: "",
+            limits: Limits {
+                context_window: Some(4096),
+                output_tokens_per_request: 2048,
+                compaction_tokens: Some(crate::CompactionTokens {
+                    reserve_tokens: Some(4096),
+                    keep_recent_tokens: None,
+                }),
+                ..Limits::default()
+            },
+        };
+        let mut session = Session::with_store(crate::MemoryStore::default()).unwrap();
+        session
+            .append(Event::User {
+                content: "old".into(),
+                input_id: None,
+            })
+            .unwrap();
+        session
+            .append(Event::Assistant {
+                content: "old reply".into(),
+                invocations: vec![],
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        let (_sender, mut inputs) = mpsc::channel(1);
+        let result = agent
+            .run(
+                &mut session,
+                Some("new".into()),
+                &mut inputs,
+                &CancellationToken::new(),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(result, "answer");
+        assert_eq!(model.summary_limits.lock().unwrap().as_slice(), [2048]);
+        assert!(session.records().iter().any(|record| matches!(&record.event, Event::Compacted { summary, .. } if summary == "summary")));
     }
 
     async fn assert_abort_during_recovered_summary_settlement(
