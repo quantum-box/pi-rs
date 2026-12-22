@@ -212,6 +212,9 @@ and the boundaries with AIP, Field, and Workspace Runtime.
 
 ### Execution contracts
 
+- The CLI does not cap model requests or total output tokens per run. Set
+  `--max-requests` or `--output-budget` to stop a run at a limit; reaching it
+  fails with `execution budget exhausted`.
 - `--context-window <estimated-tokens>` enables one automatic compaction
   attempt per run. The newest request is preserved verbatim. Older history
   is summarized under the same output budget.
