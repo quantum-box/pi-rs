@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "durable-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "durable-task-schema",
  "flate2",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "durable-task-schema"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "email_address"
@@ -1125,7 +1125,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "pi-rs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-durable"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-durable-anthropic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-tool-arguments"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
