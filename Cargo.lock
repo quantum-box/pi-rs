@@ -1202,7 +1202,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "durable-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "durable-task-schema",
  "flate2",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "durable-task-schema"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ecdsa"
@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-aip-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2973,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-anthropic"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-bedrock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3020,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-durable"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-extensions"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-file-url"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "idna",
  "percent-encoding",
@@ -3117,7 +3117,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-fixture-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "pi-rs-core",
@@ -3127,7 +3127,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-google"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3149,7 +3149,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-ollama"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3166,7 +3166,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-openai"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-plan-mode"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "pi-rs-core",
@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-remote-find"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-remote-grep"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3230,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-remote-ls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-review"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pi-rs-core",
  "serde",
@@ -3258,14 +3258,14 @@ dependencies = [
 
 [[package]]
 name = "pi-rs-tool-arguments"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "pi-rs-workbench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "async-stream",
