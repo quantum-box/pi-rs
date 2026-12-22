@@ -1370,6 +1370,10 @@ retain the details supplied by the tool.
 - Compare each remaining surface against the pinned reference before marking
   that row complete. Existing core acceptance is recorded in [acceptance.md](acceptance.md).
 
+Pull requests run the Linux tests of the crates that
+[`pr-test-plan.sh`](../.github/scripts/pr-test-plan.sh) selects, split across six
+runners. Pushes to `main` run the whole workspace on Linux, macOS and Windows.
+
 ### Terminal test runner
 
 The Unix PTY harness follows the selected Rust toolchain's libtest CLI for
