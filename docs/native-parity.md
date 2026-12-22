@@ -879,6 +879,14 @@ The interactive `/hotkeys` view groups navigation, editing, application and
 fullscreen actions. It displays effective user-configured bindings in readable
 form, including multiple keys and explicitly unbound actions.
 
+## Run limits
+
+As in upstream pi, the CLI does not cap model requests or cumulative output
+tokens per run unless `--max-requests` or `--output-budget` is given. The
+per-request output limit (`--max-output-tokens`, default 2048) still applies.
+SDK hosts keep the bounded `Limits::default()` (12 requests, 8192 output
+tokens), an intentional difference for embedded use.
+
 ## RPC support
 
 RPC startup ignores ordinary positional messages and accepts prompts through

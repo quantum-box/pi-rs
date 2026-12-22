@@ -369,11 +369,13 @@ struct Cli {
     /// Additional trusted instruction applied by the context extension.
     #[arg(long, global = true)]
     instruction: Option<String>,
-    #[arg(long, default_value_t = 12, global = true)]
+    /// Cap model requests per run. Unlimited unless set, as in upstream pi.
+    #[arg(long, default_value_t = usize::MAX, hide_default_value = true, global = true)]
     max_requests: usize,
     #[arg(long, default_value_t = 2048, global = true)]
     max_output_tokens: u32,
-    #[arg(long, default_value_t = 8192, global = true)]
+    /// Cap total output tokens per run. Unlimited unless set, as in upstream pi.
+    #[arg(long, default_value_t = u32::MAX, hide_default_value = true, global = true)]
     output_budget: u32,
     /// Bound a complete model operation in seconds.
     #[arg(long, default_value_t = 2_147_483, global = true)]
@@ -6003,6 +6005,17 @@ mod cli_timeout_tests {
         );
         assert!(shutdown_seen.load(Ordering::SeqCst));
         assert!(cleanup_seen.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn run_limits_are_unlimited_unless_set() {
+        let args = Cli::try_parse_from(["pi"]).unwrap();
+        assert_eq!(args.max_requests, usize::MAX);
+        assert_eq!(args.output_budget, u32::MAX);
+
+        let args =
+            Cli::try_parse_from(["pi", "--max-requests", "3", "--output-budget", "64"]).unwrap();
+        assert_eq!((args.max_requests, args.output_budget), (3, 64));
     }
 
     #[test]
