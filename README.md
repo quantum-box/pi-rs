@@ -121,6 +121,31 @@ device authorization, then select `--provider kimi-coding`. In the terminal,
 shared with Pi through `auth.json` and refreshed automatically. To enter an
 API key instead, use `/login kimi-coding api-key` or `KIMI_API_KEY`.
 
+## Use pi-rs from another app (ACP)
+
+`pi --mode acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
+(version 1) on stdin and stdout, so an ACP client can start sessions, send
+prompts, follow replies and tool calls, approve tools and cancel. This is a
+pi-rs extension; upstream Pi has no ACP mode.
+
+To use it from [T3 Code](https://github.com/pingdotgg/t3code), add a provider,
+choose **ACP**, then **Local ACP command**:
+
+| Field | Value |
+| --- | --- |
+| Executable | the absolute path printed by `which pi` |
+| Arguments (one per row) | `--mode` and `acp` |
+
+The T3 Code server, not the phone, runs pi-rs, so sign in and choose your
+default model on that computer first. The model and thinking level can then be
+changed from the client. Other options, such as `--provider`, can be added as
+further argument rows.
+
+Every tool except `read`, `grep`, `find` and `ls` asks the client for permission.
+T3 Code answers by itself in its full-access mode, which is its default; choose
+**Supervised** to be asked. See [ACP mode](docs/acp.md) for what is and is not
+supported.
+
 ## Native extensions
 
 The terminal enables notes and a TODO checklist, alongside plan mode and branch

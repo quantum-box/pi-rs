@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod acp;
 mod agent_dir_arg;
 mod anthropic_auth;
 mod anthropic_federation;
@@ -242,6 +243,9 @@ struct Cli {
     no_session: bool,
     #[arg(long, hide = true)]
     ephemeral_worker_session: bool,
+    /// Ask the RPC client before tools run; set by the ACP frontend.
+    #[arg(long, hide = true)]
+    acp_permissions: bool,
     /// Internal frontend worker: terminal interrupts are handled by the parent.
     #[arg(long, hide = true)]
     terminal_managed_worker: bool,
@@ -3305,6 +3309,8 @@ enum OutputMode {
     Text,
     Json,
     Rpc,
+    /// Agent Client Protocol over stdio.
+    Acp,
 }
 
 #[derive(Subcommand, Clone)]
@@ -3661,6 +3667,21 @@ async fn run_cli(
             }
         }
         args.thinking_explicit = args.thinking.is_some();
+        if args.mode == Some(OutputMode::Acp) {
+            let selects_session = matches.value_source("session")
+                == Some(clap::parser::ValueSource::CommandLine)
+                || args.session_id.is_some()
+                || args.fork_session.is_some()
+                || args.resume_session.is_some()
+                || args.continue_session
+                || args.no_session;
+            if selects_session || args.command.is_some() || !args.prompt.is_empty() {
+                return Err(Error::Config(
+                    "ACP mode takes sessions and prompts from its client".into(),
+                ));
+            }
+            return acp::run(argv[1..].to_vec(), &mut signal_rx).await;
+        }
         if args.command.is_none()
             && args.mode == Some(OutputMode::Rpc)
             && args.prompt.iter().any(|argument| argument.starts_with('@'))

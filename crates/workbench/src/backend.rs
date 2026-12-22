@@ -1602,6 +1602,9 @@ async fn run_worker(
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
+    if args.acp_permissions {
+        super::acp::permission::connect(ui.clone());
+    }
     let edit_preview = (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
         .then(|| {
             let renderers = runtime.registry.tool_renderers().resolve("edit", &|| None);
