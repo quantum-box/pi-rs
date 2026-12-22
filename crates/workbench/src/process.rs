@@ -634,6 +634,9 @@ impl Worker {
         }
         if args.mode == Some(super::OutputMode::Rpc) {
             command.args(["--mode", "rpc"]);
+            if args.acp_permissions {
+                command.arg("--acp-permissions");
+            }
         }
         for (name, value) in args.ordered_extension_flags() {
             match value {

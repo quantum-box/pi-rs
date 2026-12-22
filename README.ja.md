@@ -119,6 +119,30 @@ Kimi Code のサブスクリプションを使うには、`pi login kimi-coding`
 Pi と共有され、自動で更新されます。API キーを使う場合は `/login kimi-coding api-key` を
 実行するか、`KIMI_API_KEY` を設定します。
 
+## 外部アプリから使う（ACP）
+
+`pi --mode acp` は標準入出力で [Agent Client Protocol](https://agentclientprotocol.com)
+（バージョン1）を話します。ACPクライアントからセッション開始、プロンプト送信、
+返答とツール実行の逐次表示、ツールの許可、キャンセルができます。これは pi-rs の
+拡張で、本家 Pi にACPモードはありません。
+
+[T3 Code](https://github.com/pingdotgg/t3code) で使う場合は、プロバイダーを追加して
+**ACP** → **Local ACP command** を選びます。
+
+| 項目 | 値 |
+| --- | --- |
+| Executable | `which pi` で表示される絶対パス |
+| Arguments（1行に1つ） | `--mode` と `acp` |
+
+pi-rs を実行するのはスマホではなく T3 Code サーバーのあるコンピューターです。
+先にそのコンピューターでログインと既定モデルの設定を済ませてください。モデルと
+thinking レベルはクライアントから変更できます。`--provider` などの他のオプションは
+引数の行を追加して指定します。
+
+`read`、`grep`、`find`、`ls` 以外のツールはクライアントに許可を求めます。
+T3 Code は既定の full-access モードでは自動で許可します。毎回確認したい場合は
+**Supervised** を選んでください。対応範囲は [ACPモード](docs/acp.md) を参照してください。
+
 ## ネイティブ拡張
 
 対話型ターミナルでは、メモ、TODO チェックリスト、計画モード、ブランチレビューを利用できます。

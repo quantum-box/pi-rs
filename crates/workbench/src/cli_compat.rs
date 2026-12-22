@@ -877,7 +877,7 @@ pub(super) fn metadata(args: &[OsString]) -> Option<Metadata> {
                 }
                 let message = match (option, next) {
                     ("--mode", None) => Some("--mode requires text, json, or rpc".into()),
-                    ("--mode", Some(value)) if !["text", "json", "rpc"].contains(&value) => Some(
+                    ("--mode", Some(value)) if !["text", "json", "rpc", "acp"].contains(&value) => Some(
                         format!("Invalid mode \"{value}\". Valid values: text, json, rpc"),
                     ),
                     ("--mode", Some(value)) => {
