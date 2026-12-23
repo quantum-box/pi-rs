@@ -8,6 +8,7 @@ import pty
 import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -17,6 +18,10 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+
+# HTTPServer looks up its host name when it binds; on macOS CI runners that takes
+# about 35 seconds for every server a test starts.
+socket.getfqdn = lambda name="": name or "localhost"
 
 class Chat(http.server.BaseHTTPRequestHandler):
     offered = []

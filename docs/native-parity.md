@@ -1380,7 +1380,8 @@ retain the details supplied by the tool.
 
 Pull requests run the Linux tests of the crates that
 [`pr-test-plan.sh`](../.github/scripts/pr-test-plan.sh) selects, split across six
-runners. Pushes to `main` run the whole workspace on Linux, macOS and Windows.
+runners. Pushes to `main` run the whole workspace on Linux, macOS and Windows, each
+built once and split the same way.
 
 ### Terminal test runner
 

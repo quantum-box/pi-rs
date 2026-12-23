@@ -8,12 +8,17 @@ import os
 from pathlib import Path
 import queue
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+
+# HTTPServer looks up its host name when it binds; on macOS CI runners that takes
+# about 35 seconds for every server a test starts.
+socket.getfqdn = lambda name="": name or "localhost"
 
 
 def wait_for(path, timeout):
