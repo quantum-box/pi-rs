@@ -15807,6 +15807,38 @@ mod tests {
     }
 
     #[test]
+    fn output_limit_defaults_to_the_model_within_its_context_window() {
+        use super::*;
+        use clap::Parser;
+
+        let target = "openai/gpt-6.2-sol";
+        for (window, max, flag, expected) in [
+            (65_536, 16_384, None, 16_384),
+            (200_000, 128_000, None, 16_384),
+            (32_768, 16_384, None, 8_192),
+            (65_536, 768, None, 768),
+            (65_536, 16_384, Some("2048"), 2_048),
+            (200_000, 128_000, Some("100000"), 100_000),
+        ] {
+            let mut args = Cli::parse_from(
+                ["pi", "--offline"]
+                    .into_iter()
+                    .chain(flag.into_iter().flat_map(|flag| ["--max-output-tokens", flag])),
+            );
+            args.provider = args.model_profiles.provider("openrouter").unwrap();
+            args.endpoint = args.model_profiles.endpoint(&args.provider).into();
+            args.model = target.into();
+            args.model_profiles = args
+                .model_profiles
+                .with_openrouter_catalog(Some(&json!({
+                    (target): {"contextWindow": window, "maxTokens": max}
+                })))
+                .unwrap();
+            assert_eq!(args.effective_max_output_tokens(), expected);
+        }
+    }
+
+    #[test]
     fn bare_model_queries_require_an_exact_unambiguous_id() {
         use clap::Parser;
         let mut args = super::Cli::parse_from(["pi", "--offline"]);

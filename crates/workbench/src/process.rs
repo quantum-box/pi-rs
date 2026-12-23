@@ -539,12 +539,13 @@ impl Worker {
             ])
             .arg("--max-requests")
             .arg(args.max_requests.to_string())
-            .arg("--max-output-tokens")
-            .arg(args.max_output_tokens.to_string())
             .arg("--output-budget")
             .arg(args.output_budget.to_string())
             .arg("--model-timeout-secs")
             .arg(args.model_timeout_secs.to_string());
+        if let Some(limit) = args.max_output_tokens {
+            command.arg("--max-output-tokens").arg(limit.to_string());
+        }
         if let Some(endpoint) = args.explicit_endpoint_for(&args.provider) {
             command.arg("--endpoint").arg(endpoint);
         }

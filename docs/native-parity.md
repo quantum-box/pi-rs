@@ -887,7 +887,11 @@ form, including multiple keys and explicitly unbound actions.
 
 As in upstream pi, the CLI does not cap model requests or cumulative output
 tokens per run unless `--max-requests` or `--output-budget` is given. The
-per-request output limit (`--max-output-tokens`, default 2048) still applies.
+per-request output limit still applies. Without `--max-output-tokens`, it is the
+model's `maxTokens` (16384 for a custom model that does not declare one), as in
+upstream pi, so a reasoning model can finish a compaction summary. pi-rs
+additionally holds that default to 16384 or a quarter of the context window,
+whichever is smaller; a model with no known limit keeps 2048.
 SDK hosts keep the bounded `Limits::default()` (12 requests, 8192 output
 tokens), an intentional difference for embedded use.
 
@@ -7974,7 +7978,7 @@ adding entries to the catalog.
 
 Declared reasoning and image capabilities appear in model discovery.
 `contextWindow` supplies the context limit unless the CLI overrides it.
-`maxTokens` caps the output allowance of each request. The terminal's model
+`maxTokens` sets the output allowance of each request (see Run limits). The terminal's model
 picker reloads the file, and a key supplied for the original connection
 stays bound to its endpoint when the file changes.
 
@@ -9024,6 +9028,12 @@ Otherwise, recovery skips the interrupted attempt and resumes preflight on the
 same run. A committed compaction is retained on resume. An explicit resume
 with the same run ID requires the branch that contains its preflight
 checkpoints, including summary requests and results.
+
+A threshold summary that fails between the model requests of a run, for example
+by reaching its output limit, is reported and skipped in the same way: the run
+continues with its unsummarized history, as in upstream pi's
+`_runAutoCompaction`. It still stops the run when the pending request does not
+fit the context window.
 
 The native pre-start check covers configured threshold compaction. Explicit
 overflow and length-stop recovery use the existing turn recovery paths, and
