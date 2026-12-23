@@ -4,6 +4,20 @@ An independent, local durable agent runtime for pi-rs. The existing CLI and
 session journal do not use this runtime and their format is unchanged. See
 [`examples/resume.rs`](examples/resume.rs) for a runnable two-process demo.
 
+**Running the executable.** `pi-rs-durable` (feature `text-cli`) talks to OpenAI
+Responses by default, or to Anthropic Messages with `--provider anthropic`.
+`--endpoint` is the exact request URL, and the key comes from `OPENAI_API_KEY`
+or `ANTHROPIC_API_KEY`.
+
+```sh
+pi --durable --provider anthropic --endpoint https://api.anthropic.com/v1/messages \
+  --model claude-sonnet-5-6 --db durable.sqlite --coding-tools . 'Explain this project'
+```
+
+A saved conversation keeps its provider and endpoint. To resume it, pass
+`--conversation ID` with the same `--provider`, `--endpoint` and tool options.
+Extended thinking and OAuth are not supported for Anthropic.
+
 `runtime::Scheduler::open` acquires exclusive local ownership and schedules
 persisted work in the background. Its `submit` durably accepts input before
 scheduling it; `wait` waits for a scheduled conversation and `shutdown` stops

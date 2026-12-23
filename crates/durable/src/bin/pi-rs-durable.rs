@@ -5,11 +5,13 @@ use std::{
     time::Duration,
 };
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use pi_rs_core::{
     HostAuthBuilder, HostCredential, HostCredentialKind, Model, ModelRequest, ModelStream,
 };
 use pi_rs_durable::{
+    anthropic_messages::AnthropicAdapter,
+    model::ProviderAdapter,
     openai_responses::OpenAiResponsesAdapter,
     progress,
     recovery::UncertainPolicy,
@@ -23,13 +25,54 @@ use uuid::Uuid;
 
 mod text_rpc;
 
+/// The API the endpoint speaks. A saved conversation keeps the one it started with.
+#[derive(Clone, Copy, ValueEnum)]
+enum Provider {
+    Openai,
+    Anthropic,
+}
+
+impl Provider {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Anthropic => "anthropic",
+        }
+    }
+
+    fn key_variable(self) -> &'static str {
+        match self {
+            Self::Openai => "OPENAI_API_KEY",
+            Self::Anthropic => "ANTHROPIC_API_KEY",
+        }
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Self::Openai => "openai-responses",
+            Self::Anthropic => "anthropic-messages",
+        }
+    }
+
+    fn native_api(self) -> NativeModelApi {
+        match self {
+            Self::Openai => NativeModelApi::OpenAiResponses,
+            Self::Anthropic => NativeModelApi::AnthropicMessages,
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(about = "Run an experimental durable text conversation using OpenAI Responses")]
+#[command(about = "Run an experimental durable text conversation")]
 struct Args {
     /// SQLite database for durable conversations.
     #[arg(long)]
     db: PathBuf,
-    /// Exact Responses endpoint. The API key comes from OPENAI_API_KEY.
+    /// Model API. Pass the same value again when resuming.
+    #[arg(long, value_enum, default_value = "openai")]
+    provider: Provider,
+    /// Exact Responses or Messages endpoint. The API key comes from
+    /// OPENAI_API_KEY or ANTHROPIC_API_KEY, according to --provider.
     #[arg(long)]
     endpoint: String,
     #[arg(
@@ -68,6 +111,7 @@ struct Args {
 }
 
 struct RoutedModel {
+    provider: Provider,
     client: Arc<dyn Model>,
     suffix: String,
     has_image_adapter: bool,
@@ -100,22 +144,25 @@ impl Model for RoutedModel {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let key = std::env::var("OPENAI_API_KEY").map_err(|_| "set OPENAI_API_KEY")?;
+    let provider = args.provider;
+    let key = std::env::var(provider.key_variable())
+        .map_err(|_| format!("set {}", provider.key_variable()))?;
     let mut credentials = HostAuthBuilder::new();
     credentials.register(
-        "openai",
+        provider.name(),
         &args.endpoint,
         HostCredential::new(HostCredentialKind::ApiKey, key.clone())?,
     )?;
     let client = ModelClientFactory::new(credentials.build()).client(
-        NativeModelApi::OpenAiResponses,
-        "openai",
+        provider.native_api(),
+        provider.name(),
         &args.endpoint,
     )?;
     // Persist only a route fingerprint in the model identifier. Recovery checks
     // it on every request before forwarding the original model name.
     let mut suffix = format!(
-        "|openai-responses:{:x}",
+        "|{}:{:x}",
+        provider.api(),
         Sha256::digest(args.endpoint.as_bytes())
     );
     let tools = if let Some(workspace) = &args.coding_tools {
@@ -139,10 +186,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Sha256::digest(serde_json::to_vec(&args.foreground_child_tool)?)
         ));
     }
-    let adapter = OpenAiResponsesAdapter::new(&args.endpoint, key)
-        .ok()
-        .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())));
+    let adapter: Option<Arc<dyn ProviderAdapter>> = match provider {
+        Provider::Openai => OpenAiResponsesAdapter::new(&args.endpoint, key)
+            .ok()
+            .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())) as _),
+        Provider::Anthropic => AnthropicAdapter::new(&args.endpoint, key)
+            .ok()
+            .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())) as _),
+    };
     let model = Arc::new(RoutedModel {
+        provider,
         client,
         suffix,
         has_image_adapter: adapter.is_some(),
@@ -162,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some(id), adapter) => Scheduler::open_paused_validating_conversation(
             &args.db,
             options,
-            adapter.map(|adapter| adapter as Arc<dyn pi_rs_durable::model::ProviderAdapter>),
+            adapter,
             id,
             |state| {
                 model

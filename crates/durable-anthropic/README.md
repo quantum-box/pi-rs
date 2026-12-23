@@ -1,6 +1,8 @@
 # Durable Anthropic Messages adapter
 
-This standalone MIT-licensed crate is opt-in. Add it as a path dependency, construct `AnthropicAdapter::new(endpoint, api_key)`, install it with `Harness::install_provider_adapter(Arc::new(adapter))`, and enable it for a conversation with `select_provider_adapter(id, true)`. Install the same adapter identity before reopening a selected conversation. No provider is registered automatically. Run `cargo test --manifest-path crates/durable-anthropic/Cargo.toml` independently.
+This standalone MIT-licensed crate is opt-in. The adapter itself lives in `pi-rs-durable` behind its `anthropic-messages` feature (so the `pi-rs-durable` executable can use it), and this crate re-exports it. Add it as a path dependency, construct `AnthropicAdapter::new(endpoint, api_key)`, install it with `Harness::install_provider_adapter(Arc::new(adapter))`, and enable it for a conversation with `select_provider_adapter(id, true)`. Install the same adapter identity before reopening a selected conversation. No provider is registered automatically. Its tests run with `cargo test -p pi-rs-durable --all-features --test anthropic_messages`.
+
+The executable selects it with `--provider anthropic`; see the [durable README](../durable/README.md).
 
 The message encoder and SSE interpretation are adapted from `crates/anthropic/src/lib.rs` under the repository MIT license. Text, images, tool results, streamed text and function calls, token usage, and `max_tokens` truncation are supported. Incomplete or malformed streams fail rather than return partial results. A `length` finish reason tells the durable runtime not to execute partial calls.
 

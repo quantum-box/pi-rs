@@ -3,6 +3,8 @@
 //! State transitions must be committed atomically by the host. This crate is
 //! under development; it does not yet provide a complete agent harness.
 
+#[cfg(feature = "anthropic-messages")]
+pub mod anthropic_messages;
 pub mod application_entry;
 #[allow(dead_code)] // Storage protocol only; it cannot authorize dispatch.
 mod async_task_protocol;

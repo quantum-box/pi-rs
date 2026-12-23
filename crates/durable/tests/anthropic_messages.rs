@@ -1,7 +1,9 @@
+#![cfg(feature = "anthropic-messages")]
+
 use pi_rs_core::{CancellationToken, Error, Message, ModelRequest};
+use pi_rs_durable::anthropic_messages::AnthropicAdapter;
 use pi_rs_durable::model::{DurableRequest, ProviderAdapter, ProviderAttempt, collect_generation};
 use pi_rs_durable::transcript::MessageContentBlocks;
-use pi_rs_durable_anthropic::AnthropicAdapter;
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
