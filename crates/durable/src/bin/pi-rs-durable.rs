@@ -21,7 +21,7 @@ use pi_rs_durable::{
     worker_activity::WorkerKind,
 };
 use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
-use pi_rs_workbench::prompt_resources::ContextReadGrants;
+use pi_rs_workbench::{coding::create_local_bash_operations, prompt_resources::ContextReadGrants};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -134,6 +134,9 @@ struct Args {
     /// Allow this coding tool in foreground children; repeat for each tool.
     #[arg(long, value_parser = pi_rs_durable::coding_tools::TOOLS, requires = "coding_tools")]
     foreground_child_tool: Vec<String>,
+    /// Run bash commands as `PROGRAM -c COMMAND` instead of the local shell.
+    #[arg(long, value_name = "PROGRAM", requires = "coding_tools")]
+    bash_executor: Option<PathBuf>,
     /// Allow the validated foreground RPC host to resume explicitly deferred inputs.
     #[cfg(feature = "experimental-compaction-deferred")]
     #[arg(long, requires = "rpc")]
@@ -234,8 +237,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Sha256::digest(serde_json::to_vec(&selected)?)
             ));
         }
+        let bash = match &args.bash_executor {
+            Some(program) => {
+                if !selected.contains("bash") {
+                    return Err("--bash-executor needs the bash tool".into());
+                }
+                let program = program
+                    .canonicalize()
+                    .map_err(|error| format!("bash executor {}: {error}", program.display()))?;
+                // Recovery must never move commands to another executor.
+                suffix.push_str(&format!(
+                    "|bash-executor-v1:{:x}",
+                    Sha256::digest(program.as_os_str().as_encoded_bytes())
+                ));
+                let program = program.to_str().ok_or("bash executor path is not UTF-8")?;
+                Some(create_local_bash_operations(Some(program)))
+            }
+            None => None,
+        };
         let selected: Vec<&str> = selected.into_iter().collect();
-        pi_rs_durable::coding_tools::local_selected(&workspace, &selected)?
+        pi_rs_durable::coding_tools::local_selected_with_bash(&workspace, &selected, bash)?
     } else {
         Vec::new()
     };

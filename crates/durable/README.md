@@ -30,6 +30,12 @@ and from the workspace (or the current directory) and its parents;
 and rebuilt only when a later run passes a prompt option. `--max-output-tokens`
 defaults to 4096. `--max-turns` limits a run; by default there is no limit.
 
+`--bash-executor PROGRAM` runs each bash command as `PROGRAM -c COMMAND` in the
+workspace, for example to run it in a sandbox. A conversation saves which
+executor it uses, and resuming it with another one, or without one, is refused.
+A command whose executor dies is reported to the model as failed and is not run
+again.
+
 `runtime::Scheduler::open` acquires exclusive local ownership and schedules
 persisted work in the background. Its `submit` durably accepts input before
 scheduling it; `wait` waits for a scheduled conversation and `shutdown` stops

@@ -399,3 +399,80 @@ fn the_same_session_and_request_run_once() {
         .unwrap();
     assert!(!changed.status.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn bash_runs_through_the_given_executor_and_resume_requires_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let executor = |name: &str| {
+        let path = dir.path().join(name);
+        // The first command runs; the second one finds a broken executor.
+        std::fs::write(
+            &path,
+            "#!/bin/sh\necho \"$2\" >> calls\ncase $2 in *crash*) kill -9 $$ ;; esac\necho from-executor\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    };
+    let used = executor("used");
+    let other = executor("other");
+    let command = |request_id: &str, program: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env("PI_RS_HOME", dir.path().join("agent"))
+            .args(["--provider", "anthropic", "--endpoint", &endpoint])
+            .args(["--model", "claude-fixture", "--session-id", "executor"])
+            .args(["--request-id", request_id])
+            .arg("--db")
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(dir.path());
+        if let Some(program) = program {
+            command.arg("--bash-executor").arg(program);
+        }
+        command
+            .arg("Go")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    for (request_id, line, expected) in [
+        ("one", "first", "from-executor"),
+        ("two", "crash", "exited with code"),
+    ] {
+        let run = command(request_id, Some(&used)).spawn().unwrap();
+        let (socket, _, _) = accept(&listener);
+        respond_tools(socket, &[("bash", &format!(r#"{{"command":"{line}"}}"#))]);
+        let (socket, _, request) = accept(&listener);
+        let results = request["messages"].to_string();
+        assert!(results.contains(expected), "{results}");
+        respond(
+            socket,
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":"Done."}),
+            "end_turn",
+        );
+        assert!(run.wait_with_output().unwrap().status.success());
+    }
+    // A broken executor's command is not run again.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "first\ncrash\n"
+    );
+
+    for program in [Some(other.as_path()), None] {
+        let output = command("three", program).output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("different provider route"));
+    }
+}
