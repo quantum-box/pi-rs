@@ -2149,15 +2149,15 @@ mod tests {
             match value {
                 serde_json::Value::Object(object) => {
                     for (key, value) in object {
+                        let changed = matches!(
+                            key.as_str(),
+                            "$ref" | "$defs" | "$dynamicRef" | "prefixItems" | "additionalItems"
+                                | "dependentRequired" | "dependentSchemas" | "dependencies"
+                                | "minContains" | "maxContains" | "unevaluatedItems"
+                                | "unevaluatedProperties"
+                        ) || key == "items" && value.is_array();
                         assert!(
-                            !matches!(
-                                key.as_str(),
-                                "$ref" | "$defs" | "$dynamicRef" | "prefixItems"
-                                    | "additionalItems" | "dependentRequired"
-                                    | "dependentSchemas" | "dependencies" | "minContains"
-                                    | "maxContains" | "unevaluatedItems"
-                                    | "unevaluatedProperties"
-                            ) && !(key == "items" && value.is_array()),
+                            !changed,
                             "{key} differs between drafts"
                         );
                         check(value);
