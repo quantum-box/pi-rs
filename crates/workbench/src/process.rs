@@ -1394,8 +1394,18 @@ fn prepare_images(args: &Cli, request: &mut Value) -> Result<()> {
     let Some(profile) = args.model_image_resize() else {
         return Ok(());
     };
+    // As in Pi, an extension command is matched before images are prepared. Only
+    // the worker knows the commands, so it prepares a slash prompt's images after
+    // that match. An active prompt is always a command and discards its images.
+    let slash_prompt = request["type"] == "prompt"
+        && request
+            .get("_terminal_command_probe")
+            .and_then(Value::as_str)
+            .or_else(|| request["content"].as_str())
+            .is_some_and(|input| input.starts_with('/'));
     let images = match request["type"].as_str() {
-        Some("prompt" | "active_prompt" | "steer" | "followup") => request.get_mut("images"),
+        Some("prompt") if slash_prompt => None,
+        Some("prompt" | "steer" | "followup") => request.get_mut("images"),
         Some("queue_input") => request
             .get_mut("message")
             .and_then(|message| message.get_mut("images")),

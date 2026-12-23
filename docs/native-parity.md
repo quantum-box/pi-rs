@@ -938,7 +938,9 @@ and protocol failures, state migration, action validation, and journal failures
 remain prompt errors. Native in-process extensions report command callback errors
 as strings and do not distinguish a transport error unless they override the
 classified callback.
-RPC validates images before command dispatch. An idle command that triggers a
+RPC checks the shape of image blocks before command dispatch, but decodes and
+resizes a slash prompt's images only after no extension command matches, as in
+Pi. A handled command discards its images. An idle command that triggers a
 model turn reports `handled` before that turn completes, as in Pi. During an
 active model run, including one resumed from the input queue after an abort,
 RPC `prompt` dispatches a registered extension command before input hooks and

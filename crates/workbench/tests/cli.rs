@@ -5612,6 +5612,10 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     let mut child = Command::new(env!("CARGO_BIN_EXE_pi"))
         .current_dir(root.path())
         .env("PI_RS_HOME", root.path())
+        // Ambient credentials must not choose the model. This one has an image
+        // resize profile, so a handled command must be matched before its image
+        // is decoded.
+        .args(["--provider", "anthropic", "--api-key", "unused"])
         .arg("--session")
         .arg(&session)
         .args([
@@ -5661,6 +5665,22 @@ print(json.dumps({'version':1, 'response':{'Ok':result}}))
     input.flush().unwrap();
     let response = until(&|event| event["type"] == "response" && event["id"] == "context");
     assert_eq!(response["data"]["disposition"], "handled", "{response}");
+    // A slash prompt that no command handles still prepares its image.
+    writeln!(
+        input,
+        "{}",
+        json!({"id":"unknown", "type":"prompt", "message":"/unknown", "images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]})
+    )
+    .unwrap();
+    input.flush().unwrap();
+    let response = until(&|event| event["type"] == "response" && event["id"] == "unknown");
+    assert_eq!(response["success"], false, "{response}");
+    assert!(
+        response["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("cannot prepare model image")),
+        "{response}"
+    );
     writeln!(input, "{}", json!({"id":"entries", "type":"get_entries"})).unwrap();
     input.flush().unwrap();
     let response = until(&|event| event["type"] == "response" && event["id"] == "entries");
