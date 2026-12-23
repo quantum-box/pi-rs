@@ -18,6 +18,10 @@ A saved conversation keeps its provider and endpoint. To resume it, pass
 `--conversation ID` with the same `--provider`, `--endpoint` and tool options.
 Extended thinking and OAuth are not supported for Anthropic.
 
+`--coding-tools WORKSPACE` enables `read`, `write`, `edit` and `bash`.
+`--tools` (`-t`) replaces that list and can add `grep`, `find` and `ls`, for
+example `--tools read,grep,find,ls` for a session that only looks around.
+
 `runtime::Scheduler::open` acquires exclusive local ownership and schedules
 persisted work in the background. Its `submit` durably accepts input before
 scheduling it; `wait` waits for a scheduled conversation and `shutdown` stops

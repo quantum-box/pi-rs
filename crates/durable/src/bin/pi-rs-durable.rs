@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -11,6 +12,7 @@ use pi_rs_core::{
 };
 use pi_rs_durable::{
     anthropic_messages::AnthropicAdapter,
+    coding_tools::DEFAULT_TOOLS,
     model::ProviderAdapter,
     openai_responses::OpenAiResponsesAdapter,
     progress,
@@ -84,6 +86,17 @@ struct Args {
     /// Enable local read, write, edit and bash in this workspace. Use the same directory on resume.
     #[arg(long, value_name = "WORKSPACE")]
     coding_tools: Option<PathBuf>,
+    /// Comma-separated coding tools to enable, replacing the default
+    /// read,write,edit,bash. Use the same selection on resume.
+    #[arg(
+        long,
+        short = 't',
+        value_name = "TOOLS",
+        value_delimiter = ',',
+        value_parser = pi_rs_durable::coding_tools::TOOLS,
+        requires = "coding_tools"
+    )]
+    tools: Vec<String>,
     /// Conversation ID printed when the conversation was created.
     #[arg(long)]
     conversation: Option<Uuid>,
@@ -100,7 +113,7 @@ struct Args {
     #[arg(long)]
     foreground_subagent: bool,
     /// Allow this coding tool in foreground children; repeat for each tool.
-    #[arg(long, value_parser = ["read", "write", "edit", "bash"], requires = "coding_tools")]
+    #[arg(long, value_parser = pi_rs_durable::coding_tools::TOOLS, requires = "coding_tools")]
     foreground_child_tool: Vec<String>,
     /// Allow the validated foreground RPC host to resume explicitly deferred inputs.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -176,7 +189,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "|coding-tools-v1:{:x}",
             Sha256::digest(workspace.as_os_str().as_encoded_bytes())
         ));
-        pi_rs_durable::coding_tools::local(&workspace)?
+        let defaults: BTreeSet<&str> = DEFAULT_TOOLS.into();
+        let selected: BTreeSet<&str> = if args.tools.is_empty() {
+            defaults.clone()
+        } else {
+            args.tools.iter().map(String::as_str).collect()
+        };
+        if let Some(name) = args
+            .foreground_child_tool
+            .iter()
+            .find(|name| !selected.contains(name.as_str()))
+        {
+            return Err(format!("foreground child tool {name} is not enabled by --tools").into());
+        }
+        // The default selection keeps the route saved by earlier versions.
+        if selected != defaults {
+            suffix.push_str(&format!(
+                "|tools-v1:{:x}",
+                Sha256::digest(serde_json::to_vec(&selected)?)
+            ));
+        }
+        let selected: Vec<&str> = selected.into_iter().collect();
+        pi_rs_durable::coding_tools::local_selected(&workspace, &selected)?
     } else {
         Vec::new()
     };

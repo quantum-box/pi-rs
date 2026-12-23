@@ -11,6 +11,12 @@ use pi_rs_workbench::coding::CodingTools;
 
 use crate::{recovery::ReplayPolicy, runtime::RegisteredTool};
 
+/// The tools registered when the host does not select its own.
+pub const DEFAULT_TOOLS: [&str; 4] = ["read", "write", "edit", "bash"];
+
+/// Every tool [`local_selected`] can register.
+pub const TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "find", "ls"];
+
 /// Register read, write, edit and bash using the local Pi workbench profile.
 ///
 /// The workspace sets the working directory, not an access boundary. All
@@ -22,15 +28,22 @@ use crate::{recovery::ReplayPolicy, runtime::RegisteredTool};
 /// On Windows, the local profile also exposes bash; its availability depends
 /// on the configured system shell. PowerShell is intentionally not registered.
 pub fn local(workspace: &Path) -> pi_rs_core::Result<Vec<RegisteredTool>> {
+    local_selected(workspace, &DEFAULT_TOOLS)
+}
+
+/// Like [`local`], registering the named tools from [`TOOLS`]. `grep`, `find`
+/// and `ls` are opt-in, as in upstream pi.
+pub fn local_selected(
+    workspace: &Path,
+    names: &[impl AsRef<str>],
+) -> pi_rs_core::Result<Vec<RegisteredTool>> {
     let coding = CodingTools::local(workspace)?;
     Ok(coding
         .tools()
         .into_iter()
         .filter(|tool| {
-            matches!(
-                tool.spec().name.as_str(),
-                "read" | "write" | "edit" | "bash"
-            )
+            let name = tool.spec().name;
+            TOOLS.contains(&name.as_str()) && names.iter().any(|n| n.as_ref() == name)
         })
         .map(|tool| RegisteredTool {
             tool,
