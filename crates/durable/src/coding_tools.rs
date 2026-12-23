@@ -19,11 +19,11 @@ pub const TOOLS: [&str; 7] = ["read", "write", "edit", "bash", "grep", "find", "
 
 /// Register read, write, edit and bash using the local Pi workbench profile.
 ///
-/// The workspace sets the working directory, not an access boundary. All
-/// tools are unsafe to replay by default: even reads may observe changed files
-/// or special files, while mutations and commands can have external effects.
-/// Hosts must persist the intent and result through the durable runtime and
-/// decide how to reconcile interrupted calls.
+/// The workspace sets the working directory, not an access boundary. `read`,
+/// `grep`, `find` and `ls` are safe to replay: a call cut off by a restart runs
+/// again, possibly seeing files that changed meanwhile. `write`, `edit` and
+/// `bash` can have external effects and are never run again. Hosts must persist
+/// the intent and result through the durable runtime.
 ///
 /// On Windows, the local profile also exposes bash; its availability depends
 /// on the configured system shell. PowerShell is intentionally not registered.
@@ -46,8 +46,15 @@ pub fn local_selected(
             TOOLS.contains(&name.as_str()) && names.iter().any(|n| n.as_ref() == name)
         })
         .map(|tool| RegisteredTool {
+            replay: replay_policy(&tool.spec().name),
             tool,
-            replay: ReplayPolicy::Unsafe,
         })
         .collect())
+}
+
+fn replay_policy(name: &str) -> ReplayPolicy {
+    match name {
+        "read" | "grep" | "find" | "ls" => ReplayPolicy::Safe,
+        _ => ReplayPolicy::Unsafe,
+    }
 }

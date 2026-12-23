@@ -62,7 +62,6 @@ async fn coding_tools_execute_through_durable_adapter() {
     let mut names: Vec<_> = tools.iter().map(|t| t.tool.spec().name).collect();
     names.sort();
     assert_eq!(names, ["bash", "edit", "read", "write"]);
-    assert!(tools.iter().all(|t| t.replay == ReplayPolicy::Unsafe));
     let path = "@types/global.d.ts";
     let plain = dir.path().join("types/global.d.ts");
     std::fs::create_dir(plain.parent().unwrap()).unwrap();
@@ -115,9 +114,13 @@ async fn coding_tools_execute_through_durable_adapter() {
 }
 
 #[test]
-fn interrupted_builtins_are_never_automatically_replayed() {
+fn interrupted_changing_builtins_are_never_automatically_replayed() {
     let dir = tempfile::tempdir().unwrap();
-    for tool in coding_tools::local(dir.path()).unwrap() {
+    for tool in coding_tools::local(dir.path())
+        .unwrap()
+        .into_iter()
+        .filter(|tool| tool.tool.spec().name != "read")
+    {
         assert_eq!(
             recover_tool(
                 tool.replay,
@@ -149,4 +152,19 @@ fn interrupted_builtins_are_never_automatically_replayed() {
             ToolRecovery::Replay
         );
     }
+}
+
+/// Only tools that change nothing may run again after a restart.
+#[test]
+fn only_the_reading_tools_are_replay_safe() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = coding_tools::local_selected(dir.path(), &coding_tools::TOOLS).unwrap();
+    assert_eq!(tools.len(), coding_tools::TOOLS.len());
+    let mut safe: Vec<_> = tools
+        .iter()
+        .filter(|t| t.replay == ReplayPolicy::Safe)
+        .map(|t| t.tool.spec().name)
+        .collect();
+    safe.sort();
+    assert_eq!(safe, ["find", "grep", "ls", "read"]);
 }
