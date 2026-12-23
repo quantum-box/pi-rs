@@ -5055,7 +5055,7 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
         root.join("models.json"),
         json!({"providers":{"fixture":{
             "api":"openai-completions","baseUrl":endpoint,"apiKey":"loopback-fixture",
-            "models":[{"id":"fixture-model"}]
+            "models":[{"id":"fixture-model","inputLimits":{"images":{"resize":{"maxWidth":16}}}}]
         }}})
         .to_string(),
     )
@@ -5212,7 +5212,9 @@ print(json.dumps({"version":1,"response":{"Ok":result}}))
 
     release_model.send(()).unwrap();
     wait_file(&rpc, "tool-started");
-    rpc.send(json!({"type":"prompt","id":"tool-command","message":"/probe tool","streamingBehavior":"steer"}));
+    // A command discards its images, so even undecodable data is not an error.
+    rpc.send(json!({"type":"prompt","id":"tool-command","message":"/probe tool","streamingBehavior":"steer",
+        "images":[{"type":"image","data":"aGVsbG8=","mimeType":"image/png"}]}));
     assert_eq!(
         response(&rpc, &mut events, "tool-command"),
         handled("tool-command")

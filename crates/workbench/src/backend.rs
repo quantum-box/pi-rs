@@ -2673,6 +2673,19 @@ async fn run_worker(
                             }
                         }
                     }
+                    // The parent left a slash prompt's images for this side of
+                    // the command match.
+                    if !extension_input
+                        && command_probe
+                            .or(content.as_deref())
+                            .is_some_and(|input| input.starts_with('/'))
+                        && let Some(profile) = args.model_image_resize()
+                    {
+                        images = images
+                            .into_iter()
+                            .map(|image| normalize_content(image, profile))
+                            .collect::<Result<Vec<_>>>()?;
+                    }
                     if !extension_input
                         && runtime.registry.has_input_hooks()
                         && (content.is_some() || !images.is_empty())
