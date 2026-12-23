@@ -989,6 +989,14 @@ impl Stream {
             update["toolName"] = call["name"].clone();
         }
         if self.compact_message_updates {
+            // Without the cumulative message, this is the only early sign that
+            // the thinking block holds no text to show.
+            if update["type"] == "thinking_start"
+                && let Some(index) = update["contentIndex"].as_u64()
+                && self.assistant["content"][index as usize]["redacted"] == true
+            {
+                update["redacted"] = json!(true);
+            }
             events.push(json!({
                 "type":"message_update",
                 "usage":self.assistant["usage"],

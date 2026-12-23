@@ -186,10 +186,10 @@ fn responses_reasoning_item_survives_rpc_stream_and_finalization() {
         .filter(|event| event["type"] == "message_update")
     {
         assert!(event["usage"].is_object(), "{event:?}");
-        assert_eq!(event["usage"], event["message"]["usage"]);
-        assert_eq!(
-            event["usage"],
-            event["assistantMessageEvent"]["partial"]["usage"]
+        assert!(event.get("message").is_none(), "{event:?}");
+        assert!(
+            event["assistantMessageEvent"].get("partial").is_none(),
+            "{event:?}"
         );
     }
     let updates: Vec<_> = events
