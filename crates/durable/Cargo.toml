@@ -17,7 +17,8 @@ test-hooks = []
 coding-tools = ["dep:pi-rs-workbench"]
 builtin-images = ["dep:image"]
 openai-responses = ["dep:async-stream", "dep:eventsource-stream", "dep:reqwest"]
-text-cli = ["builtin-images", "coding-tools", "openai-responses", "dep:chrono", "dep:clap", "dep:pi-rs-workbench", "serde_json/raw_value", "tokio/signal"]
+anthropic-messages = ["dep:async-stream", "dep:eventsource-stream", "dep:reqwest"]
+text-cli = ["builtin-images", "coding-tools", "openai-responses", "anthropic-messages", "dep:chrono", "dep:clap", "dep:pi-rs-workbench", "serde_json/raw_value", "tokio/signal"]
 
 [[bin]]
 name = "pi-rs-durable"
@@ -54,4 +55,4 @@ pi-rs-extensions = { path = "../extensions" }
 rusqlite = { version = "0.32", features = ["bundled"] }
 async-trait = "0.1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "macros", "test-util"] }
+tokio = { version = "1", features = ["rt", "macros", "test-util", "io-util"] }

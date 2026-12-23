@@ -6,7 +6,7 @@ pub(crate) fn encode_request(request: ModelRequest, replay_scope: &str) -> Resul
 pub(crate) fn encode_request_with_blocks(
     request: ModelRequest,
     replay_scope: &str,
-    durable: Option<&pi_rs_durable::model::DurableRequest>,
+    durable: Option<&crate::model::DurableRequest>,
 ) -> Result<Value> {
     if let Some(durable) = durable {
         let mut ids = std::collections::BTreeSet::new();

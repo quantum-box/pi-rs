@@ -24,7 +24,7 @@ use pi_rs_durable::worker_activity::WorkerKind;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{RoutedModel, emit};
+use super::{Provider, RoutedModel, emit};
 
 const MAX_REQUEST_BYTES: u64 = 4 * 1024 * 1024;
 const REQUEST_QUEUE_CAPACITY: usize = 16;
@@ -336,6 +336,7 @@ fn answer_occurrence_id(
 }
 
 struct RpcInputContext {
+    provider: Provider,
     has_image_adapter: bool,
     #[cfg(feature = "experimental-compaction-deferred")]
     deferred: DeferredInputs,
@@ -370,6 +371,7 @@ impl DeferredInputs {
 impl RpcInputContext {
     fn new(model: &RoutedModel) -> Self {
         Self {
+            provider: model.provider,
             has_image_adapter: model.has_image_adapter,
             #[cfg(feature = "experimental-compaction-deferred")]
             deferred: if model.resume_deferred_compaction_inputs {
@@ -1263,7 +1265,7 @@ async fn respond(
             let operation = state.retryable_manual_compaction();
             let mut data = json!({
                 "sessionId": id,
-                "model": {"id": model, "provider":"openai", "api":"openai-responses"},
+                "model": {"id": model, "provider": inputs.provider.name(), "api": inputs.provider.api()},
                 "isStreaming": state.input_run_active(),
                 "isCompacting": operation.is_some(),
                 "durableCompaction": {"version": 1, "operationId": operation, "cancelWaiting": true},
@@ -2859,6 +2861,7 @@ mod compaction_publication_tests {
 
         let mut scheduler = Scheduler::open_paused(&db, options()).unwrap();
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: false,
             #[cfg(feature = "experimental-compaction-deferred")]
             deferred: DeferredInputs::Disabled,
@@ -3101,6 +3104,7 @@ mod compaction_publication_tests {
         }
 
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: false,
             #[cfg(feature = "experimental-compaction-deferred")]
             deferred: if _foreground {
@@ -3354,6 +3358,7 @@ mod compaction_publication_tests {
         let ordinary_blocks = &input.input_blocks.as_ref().unwrap().blocks;
         assert!(ordinary_blocks.iter().any(|block| block["type"] == "image"));
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
@@ -3566,6 +3571,7 @@ mod compaction_publication_tests {
                 .all(|item| item.id != removed)
         );
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
@@ -3786,6 +3792,7 @@ mod compaction_publication_tests {
             .unwrap();
 
         let model = RoutedModel {
+            provider: Provider::Openai,
             client,
             suffix: String::new(),
             has_coding_tools: false,
@@ -4019,6 +4026,7 @@ mod compaction_publication_tests {
                 .unwrap();
         }
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
@@ -4056,6 +4064,7 @@ mod compaction_publication_tests {
         assert_eq!(repeated["deferredCompaction"]["submissionIds"], json!([]));
 
         let prior_inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(prior),
         };
@@ -4161,6 +4170,7 @@ mod compaction_publication_tests {
                 .arm_foreground_compaction_inputs(authority.clone())
                 .unwrap();
             let inputs = RpcInputContext {
+                provider: Provider::Openai,
                 has_image_adapter: true,
                 deferred: DeferredInputs::Ready(authority.clone()),
             };
@@ -4424,6 +4434,7 @@ mod compaction_publication_tests {
             )
             .unwrap();
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
@@ -4519,6 +4530,7 @@ mod compaction_publication_tests {
             submission
         );
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: true,
             deferred: DeferredInputs::Ready(authority),
         };
@@ -4621,6 +4633,7 @@ mod compaction_publication_tests {
         let operation = Uuid::new_v4();
         let mut tracked = Some(ActiveCompaction::new(operation));
         let inputs = RpcInputContext {
+            provider: Provider::Openai,
             has_image_adapter: false,
             deferred: DeferredInputs::Disabled,
         };
@@ -4735,6 +4748,7 @@ mod occurrence_tests {
 
     fn branch_summary_fixture_route() -> RoutedModel {
         RoutedModel {
+            provider: Provider::Openai,
             client: Arc::new(BranchSummaryFixtureModel),
             suffix: String::new(),
             has_coding_tools: false,

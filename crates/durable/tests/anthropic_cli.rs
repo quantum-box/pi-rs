@@ -1,0 +1,179 @@
+#![cfg(feature = "text-cli")]
+
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+fn accept(listener: &TcpListener) -> (TcpStream, String, Value) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "provider request timed out");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept provider request: {error}"),
+        }
+    };
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut headers = String::new();
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let line = line.to_ascii_lowercase();
+        if let Some(value) = line.strip_prefix("content-length:") {
+            length = Some(value.trim().parse().unwrap());
+        }
+        headers.push_str(&line);
+    }
+    let mut body = vec![0; length.unwrap()];
+    reader.read_exact(&mut body).unwrap();
+    (socket, headers, serde_json::from_slice(&body).unwrap())
+}
+
+fn respond(mut socket: TcpStream, block: Value, delta: Value, stop_reason: &str) {
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_fixture","usage":{"input_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+        json!({"type":"content_block_delta","index":0,"delta":delta}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop_reason},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ];
+    let response: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+}
+
+fn carries_file_content(request: &Value) -> bool {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| {
+            message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block["type"] == "tool_result"
+                        && block["tool_use_id"] == "toolu_fixture"
+                        && block["content"]
+                            .to_string()
+                            .contains("durable-file-content")
+                })
+            })
+        })
+}
+
+#[test]
+fn claude_resumes_a_killed_conversation_after_a_tool_call() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    std::fs::write(dir.path().join("fixture.txt"), "durable-file-content").unwrap();
+    let command = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env_remove("OPENAI_API_KEY")
+            .args(["--provider", "anthropic", "--endpoint", &endpoint])
+            .arg("--db")
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(dir.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    let mut first = command(&["--model", "claude-fixture", "--json", "Read the fixture"])
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let id = serde_json::from_str::<Value>(&line).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (socket, headers, request) = accept(&listener);
+    assert!(headers.contains("x-api-key: fixture-key"));
+    assert!(headers.contains("anthropic-version: 2023-06-01"));
+    assert_eq!(request["model"], "claude-fixture");
+    assert_eq!(request["tools"].as_array().unwrap().len(), 4);
+    respond(
+        socket,
+        json!({"type":"tool_use","id":"toolu_fixture","name":"read","input":{}}),
+        json!({"type":"input_json_delta","partial_json":r#"{"path":"fixture.txt"}"#}),
+        "tool_use",
+    );
+    // Kill the process while the request that carries the tool result is open.
+    let (unanswered, _, request) = accept(&listener);
+    assert!(carries_file_content(&request));
+    first.kill().unwrap();
+    first.wait().unwrap();
+    drop(unanswered);
+    // The resumed process must use the stored result, not read the file again.
+    std::fs::remove_file(dir.path().join("fixture.txt")).unwrap();
+
+    let mut resumed = command(&["--conversation", &id, "--rpc"]).spawn().unwrap();
+    writeln!(
+        resumed.stdin.take().unwrap(),
+        r#"{{"type":"get_state","id":"state"}}"#
+    )
+    .unwrap();
+    let (socket, _, request) = accept(&listener);
+    assert_eq!(request["model"], "claude-fixture");
+    assert!(carries_file_content(&request));
+    respond(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"Resumed answer."}),
+        "end_turn",
+    );
+    let output = resumed.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(r#""provider":"anthropic""#), "{stdout}");
+    assert!(stdout.contains(r#""api":"anthropic-messages""#));
+    assert!(stdout.contains("Resumed answer."));
+
+    // The saved route names the provider, so another one cannot take it over.
+    let other = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .env("OPENAI_API_KEY", "fixture-key")
+        .args(["--provider", "openai", "--endpoint", &endpoint, "--db"])
+        .arg(&db)
+        .arg("--coding-tools")
+        .arg(dir.path())
+        .args(["--conversation", &id, "--rpc"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!other.status.success());
+    assert!(String::from_utf8_lossy(&other.stderr).contains("different provider route"));
+}
