@@ -17,7 +17,6 @@ jobs:
     name: Plan and build the sample change
     needs: record
     outputs:
-      filterset: ${{ steps.plan.outputs.filterset }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -47,11 +46,12 @@ jobs:
         run: |
           sed -i '/^fn operations(path: &\[&Record\])/a\    let _sample = ();' crates/core/src/journal.rs
           git -c user.name=ci -c user.email=ci@localhost commit -qam 'Sample change'
-          plan=$(bash .github/scripts/pr-test-plan.sh HEAD~1 "$RUNNER_TEMP/pion-refs")
+          plan=$(bash .github/scripts/pr-test-plan.sh HEAD~1 "$RUNNER_TEMP/pion-refs" \
+            "$RUNNER_TEMP/pion-nextest.toml")
           echo "$plan" >> "$GITHUB_OUTPUT"
           packages=$(sed -n 's/^packages=//p' <<<"$plan")
           echo "PACKAGES=$(jq -r 'map("-p " + .) | join(" ")' <<<"$packages")" >> "$GITHUB_ENV"
-          grep -q '^filterset=.' <<<"$plan"
+          grep -qx 'filtered=true' <<<"$plan"
       - name: Install supported Rust toolchain
         run: rustup toolchain install 1.89.0 --profile minimal --component clippy --component rustfmt
       - name: Restore Rust build cache
@@ -72,6 +72,12 @@ jobs:
           path: nextest.tar.zst
           retention-days: 1
           compression-level: 0
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pion-filter
+          path: ${{ runner.temp }}/pion-nextest.toml
+          retention-days: 1
 
   tests:
     name: ${{ matrix.selection }} (${{ matrix.shard }}/6)
@@ -99,15 +105,18 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: nextest-archive
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pion-filter
       # One test at a time on each runner: CLI fixtures have per-request deadlines.
       - name: Run this shard
         env:
-          FILTERSET: ${{ matrix.selection == 'tests' && needs.build.outputs.filterset || '' }}
+          FILTERED: ${{ matrix.selection == 'tests' }}
         run: |
           df -h .
           filter=()
-          if [[ -n $FILTERSET ]]; then
-            filter=(-E "$FILTERSET")
+          if [[ $FILTERED == true ]]; then
+            filter=(--config-file pion-nextest.toml --profile pion)
           fi
           cargo nextest run "${filter[@]}" --archive-file nextest.tar.zst \
             --extract-to . --extract-overwrite --workspace-remap . \
