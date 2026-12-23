@@ -399,6 +399,7 @@ fn the_same_session_and_request_run_once() {
         .unwrap();
     assert!(!changed.status.success());
 }
+<<<<<<< HEAD
 
 #[test]
 fn json_reports_tool_execution_and_exit_statuses() {
@@ -492,3 +493,5 @@ fn json_reports_tool_execution_and_exit_statuses() {
         assert_eq!(output.status.code(), Some(75), "{output:?}");
     }
 }
+=======
+>>>>>>> origin/main
