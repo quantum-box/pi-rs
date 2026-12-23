@@ -159,7 +159,7 @@ pub(super) fn run(
     let mut dispatch_order = 0u64;
     let mut startup_drain = None;
     let mut early_startup_listing_boundary = 0;
-    let mut stream = super::rpc_events::Stream::default();
+    let mut stream = super::rpc_events::Stream::compact_json();
     let shutdown = 'run: loop {
         if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
             if let Some(active) = &mut worker {
