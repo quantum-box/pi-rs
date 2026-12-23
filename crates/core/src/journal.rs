@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod assistant_transcript;
+mod record_cache;
 
 pub(crate) use assistant_transcript::RETRY_SCHEDULED;
 pub use assistant_transcript::{
@@ -699,6 +700,12 @@ pub trait SessionStore: Send {
         Ok(BTreeMap::new())
     }
 
+    /// The file prefix that `load` parsed, for reuse by a later open.
+    #[doc(hidden)]
+    fn take_loaded_prefix(&mut self) -> Option<record_cache::LoadedPrefix> {
+        None
+    }
+
     /// Atomically commit a record and its optional auxiliary data. Legacy
     /// stores fail closed instead of silently discarding metadata.
     fn append_with_metadata(
@@ -717,6 +724,7 @@ pub trait SessionStore: Send {
 
 #[derive(Default)]
 pub struct MemoryStore {
+    loaded: Option<record_cache::LoadedPrefix>,
     records: Vec<Record>,
     metadata: BTreeMap<u64, serde_json::Value>,
 }
@@ -726,7 +734,15 @@ impl SessionStore for MemoryStore {
         true
     }
     fn load(&mut self) -> Result<Vec<Record>> {
+        // A file snapshot hands its records over instead of copying them.
+        if self.loaded.is_some() {
+            return Ok(std::mem::take(&mut self.records));
+        }
         Ok(self.records.clone())
+    }
+
+    fn take_loaded_prefix(&mut self) -> Option<record_cache::LoadedPrefix> {
+        self.loaded.take()
     }
 
     fn append(&mut self, record: &Record) -> Result<()> {
@@ -898,6 +914,21 @@ pub struct Session {
     head: u64,
     run_id: Option<Uuid>,
     poisoned: bool,
+    loaded: Option<record_cache::LoadedPrefix>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if !self.poisoned
+            && let Some(prefix) = self.loaded.take()
+        {
+            record_cache::put(
+                prefix,
+                std::mem::take(&mut self.records),
+                std::mem::take(&mut self.record_metadata),
+            );
+        }
+    }
 }
 
 pub(crate) const MAX_USER_EVENT_BYTES: usize = 8 * 1024 * 1024;
@@ -929,6 +960,7 @@ impl Session {
             head: self.head,
             run_id: self.run_id,
             poisoned: self.poisoned,
+            loaded: None,
         }
     }
 
@@ -1052,13 +1084,18 @@ impl Session {
 
     /// Read a stable, complete-record prefix without locking or repairing the source.
     pub fn snapshot(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path)?;
+        let file = File::open(path.as_ref())?;
         let length = file.metadata()?.len();
-        let (records, metadata, _, _) = read_complete_records(file.take(length))?;
+        let ((records, metadata, _, _), loaded) =
+            record_cache::read(path.as_ref(), file.take(length))?;
         if records.is_empty() {
             return Err(Error::Session("journal has no committed header".into()));
         }
-        Self::with_store(MemoryStore { records, metadata })
+        Self::with_store(MemoryStore {
+            loaded: Some(loaded),
+            records,
+            metadata,
+        })
     }
 
     /// Restore a validated, in-memory snapshot without mutating its source.
@@ -1066,6 +1103,7 @@ impl Session {
     /// `from_records_with_metadata` when the source includes it.
     pub fn from_records(records: Vec<Record>) -> Result<Self> {
         Self::with_store(MemoryStore {
+            loaded: None,
             records,
             metadata: BTreeMap::new(),
         })
@@ -1076,7 +1114,11 @@ impl Session {
         records: Vec<Record>,
         metadata: BTreeMap<u64, serde_json::Value>,
     ) -> Result<Self> {
-        Self::with_store(MemoryStore { records, metadata })
+        Self::with_store(MemoryStore {
+            loaded: None,
+            records,
+            metadata,
+        })
     }
 
     /// Restore serialized native records, preserving auxiliary metadata.
@@ -1110,6 +1152,7 @@ impl Session {
         }
         let head = validated_head(&records)?;
         restore_imported_compaction_prompts(&mut records);
+        let loaded = store.take_loaded_prefix();
         let mut session = Self {
             published_queue: None,
             run_status: Default::default(),
@@ -1124,6 +1167,7 @@ impl Session {
             head,
             run_id: None,
             poisoned: false,
+            loaded,
         };
         if session.records.is_empty() {
             session.append(Event::Created {
@@ -4411,7 +4455,11 @@ impl Session {
             .map_err(|error| Error::Io(error.error))?;
         #[cfg(unix)]
         parent_dir.sync_all()?;
+        // The records now belong to the new file, not to the one they came from.
+        self.loaded = None;
         self.store = Box::new(FileStore {
+            path: destination.into(),
+            loaded: None,
             file,
             metadata: self.record_metadata.clone(),
             expected_session_id: None,
@@ -5098,6 +5146,8 @@ fn validated_head(records: &[Record]) -> Result<u64> {
 }
 
 struct FileStore {
+    path: std::path::PathBuf,
+    loaded: Option<record_cache::LoadedPrefix>,
     file: File,
     metadata: BTreeMap<u64, serde_json::Value>,
     expected_session_id: Option<Uuid>,
@@ -5149,6 +5199,8 @@ impl FileStore {
             .map_err(|err| Error::Session(format!("cannot lock journal: {err}")))?;
         Ok(Self {
             file,
+            path: path.into(),
+            loaded: None,
             metadata: BTreeMap::new(),
             expected_session_id: None,
             #[cfg(windows)]
@@ -5232,10 +5284,24 @@ fn encode_record(record: &Record, metadata: Option<&serde_json::Value>) -> Resul
 
 type CompleteRecords = (Vec<Record>, BTreeMap<u64, serde_json::Value>, u64, bool);
 
+#[cfg(test)]
+thread_local! {
+    static PARSED_RECORDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_complete_records(reader: impl Read) -> Result<CompleteRecords> {
-    let mut records = Vec::new();
-    let mut metadata = BTreeMap::new();
-    let mut offset = 0;
+    read_records_into(reader, Vec::new(), BTreeMap::new(), &mut Vec::new())
+}
+
+/// Parse the records that follow `bytes`, which already holds the lines the
+/// given records came from, and append the accepted lines to it.
+fn read_records_into(
+    reader: impl Read,
+    mut records: Vec<Record>,
+    mut metadata: BTreeMap<u64, serde_json::Value>,
+    bytes: &mut Vec<u8>,
+) -> Result<CompleteRecords> {
+    let mut offset = bytes.len() as u64;
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     while reader
@@ -5266,6 +5332,9 @@ fn read_complete_records(reader: impl Read) -> Result<CompleteRecords> {
         }
         records.push(stored.record);
         offset += line.len() as u64;
+        bytes.extend_from_slice(&line);
+        #[cfg(test)]
+        PARSED_RECORDS.set(PARSED_RECORDS.get() + 1);
         line.clear();
     }
     Ok((records, metadata, offset, false))
@@ -5316,8 +5385,13 @@ impl SessionStore for FileStore {
     fn supports_record_metadata(&self) -> bool {
         true
     }
+    fn take_loaded_prefix(&mut self) -> Option<record_cache::LoadedPrefix> {
+        self.loaded.take()
+    }
     fn load(&mut self) -> Result<Vec<Record>> {
-        let (records, metadata, offset, incomplete) = read_complete_records(&mut self.file)?;
+        let ((records, metadata, offset, incomplete), loaded) =
+            record_cache::read(&self.path, &mut self.file)?;
+        self.loaded = Some(loaded);
         if let Some(expected_id) = self.expected_session_id
             && !matches!(
                 records.first().map(|record| &record.event),
@@ -7556,6 +7630,7 @@ mod session_metadata_tests {
         let source_records = session.records().len();
         let records = session.fork_records(session.head()).unwrap();
         let fork = Session::with_store(MemoryStore {
+            loaded: None,
             records,
             metadata: BTreeMap::new(),
         })
