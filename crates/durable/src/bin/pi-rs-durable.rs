@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::{
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -17,10 +17,11 @@ use pi_rs_durable::{
     openai_responses::OpenAiResponsesAdapter,
     progress,
     recovery::UncertainPolicy,
-    runtime::{Config, Options, Scheduler, Status},
+    runtime::{Config, Conversation, Options, Scheduler, Status},
     worker_activity::WorkerKind,
 };
 use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
+use pi_rs_workbench::prompt_resources::ContextReadGrants;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -79,7 +80,7 @@ struct Args {
     endpoint: String,
     #[arg(
         long,
-        required_unless_present = "conversation",
+        required_unless_present_any = ["conversation", "session_id"],
         conflicts_with = "conversation"
     )]
     model: Option<String>,
@@ -100,6 +101,24 @@ struct Args {
     /// Conversation ID printed when the conversation was created.
     #[arg(long)]
     conversation: Option<Uuid>,
+    /// Use this exact session ID, creating the conversation if it is missing.
+    #[arg(long, conflicts_with = "conversation")]
+    session_id: Option<String>,
+    /// System prompt, as text or a file path.
+    #[arg(long)]
+    system_prompt: Option<String>,
+    /// Text or a file to append to the system prompt; repeat for more.
+    #[arg(long)]
+    append_system_prompt: Vec<String>,
+    /// Do not read AGENTS.md or CLAUDE.md.
+    #[arg(long)]
+    no_context_files: bool,
+    /// Output token limit per model request (default 4096).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_output_tokens: Option<u32>,
+    /// Stop a run after this many model turns (default: no limit).
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    max_turns: Option<u32>,
     /// Reuse this ID when retrying the same submission.
     #[arg(long)]
     request_id: Option<String>,
@@ -148,6 +167,12 @@ impl RoutedModel {
 
 #[async_trait::async_trait]
 impl Model for RoutedModel {
+    async fn context_window(&self, model: &str) -> Option<u32> {
+        self.client
+            .context_window(self.provider_model(model).ok()?)
+            .await
+    }
+
     async fn stream(&self, mut request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
         request.model = self.provider_model(&request.model)?.to_owned();
         self.client.stream(request).await
@@ -237,46 +262,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "experimental-compaction-deferred")]
         resume_deferred_compaction_inputs: args.resume_deferred_compaction_inputs,
     });
+    let session = args.session_id.as_deref().map(session_uuid).transpose()?;
+    // Instructions are read at creation, and again for a saved conversation
+    // only when this run passes its own prompt.
+    let base = match &args.coding_tools {
+        Some(workspace) => workspace.canonicalize()?,
+        None => std::env::current_dir()?,
+    };
     let options = Options {
         model: model.clone(),
         tools,
         restart_limit: 3,
-        // Restored foreground subagents also need multiple turns; coding tools need more.
-        max_turns: if model.has_coding_tools { 32 } else { 4 },
+        max_turns: args.max_turns.unwrap_or(u32::MAX),
         uncertain_policy: UncertainPolicy::InterruptedResult,
     };
-    let mut scheduler = match (args.conversation, adapter) {
-        (Some(id), adapter) => Scheduler::open_paused_validating_conversation(
-            &args.db,
-            options,
-            adapter,
-            id,
-            |state| {
-                model
-                    .provider_model(&state.config.model)
-                    .map(|_| ())
-                    .map_err(|error| pi_rs_durable::runtime::Error::Invalid(error.to_string()))
-            },
-        )?,
-        (None, Some(adapter)) => {
+    let check = |state: &Conversation| {
+        model
+            .provider_model(&state.config.model)
+            .map(|_| ())
+            .map_err(|error| pi_rs_durable::runtime::Error::Invalid(error.to_string()))
+    };
+    let mut scheduler = match (args.conversation, session, adapter) {
+        (Some(id), _, adapter) => {
+            Scheduler::open_paused_validating_conversation(&args.db, options, adapter, id, check)?
+        }
+        (None, Some(id), adapter) => {
+            Scheduler::open_paused_validating_session(&args.db, options, adapter, id, check)?
+        }
+        (None, None, Some(adapter)) => {
             Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?
         }
-        (None, None) => Scheduler::open_paused(&args.db, options)?,
+        (None, None, None) => Scheduler::open_paused(&args.db, options)?,
     };
 
-    let id = match args.conversation {
-        Some(id) => id,
+    let requested = args.model.as_deref().filter(|name| !name.trim().is_empty());
+    let saved = match (args.conversation, session) {
+        (Some(id), _) => Some(id),
+        (None, Some(id)) if scheduler.has_conversation(id)? => Some(id),
+        _ => None,
+    };
+    let id = match saved {
+        Some(id) => {
+            let config = scheduler.conversation(id)?.config;
+            if requested.is_some_and(|name| format!("{name}{}", model.suffix) != config.model) {
+                return Err("a saved conversation keeps its model".into());
+            }
+            let prompt = (args.system_prompt.is_some() || !args.append_system_prompt.is_empty())
+                .then(|| instructions(&args, &base))
+                .transpose()?;
+            if !scheduler.set_instructions(id, prompt, args.max_output_tokens)? {
+                eprintln!("Warning: a run is unfinished; keeping its saved instructions");
+            }
+            id
+        }
         None => {
-            let provider_model = args
-                .model
-                .as_deref()
-                .filter(|name| !name.trim().is_empty())
-                .ok_or("a model is required")?;
-            scheduler.create_conversation(Config {
-                model: format!("{provider_model}{}", model.suffix),
-                system_prompt: String::new(),
-                max_output_tokens: 4096,
-            })?
+            let config = Config {
+                model: format!(
+                    "{}{}",
+                    requested.ok_or("a model is required")?,
+                    model.suffix
+                ),
+                system_prompt: instructions(&args, &base)?,
+                max_output_tokens: args.max_output_tokens.unwrap_or(4096),
+            };
+            match session {
+                Some(id) => scheduler.create_conversation_with_id(id, config)?,
+                None => scheduler.create_conversation(config)?,
+            }
         }
     };
     let state = scheduler.conversation(id)?;
@@ -310,6 +362,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     shutdown?;
     driver_shutdown?;
     Ok(())
+}
+
+/// A UUID is used as is; other IDs that upstream pi accepts map to a fixed one.
+fn session_uuid(id: &str) -> Result<Uuid, String> {
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    if !edge(id.chars().next())
+        || !edge(id.chars().last())
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+    {
+        return Err("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character".into());
+    }
+    Ok(Uuid::parse_str(id).unwrap_or_else(|_| {
+        let digest = Sha256::digest(format!("pi-rs-durable/session/{id}").as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest[..16]);
+        uuid::Builder::from_random_bytes(bytes).into_uuid()
+    }))
+}
+
+/// `--system-prompt`, then `--append-system-prompt`, then the context files of
+/// the agent directory and of `base` and its parents.
+fn instructions(args: &Args, base: &Path) -> Result<String, Box<dyn std::error::Error>> {
+    let text = |input: &String| -> std::io::Result<String> {
+        if Path::new(input).is_file() {
+            std::fs::read_to_string(input)
+        } else {
+            Ok(input.clone())
+        }
+    };
+    let mut parts = Vec::new();
+    for input in args.system_prompt.iter().chain(&args.append_system_prompt) {
+        parts.push(text(input)?);
+    }
+    if !args.no_context_files {
+        let mut directories = vec![pi_rs_workbench::agent_dir()];
+        let mut ancestors: Vec<_> = base.ancestors().map(Path::to_path_buf).collect();
+        ancestors.reverse();
+        directories.extend(ancestors);
+        parts.push(ContextReadGrants { directories }.load()?.render());
+    }
+    parts.retain(|part| !part.is_empty());
+    Ok(parts.join("\n\n"))
 }
 
 async fn run(
