@@ -1,0 +1,143 @@
+name: Native platform
+
+# Every test of the workspace on one platform: one job builds and lints, then
+# six runners each run a sixth of the test binaries' tests.
+on:
+  workflow_call:
+    inputs:
+      os:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and lint
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      # Every shard unpacks all test binaries, so keep them small enough for a
+      # hosted runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+      CARGO_PROFILE_TEST_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal --component clippy --component rustfmt
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cmd-format: rustup run 1.89.0 {0}
+          # Pull request builds restore the Linux cache saved here.
+          prefix-key: ${{ runner.os == 'Linux' && 'v1-rust-linux-pr' || 'v1-rust' }}
+          shared-key: ${{ runner.os == 'Linux' && 'pr-linux' || inputs.os }}
+          # A slow cold build must not stay cold on the next run.
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest@0.9.104
+      - name: Check formatting
+        run: cargo +1.89.0 fmt --all -- --check
+      - name: Lint and build test binaries
+        shell: bash
+        run: |
+          workspace=(--workspace)
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # Durable's scheduler requires Unix filesystem ownership checks.
+            workspace+=(--exclude pi-rs-durable --exclude durable-store)
+          fi
+          cargo +1.89.0 clippy --locked "${workspace[@]}" --all-features --all-targets -- -D warnings
+          cargo +1.89.0 nextest archive --locked "${workspace[@]}" --all-features --archive-file nextest.tar.zst
+          echo "WORKSPACE=${workspace[*]}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nextest-${{ inputs.os }}
+          path: nextest.tar.zst
+          retention-days: 1
+          compression-level: 0
+      # nextest does not run documentation tests or examples.
+      - name: Run documentation tests
+        shell: bash
+        run: cargo +1.89.0 test --locked $WORKSPACE --all-features --doc
+      - name: Test native SDK host example
+        run: |
+          cargo +1.89.0 test --locked --example native_sdk_host
+          cargo +1.89.0 test --locked -p pi-rs-ollama --example sdk_chat
+
+  tests:
+    name: Tests (${{ matrix.shard }}/6)
+    needs: build
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUSTUP_TOOLCHAIN: 1.89.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: nextest@0.9.104
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nextest-${{ inputs.os }}
+      # One test at a time on each runner: CLI fixtures have per-request deadlines.
+      - name: Run this shard
+        shell: bash
+        run: |
+          cargo nextest run --archive-file nextest.tar.zst \
+            --extract-to . --extract-overwrite --workspace-remap . \
+            --test-threads=1 --no-fail-fast --no-tests=pass \
+            --partition hash:${{ matrix.shard }}/6
+
+  durable-terminal:
+    name: Durable fork in a real terminal
+    if: inputs.os != 'windows-latest'
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 75
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install supported Rust toolchain
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          cmd-format: rustup run 1.89.0 {0}
+          # The pull request Durable terminal job restores the Linux cache.
+          prefix-key: ${{ runner.os == 'Linux' && 'v1-rust-linux-lines' || 'v1-rust' }}
+          shared-key: ${{ runner.os == 'Linux' && 'native-ubuntu' || format('durable-{0}', inputs.os) }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test Durable fork in a real terminal
+        run: |
+          cargo +1.89.0 build --locked -p pi-rs-durable --features text-cli --bin pi-rs-durable
+          export PI_RS_RUN_DURABLE_PTY=1
+          export PI_RS_TEST_DURABLE_BIN="$GITHUB_WORKSPACE/target/debug/pi-rs-durable"
+          for name in durable_real_companion_tree_fork_preserves_regular_scrollback \
+            durable_real_companion_tree_fork_preserves_image; do
+            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+              grep -Fx "$name: test"
+            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact "$name"
+          done
