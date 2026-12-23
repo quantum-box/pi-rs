@@ -17,6 +17,7 @@ struct Fixture {
     transient_failure_at: Option<usize>,
     preparation_failures_left: AtomicUsize,
     length_limited_turn: Option<usize>,
+    length_limited_summary: bool,
     stream_partial_before_failure: bool,
     summary_settlement: Option<Arc<SummarySettlement>>,
     wait_for_summary: Option<Arc<tokio::sync::Notify>>,
@@ -59,13 +60,14 @@ impl Model for Fixture {
                 if content.starts_with("Summarize only this older conversation."))
         });
         let mut input_tokens = 10;
-        let mut length_limited = false;
+        let length_limited;
         if summary {
             let attempt = self.summary_attempts.fetch_add(1, Ordering::SeqCst);
             if let Some(gate) = &self.wait_for_summary {
                 gate.notified().await;
             }
             input_tokens = 11;
+            length_limited = self.length_limited_summary;
             if attempt == 0
                 && let Some(message) = self.summary_failure
             {
@@ -661,6 +663,66 @@ async fn aborting_threshold_compaction_restores_the_response_retry_attempt() {
         false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn truncated_threshold_summary_lets_the_run_continue() {
+    use pi_rs_core::{Notification, RetryEvent};
+
+    let model = Arc::new(Fixture {
+        transient_failure_at: Some(2),
+        length_limited_summary: true,
+        ..Fixture::default()
+    });
+    let mut session = SessionBuilder::new(model.clone(), "fixture")
+        .limits(Limits {
+            context_window: Some(16_384),
+            ..Limits::default()
+        })
+        .in_memory()
+        .unwrap();
+    let control = session.controls();
+    control.set_retry_settings(RESPONSE_RETRY).unwrap();
+    control
+        .set_compaction_tokens(CompactionTokens {
+            reserve_tokens: Some(0),
+            keep_recent_tokens: None,
+        })
+        .unwrap();
+    session.prompt("first history").await.unwrap();
+    session.prompt("second history").await.unwrap();
+    let mut events = session.subscribe_compaction();
+
+    // Reach the threshold between two model requests of the same run.
+    let mut observe = |event: Notification<'_>| {
+        if let Notification::Retry(RetryEvent::Start { .. }) = event {
+            control
+                .set_compaction_tokens(CompactionTokens {
+                    reserve_tokens: Some(16_384),
+                    keep_recent_tokens: Some(0),
+                })
+                .unwrap();
+        }
+    };
+    let answer = session
+        .prompt_with_observer("continue after the failed summary", &mut observe)
+        .await;
+    assert_eq!(answer.unwrap(), "response");
+    assert_eq!(model.summary_attempts.load(Ordering::SeqCst), 1);
+
+    let mut reported = false;
+    while let Ok(event) = events.try_recv() {
+        reported |= format!("{event:?}").contains("summary reached the output token limit");
+    }
+    assert!(reported, "the skipped summary should be reported");
+    let journal = session.journal().unwrap();
+    let records = journal.records();
+    threshold_abort_index(records);
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record.event, Event::Compacted { .. }))
+    );
 }
 
 const RESPONSE_RETRY: RetrySettings = RetrySettings {

@@ -376,8 +376,10 @@ struct Cli {
     /// Cap model requests per run. Unlimited unless set, as in upstream pi.
     #[arg(long, default_value_t = usize::MAX, hide_default_value = true, global = true)]
     max_requests: usize,
-    #[arg(long, default_value_t = 2048, global = true)]
-    max_output_tokens: u32,
+    /// Cap output tokens per request. Defaults to the model's limit, up to 16384
+    /// or a quarter of its context window.
+    #[arg(long, global = true)]
+    max_output_tokens: Option<u32>,
     /// Cap total output tokens per run. Unlimited unless set, as in upstream pi.
     #[arg(long, default_value_t = u32::MAX, hide_default_value = true, global = true)]
     output_budget: u32,
@@ -706,12 +708,21 @@ impl Cli {
     }
 
     fn effective_max_output_tokens(&self) -> u32 {
-        self.selected_model_metadata()
+        let llama_window = self.llama_chat_model().map(|model| model.context_window);
+        let model_limit = self
+            .selected_model_metadata()
             .and_then(|model| model.max_tokens)
-            .or_else(|| self.llama_chat_model().map(|model| model.context_window))
-            .map_or(self.max_output_tokens, |max| {
-                self.max_output_tokens.min(max)
-            })
+            .or(llama_window);
+        if let Some(requested) = self.max_output_tokens {
+            return model_limit.map_or(requested, |max| requested.min(max));
+        }
+        // Room that automatic compaction reserves for the reply by default, so
+        // a reasoning model can finish a compaction summary.
+        let ceiling = self
+            .effective_context_window()
+            .or(llama_window)
+            .map_or(16_384, |window| (window / 4).clamp(1, 16_384));
+        model_limit.unwrap_or(2048).min(ceiling)
     }
 
     fn provider_thinking(&self) -> Option<&str> {

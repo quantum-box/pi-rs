@@ -9204,7 +9204,16 @@ impl<'agent> Agent<'agent> {
             && session
                 .current_run_id()
                 .is_some_and(|run_id| session.active_tree_trigger_run() == Some(run_id));
-        if targeted_abort || cancelled_handoff {
+        // Like upstream pi, a failed threshold summary leaves a run that still
+        // fits its context to continue with the unsummarized history.
+        let mut skipped_threshold = !targeted_abort
+            && !parent.is_cancelled()
+            && matches!(
+                abort_checkpoint,
+                Some(CompactionAbort::OptionalThreshold(_))
+            )
+            && progress.optional(&result);
+        if targeted_abort || cancelled_handoff || skipped_threshold {
             let resolution = abandon_request_callback(session, RequestPurpose::Summary, observer)
                 .and_then(|()| {
                     let Some(recovery) = abort_checkpoint else {
@@ -9234,28 +9243,12 @@ impl<'agent> Agent<'agent> {
                 progress.failure = SummaryFailure::Checkpoint;
                 result = Err(error);
                 targeted_abort = false;
+                skipped_threshold = false;
             }
         }
         let targeted_auto_abort =
             targeted_abort && !matches!(reason, crate::CompactionTrigger::Manual);
-        let optional_failure = prestart
-            && result
-                .as_ref()
-                .err()
-                .is_some_and(|error| match progress.failure {
-                    SummaryFailure::Optional => true,
-                    SummaryFailure::Fatal
-                    | SummaryFailure::Checkpoint
-                    | SummaryFailure::SettledOutputOverrun => false,
-                    SummaryFailure::ByError => matches!(
-                        error,
-                        Error::Model(_)
-                            | Error::RetryableModel(_)
-                            | Error::Extension { .. }
-                            | Error::Config(_)
-                            | Error::AuthorizationRequired { .. }
-                    ),
-                });
+        let optional_failure = skipped_threshold || (prestart && progress.optional(&result));
         let event = match &result {
             Ok(Some((_, from_extension))) => crate::LifecycleEvent::SessionCompact {
                 compaction_entry: Box::new(
@@ -9340,7 +9333,7 @@ impl<'agent> Agent<'agent> {
                 message: &message,
             });
         }
-        if targeted_auto_abort {
+        if targeted_auto_abort || skipped_threshold {
             return Ok(SummaryOutcome::Aborted);
         }
         if optional_failure {
@@ -11346,6 +11339,27 @@ impl SummaryProgress {
             failure: SummaryFailure::default(),
             cancellation,
         }
+    }
+
+    /// Whether a failed summary may be skipped instead of stopping the run.
+    fn optional<T>(&self, result: &Result<T>) -> bool {
+        result
+            .as_ref()
+            .err()
+            .is_some_and(|error| match self.failure {
+                SummaryFailure::Optional => true,
+                SummaryFailure::Fatal
+                | SummaryFailure::Checkpoint
+                | SummaryFailure::SettledOutputOverrun => false,
+                SummaryFailure::ByError => matches!(
+                    error,
+                    Error::Model(_)
+                        | Error::RetryableModel(_)
+                        | Error::Extension { .. }
+                        | Error::Config(_)
+                        | Error::AuthorizationRequired { .. }
+                ),
+            })
     }
 
     fn start(
