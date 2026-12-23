@@ -23,6 +23,12 @@ fn config() -> Config {
         max_output_tokens: 100,
     }
 }
+fn strict(model: Arc<dyn Model>, tools: Vec<RegisteredTool>) -> Options {
+    Options {
+        uncertain_policy: UncertainPolicy::RequireReconciliation,
+        ..opts(model, tools)
+    }
+}
 fn opts(model: Arc<dyn Model>, tools: Vec<RegisteredTool>) -> Options {
     Options {
         model,
@@ -298,7 +304,7 @@ async fn abort_dispatched_tool_blocks_replay_across_restart_even_when_safe() {
         count: AtomicUsize::new(0),
     });
     let options = || {
-        opts(
+        strict(
             Arc::new(CallModel),
             vec![RegisteredTool {
                 tool: tool.clone(),
@@ -397,6 +403,13 @@ impl Tool for Child {
 }
 #[tokio::test]
 async fn abort_waits_for_detached_nested_call_to_stop() {
+    nested_abort(UncertainPolicy::RequireReconciliation).await;
+}
+#[tokio::test]
+async fn abort_settles_a_call_with_a_detached_nested_call() {
+    nested_abort(UncertainPolicy::InterruptedResult).await;
+}
+async fn nested_abort(uncertain_policy: UncertainPolicy) {
     let dir = tempfile::tempdir().unwrap();
     let started = Arc::new(Semaphore::new(0));
     let stopped = Arc::new(Semaphore::new(0));
@@ -415,7 +428,11 @@ async fn abort_waits_for_detached_nested_call_to_stop() {
             replay: ReplayPolicy::Unsafe,
         },
     ];
-    let mut s = Scheduler::open(dir.path().join("db"), opts(Arc::new(CallModel), tools)).unwrap();
+    let options = Options {
+        uncertain_policy,
+        ..opts(Arc::new(CallModel), tools)
+    };
+    let mut s = Scheduler::open(dir.path().join("db"), options).unwrap();
     let id = s.create_conversation(config()).unwrap();
     s.submit(id, None, "work".into()).unwrap();
     wait_permit(&started).await;
@@ -425,6 +442,14 @@ async fn abort_waits_for_detached_nested_call_to_stop() {
         .unwrap()
         .unwrap();
     assert!(stopped.try_acquire().is_ok());
+    if uncertain_policy == UncertainPolicy::InterruptedResult {
+        assert!(s.blocked(id).unwrap().is_none());
+        assert!(s.conversation(id).unwrap().messages.iter().any(|message| {
+            matches!(message, Message::Tool { content, .. } if content.contains("may have partially run"))
+        }));
+        s.shutdown().await.unwrap();
+        return;
+    }
     let operation = s.blocked(id).unwrap().unwrap().0;
     assert!(
         s.reconcile(
