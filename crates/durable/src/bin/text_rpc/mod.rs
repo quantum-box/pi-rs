@@ -2402,28 +2402,10 @@ impl ToolEvents {
                     remaining: invocations.len(),
                 });
                 for invocation in invocations {
-                    let call = &invocation["call"];
-                    let args = call["arguments"]
-                        .as_str()
-                        .and_then(|args| serde_json::from_str::<Value>(args).ok());
-                    emit(&json!({
-                        "type":"tool_execution_start",
-                        "toolCallId":call["id"],
-                        "toolName":call["name"],
-                        "args":args,
-                        "durableInvocation":invocation
-                    }))?;
+                    emit_tool_start(invocation)?;
                 }
             } else if message["role"] == "toolResult" {
-                emit(&json!({
-                    "type":"tool_execution_end",
-                    "toolCallId":message["toolCallId"],
-                    "toolName":message["toolName"],
-                    "result":{"content":message["content"],"details":message["details"]},
-                    "isError":message["isError"],
-                    "durableInvocation":message["durableInvocation"],
-                    "durableOutcome":message["durableOutcome"]
-                }))?;
+                emit_tool_end(message)?;
                 emit_committed_message(message)?;
                 turn.users.push(message.clone());
                 if let Some(pending) = &mut self.pending_turn {
@@ -2442,6 +2424,107 @@ impl ToolEvents {
                 break;
             }
         }
+        Ok(())
+    }
+}
+
+fn emit_tool_start(invocation: &Value) -> io::Result<()> {
+    let call = &invocation["call"];
+    let args = call["arguments"]
+        .as_str()
+        .and_then(|args| serde_json::from_str::<Value>(args).ok());
+    emit(&json!({
+        "type":"tool_execution_start",
+        "toolCallId":call["id"],
+        "toolName":call["name"],
+        "args":args,
+        "durableInvocation":invocation
+    }))
+}
+
+fn emit_tool_end(message: &Value) -> io::Result<()> {
+    emit(&json!({
+        "type":"tool_execution_end",
+        "toolCallId":message["toolCallId"],
+        "toolName":message["toolName"],
+        "result":{"content":message["content"],"details":message["details"]},
+        "isError":message["isError"],
+        "durableInvocation":message["durableInvocation"],
+        "durableOutcome":message["durableOutcome"]
+    }))
+}
+
+/// The `tool_execution_*` events of RPC mode, for `--json`.
+pub(super) struct JsonToolEvents {
+    id: Uuid,
+    events: ToolEvents,
+}
+
+impl JsonToolEvents {
+    /// Call before submitting, so that the run's first call is not missed.
+    pub(super) fn new(scheduler: &Scheduler, id: Uuid) -> Result<Self, Box<dyn std::error::Error>> {
+        let state = scheduler.conversation(id)?;
+        let events = ToolEvents::new(scheduler, id, &state)?;
+        // A resumed run still owes the end of calls started earlier.
+        let history = messages_at(&state, events.generation, &[]);
+        let finished: Vec<_> = history
+            .iter()
+            .filter(|message| message["role"] == "toolResult")
+            .map(|message| &message["toolCallId"])
+            .collect();
+        if let Some(message) = history
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "assistant")
+            && let Some(invocations) = message["durableInvocations"].as_array()
+        {
+            for invocation in invocations {
+                if !finished.contains(&&invocation["call"]["id"]) {
+                    emit_tool_start(invocation)?;
+                }
+            }
+        }
+        Ok(Self { id, events })
+    }
+
+    pub(super) fn publish(
+        &mut self,
+        scheduler: &Scheduler,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let view = scheduler.view_status(self.id)?;
+        let events = &mut self.events;
+        while let Some(frame) = scheduler.next_committed_view(&events.cursor)? {
+            let (snapshot, generation) = projected_snapshot(&view.state, &frame.value)?;
+            let ids = scheduler.committed_message_render_ids(&frame)?;
+            let history = messages_at(&snapshot, generation, &ids);
+            // Compaction replaces the context with messages already reported.
+            if generation != events.generation
+                && !snapshot.messages.starts_with(&events.previous_messages)
+            {
+                events.delivered = history.len();
+            }
+            for message in history.iter().skip(events.delivered) {
+                for invocation in message["durableInvocations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    emit_tool_start(invocation)?;
+                }
+                if message["role"] == "toolResult" {
+                    emit_tool_end(message)?;
+                }
+            }
+            events.delivered = history.len();
+            events.previous_messages = snapshot.messages;
+            events.generation = generation;
+            events.cursor = frame.cursor;
+        }
+        events.publish_progress(
+            &view.state,
+            view.state.tool_attempt(),
+            view.tool_progress.as_ref(),
+        )?;
         Ok(())
     }
 }

@@ -30,6 +30,21 @@ and from the workspace (or the current directory) and its parents;
 and rebuilt only when a later run passes a prompt option. `--max-output-tokens`
 defaults to 4096. `--max-turns` limits a run; by default there is no limit.
 
+`--json` prints `conversation`, `progress` and `result` objects, and the
+`tool_execution_start`, `tool_execution_update` and `tool_execution_end` events
+of RPC mode. The exit status says whether to run the same command again:
+
+| Status | Meaning |
+|---|---|
+| 0 | Answered. |
+| 75 | Not finished: interrupted, or the database is owned or busy. The same command continues. |
+| 1 | Failed, and the same command (same `--request-id`) fails again. |
+| 2 | Invalid arguments. |
+
+A process killed by a signal it does not handle (for example `SIGTERM`) can also
+be run again. A provider error that exhausts the built-in retries is status 1;
+use a new `--request-id` to try the prompt again.
+
 `--bash-executor PROGRAM` runs each bash command as `PROGRAM -c COMMAND` in the
 workspace, for example to run it in a sandbox. A conversation saves which
 executor it uses, and resuming it with another one, or without one, is refused.
