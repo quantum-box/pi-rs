@@ -1016,14 +1016,15 @@ for dispatch.
 JSON and RPC `message_update` events include Pi's top-level `usage` object.
 Its counters start at zero and use the reported totals once the provider
 finishes. Providers that report usage incrementally in Pi can therefore expose
-nonzero counts earlier there. Native RPC, `--mode json --trace`, and
-`--mode json run` retain cumulative `message` and
-`assistantMessageEvent.partial` snapshots. Native RPC retains these snapshots
-to preserve the [#400 redaction contract](https://github.com/quantum-box/pi-rs/pull/400):
-the redacted placeholder and `redacted: true` are visible in the
-`thinking_start` snapshot.
+nonzero counts earlier there. `--mode json --trace` and `--mode json run`
+retain cumulative `message` and `assistantMessageEvent.partial` snapshots.
+Native RPC and default `--mode json` send Pi's event shape without them, so the
+output grows with the reply instead of with its square. In that shape a
+redacted thinking block is marked by `redacted: true` on `thinking_start`,
+which keeps the
+[#400 redaction contract](https://github.com/quantum-box/pi-rs/pull/400).
 
-Default Pi-style `--mode json` omits both cumulative fields. To migrate a
+Native RPC and default `--mode json` omit both cumulative fields. To migrate a
 consumer that reads them, build live previews from indexed
 `assistantMessageEvent` deltas and use `message_end.message` as the
 authoritative completed message. Consumers that need cumulative snapshots can
@@ -8415,9 +8416,8 @@ Pi-style JSON `message_update` events carry `usage` and `assistantMessageEvent` 
 the repeated `message` and `assistantMessageEvent.partial` snapshots. Consumers
 can build previews from indexed deltas and read the full message from
 `message_end.message`. For snapshot consumers, `--trace` in JSON mode or
-`--mode json run` retains the detailed shape. Native RPC also retains that
-shape for existing consumers, including the redaction marker available inside
-its in-flight reasoning blocks. Rust SDK and extension callback events keep
+`--mode json run` retains the detailed shape. Native RPC sends the same delta
+shape as default JSON mode. Rust SDK and extension callback events keep
 their existing in-process contracts.
 [Upstream JSON and RPC event contract](https://github.com/earendil-works/pi/blob/496964a41c7ae7b47de8ba9a5b6333b64b538b70/packages/coding-agent/docs/json.md)
 

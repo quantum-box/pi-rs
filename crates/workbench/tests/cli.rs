@@ -11267,12 +11267,8 @@ fn api_key_override_reaches_direct_and_rpc_requests_without_persistence() {
                 .find(|event| event["assistantMessageEvent"]["type"] == "text_delta")
                 .expect("streamed text update");
             assert_eq!(update["assistantMessageEvent"]["contentIndex"], 1);
-            assert_eq!(update["message"]["content"][0]["type"], "thinking");
-            assert_eq!(update["message"]["content"][1]["text"], "fixture answer");
-            assert_eq!(
-                update["message"],
-                update["assistantMessageEvent"]["partial"]
-            );
+            assert!(update.get("message").is_none(), "{update}");
+            assert!(update["assistantMessageEvent"].get("partial").is_none());
             let entries: Vec<_> = events
                 .iter()
                 .filter(|event| event["type"] == "entry_appended")

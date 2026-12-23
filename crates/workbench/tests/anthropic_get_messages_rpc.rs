@@ -233,10 +233,8 @@ fn anthropic_blocks_survive_get_messages() {
         .filter_map(|event| event.get("assistantMessageEvent"))
         .find(|event| event["type"] == "thinking_start" && event["contentIndex"] == 2)
         .expect("redacted thinking start");
-    assert_eq!(
-        redacted_start["partial"]["content"][2],
-        json!({"type":"thinking","thinking":"[Reasoning redacted]","redacted":true})
-    );
+    assert_eq!(redacted_start["redacted"], true);
+    assert!(redacted_start.get("partial").is_none());
     assert!(
         events.iter().any(|event| event["type"] == "response"
             && event["id"] == "run"
