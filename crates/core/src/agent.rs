@@ -6832,7 +6832,7 @@ impl<'agent> Agent<'agent> {
             )?;
         }
         let context_head = session.head();
-        let context_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&request)?));
+        let context_sha256 = crate::request_digest::request_sha256(&request)?;
         if !retain_reply {
             observer(Notification::SummaryRequest);
         }
