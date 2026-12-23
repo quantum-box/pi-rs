@@ -3008,10 +3008,12 @@ fn markdown_at_depth_with_refs(
     lines
 }
 
+const MAX_BLOCK_SPACING_WORK: usize = 8 * 1024 * 1024;
+
 // Render source-ordered blocks and explicit space tokens. The complete source
 // retains its offsets while references resolve against the complete source.
 // The bounded fallback uses the existing
-// renderer when a source cannot be safely inventoried in time or space.
+// renderer when a source is too large to inventory or render block by block.
 fn markdown_with_block_spacing(
     (text, parsed, reference_source): (&str, &str, &str),
     theme: &Theme,
@@ -3092,11 +3094,13 @@ fn markdown_with_block_spacing(
     {
         reuse = None;
     }
+    // Every block scans the whole source. Bound that by size, not elapsed time,
+    // so a slow redraw keeps the same blank lines as a fast one.
+    if tokens.len().saturating_mul(text.len()) > MAX_BLOCK_SPACING_WORK {
+        return None;
+    }
     let mut lines = Vec::new();
     for (index, token) in tokens.iter().enumerate() {
-        if super::strike::frame_expired() {
-            return None;
-        }
         match token.kind {
             BlockTokenKind::Space => lines.push(Line::default()),
             BlockTokenKind::Definition => {}
@@ -4748,6 +4752,28 @@ fn flush(spans: &mut Vec<Span>, lines: &mut Vec<Line>, width: usize, prefix: Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_block_spacing_does_not_change_after_frame_budget() {
+        let theme = Theme::system();
+        let entry = Entry::Assistant(
+            "> quoted\n\nafter quote\n\n1. one\n2. two\n\nafter list\n\n```\ncode\n```\n\n- item\n\n# heading\n\n| a |\n|---|\n| b |\n\nafter table"
+                .into(),
+        );
+        let render = || {
+            entry
+                .render(&theme, 96, false, true, TranscriptOptions::default())
+                .into_iter()
+                .map(|line| line.spans)
+                .collect::<Vec<_>>()
+        };
+        let within = render();
+        let expired = {
+            let _budget = crate::ui::strike::expired_frame_budget();
+            render()
+        };
+        assert_eq!(expired, within);
+    }
 
     #[test]
     fn assistant_reference_spacing_survives_expired_frame_budget() {
