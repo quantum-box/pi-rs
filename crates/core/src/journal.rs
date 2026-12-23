@@ -5368,6 +5368,7 @@ impl SessionStore for FileStore {
 }
 
 fn operations(path: &[&Record]) -> Vec<(Invocation, OperationState)> {
+    let _sample = ();
     let mut indices = BTreeMap::new();
     let mut ops = Vec::<(Invocation, OperationState)>::new();
     for record in path {
