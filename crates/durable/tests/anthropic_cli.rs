@@ -337,7 +337,9 @@ fn the_same_session_and_request_run_once() {
         command
     };
 
-    let first = command("claude-fixture", "request-1", "base-fixture").spawn().unwrap();
+    let first = command("claude-fixture", "request-1", "base-fixture")
+        .spawn()
+        .unwrap();
     let (socket, _, request) = accept(&listener);
     let system = request["system"].to_string();
     let order = ["base-fixture", "appended-fixture", "project-rule-fixture"]
@@ -353,7 +355,9 @@ fn the_same_session_and_request_run_once() {
         "end_turn",
     );
     let first = first.wait_with_output().unwrap();
-    let second = command("claude-fixture", "request-1", "base-fixture").output().unwrap();
+    let second = command("claude-fixture", "request-1", "base-fixture")
+        .output()
+        .unwrap();
     for output in [&first, &second] {
         assert!(
             output.status.success(),
@@ -390,6 +394,8 @@ fn the_same_session_and_request_run_once() {
         "end_turn",
     );
     assert!(later.wait_with_output().unwrap().status.success());
-    let changed = command("claude-other", "request-1", "base-fixture").output().unwrap();
+    let changed = command("claude-other", "request-1", "base-fixture")
+        .output()
+        .unwrap();
     assert!(!changed.status.success());
 }
