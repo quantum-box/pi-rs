@@ -944,7 +944,13 @@ pub fn validate_settings(value: &Value, path: &Path) -> Result<()> {
     static SCHEMA: std::sync::LazyLock<jsonschema::Validator> = std::sync::LazyLock::new(|| {
         let schema: Value = serde_json::from_str(include_str!("../assets/settings.schema.json"))
             .expect("bundled settings schema");
-        jsonschema::validator_for(&schema).expect("valid settings schema")
+        // Building checks the schema against its draft's meta-schema, and that
+        // validator stays resident: tens of MB for 2020-12. The bundled
+        // schema means the same under draft 7, whose meta-schema is small.
+        jsonschema::options()
+            .with_draft(jsonschema::Draft::Draft7)
+            .build(&schema)
+            .expect("valid settings schema")
     });
     let mut normalized = value.clone();
     migrate_legacy_settings(&mut normalized);
@@ -2133,6 +2139,38 @@ mod tests {
             assert_eq!(saved["terminal"]["hyperlinks"], value);
             assert_eq!(saved["terminal"]["trueColor"], value);
         }
+    }
+
+    #[test]
+    fn bundled_settings_schema_means_the_same_under_draft_7() {
+        // Keywords that 2020-12 added or changed, which draft 7 would read
+        // differently or ignore.
+        fn check(value: &serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    for (key, value) in object {
+                        let changed = matches!(
+                            key.as_str(),
+                            "$ref" | "$defs" | "$dynamicRef" | "prefixItems" | "additionalItems"
+                                | "dependentRequired" | "dependentSchemas" | "dependencies"
+                                | "minContains" | "maxContains" | "unevaluatedItems"
+                                | "unevaluatedProperties"
+                        ) || key == "items" && value.is_array();
+                        assert!(
+                            !changed,
+                            "{key} differs between drafts"
+                        );
+                        check(value);
+                    }
+                }
+                serde_json::Value::Array(values) => values.iter().for_each(check),
+                _ => {}
+            }
+        }
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../assets/settings.schema.json")).unwrap();
+        jsonschema::draft202012::meta::validate(&schema).unwrap();
+        check(&schema);
     }
 
     #[test]
