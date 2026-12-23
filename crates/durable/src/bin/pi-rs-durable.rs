@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::process::ExitCode;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -179,8 +180,34 @@ impl Model for RoutedModel {
     }
 }
 
+/// Exit status when running the same command again can finish the work.
+const RETRY: u8 = 75;
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> ExitCode {
+    match app().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error:?}");
+            ExitCode::from(exit_status(error.as_ref()))
+        }
+    }
+}
+
+/// An interrupted run, or a database another process holds or keeps busy, is
+/// retryable. A settled failure or a rejected setup repeats on the next run.
+fn exit_status(error: &(dyn std::error::Error + 'static)) -> u8 {
+    use pi_rs_durable::runtime::Error;
+    let retry = match error.downcast_ref::<Error>() {
+        Some(Error::Owner(_) | Error::Storage(_) | Error::Interrupted | Error::WaitCancelled) => {
+            true
+        }
+        _ => error.to_string() == "interrupted",
+    };
+    if retry { RETRY } else { 1 }
+}
+
+async fn app() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let provider = args.provider;
     let key = std::env::var(provider.key_variable())
@@ -431,6 +458,9 @@ async fn run(
         eprintln!("Conversation {id}");
     }
 
+    let mut tool_events = json_output
+        .then(|| text_rpc::JsonToolEvents::new(scheduler, id))
+        .transpose()?;
     let submission = scheduler.submit(id, request_id, prompt)?;
     if json_output {
         let interrupt = tokio::signal::ctrl_c();
@@ -450,6 +480,9 @@ async fn run(
                     return Err("interrupted".into());
                 }
                 _ = poll.tick() => {
+                    if let Some(events) = &mut tool_events {
+                        events.publish(scheduler)?;
+                    }
                     let view = scheduler.view_status(id)?;
                     if view.state.model_request_id(submission).is_some()
                         && let Some(progress::State::Running(partial)) = view.live
@@ -462,6 +495,9 @@ async fn run(
             }
         }
         scheduler.wait(id).await?;
+        if let Some(events) = &mut tool_events {
+            events.publish(scheduler)?;
+        }
     } else {
         tokio::select! {
             result = scheduler.wait(id) => result?,
