@@ -12,6 +12,7 @@ pub mod fork_snapshot_packing;
 #[cfg(feature = "experimental-graph-revision")]
 pub mod graph_revision;
 pub mod owner;
+mod shared_chunks;
 pub mod transcript_packing;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -1251,7 +1252,7 @@ impl ReadSnapshot<'_> {
         entry
             .map(|(entry, commit)| {
                 Ok((
-                    fork_snapshot_packing::unpack_entry(key, entry, None)?,
+                    fork_snapshot_packing::unpack_entry(self.conn, key, entry, None)?,
                     commit,
                 ))
             })
@@ -1287,10 +1288,13 @@ impl ReadSnapshot<'_> {
             params![key, cap], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
         row.map(|(value, version)| {
-            Ok(Entry {
-                value: value.ok_or(Error::InvalidSnapshot)?,
-                version,
-            })
+            let value = value.ok_or(Error::InvalidSnapshot)?;
+            fork_snapshot_packing::unpack_entry(
+                self.conn,
+                key,
+                Entry { value, version },
+                Some(max_bytes),
+            )
         })
         .transpose()
     }
@@ -1335,7 +1339,13 @@ impl ReadSnapshot<'_> {
                     .map_err(|e| E::from(Error::from(e)))?
                     .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
                 let version = row.get(2).map_err(|e| E::from(Error::from(e)))?;
-                visit(key, Entry { value, version })?;
+                let entry = shared_chunks::restore(
+                    self.conn,
+                    &key,
+                    Entry { value, version },
+                    Some(max_value_bytes),
+                )?;
+                visit(key, entry)?;
             }
         }
         Ok(())
@@ -1396,7 +1406,13 @@ impl ReadSnapshot<'_> {
                     .map_err(|e| E::from(Error::from(e)))?
                     .ok_or_else(|| E::from(Error::InvalidSnapshot))?;
                 let version = row.get(2).map_err(|e| E::from(Error::from(e)))?;
-                visit(key, Entry { value, version })?;
+                let entry = shared_chunks::restore(
+                    self.conn,
+                    &key,
+                    Entry { value, version },
+                    Some(max_value_bytes),
+                )?;
+                visit(key, entry)?;
             }
         }
         Ok(Some(current))
@@ -1522,6 +1538,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS durable_store_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL CHECK(version>=0));
             INSERT OR IGNORE INTO durable_store_meta(id, version) VALUES(1, 0);
             CREATE TABLE IF NOT EXISTS durable_store_entries (key BLOB PRIMARY KEY NOT NULL, value BLOB NOT NULL, version INTEGER NOT NULL CHECK(version>0)) WITHOUT ROWID;")?;
+        conn.execute_batch(shared_chunks::SCHEMA)?;
         #[cfg(test)]
         {
             // Triggers cover writes from already-open older Store connections as well.
@@ -2409,6 +2426,7 @@ impl Store {
                 .unwrap()
                 .1
                 .push(fork_snapshot_packing::unpack_keyed_entry(
+                    &tx,
                     (
                         row.get(1)?,
                         Entry {
@@ -2439,9 +2457,8 @@ impl Store {
                 },
             )
             .optional()?;
-        drop(conn);
         entry
-            .map(|entry| fork_snapshot_packing::unpack_entry(key, entry, None))
+            .map(|entry| fork_snapshot_packing::unpack_entry(&conn, key, entry, None))
             .transpose()
     }
     /// Read an entry without materializing a value above `max_bytes`.
@@ -2452,13 +2469,15 @@ impl Store {
             "SELECT CASE WHEN length(value)<=?2 THEN value ELSE NULL END,version,length(value) FROM durable_store_entries WHERE key=?1",
             params![key, cap], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?;
-        drop(conn);
         match row {
             None => Ok(None),
-            Some((Some(value), version, _)) => {
-                fork_snapshot_packing::unpack_entry(key, Entry { value, version }, Some(max_bytes))
-                    .map(Some)
-            }
+            Some((Some(value), version, _)) => fork_snapshot_packing::unpack_entry(
+                &conn,
+                key,
+                Entry { value, version },
+                Some(max_bytes),
+            )
+            .map(Some),
             Some(_) => Err(Error::DocumentFrameTooLarge),
         }
     }
@@ -2477,10 +2496,9 @@ impl Store {
         })?;
         let entries = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        drop(conn);
         entries
             .into_iter()
-            .map(|entry| fork_snapshot_packing::unpack_keyed_entry(entry, None))
+            .map(|entry| fork_snapshot_packing::unpack_keyed_entry(&conn, entry, None))
             .collect()
     }
 
@@ -2550,11 +2568,11 @@ impl Store {
         )?;
         let entries = rows.collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        drop(conn);
         entries
             .into_iter()
             .map(|(key, value, version)| {
                 fork_snapshot_packing::unpack_keyed_entry(
+                    &conn,
                     (
                         key.ok_or(Error::InvalidSnapshot)?,
                         Entry {
@@ -2609,7 +2627,17 @@ impl Store {
                 ))
             },
         )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        let mut page = Vec::new();
+        for row in rows {
+            let (key, entry): (Vec<u8>, Entry) = row?;
+            // A shared value's full size is known only from its own header.
+            match fork_snapshot_packing::unpack_entry(&conn, &key, entry, Some(max_value_bytes)) {
+                Ok(entry) => page.push((key, entry)),
+                Err(Error::DocumentFrameTooLarge) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(page)
     }
 
     /// Execute read-only operations on one SQLite snapshot. Do not re-enter
@@ -2688,10 +2716,9 @@ impl Store {
             result.extend(rows.collect::<Result<Vec<_>, _>>()?);
         }
         tx.commit()?;
-        drop(conn);
         result
             .into_iter()
-            .map(|entry| fork_snapshot_packing::unpack_keyed_entry(entry, None))
+            .map(|entry| fork_snapshot_packing::unpack_keyed_entry(&conn, entry, None))
             .collect()
     }
     /// Read a metadata key and a bounded, ordered page from one SQLite snapshot.
@@ -2718,6 +2745,7 @@ impl Store {
         let metadata = metadata
             .map(|(value, version)| {
                 fork_snapshot_packing::unpack_entry(
+                    &tx,
                     metadata_key,
                     Entry {
                         value: value.ok_or(Error::DocumentFrameTooLarge)?,
@@ -2747,6 +2775,7 @@ impl Store {
             rows.map(|row| {
                 let (key, value, version) = row?;
                 fork_snapshot_packing::unpack_keyed_entry(
+                    &tx,
                     (
                         key.ok_or(Error::DocumentFrameTooLarge)?,
                         Entry {
@@ -4247,6 +4276,8 @@ impl Store {
                         "UPDATE durable_store_meta SET version=?1 WHERE id=1",
                         [version],
                     )?;
+                    let shared = shared_chunks::share(&tx, key, value)?;
+                    let value = shared.as_ref().unwrap_or(value);
                     tx.execute("INSERT INTO durable_store_entries(key,value,version) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,version=excluded.version", params![key, value, version])?;
                     tx.execute("INSERT INTO durable_commit_versions(key,version,sequence) VALUES(?1,?2,?3)", params![key, version, sequence])?;
                 }
@@ -5419,6 +5450,14 @@ mod document_history_tests {
     }
 
     #[cfg(unix)]
+    fn kill_snapshot(name: &str) -> Vec<u8> {
+        (0..2000)
+            .map(|line| format!("{name} line {line}\n"))
+            .collect::<String>()
+            .into_bytes()
+    }
+
+    #[cfg(unix)]
     #[test]
     fn exact_snapshot_kill_child() {
         use std::io::Write;
@@ -5436,11 +5475,12 @@ mod document_history_tests {
                 },
                 Mutation::Put {
                     key: b"runtime/fork/kill/first".to_vec(),
-                    value: b"first".to_vec(),
+                    // Large enough to be stored as shared parts.
+                    value: kill_snapshot("first"),
                 },
                 Mutation::Put {
                     key: b"runtime/fork/kill/second".to_vec(),
-                    value: b"second".to_vec(),
+                    value: kill_snapshot("second"),
                 },
             ],
         )
@@ -5487,10 +5527,11 @@ mod document_history_tests {
         child.wait().unwrap();
         let sequence = sequence.unwrap().parse::<u64>().unwrap();
         let db = Store::open(&path).unwrap();
-        for key in [
-            b"runtime/fork/kill/first".as_slice(),
-            b"runtime/fork/kill/second".as_slice(),
+        for (key, name) in [
+            (b"runtime/fork/kill/first".as_slice(), "first"),
+            (b"runtime/fork/kill/second".as_slice(), "second"),
         ] {
+            assert_eq!(db.get(key).unwrap().unwrap().value, kill_snapshot(name));
             assert!(db
                 .runtime_snapshot_exact_at(
                     b"runtime/conversation/kill",

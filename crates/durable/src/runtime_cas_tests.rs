@@ -4955,7 +4955,9 @@ fn aged_fork_snapshot_packing_preserves_saved_forks_and_history_across_reopen() 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("fork-history.sqlite");
     let mut harness = Harness::open_paused(&path, options()).unwrap();
-    let system_prompt = "retained system context ".repeat(512);
+    // Packing is for entries stored whole, so keep each snapshot below the size
+    // at which the store splits it into shared parts.
+    let system_prompt = "retained system context ".repeat(256);
     let id = harness
         .create_conversation(Config {
             model: "test".into(),
@@ -5114,7 +5116,7 @@ async fn scheduler_packs_aged_fork_snapshots_and_keeps_the_cut_readable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("automatic-fork-history.sqlite");
     let mut scheduler = Scheduler::open(&path, options()).unwrap();
-    let system_prompt = "large context ".repeat(1_024);
+    let system_prompt = "large context ".repeat(256);
     let id = scheduler
         .create_conversation(Config {
             model: "test".into(),
