@@ -63,30 +63,33 @@ fn canonical_key(key: &[u8]) -> bool {
         && format!("{number:020}") == observation
 }
 
-/// Decode a packed fork snapshot across the ordinary Store read surfaces.
+/// Decode a packed or shared value across the ordinary Store read surfaces.
+/// `conn` must see the same database state as the read of `entry`.
 pub(crate) fn unpack_entry(
+    conn: &rusqlite::Connection,
     key: &[u8],
     mut entry: Entry,
     limit: Option<usize>,
 ) -> Result<Entry, Error> {
-    if !entry.value.starts_with(MAGIC) || !canonical_key(key) {
-        return Ok(entry);
-    }
-    if let Some((limit, header)) = limit.zip(entry.value.get(MAGIC.len()..HEADER)) {
-        let size = u32::from_be_bytes(header[..4].try_into().map_err(|_| Error::InvalidSnapshot)?);
-        if size as usize > limit {
-            return Err(Error::DocumentFrameTooLarge);
+    if entry.value.starts_with(MAGIC) && canonical_key(key) {
+        if let Some((limit, header)) = limit.zip(entry.value.get(MAGIC.len()..HEADER)) {
+            let size =
+                u32::from_be_bytes(header[..4].try_into().map_err(|_| Error::InvalidSnapshot)?);
+            if size as usize > limit {
+                return Err(Error::DocumentFrameTooLarge);
+            }
         }
+        entry.value = unpack(entry.value, limit)?;
     }
-    entry.value = unpack(entry.value, limit)?;
-    Ok(entry)
+    crate::shared_chunks::restore(conn, key, entry, limit)
 }
 
 pub(crate) fn unpack_keyed_entry(
+    conn: &rusqlite::Connection,
     (key, entry): (Vec<u8>, Entry),
     limit: Option<usize>,
 ) -> Result<(Vec<u8>, Entry), Error> {
-    let entry = unpack_entry(&key, entry, limit)?;
+    let entry = unpack_entry(conn, &key, entry, limit)?;
     Ok((key, entry))
 }
 

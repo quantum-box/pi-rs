@@ -75,6 +75,18 @@ truncated, while malformed committed records fail closed. This does not make a
 sequence of records atomic. Existing `operation_id` is useful as an adapter
 correlation key, but passing it does not prove that a destination deduplicates.
 
+### Stored size of repeated conversation copies
+
+Fork snapshots (`runtime/fork/`) and observer events (`durable/observer/`) repeat
+the conversation on every write. The SQLite store splits values of 8 KiB or more
+at content-defined boundaries, writes each part once in `durable_value_parts`
+under its SHA-256, and keeps only the list of parts in the entry. Every read
+returns the original bytes. Parts are committed in the same transaction as the
+entry. Existing rows are not rewritten. Parts are not reclaimed when an entry is
+replaced or deleted. A pi-rs release without this format cannot read entries
+written in it. Upstream's session files append each entry once
+(`packages/coding-agent/src/core/session-manager.ts`, `_persist`).
+
 ## Architecture and ownership
 
 Introduce a separate Durable module/crate, with versioned types independent of

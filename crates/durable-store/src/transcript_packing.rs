@@ -560,7 +560,9 @@ mod tests {
                         },
                         Mutation::Put {
                             key: fork.clone(),
-                            value: bytes.clone(),
+                            // Below the size stored as shared parts, so that
+                            // the packing under test still finds it whole.
+                            value: bytes[..4096].to_vec(),
                         },
                     ],
                 )
