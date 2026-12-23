@@ -11628,6 +11628,33 @@ impl Harness {
     pub fn create_conversation(&mut self, config: Config) -> Result<Uuid, Error> {
         self.create_conversation_with_id(Uuid::new_v4(), config)
     }
+    fn set_instructions(
+        &mut self,
+        id: Uuid,
+        system_prompt: Option<String>,
+        max_output_tokens: Option<u32>,
+    ) -> Result<bool, Error> {
+        let (mut c, version) = self.load(id)?;
+        let mut config = c.config.clone();
+        if let Some(system_prompt) = system_prompt {
+            config.system_prompt = system_prompt;
+        }
+        if let Some(max_output_tokens) = max_output_tokens {
+            config.max_output_tokens = max_output_tokens;
+        }
+        if config.system_prompt == c.config.system_prompt
+            && config.max_output_tokens == c.config.max_output_tokens
+        {
+            return Ok(true);
+        }
+        if !matches!(c.phase, Phase::Idle) || c.has_runnable_input() {
+            return Ok(false);
+        }
+        validate_config(&config)?;
+        c.config = config;
+        self.save(&c, Expected::Version(version))?;
+        Ok(true)
+    }
     pub(crate) fn create_conversation_with_id(
         &mut self,
         id: Uuid,
@@ -31450,6 +31477,53 @@ impl Scheduler {
         let mut scheduler = Self::with_harness(harness, None, Vec::new());
         scheduler.start_reporter();
         Ok(scheduler)
+    }
+
+    /// Like [`Self::open_paused_validating_conversation`] for a caller-chosen
+    /// ID that may not exist yet. `check` runs only for a saved conversation.
+    pub fn open_paused_validating_session(
+        path: impl AsRef<Path>,
+        options: Options,
+        adapter: Option<Arc<dyn crate::model::ProviderAdapter>>,
+        id: Uuid,
+        check: impl FnOnce(&Conversation) -> Result<(), Error>,
+    ) -> Result<Self, Error> {
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| Error::Invalid("scheduler requires a Tokio runtime".into()))?;
+        let mut harness = Harness::open_paused_checked(path, options, |harness| {
+            if harness.conversations()?.contains(&id) {
+                check(&harness.conversation(id)?)?;
+            }
+            Ok(())
+        })?;
+        if let Some(adapter) = adapter {
+            harness.install_provider_adapter(adapter)?;
+        }
+        let mut scheduler = Self::with_harness(harness, None, Vec::new());
+        scheduler.start_reporter();
+        Ok(scheduler)
+    }
+
+    /// Whether a conversation with this ID is saved.
+    pub fn has_conversation(&self, id: Uuid) -> Result<bool, Error> {
+        Ok(self.harness.conversations()?.contains(&id))
+    }
+
+    /// Create a conversation under a caller-chosen ID. Fails if it exists.
+    pub fn create_conversation_with_id(&mut self, id: Uuid, config: Config) -> Result<Uuid, Error> {
+        self.harness.create_conversation_with_id(id, config)
+    }
+
+    /// Change the system prompt or output limit of an idle conversation. Returns
+    /// false, keeping the saved values, while a run is unfinished.
+    pub fn set_instructions(
+        &mut self,
+        id: Uuid,
+        system_prompt: Option<String>,
+        max_output_tokens: Option<u32>,
+    ) -> Result<bool, Error> {
+        self.harness
+            .set_instructions(id, system_prompt, max_output_tokens)
     }
 
     /// Bind a capability to this owner, the selected conversation and its exact

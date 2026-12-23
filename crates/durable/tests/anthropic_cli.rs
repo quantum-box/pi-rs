@@ -304,3 +304,98 @@ fn claude_resumes_after_grep_find_and_ls() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Resumed answer."));
 }
+
+#[test]
+fn the_same_session_and_request_run_once() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    std::fs::write(workspace.join("AGENTS.md"), "project-rule-fixture").unwrap();
+    let command = |model: &str, request_id: &str, prompt: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env("PI_RS_HOME", dir.path().join("agent"))
+            .args(["--provider", "anthropic", "--endpoint", &endpoint])
+            .args(["--model", model, "--session-id", "nightly-1"])
+            .args(["--request-id", request_id, "--json"])
+            .args(["--system-prompt", prompt])
+            .args(["--append-system-prompt", "appended-fixture"])
+            .args(["--max-output-tokens", "1234"])
+            .arg("--db")
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(&workspace)
+            .arg("Record a line")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    let first = command("claude-fixture", "request-1", "base-fixture")
+        .spawn()
+        .unwrap();
+    let (socket, _, request) = accept(&listener);
+    let system = request["system"].to_string();
+    let order = ["base-fixture", "appended-fixture", "project-rule-fixture"]
+        .map(|text| system.find(text).unwrap_or_else(|| panic!("{system}")));
+    assert!(order.is_sorted(), "{system}");
+    assert_eq!(request["max_tokens"], 1234);
+    respond_tools(socket, &[("bash", r#"{"command":"echo line >> runs"}"#)]);
+    let (socket, _, _) = accept(&listener);
+    respond(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"Recorded."}),
+        "end_turn",
+    );
+    let first = first.wait_with_output().unwrap();
+    let second = command("claude-fixture", "request-1", "base-fixture")
+        .output()
+        .unwrap();
+    for output in [&first, &second] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let last = |output: &std::process::Output| -> Vec<Value> {
+        let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        vec![lines[0].clone(), lines.last().unwrap().clone()]
+    };
+    // Same conversation, same submission, no further model request or effect.
+    assert_eq!(last(&first), last(&second));
+    assert!(listener.accept().is_err());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("runs")).unwrap(),
+        "line\n"
+    );
+
+    // A later run with a new prompt replaces the saved one.
+    let later = command("claude-fixture", "request-2", "newer-fixture")
+        .spawn()
+        .unwrap();
+    let (socket, _, request) = accept(&listener);
+    assert!(request["system"].to_string().contains("newer-fixture"));
+    assert!(!request["system"].to_string().contains("base-fixture"));
+    respond(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"Again."}),
+        "end_turn",
+    );
+    assert!(later.wait_with_output().unwrap().status.success());
+    let changed = command("claude-other", "request-1", "base-fixture")
+        .output()
+        .unwrap();
+    assert!(!changed.status.success());
+}

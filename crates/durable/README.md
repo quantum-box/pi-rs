@@ -22,6 +22,14 @@ Extended thinking and OAuth are not supported for Anthropic.
 `--tools` (`-t`) replaces that list and can add `grep`, `find` and `ls`, for
 example `--tools read,grep,find,ls` for a session that only looks around.
 
+`--session-id`, `--system-prompt` and `--append-system-prompt` mean what they do
+in `pi`. Running again with the same `--session-id` and `--request-id` reuses
+the saved result. `AGENTS.md` and `CLAUDE.md` are read from the agent directory
+and from the workspace (or the current directory) and its parents;
+`--no-context-files` turns that off. The prompt is saved with the conversation
+and rebuilt only when a later run passes a prompt option. `--max-output-tokens`
+defaults to 4096. `--max-turns` limits a run; by default there is no limit.
+
 `runtime::Scheduler::open` acquires exclusive local ownership and schedules
 persisted work in the background. Its `submit` durably accepts input before
 scheduling it; `wait` waits for a scheduled conversation and `shutdown` stops
