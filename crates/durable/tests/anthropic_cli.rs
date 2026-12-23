@@ -131,9 +131,9 @@ fn claude_resumes_a_killed_conversation_after_a_tool_call() {
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(first.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    // Keep the pipe open: a closed stdout ends the run.
+    let mut events = BufReader::new(first.stdout.take().unwrap());
+    events.read_line(&mut line).unwrap();
     let id = serde_json::from_str::<Value>(&line).unwrap()["id"]
         .as_str()
         .unwrap()
@@ -233,9 +233,9 @@ fn claude_resumes_after_grep_find_and_ls() {
     .spawn()
     .unwrap();
     let mut line = String::new();
-    BufReader::new(first.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    // Keep the pipe open: a closed stdout ends the run.
+    let mut events = BufReader::new(first.stdout.take().unwrap());
+    events.read_line(&mut line).unwrap();
     let id = serde_json::from_str::<Value>(&line).unwrap()["id"]
         .as_str()
         .unwrap()
@@ -398,4 +398,97 @@ fn the_same_session_and_request_run_once() {
         .output()
         .unwrap();
     assert!(!changed.status.success());
+}
+
+#[test]
+fn json_reports_tool_execution_and_exit_statuses() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let command = |request_id: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .env("PI_RS_HOME", dir.path().join("agent"))
+            .args(["--provider", "anthropic", "--endpoint", &endpoint])
+            .args(["--model", "claude-fixture", "--session-id", "statuses"])
+            .args(["--request-id", request_id, "--json"])
+            .arg("--db")
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(dir.path())
+            .arg("Go")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    let first = command("one").spawn().unwrap();
+    let (socket, _, _) = accept(&listener);
+    respond_tools(
+        socket,
+        &[("bash", r#"{"command":"echo before; sleep 1; echo after"}"#)],
+    );
+    let (held, _, _) = accept(&listener);
+    // Another process owns the database: try again later.
+    let busy = command("one").output().unwrap();
+    assert_eq!(busy.status.code(), Some(75), "{busy:?}");
+    respond(
+        held,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"Done."}),
+        "end_turn",
+    );
+    let first = first.wait_with_output().unwrap();
+    assert_eq!(first.status.code(), Some(0), "{first:?}");
+    let events: Vec<Value> = String::from_utf8_lossy(&first.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut kinds: Vec<_> = events
+        .iter()
+        .map(|event| event["type"].as_str().unwrap())
+        .filter(|kind| *kind != "progress")
+        .collect();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "conversation",
+            "tool_execution_start",
+            "tool_execution_update",
+            "tool_execution_end",
+            "result"
+        ]
+    );
+
+    // A rejected request settles the submission, so the same command repeats it.
+    let failing = command("two").spawn().unwrap();
+    let (mut socket, _, _) = accept(&listener);
+    write!(
+        socket,
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    drop(socket);
+    assert_eq!(failing.wait_with_output().unwrap().status.code(), Some(1));
+    assert_eq!(command("two").output().unwrap().status.code(), Some(1));
+
+    #[cfg(unix)]
+    {
+        let interrupted = command("three").spawn().unwrap();
+        let (_held, _, _) = accept(&listener);
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &interrupted.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = interrupted.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(75), "{output:?}");
+    }
 }
