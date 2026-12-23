@@ -28,6 +28,7 @@ pub mod pi_import;
 pub mod pi_session;
 mod provider_hooks;
 mod provider_retry;
+mod request_digest;
 mod resource;
 mod retry;
 mod runtime;

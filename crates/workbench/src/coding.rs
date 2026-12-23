@@ -2391,6 +2391,34 @@ async fn check_local_shell_cwd(
     }
 }
 
+/// Space out shell progress reports. A finished command drops the sender, and
+/// its last output is then reported at once, as upstream pi cancels its timer.
+async fn throttle_progress<T: Clone>(receiver: &tokio::sync::watch::Receiver<T>) {
+    let mut finished = receiver.clone();
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        _ = async { while finished.changed().await.is_ok() {} } => {}
+    }
+}
+
+#[cfg(test)]
+mod progress_throttle_tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_while_running_and_not_after_the_command_ends() {
+        let (sender, receiver) = tokio::sync::watch::channel(0);
+        let start = tokio::time::Instant::now();
+        sender.send_replace(1);
+        throttle_progress(&receiver).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(100));
+        drop(sender);
+        let start = tokio::time::Instant::now();
+        throttle_progress(&receiver).await;
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+}
+
 const SHELL_POST_EXIT_IDLE: Duration = Duration::from_millis(100);
 // Bound completion even when a descendant writes continuously without a timeout.
 const SHELL_POST_EXIT_MAX: Duration = Duration::from_secs(2);
@@ -2674,7 +2702,7 @@ impl RemoteShellTool {
             let worker = tokio::spawn(async move {
                 let _ = host.report_progress(json!({"content":[]})).await;
                 while receiver.changed().await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    throttle_progress(&receiver).await;
                     let value = receiver.borrow_and_update().clone();
                     if let Some(value) = value {
                         let _ = host.report_progress(value).await;
@@ -4736,7 +4764,7 @@ impl CodingTool {
             let worker = tokio::spawn(async move {
                 let _ = host.report_progress(json!({"content":[]})).await;
                 while receiver.changed().await.is_ok() {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    throttle_progress(&receiver).await;
                     let value = receiver.borrow_and_update().clone();
                     if let Some(value) = value {
                         let _ = host.report_progress(value).await;

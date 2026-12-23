@@ -4,10 +4,10 @@
 //! provide a sandbox, exactly-once effects, or filesystem isolation. In
 //! particular, shell commands can access resources outside the workspace.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use pi_rs_core::Extension;
-use pi_rs_workbench::coding::CodingTools;
+use pi_rs_workbench::coding::{BashOperations, CodingTools};
 
 use crate::{recovery::ReplayPolicy, runtime::RegisteredTool};
 
@@ -37,7 +37,21 @@ pub fn local_selected(
     workspace: &Path,
     names: &[impl AsRef<str>],
 ) -> pi_rs_core::Result<Vec<RegisteredTool>> {
-    let coding = CodingTools::local(workspace)?;
+    local_selected_with_bash(workspace, names, None)
+}
+
+/// Like [`local_selected`], running `bash` through `bash` instead of the local
+/// shell. The host must save which executor a conversation uses and refuse to
+/// resume it with another one.
+pub fn local_selected_with_bash(
+    workspace: &Path,
+    names: &[impl AsRef<str>],
+    bash: Option<Arc<dyn BashOperations>>,
+) -> pi_rs_core::Result<Vec<RegisteredTool>> {
+    let mut coding = CodingTools::local(workspace)?;
+    if let Some(bash) = bash {
+        coding = coding.with_bash_operations(bash)?;
+    }
     Ok(coding
         .tools()
         .into_iter()

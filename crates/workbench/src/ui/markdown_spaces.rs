@@ -2,12 +2,6 @@
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::ops::Range;
-use std::time::{Duration, Instant};
-
-#[cfg(not(test))]
-const SCAN_TIME: Duration = Duration::from_millis(20);
-#[cfg(test)]
-const SCAN_TIME: Duration = Duration::from_secs(1);
 
 #[derive(Debug, PartialEq, Eq)]
 enum GapKind {
@@ -313,12 +307,11 @@ fn parse_blocks(
     source: &str,
     base: usize,
     options: Options,
-    deadline: Instant,
 ) -> Option<Vec<SourceBlock>> {
     let mut blocks = Vec::new();
     let mut depth = 0usize;
     for (event, local) in Parser::new_ext(source, options).into_offset_iter() {
-        if blocks.len() > 512 || Instant::now() >= deadline || super::strike::frame_expired() {
+        if blocks.len() > 512 {
             return None;
         }
         match event {
@@ -401,25 +394,24 @@ pub(super) fn unclosed_fence(source: &str) -> bool {
 }
 
 /// Build a bounded inventory of top-level Markdown blocks and the gaps between them.
+///
+/// The bounds depend only on the source. A time limit would move blank lines
+/// between frames whenever a redraw runs long.
 pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
-    if super::strike::frame_expired() || source.len() > 256 * 1024 || source.contains('\r') {
+    if source.len() > 256 * 1024 || source.contains('\r') {
         return None;
     }
     let options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
-    let deadline = Instant::now() + SCAN_TIME;
-    let mut blocks = parse_blocks(source, 0, options, deadline)?;
+    let mut blocks = parse_blocks(source, 0, options)?;
     let maths = super::math_blocks::top_level(source);
     if maths.len() > 64 || maths.len().saturating_mul(blocks.len()) > 4096 {
         return None;
     }
     let has_math = !maths.is_empty();
     for math in maths {
-        if Instant::now() >= deadline || super::strike::frame_expired() {
-            return None;
-        }
         let mut next = Vec::new();
         for block in blocks {
-            if next.len() > 512 || Instant::now() >= deadline || super::strike::frame_expired() {
+            if next.len() > 512 {
                 return None;
             }
             if block.range.end <= math.source.start || block.range.start >= math.source.end {
@@ -461,8 +453,7 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
         // fragment as a fresh block context so it is recognized correctly.
         let mut reparsed = Vec::new();
         for block in blocks {
-            if reparsed.len() > 512 || Instant::now() >= deadline || super::strike::frame_expired()
-            {
+            if reparsed.len() > 512 {
                 return None;
             }
             if block.kind == BlockTokenKind::Math {
@@ -472,7 +463,6 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
                     &source[block.range.clone()],
                     block.range.start,
                     options,
-                    deadline,
                 )?);
             }
         }
@@ -507,7 +497,7 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
     let reference_source = super::math_blocks::reference_source(source);
     let document_parser = Parser::new_ext(&reference_source, options);
     for block in blocks.iter().map(Some).chain(std::iter::once(None)) {
-        if result.len() > 1024 || Instant::now() >= deadline || super::strike::frame_expired() {
+        if result.len() > 1024 {
             return None;
         }
         let end = block.map_or(source.len(), |block| block.range.start);
@@ -519,9 +509,6 @@ pub(super) fn block_inventory(source: &str) -> Option<Vec<BlockToken>> {
         let mut duplicate_definitions = Vec::new();
         let mut from = 0;
         loop {
-            if Instant::now() >= deadline || super::strike::frame_expired() {
-                return None;
-            }
             scan_work = scan_work.saturating_add(gap.len() - from);
             if scan_work > 1024 * 1024 || definitions.len() > 128 {
                 return None;

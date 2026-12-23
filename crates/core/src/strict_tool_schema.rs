@@ -257,13 +257,17 @@ impl ToolDecisionSnapshot {
     ) -> Result<Self, StrictSchemaError> {
         validate_effective_tool_declarations(request, declarations, effective)?;
         validate_effective_tool_declarations(dispatch_request, declarations, effective)?;
-        let request_bytes = serde_json::to_vec(request)
-            .map_err(|error| StrictSchemaError(format!("cannot encode model request: {error}")))?;
-        let request_sha256 = format!("{:x}", Sha256::digest(request_bytes));
-        let dispatch_bytes = serde_json::to_vec(dispatch_request).map_err(|error| {
-            StrictSchemaError(format!("cannot encode dispatch request: {error}"))
-        })?;
-        let dispatch_sha256 = format!("{:x}", Sha256::digest(dispatch_bytes));
+        let digest = |request, label| {
+            crate::request_digest::request_sha256(request)
+                .map_err(|error| StrictSchemaError(format!("cannot encode {label}: {error}")))
+        };
+        let request_sha256 = digest(request, "model request")?;
+        // A provider call dispatches the request itself; encode it once.
+        let dispatch_sha256 = if std::ptr::eq(request, dispatch_request) {
+            request_sha256.clone()
+        } else {
+            digest(dispatch_request, "dispatch request")?
+        };
         let mut snapshot = Self {
             version: 1,
             context: context.clone(),

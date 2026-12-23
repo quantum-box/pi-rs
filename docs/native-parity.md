@@ -12,6 +12,10 @@ Markdown headings are separated from a following block by one blank line. A
 final heading has a trailing blank line when the source contains a trailing
 Markdown space token, matching Pi.
 
+As in Pi, blank lines between blocks depend only on the Markdown source, not on
+how long a redraw takes. A very large message uses the ordinary rendering path
+on every redraw.
+
 [Reference CLI](https://github.com/earendil-works/pi/blob/f9a26365568127461c47a07a37dcb42c140a3ac5/packages/coding-agent/docs/cli.md)
 · [Reference terminal](https://github.com/earendil-works/pi/blob/f9a26365568127461c47a07a37dcb42c140a3ac5/packages/coding-agent/docs/usage.md)
 · [Reference extensions](https://github.com/earendil-works/pi/blob/f9a26365568127461c47a07a37dcb42c140a3ac5/packages/coding-agent/docs/extensions.md)
