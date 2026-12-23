@@ -1,0 +1,53 @@
+name: Pion records
+
+# Records which definition refers to which, so that pull requests based on this
+# commit can test single tests instead of whole crates. A workflow of its own, so
+# that a later push does not cancel it.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      key:
+        value: ${{ jobs.record.outputs.key }}
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: Record compiler references
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      key: ${{ steps.record.outputs.key }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install the recording toolchain
+        run: rustup toolchain install nightly-2026-06-04 --profile minimal
+      - uses: quantum-box/pion@ecffa7483268ccc100df08377bf3a911d0acc197 # v0.2.0
+        id: pion
+        with:
+          version: v0.2.0
+          rustc-nightly: nightly-2026-06-04
+      - name: Record compiler references
+        id: record
+        env:
+          PION_WRAPPER: ${{ steps.pion.outputs.pion-rustc }}
+        run: |
+          export PION_REFS_DIR="$RUNNER_TEMP/pion-refs"
+          mkdir -p "$PION_REFS_DIR"
+          # A fresh target directory makes Cargo run the recorder for every crate.
+          CARGO_TARGET_DIR="$RUNNER_TEMP/pion-target" RUSTC_WORKSPACE_WRAPPER="$PION_WRAPPER" \
+            cargo +nightly-2026-06-04 check --workspace --all-targets --all-features --locked
+          test -n "$(ls "$PION_REFS_DIR")"
+          echo "key=$(bash .github/scripts/pion-refs-key.sh "$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/pion-refs
+          key: ${{ steps.record.outputs.key }}

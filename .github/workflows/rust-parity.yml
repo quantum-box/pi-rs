@@ -74,6 +74,7 @@ jobs:
     outputs:
       packages: ${{ steps.plan.outputs.packages }}
       cargo-args: ${{ steps.plan.outputs.cargo-args }}
+      filterset: ${{ steps.plan.outputs.filterset }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -83,18 +84,37 @@ jobs:
       - uses: quantum-box/pion@ecffa7483268ccc100df08377bf3a911d0acc197 # v0.2.0
         with:
           version: v0.2.0
-      - name: Select crates
+      # pion-refs.yml saves these on main. Without them the plan is per crate.
+      - name: Identify the merge base
+        id: base
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          base=$(git merge-base "$PR_BASE" HEAD)
+          echo "key=$(bash .github/scripts/pion-refs-key.sh "$base")" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/pion-refs
+          key: ${{ steps.base.outputs.key }}
+      - name: Select tests
         id: plan
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          plan=$(bash .github/scripts/pr-test-plan.sh "$PR_BASE")
-          packages=${plan#packages=}
+          plan=$(bash .github/scripts/pr-test-plan.sh "$PR_BASE" "$RUNNER_TEMP/pion-refs")
+          packages=$(sed -n 's/^packages=//p' <<<"$plan")
+          filterset=$(sed -n 's/^filterset=//p' <<<"$plan")
           echo "$plan" >> "$GITHUB_OUTPUT"
           printf 'cargo-args=%s\n' "$(jq -r 'map("-p " + .) | join(" ")' <<<"$packages")" >> "$GITHUB_OUTPUT"
           {
             echo '### Crates under test'
             jq -r 'if length == 0 then "None: no crate is affected." else .[] | "- " + . end' <<<"$packages"
+            if [[ -n $filterset ]]; then
+              printf '\nTests: `%s`\n' "$filterset"
+            else
+              printf '\nTests: every test of these crates.\n'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   pr-build:
@@ -186,9 +206,15 @@ jobs:
           name: nextest-archive
       # One test at a time on each runner: CLI fixtures have per-request deadlines.
       - name: Run this shard
+        env:
+          FILTERSET: ${{ needs.pr-plan.outputs.filterset }}
         run: |
           df -h .
-          cargo nextest run --archive-file nextest.tar.zst \
+          filter=()
+          if [[ -n $FILTERSET ]]; then
+            filter=(-E "$FILTERSET")
+          fi
+          cargo nextest run "${filter[@]}" --archive-file nextest.tar.zst \
             --extract-to . --extract-overwrite --workspace-remap . \
             --test-threads=1 --no-fail-fast --no-tests=pass \
             --partition hash:${{ matrix.shard }}/6
