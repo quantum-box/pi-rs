@@ -1223,7 +1223,7 @@ async fn runtime_tool_progress_is_visible_and_abort_fences_late_callbacks_after_
         }],
         restart_limit: 5,
         max_turns: 8,
-        uncertain_policy: UncertainPolicy::InterruptedResult,
+        uncertain_policy: UncertainPolicy::RequireReconciliation,
     };
     let mut scheduler = Scheduler::open(&path, opts()).unwrap();
     let id = scheduler.create_conversation(config()).unwrap();

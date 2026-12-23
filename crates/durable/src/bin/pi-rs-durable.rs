@@ -243,7 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         restart_limit: 3,
         // Restored foreground subagents also need multiple turns; coding tools need more.
         max_turns: if model.has_coding_tools { 32 } else { 4 },
-        uncertain_policy: UncertainPolicy::RequireReconciliation,
+        uncertain_policy: UncertainPolicy::InterruptedResult,
     };
     let mut scheduler = match (args.conversation, adapter) {
         (Some(id), adapter) => Scheduler::open_paused_validating_conversation(

@@ -5474,6 +5474,18 @@ fn display_fork_origin_key(child: Uuid) -> Vec<u8> {
     format!("runtime/display-fork-origin/{child}").into_bytes()
 }
 
+const BLOCKED_BY_ABORT: &str =
+    "local abort after dispatch; external outcome requires reconciliation";
+const BLOCKED_BY_RESTART: &str = "interrupted; external outcome requires reconciliation";
+
+struct InterruptedTool {
+    turns: u32,
+    calls: Vec<ToolCall>,
+    index: usize,
+    operation_id: Uuid,
+    arguments: serde_json::Value,
+}
+
 #[derive(Clone, Copy)]
 enum CheckpointableAncestors<'a> {
     Live,
@@ -24430,6 +24442,121 @@ impl Harness {
         }
         Ok(ids)
     }
+    /// Settle an interrupted call as a failed result that keeps the output this
+    /// attempt committed. Returns false when that output changed while read.
+    fn finish_interrupted_tool(
+        &mut self,
+        c: &mut Conversation,
+        tool: InterruptedTool,
+        reason: &str,
+        stream_checks: &mut Vec<Check>,
+        after_stream_read: &mut impl FnMut(),
+    ) -> Result<bool, Error> {
+        let InterruptedTool {
+            turns,
+            calls,
+            index,
+            operation_id,
+            arguments,
+        } = tool;
+        // Only committed output from this exact attempt is
+        // eligible; progress and earlier attempts are not
+        // evidence of what this invocation emitted.
+        let mut truncation = None;
+        let output = match c.tool_attempt().filter(|a| a.operation_id == operation_id) {
+            Some(attempt) => {
+                let key = crate::streamed_output::key(attempt.attempt_id);
+                let entry = self.owner.store().get(&key)?;
+                stream_checks.push(Check {
+                    key,
+                    expected: entry
+                        .as_ref()
+                        .map_or(Expected::Missing, |entry| Expected::Version(entry.version)),
+                });
+                let output = entry
+                    .map(crate::streamed_output::decode)
+                    .transpose()
+                    .map_err(|error| Error::Invalid(format!("interrupted tool output: {error}")))?;
+                let key = crate::streamed_output::checkpoint_key(attempt.attempt_id);
+                let checkpoint = self.owner.store().get(&key)?;
+                stream_checks.push(Check {
+                    key,
+                    expected: checkpoint
+                        .as_ref()
+                        .map_or(Expected::Missing, |entry| Expected::Version(entry.version)),
+                });
+                let checkpoint = checkpoint
+                    .map(crate::streamed_output::decode_checkpoint)
+                    .transpose()
+                    .map_err(|error| {
+                        Error::Invalid(format!("interrupted stream checkpoint: {error}"))
+                    })?;
+                after_stream_read();
+                if let Some(checkpoint) = checkpoint {
+                    if output.as_deref() != Some(checkpoint.current.text.as_str()) {
+                        // Reads are separate: retry if either record moved between them.
+                        let mut changed = false;
+                        for check in stream_checks.iter() {
+                            let actual = self.owner.store().get(&check.key)?;
+                            let expected = actual.as_ref().map_or(Expected::Missing, |entry| {
+                                Expected::Version(entry.version)
+                            });
+                            if check.expected != expected {
+                                changed = true;
+                                break;
+                            }
+                        }
+                        if changed {
+                            return Ok(false);
+                        }
+                        return Err(Error::Invalid(
+                            "interrupted stream checkpoint mismatch".into(),
+                        ));
+                    }
+                    if checkpoint.finished.dropped_bytes > 0 {
+                        truncation = Some(ToolDiagnostic {
+                            severity: DiagnosticSeverity::Warn,
+                            code: Some("truncated".into()),
+                            message: format!(
+                                "Output truncated: {} lines, {} bytes dropped",
+                                checkpoint.finished.dropped_lines,
+                                checkpoint.finished.dropped_bytes
+                            ),
+                        });
+                    }
+                    Some(checkpoint.finished.text)
+                } else {
+                    output
+                }
+            }
+            None => None,
+        };
+        let content = match output.filter(|text| !text.is_empty()) {
+            Some(text) => format!("{text}\n{reason}"),
+            None => reason.to_owned(),
+        };
+        let mut reported = read_tool_diagnostics(&self.owner, c.id, operation_id)?;
+        if let Some(diagnostic) = truncation {
+            reported.push(diagnostic);
+        }
+        record_tool_result(
+            c,
+            &calls,
+            index,
+            operation_id,
+            &Outcome::Failed(reason.into()),
+            reported,
+        )?;
+        c.phase = Phase::ToolFinished {
+            turns,
+            calls,
+            index,
+            operation_id,
+            arguments,
+            content,
+        };
+        Ok(true)
+    }
     fn recover(&mut self) -> Result<(), Error> {
         for id in self.conversations()? {
             self.recover_conversation(id)?;
@@ -24486,7 +24613,13 @@ impl Harness {
             let (mut c, version) = self.load(id)?;
             let mut stream_checks = Vec::new();
             self.report_blocked_tool_panic(&c)?;
-            if c.abort_requested {
+            let saved_block = self.options.uncertain_policy == UncertainPolicy::InterruptedResult
+                && matches!(
+                    &c.phase,
+                    Phase::Blocked { tool_panicked: false, reason, arguments: Some(_), .. }
+                        if reason == BLOCKED_BY_ABORT || reason == BLOCKED_BY_RESTART
+                );
+            if c.abort_requested && !saved_block {
                 return Ok(());
             }
             if !c.content_blocks.is_empty() && c.active_manual_compaction.is_none() {
@@ -24757,7 +24890,7 @@ impl Harness {
                                 calls,
                                 index,
                                 operation_id,
-                                reason: if !identity_matches { "interrupted; dispatch identity missing or changed; reconciliation required" } else { "interrupted; external outcome requires reconciliation" }.into(),
+                                reason: if !identity_matches { "interrupted; dispatch identity missing or changed; reconciliation required" } else { BLOCKED_BY_RESTART }.into(),
                                 arguments: Some(arguments),
                             }
                         }
@@ -24767,61 +24900,42 @@ impl Harness {
                             } else {
                                 "tool interrupted and may have partially run"
                             };
-                            // Only committed output from this exact attempt is
-                            // eligible; progress and earlier attempts are not
-                            // evidence of what this invocation emitted.
-                            let mut truncation = None;
-                            let output = match c.tool_attempt().filter(|a| a.operation_id == operation_id) {
-                                Some(attempt) => {
-                                    let key = crate::streamed_output::key(attempt.attempt_id);
-                                    let entry = self.owner.store().get(&key)?;
-                                    stream_checks.push(Check { key, expected: entry.as_ref().map_or(Expected::Missing, |entry| Expected::Version(entry.version)) });
-                                    let output = entry.map(crate::streamed_output::decode).transpose()
-                                        .map_err(|error| Error::Invalid(format!("interrupted tool output: {error}")))?;
-                                    let key = crate::streamed_output::checkpoint_key(attempt.attempt_id);
-                                    let checkpoint = self.owner.store().get(&key)?;
-                                    stream_checks.push(Check { key, expected: checkpoint.as_ref().map_or(Expected::Missing, |entry| Expected::Version(entry.version)) });
-                                    let checkpoint = checkpoint.map(crate::streamed_output::decode_checkpoint).transpose()
-                                        .map_err(|error| Error::Invalid(format!("interrupted stream checkpoint: {error}")))?;
-                                    after_stream_read();
-                                    if let Some(checkpoint) = checkpoint {
-                                        if output.as_deref() != Some(checkpoint.current.text.as_str()) {
-                                            // Reads are separate: retry if either record moved between them.
-                                            let mut changed = false;
-                                            for check in &stream_checks {
-                                                let actual = self.owner.store().get(&check.key)?;
-                                                let expected = actual.as_ref().map_or(Expected::Missing, |entry| Expected::Version(entry.version));
-                                                if check.expected != expected { changed = true; break; }
-                                            }
-                                            if changed { continue; }
-                                            return Err(Error::Invalid("interrupted stream checkpoint mismatch".into()));
-                                        }
-                                        if checkpoint.finished.dropped_bytes > 0 {
-                                            truncation = Some(ToolDiagnostic { severity: DiagnosticSeverity::Warn,
-                                                code: Some("truncated".into()),
-                                                message: format!("Output truncated: {} lines, {} bytes dropped", checkpoint.finished.dropped_lines, checkpoint.finished.dropped_bytes) });
-                                        }
-                                        Some(checkpoint.finished.text)
-                                    } else { output }
-                                },
-                                None => None,
-                            };
-                            let content = match output.filter(|text| !text.is_empty()) {
-                                Some(text) => format!("{text}\n{reason}"),
-                                None => reason.to_owned(),
-                            };
-                            let mut reported = read_tool_diagnostics(&self.owner, c.id, operation_id)?;
-                            if let Some(diagnostic) = truncation { reported.push(diagnostic); }
-                            record_tool_result(&mut c, &calls, index, operation_id, &Outcome::Failed(reason.into()), reported)?;
-                            c.phase = Phase::ToolFinished {
-                                turns,
-                                calls,
-                                index,
-                                operation_id,
-                                arguments,
-                                content,
-                            };
+                            if !self.finish_interrupted_tool(
+                                &mut c,
+                                InterruptedTool { turns, calls, index, operation_id, arguments },
+                                reason,
+                                &mut stream_checks,
+                                &mut after_stream_read,
+                            )? {
+                                continue;
+                            }
                         }
+                    }
+                }
+                // Earlier hosts blocked interrupted and aborted calls for good.
+                Phase::Blocked {
+                    tool_panicked: false,
+                    turns,
+                    calls,
+                    index,
+                    operation_id,
+                    arguments: Some(arguments),
+                    ..
+                } if saved_block => {
+                    if !self.finish_interrupted_tool(
+                        &mut c,
+                        InterruptedTool {
+                            turns,
+                            calls,
+                            index,
+                            operation_id,
+                            arguments,
+                        },
+                        "tool interrupted and may have partially run",
+                        &mut stream_checks,
+                        &mut after_stream_read,
+                    )? {
+                        continue;
                     }
                 }
                 _ => return Ok(()),
@@ -25917,6 +26031,30 @@ impl Harness {
             .map(|gate| gate.lock())
             .transpose()
             .map_err(|_| Error::Failed)?;
+        if self.options.uncertain_policy == UncertainPolicy::InterruptedResult
+            && let Phase::ToolRunning {
+                turns,
+                calls,
+                index,
+                operation_id,
+                arguments,
+                ..
+            } = c.phase.clone()
+        {
+            while !self.finish_interrupted_tool(
+                &mut c,
+                InterruptedTool {
+                    turns,
+                    calls: calls.clone(),
+                    index,
+                    operation_id,
+                    arguments: arguments.clone(),
+                },
+                "tool aborted and may have partially run",
+                &mut Vec::new(),
+                &mut || (),
+            )? {}
+        }
         match c.phase.clone() {
             Phase::ToolRunning {
                 turns,
@@ -25932,8 +26070,7 @@ impl Harness {
                     calls,
                     index,
                     operation_id,
-                    reason: "local abort after dispatch; external outcome requires reconciliation"
-                        .into(),
+                    reason: BLOCKED_BY_ABORT.into(),
                     arguments: Some(arguments),
                 };
             }
@@ -51057,7 +51194,11 @@ mod scheduler_tests {
             .await
             .unwrap();
         assert_eq!(count.load(Ordering::SeqCst), 1);
-        assert!(h.blocked(id).unwrap().is_some());
+        // The call is settled as failed, so the conversation is not stuck.
+        assert!(h.blocked(id).unwrap().is_none());
+        assert!(h.conversation(id).unwrap().messages.iter().any(|message| {
+            matches!(message, Message::Tool { content, .. } if content.contains("may have partially run"))
+        }));
         assert_eq!(
             h.conversation(id).unwrap().submissions[0].status,
             Status::Unanswered {
