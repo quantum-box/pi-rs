@@ -62,6 +62,28 @@ fn respond(mut socket: TcpStream, block: Value, delta: Value, stop_reason: &str)
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
 }
 
+fn respond_tools(mut socket: TcpStream, calls: &[(&str, &str)]) {
+    let mut events = vec![
+        json!({"type":"message_start","message":{"id":"msg_tools","usage":{"input_tokens":1}}}),
+    ];
+    for (index, (name, input)) in calls.iter().enumerate() {
+        events.extend([
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":format!("toolu_{name}"),"name":name,"input":{}}}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":input}}),
+            json!({"type":"content_block_stop","index":index}),
+        ]);
+    }
+    events.extend([
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let response: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+}
+
 fn carries_file_content(request: &Value) -> bool {
     request["messages"]
         .as_array()
@@ -176,4 +198,109 @@ fn claude_resumes_a_killed_conversation_after_a_tool_call() {
         .unwrap();
     assert!(!other.status.success());
     assert!(String::from_utf8_lossy(&other.stderr).contains("different provider route"));
+}
+
+#[test]
+fn claude_resumes_after_grep_find_and_ls() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("durable.sqlite");
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("fixture.txt"), "durable-needle").unwrap();
+    let command = |tools: &str, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"));
+        command
+            .env("ANTHROPIC_API_KEY", "fixture-key")
+            .args(["--provider", "anthropic", "--endpoint", &endpoint])
+            .arg("--db")
+            .arg(&db)
+            .arg("--coding-tools")
+            .arg(workspace.path())
+            .args(["--tools", tools])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+
+    let mut first = command(
+        "grep,find,ls",
+        &["--model", "claude-fixture", "--json", "Look around"],
+    )
+    .spawn()
+    .unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let id = serde_json::from_str::<Value>(&line).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (socket, _, request) = accept(&listener);
+    let mut names: Vec<_> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["find", "grep", "ls"]);
+    respond_tools(
+        socket,
+        &[
+            ("grep", r#"{"pattern":"needle"}"#),
+            ("find", r#"{"pattern":"*.txt"}"#),
+            ("ls", "{}"),
+        ],
+    );
+    let results = |request: &Value| {
+        let results: Vec<String> = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .map(|block| block["content"].to_string())
+            .collect();
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(results[0].contains("durable-needle"), "{results:?}");
+        assert!(results[1].contains("fixture.txt"), "{results:?}");
+        assert!(results[2].contains("fixture.txt"), "{results:?}");
+    };
+    let (unanswered, _, request) = accept(&listener);
+    results(&request);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    drop(unanswered);
+    // A different selection is a different route.
+    let other = command("read,grep", &["--conversation", &id, "--rpc"])
+        .output()
+        .unwrap();
+    assert!(!other.status.success());
+
+    let mut resumed = command("ls,grep,find", &["--conversation", &id, "--rpc"])
+        .spawn()
+        .unwrap();
+    drop(resumed.stdin.take());
+    let (socket, _, request) = accept(&listener);
+    results(&request);
+    respond(
+        socket,
+        json!({"type":"text","text":""}),
+        json!({"type":"text_delta","text":"Resumed answer."}),
+        "end_turn",
+    );
+    let output = resumed.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Resumed answer."));
 }
