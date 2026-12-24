@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Fixed stderr logs from stdio MCP servers appearing as `Error ›` lines in the transcript. When a server fails to connect, the end of its stderr is written to `mcp.log`.
 - Fixed RPC `prompt` rejecting an extension command with `cannot prepare model image` when an attached image could not be decoded and the selected model resizes images. Commands are now matched before images are prepared.
 - Fixed blank lines after quotes, lists and other blocks disappearing for single frames when a terminal redraw ran long, which made the transcript jump.
 

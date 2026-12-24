@@ -2284,6 +2284,12 @@ Unix, the client restricts existing log files to the current user before
 appending. The client bounds the time spent waiting for a log write so a
 busy or unavailable log does not hold up server requests.
 
+As in Pi, stderr from a stdio server is read through a pipe and is not shown
+while the server works. When the server fails to connect, Pi adds the last
+2,000 characters to the connection error. pi-rs keeps server-supplied text out
+of its connection errors, so it appends the same tail to `mcp.log` with the
+logger name `stderr`.
+
 `pi mcp list --json` emits one JSON document with server state, source,
 transport, tool names, per-tool exposure overrides, and resource capability.
 Invalid entries are reported in `errors`. Both forms of `pi mcp list` report

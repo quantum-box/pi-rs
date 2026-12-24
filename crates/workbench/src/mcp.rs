@@ -962,8 +962,11 @@ impl McpExtension {
             let native = NativeClient::for_server(name, workspace).await;
             let local = Children::default();
             let owner = process_owner.unwrap_or(&local);
+            let stderr = Mutex::new(None);
             let result = start_stdio_service(native, protocol, timeout, || {
-                let transport = OwnedStdio::spawn(spawn_command(), owner)?;
+                let (transport, tail) = OwnedStdio::spawn(spawn_command(), owner)?;
+                // A restarted server replaces the output of the rejected one.
+                *stderr.lock().expect("MCP stderr") = Some(tail);
                 let process = transport.process.clone();
                 Ok((transport, Some(process)))
             })
@@ -971,6 +974,21 @@ impl McpExtension {
             if result.is_err() && process_owner.is_none() {
                 // No startup coordinator will join a failed local handshake.
                 local.finish().await?;
+            }
+            if result.is_err() {
+                let tail = stderr.lock().expect("MCP stderr").take();
+                if let Some(tail) = tail {
+                    let text = tail.finish().await;
+                    if !text.is_empty() {
+                        crate::mcp_log::record(
+                            name.into(),
+                            "error".into(),
+                            Some("stderr".into()),
+                            text.into(),
+                        )
+                        .await;
+                    }
+                }
             }
             result?
         } else if let Some(url) = &config.url {
@@ -2950,25 +2968,79 @@ impl tokio::io::AsyncRead for StdioOutput {
     }
 }
 
+/// End of a server's stderr, kept to explain a failed connection. Inheriting
+/// stderr would mix server logs into the worker's own error output.
+struct StderrTail {
+    bytes: Arc<Mutex<VecDeque<u8>>>,
+    reader: tokio::task::JoinHandle<()>,
+}
+
+impl StderrTail {
+    /// Characters kept from a failed server, as in Pi.
+    const CHARS: usize = 2_000;
+
+    fn read(mut stderr: impl tokio::io::AsyncRead + Unpin + Send + 'static) -> Self {
+        use tokio::io::AsyncReadExt;
+        let bytes = Arc::new(Mutex::new(VecDeque::new()));
+        let tail = Arc::clone(&bytes);
+        // Dropping the handle detaches the task, so a connected server can
+        // keep logging without filling the pipe.
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0; 4096];
+            while let Ok(count @ 1..) = stderr.read(&mut chunk).await {
+                let mut tail = tail.lock().expect("MCP stderr");
+                tail.extend(&chunk[..count]);
+                // A UTF-8 character takes at most four bytes.
+                let excess = tail.len().saturating_sub(Self::CHARS * 4);
+                tail.drain(..excess);
+            }
+        });
+        Self { bytes, reader }
+    }
+
+    /// Return the collected text. A descendant can hold the pipe open, so the
+    /// wait for remaining output is bounded.
+    async fn finish(self) -> String {
+        let _ = tokio::time::timeout(Duration::from_millis(250), self.reader).await;
+        let bytes: Vec<u8> = self
+            .bytes
+            .lock()
+            .expect("MCP stderr")
+            .iter()
+            .copied()
+            .collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        let skip = text.chars().count().saturating_sub(Self::CHARS);
+        text.chars().skip(skip).collect()
+    }
+}
+
 impl OwnedStdio {
-    fn spawn(mut command: process_wrap::tokio::CommandWrap, owner: &Children) -> Result<Self> {
+    fn spawn(
+        mut command: process_wrap::tokio::CommandWrap,
+        owner: &Children,
+    ) -> Result<(Self, StderrTail)> {
         use std::process::Stdio;
         command
             .command_mut()
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped());
-        let (process, (stdout, stdin)) = owner.spawn(command, |child| {
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (process, (stdout, stdin, stderr)) = owner.spawn(command, |child| {
             (
                 child.stdout().take().expect("piped MCP stdout"),
                 child.stdin().take().expect("piped MCP stdin"),
+                child.stderr().take().expect("piped MCP stderr"),
             )
         })?;
         let stdout = StdioOutput(Arc::new(Mutex::new(stdout)));
-        Ok(Self {
+        let transport = Self {
             pipe: AsyncRwTransport::new(stdout.clone(), stdin),
             stdout,
             process,
-        })
+        };
+        Ok((transport, StderrTail::read(stderr)))
     }
 }
 
@@ -3561,6 +3633,23 @@ for line in sys.stdin:
         reply["error"] = {"code": -32601, "message": "Method unavailable"}
     print(json.dumps(reply), flush=True)
 "#;
+
+    #[tokio::test]
+    async fn stderr_tail_keeps_the_end_and_drains_long_output() {
+        use tokio::io::AsyncWriteExt;
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        let tail = StderrTail::read(reader);
+        writer.write_all(&vec![b'x'; 100_000]).await.unwrap();
+        writer
+            .write_all("文".repeat(StderrTail::CHARS).as_bytes())
+            .await
+            .unwrap();
+        writer.write_all(b"last\n").await.unwrap();
+        drop(writer);
+        let text = tail.finish().await;
+        assert_eq!(text.chars().count(), StderrTail::CHARS);
+        assert!(text.starts_with('文') && text.ends_with("文last"));
+    }
 
     #[tokio::test]
     async fn notified_catalog_retries_failed_listing_and_allows_manual_refresh() {
