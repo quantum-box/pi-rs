@@ -2518,3 +2518,212 @@ async fn dropping_after_compaction_commit_reports_the_saved_result_once() {
         );
     }
 }
+
+/// Calls a tool on every turn, so one run keeps adding to its own context.
+#[derive(Default)]
+struct GrowingRun {
+    turns: AtomicUsize,
+    summaries: AtomicUsize,
+    turn_limit: usize,
+    truncate_first_summary: bool,
+    failing_turn: Option<usize>,
+    /// Text returned with each tool call, in tokens.
+    step_tokens: usize,
+    inputs: Mutex<Vec<u64>>,
+}
+
+impl GrowingRun {
+    fn new(turn_limit: usize) -> Self {
+        Self {
+            turn_limit,
+            step_tokens: 2_000,
+            ..Self::default()
+        }
+    }
+
+    fn session(self: &Arc<Self>) -> SessionBuilder {
+        SessionBuilder::new(self.clone(), "fixture").limits(Limits {
+            context_window: Some(16_384),
+            model_requests: 64,
+            output_tokens_per_request: 4_096,
+            output_tokens_per_run: 1_000_000,
+            compaction_tokens: Some(CompactionTokens {
+                reserve_tokens: Some(6_000),
+                keep_recent_tokens: Some(2_000),
+            }),
+            ..Limits::default()
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Model for GrowingRun {
+    async fn stream(&self, request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
+        let input_tokens = serde_json::to_string(&request.messages).unwrap().len() as u64 / 4;
+        let summary = request.messages.iter().any(|message| {
+            matches!(message, pi_rs_core::Message::User { content }
+                if content.starts_with("Summarize only this older conversation."))
+        });
+        let mut calls = Vec::new();
+        let mut truncated = false;
+        let text = if summary {
+            let attempt = self.summaries.fetch_add(1, Ordering::SeqCst);
+            truncated = self.truncate_first_summary && attempt == 0;
+            "summary".to_owned()
+        } else {
+            self.inputs.lock().unwrap().push(input_tokens);
+            let turn = self.turns.fetch_add(1, Ordering::SeqCst);
+            if self.failing_turn == Some(turn) {
+                return Err(Error::RetryableModel("temporary response outage".into()));
+            }
+            if turn + 1 < self.turn_limit {
+                calls.push(pi_rs_core::ToolCall {
+                    id: format!("call-{turn}"),
+                    name: "missing".into(),
+                    arguments: "{}".into(),
+                });
+                "step".repeat(self.step_tokens)
+            } else {
+                "done".to_owned()
+            }
+        };
+        let output_tokens = text.len() as u64 / 4;
+        let mut events = vec![Ok(ModelEvent::Text(text))];
+        if truncated {
+            events.push(Ok(ModelEvent::Metadata(pi_rs_core::ModelMetadata {
+                finish_reason: Some("length".into()),
+                ..Default::default()
+            })));
+        }
+        events.push(Ok(ModelEvent::Complete {
+            calls,
+            usage: Some(Usage {
+                input_tokens,
+                output_tokens,
+            }),
+        }));
+        Ok(Box::pin(futures_util::stream::iter(events)))
+    }
+}
+
+#[tokio::test]
+async fn long_run_compacts_each_time_it_reaches_the_threshold() {
+    let model = Arc::new(GrowingRun::new(20));
+    let mut session = model.session().in_memory().unwrap();
+    assert_eq!(session.prompt("long task").await.unwrap(), "done");
+    assert_eq!(model.turns.load(Ordering::SeqCst), 20);
+    let summaries = model.summaries.load(Ordering::SeqCst);
+    assert!(summaries >= 2, "compacted {summaries} times");
+}
+
+#[tokio::test]
+async fn failed_threshold_summary_is_tried_again_after_the_next_response() {
+    let model = Arc::new(GrowingRun {
+        truncate_first_summary: true,
+        ..GrowingRun::new(10)
+    });
+    let mut session = model.session().in_memory().unwrap();
+    assert_eq!(session.prompt("long task").await.unwrap(), "done");
+    assert_eq!(model.summaries.load(Ordering::SeqCst), 2);
+    let inputs = model.inputs.lock().unwrap();
+    // Exactly one more turn is sent with the full history.
+    assert_eq!(inputs.iter().filter(|tokens| **tokens > 10_384).count(), 1);
+}
+
+#[tokio::test]
+async fn compaction_that_does_not_make_room_stops_the_run() {
+    let model = Arc::new(GrowingRun::new(20));
+    let mut session = model
+        .session()
+        .limits(Limits {
+            // The latest exchange alone, which a summary keeps, does not fit.
+            context_window: Some(5_000),
+            output_tokens_per_request: 3_500,
+            output_tokens_per_run: 1_000_000,
+            model_requests: 64,
+            compaction_tokens: Some(CompactionTokens {
+                reserve_tokens: Some(0),
+                keep_recent_tokens: Some(0),
+            }),
+            ..Limits::default()
+        })
+        .in_memory()
+        .unwrap();
+    let error = session.prompt("long task").await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("context does not fit after the bounded compaction attempt"),
+        "{error}"
+    );
+    assert_eq!(model.summaries.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resumed_retry_can_compact_after_an_earlier_skipped_summary() {
+    use pi_rs_core::Notification;
+
+    let limits = Limits {
+        context_window: Some(16_384),
+        model_requests: 64,
+        output_tokens_per_run: 1_000_000,
+        ..Limits::default()
+    };
+    let compact_at = |reserve| CompactionTokens {
+        reserve_tokens: Some(reserve),
+        keep_recent_tokens: Some(2_000),
+    };
+    // The summary before turn 7 is skipped, turn 7 succeeds with the full
+    // history, and turn 8 fails and schedules a retry.
+    let model = Arc::new(GrowingRun {
+        truncate_first_summary: true,
+        failing_turn: Some(8),
+        step_tokens: 1_500,
+        ..GrowingRun::new(10)
+    });
+    let mut session = model.session().limits(limits.clone()).in_memory().unwrap();
+    let control = session.controls();
+    control.set_retry_settings(RESPONSE_RETRY).unwrap();
+    control.set_compaction_tokens(compact_at(6_000)).unwrap();
+    let mut observe = |event: Notification<'_>| {
+        if matches!(event, Notification::Request(_)) && model.summaries.load(Ordering::SeqCst) == 1
+        {
+            // Send turn 8 without compacting first.
+            control.set_compaction_tokens(compact_at(0)).unwrap();
+        }
+    };
+    session
+        .prompt_with_observer("long task", &mut observe)
+        .await
+        .unwrap();
+    let records = session.journal().unwrap().records().to_vec();
+    let skipped = threshold_abort_index(&records);
+    let cutoff = records
+        .iter()
+        .position(|record| {
+            matches!(&record.event, Event::SourceEntry { entry, .. }
+                if entry.get("attempt").is_some() && entry.get("requestId").is_some())
+        })
+        .expect("a scheduled retry");
+    assert!(
+        records[skipped..cutoff]
+            .iter()
+            .any(|record| matches!(record.event, Event::Assistant { .. }))
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interrupted.jsonl");
+    Session::from_records(records[..=cutoff].to_vec())
+        .unwrap()
+        .export_jsonl(&path)
+        .unwrap();
+    let reopened_model = Arc::new(GrowingRun::new(1));
+    let mut reopened = reopened_model.session().limits(limits).open(&path).unwrap();
+    reopened
+        .controls()
+        .set_compaction_tokens(compact_at(6_000))
+        .unwrap();
+    assert_eq!(reopened.resume().await.unwrap(), "done");
+    assert_eq!(reopened_model.summaries.load(Ordering::SeqCst), 1);
+    assert!(reopened_model.inputs.lock().unwrap()[0] < 10_384);
+}

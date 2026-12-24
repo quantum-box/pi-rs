@@ -4304,11 +4304,13 @@ impl<'agent> Agent<'agent> {
         let excluded = [pending_id, saved_summary_id];
         let branch = session.branch();
         let (requests_used, mut budget) = self.limits.run_budget(&branch, run_id, excluded);
-        // An interrupted pre-start attempt also spends this run's bounded
-        // pre-request compaction attempt. It may already have called a provider.
+        // Each response allows one compaction before the next. An interrupted
+        // pre-start attempt also spends it, because it may already have called
+        // a provider.
         let (threshold_aborted, mut threshold_route) = recovered_threshold_abort(&branch, run_id);
         let mut compacted = threshold_aborted
-            || crate::before_agent_start::compaction_start(&branch, run_id).is_some()
+            || crate::before_agent_start::compaction_start(&branch, run_id)
+                .is_some_and(|start| !responded_after(&branch, run_id, start))
             || overflow_recovery_state(session, run_id).is_some_and(|state| state.compacted);
         let retry_control = session.retry_control();
         let reported_attempt = retry_control.track_response_attempt();
@@ -5316,6 +5318,8 @@ impl<'agent> Agent<'agent> {
                 observer,
             )?;
             let assistant_record = session.head();
+            // The run advanced, so its context may outgrow the window again.
+            compacted = false;
 
             let dispatch_update = if invocations.is_empty() || truncated {
                 Ok(None)
@@ -10150,7 +10154,18 @@ fn recovered_threshold_abort(
         }
         _ => None,
     };
-    (true, route)
+    (!responded_after(branch, run_id, checkpoint.id), route)
+}
+
+/// Whether the run has saved a successful response after `record_id`.
+fn responded_after(branch: &[&Record], run_id: Uuid, record_id: u64) -> bool {
+    let failed = crate::journal::failed_assistant_records(branch);
+    branch.iter().any(|record| {
+        record.id > record_id
+            && record.run_id == Some(run_id)
+            && matches!(record.event, Event::Assistant { .. })
+            && !failed.contains(&record.id)
+    })
 }
 
 #[derive(Clone, Copy)]
