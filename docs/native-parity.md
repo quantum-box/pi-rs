@@ -9035,6 +9035,12 @@ continues with its unsummarized history, as in upstream pi's
 `_runAutoCompaction`. It still stops the run when the pending request does not
 fit the context window.
 
+A run can compact at its threshold as many times as it needs, as in upstream
+pi's `_compactBeforeNextAssistantResponse`. Native makes at most one attempt
+between two responses, whether it succeeds or is skipped, and stops the run if
+the request still does not fit afterwards. Resuming an interrupted run follows
+the same rule.
+
 The native pre-start check covers configured threshold compaction. Explicit
 overflow and length-stop recovery use the existing turn recovery paths, and
 request preparation still enforces the context limit after hooks and input
