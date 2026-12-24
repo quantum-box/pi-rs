@@ -1,4 +1,4 @@
-//! Private, best-effort log of MCP server message notifications.
+//! Private, best-effort log of MCP server messages and failed server stderr.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::future::Future;
@@ -216,7 +216,7 @@ fn append_record(directory: &Path, line: &str, deadline: Instant) -> io::Result<
     file.write_all(line.as_bytes())
 }
 
-async fn record(server: Arc<str>, level: String, logger: Option<String>, data: Value) {
+pub(super) async fn record(server: Arc<str>, level: String, logger: Option<String>, data: Value) {
     let Ok(permit) = WRITERS.clone().try_acquire_owned() else {
         return;
     };
