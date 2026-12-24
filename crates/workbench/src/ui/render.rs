@@ -406,6 +406,8 @@ pub enum ToolPart {
         equivalent_patch_sha256: Option<String>,
     },
     EditPatch(String),
+    /// A `!` or `!!` command typed by the user, which previews more than a tool call.
+    UserShell,
     Image(std::sync::Arc<super::images::InlineAttachment>),
 }
 
@@ -1189,14 +1191,30 @@ impl Entry {
                     let has_warning = parts
                         .iter()
                         .any(|part| matches!(part, ToolPart::Warning(_)));
-                    let limit = if expand_tools
-                        || preview.is_some_and(|(_, _, omitted, _)| !*finished || *failed || omitted)
-                    {
+                    let full = expand_tools
+                        || preview
+                            .is_some_and(|(_, _, omitted, _)| !*finished || *failed || omitted);
+                    // Upstream shows no body for a successful read until it is expanded.
+                    let hidden_read = !full && name == "read" && !*failed;
+                    let limit = if full {
                         output_lines.len()
-                    } else if has_warning {
+                    } else if has_warning || hidden_read {
                         0
                     } else {
-                        10
+                        match name.as_str() {
+                            "grep" => 15,
+                            "find" | "ls" => 20,
+                            _ => 10,
+                        }
+                    };
+                    // Shell previews keep the last screen rows, so a long wrapped line
+                    // cannot fill the screen.
+                    let user_shell = parts.iter().any(|part| matches!(part, ToolPart::UserShell));
+                    let tail = match name.as_str() {
+                        _ if full => None,
+                        "bash" | "bash (excluded)" if user_shell => Some(20),
+                        "bash" | "powershell" => Some(5),
+                        _ => None,
                     };
                     let render_text = |text: &str, lines: &mut Vec<Line>| {
                         if name == "edit" && *failed && preview.is_some() {
@@ -1214,7 +1232,26 @@ impl Entry {
                             }
                         }
                     };
-                    if expand_tools
+                    if let Some(tail) = tail {
+                        let mut rows = Vec::new();
+                        if !output.trim_end().is_empty() {
+                            render_text(output.trim_end(), &mut rows);
+                        }
+                        let hidden = rows.len().saturating_sub(tail);
+                        rows.drain(..hidden);
+                        let kind = if user_shell { "more" } else { "earlier" };
+                        let hint = (hidden > 0).then(|| {
+                            let text = format!("… {hidden} {kind} lines (ctrl+o to expand)");
+                            Line::themed(&text, theme, "dim")
+                        });
+                        if user_shell {
+                            lines.extend(rows);
+                            lines.extend(hint);
+                        } else {
+                            lines.extend(hint);
+                            lines.extend(rows);
+                        }
+                    } else if expand_tools
                         && parts
                             .iter()
                             .any(|part| matches!(part, ToolPart::Text(_) | ToolPart::Image(_)))
@@ -1228,6 +1265,7 @@ impl Entry {
                                 ToolPart::Warning(_)
                                 | ToolPart::TruncationNotice(_)
                                 | ToolPart::AuthorizedEdit { .. }
+                                | ToolPart::UserShell
                                 | ToolPart::EditPreview { .. }
                                 | ToolPart::EditExecution { .. } => {}
                                 ToolPart::Image(image) => {
@@ -1251,7 +1289,11 @@ impl Entry {
                             render_text(&visible, &mut lines);
                         }
                     }
-                    if output_lines.len() > limit && !has_warning {
+                    if tail.is_none()
+                        && output_lines.len() > limit
+                        && !has_warning
+                        && !hidden_read
+                    {
                         lines.push(Line::themed(
                             &format!(
                                 "… {} more lines (ctrl+o to expand)",
@@ -1266,7 +1308,8 @@ impl Entry {
                     let warning = match part {
                         ToolPart::Warning(warning) => warning,
                         ToolPart::TruncationNotice(warning)
-                            if *finished || custom_result.is_none() =>
+                            if (*finished || custom_result.is_none())
+                                && (expand_tools || name != "read" || *failed) =>
                         {
                             warning
                         }
@@ -8192,6 +8235,70 @@ mod tests {
                     .iter()
                     .any(|s| s.text == "custom edit b.txt" && s.color == theme.color("accent"))
             );
+        }
+    }
+
+    #[test]
+    fn collapsed_tool_previews_follow_pi_limits() {
+        let theme = Theme::system();
+        let numbered = (1..=30)
+            .map(|number| format!("row-{number:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let render = |name: &str, output: &str, failed, parts, expanded| {
+            let entry = Entry::Tool {
+                id: "tool".into(),
+                call_id: None,
+                name: name.into(),
+                arguments: r#"{"path":"p"}"#.into(),
+                output: output.into(),
+                failed,
+                finished: true,
+                numbered_diff: None,
+                render_records: None,
+                render_call_id: None,
+                rendered: None,
+                parts,
+            };
+            entry
+                .render(&theme, 40, expanded, true, TranscriptOptions::default())
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.text.as_str())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let read = render(
+            "read",
+            &numbered,
+            false,
+            vec![ToolPart::TruncationNotice("[cut]".into())],
+            false,
+        );
+        assert!(!read.contains("row-") && !read.contains("more lines") && !read.contains("[cut]"));
+        assert!(render("read", &numbered, false, vec![], true).contains("row-30"));
+        assert!(render("read", &numbered, true, vec![], false).contains("row-10"));
+
+        let bash = render("bash", &format!("{numbered}\n"), false, vec![], false);
+        assert!(bash.contains("… 25 earlier lines"));
+        assert!(!bash.contains("row-25") && bash.contains("row-26") && bash.contains("row-30"));
+        // One logical line that wraps over many screen rows is limited too.
+        let long = render("bash", &"x".repeat(400), false, vec![], false);
+        assert_eq!(long.lines().filter(|line| line.contains("xxxx")).count(), 5);
+
+        let user = render("bash", &numbered, false, vec![ToolPart::UserShell], false);
+        assert!(!user.contains("row-10") && user.contains("row-11"));
+        assert!(user.find("row-30") < user.find("… 10 more lines"));
+
+        for (name, shown) in [("grep", 15), ("find", 20), ("ls", 20), ("other", 10)] {
+            let text = render(name, &numbered, false, vec![], false);
+            assert!(text.contains(&format!("row-{shown:02}")), "{name}");
+            assert!(!text.contains(&format!("row-{:02}", shown + 1)), "{name}");
         }
     }
 
