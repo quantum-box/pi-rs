@@ -1880,6 +1880,14 @@ user/tool panels, collapsed tool output and separately styled reasoning.
 the provider is journaled for restoration and remains absent from ordinary
 non-trace CLI output.
 
+Collapsed tool output follows the built-in limits of upstream pi: no body for a
+successful `read` (a failed one shows 10 lines), the last 5 screen rows for
+`bash` and `powershell`, the last 20 screen rows for user `!` and `!!` commands,
+the first 15 lines for `grep`, 20 for `find` and `ls`, and 10 for other tools.
+Call headings are not truncated. Unlike upstream, `write` does not preview the
+written content, and `read` keeps the ordinary `read <path>` heading for skill,
+documentation and context files.
+
 User settings and keybindings use the existing `~/.pi-rs` agent directory (or
 `PI_RS_HOME` / `PI_CODING_AGENT_DIR`). Pi v1.7's `--agent-dir <dir>` overrides
 both environment variables, accepts relative, home-relative and file URL paths,
@@ -11392,8 +11400,9 @@ status separately from the command, instead of showing the model-context
 `Ran ...` wrapper and Markdown fences in the terminal. Cancellation, nonzero
 exit status and truncation paths are included in the display output; the native
 excluded-from-context label is retained. Model context and journal data retain
-their existing framing and values. The terminal continues to use its generic
-tool styling and preview limits, so a long output may hide its status until expanded.
+their existing framing and values. The terminal uses its generic
+tool styling, and the collapsed preview keeps the end of the output, so the status
+stays visible.
 Shell transcript rendering strips terminal escape sequences and normalizes line
 endings, including for imported and extension-provided output; journal and
 model-context text retain the original bytes.

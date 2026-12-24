@@ -5118,10 +5118,8 @@ impl View {
                         failed: execution.cancelled
                             || execution.exit_code.is_some_and(|code| code != 0),
                         finished: true,
-                        parts: execution
-                            .truncation_note()
-                            .map(ToolPart::TruncationNotice)
-                            .into_iter()
+                        parts: std::iter::once(ToolPart::UserShell)
+                            .chain(execution.truncation_note().map(ToolPart::TruncationNotice))
                             .collect(),
                         numbered_diff: None,
                         render_records: None,
@@ -5469,6 +5467,9 @@ impl View {
                     }
                 }
             }
+            if parts.iter().any(|part| matches!(part, ToolPart::UserShell)) {
+                rendered_parts.push(ToolPart::UserShell);
+            }
             *parts = rendered_parts;
             if name == "codemode"
                 && let Some(text) = nested_progress
@@ -5551,7 +5552,7 @@ impl View {
                     output: String::new(),
                     failed: false,
                     finished: false,
-                    parts: Vec::new(),
+                    parts: vec![ToolPart::UserShell],
                     numbered_diff: None,
                     render_records: None,
 render_call_id: None,
@@ -22801,7 +22802,10 @@ exit {exit}
         view.receive(
             &json!({"type":"bash_execution_start","executionId":"truncated","command":"echo long"}),
         );
-        let output = format!("{}final shell line", "preview line\n".repeat(12));
+        let output = format!(
+            "first shell line\n{}final shell line",
+            "preview line\n".repeat(30)
+        );
         view.receive(&json!({"type":"bash_execution_end","executionId":"truncated","data":{"command":"echo long","output":output,"exitCode":0,"cancelled":false,"truncated":true}}));
         for expanded in [false, true] {
             let rendered = view
@@ -22820,7 +22824,8 @@ exit {exit}
                 .collect::<String>();
             assert!(rendered.contains("Output truncated"));
             assert!(rendered.contains("preview line"));
-            assert_eq!(rendered.contains("final shell line"), expanded);
+            assert!(rendered.contains("final shell line"));
+            assert_eq!(rendered.contains("first shell line"), expanded);
         }
     }
 
