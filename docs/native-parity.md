@@ -6291,9 +6291,10 @@ reached. Manual TUI, RPC and CLI summaries use configured token retention;
 CLI `--keep-turns` remains an explicit override. Configured recent-token retention initially selected complete conversation
 turns. The checkpoint below adds message boundaries within a turn while
 keeping tool calls with their results. A soft threshold only starts a
-summary when an older prefix exists and enough request budget remains. The
-existing one-compaction-per-run bound still applies. Native SDK controls expose
-the same optional token settings, and forks receive an independent copy.
+summary when an older prefix exists and enough request budget remains. A run
+makes at most one attempt between two responses, and can compact again after
+the next response. Native SDK controls expose the same optional token settings,
+and forks receive an independent copy.
 
 Within-turn boundaries and omitted-field defaults are covered by the following
 checkpoints. Low-level hosts can still supply their own optional token policy.
