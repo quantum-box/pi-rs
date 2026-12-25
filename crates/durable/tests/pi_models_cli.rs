@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -200,4 +201,78 @@ fn resume_without_a_terminal_says_what_to_use() {
     let output = fixture.run(&["-r", "hi"]);
     assert!(!output.status.success());
     assert!(text(&output.stderr).contains("--continue"));
+}
+
+#[test]
+fn naming_a_model_on_resume_switches_the_conversation() {
+    // Echo the model that was asked for, as `pi` would resolve it.
+    let fixture = Fixture::new(
+        r#"#!/bin/sh
+read -r line
+printf '%s\n' "$* $line" >> "$(dirname "$0")/requests"
+provider=fake
+model=fake-1
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --provider) provider=$2 ;;
+    --model) model=$2 ;;
+  esac
+  shift
+done
+case "$line" in
+  *'"op":"info"'*) printf '{"type":"info","provider":"%s","model":"%s","contextWindow":100000,"maxOutputTokens":100}\n' "$provider" "$model" ;;
+  *) printf '{"type":"text","text":"%s/%s"}\n' "$provider" "$model"
+     echo '{"type":"complete","calls":[],"usage":null}' ;;
+esac
+"#,
+    );
+    let first = fixture.run(&["hi"]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let id = conversation_id(&first);
+
+    let switched = fixture.run(&["-c", "--provider", "other", "--model", "second", "hi"]);
+    assert!(switched.status.success(), "{}", text(&switched.stderr));
+    assert_eq!(conversation_id(&switched), id);
+    assert_eq!(text(&switched.stdout), "other/second\n");
+
+    // The new choice is what the conversation keeps.
+    let kept = fixture.run(&["--conversation", &id, "hi"]);
+    assert!(kept.status.success(), "{}", text(&kept.stderr));
+    assert_eq!(text(&kept.stdout), "other/second\n");
+
+    // --rpc switches an idle conversation, which the terminal's /model uses.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+        .current_dir(fixture.root.path().join("work"))
+        .env("PI_RS_HOME", fixture.root.path().join("agent"))
+        .arg("--model-host")
+        .arg(&fixture.host)
+        .args(["--conversation", &id, "--rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"{\"type\":\"set_model\",\"id\":\"1\",\"modelId\":\"third\"}\n{\"type\":\"get_state\",\"id\":\"2\"}\n",
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let replies = text(&output.stdout);
+    let replies: Vec<serde_json::Value> = replies
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let reply = |id: &str| {
+        replies
+            .iter()
+            .find(|reply| reply["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id}: {replies:?}"))
+    };
+    assert_eq!(reply("1")["data"]["id"], "third", "{replies:?}");
+    assert_eq!(reply("2")["data"]["model"]["id"], "third");
+    let after = fixture.run(&["--conversation", &id, "hi"]);
+    assert_eq!(text(&after.stdout), "fake/third\n");
 }

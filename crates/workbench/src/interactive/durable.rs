@@ -534,6 +534,32 @@ impl Conversation {
         self.compaction_request.is_some() || self.compaction_operation.is_some()
     }
 
+    /// Run `/model`: show the model, or ask the companion for another.
+    fn change_model(
+        &mut self,
+        view: &mut View,
+        args: &Cli,
+        mut send: impl FnMut(Value) -> Result<()>,
+    ) -> Result<()> {
+        let pattern = model_command(&view.editor.text)
+            .unwrap_or_default()
+            .to_owned();
+        if pattern.is_empty() {
+            view.editor.take();
+            view.append(&format!(
+                "Model: {}/{}. Change it with /model provider/id.",
+                args.provider.id(),
+                args.model
+            ));
+        } else if self.busy() {
+            view.append("Wait for the current operation to finish before changing the model.");
+        } else {
+            view.editor.take();
+            send(json!({"type":"set_model", "id":Uuid::new_v4(), "modelId":pattern}))?;
+        }
+        Ok(())
+    }
+
     fn set_compaction_status(&mut self, view: &mut View) {
         if self.awaiting_history && self.compaction_operation.is_some() {
             self.startup_compaction_identified = true;
@@ -805,6 +831,10 @@ impl Conversation {
                     return;
                 }
                 match event["command"].as_str() {
+                    Some("set_model") => {
+                        adopt_model(args, &event["data"]);
+                        view.append(&format!("Model: {}/{}", args.provider.id(), args.model));
+                    }
                     Some("get_state") => {
                         self.active = event["data"]["isStreaming"] == true;
                         self.abort_restores_queue = event["data"]["durableAbortRestore"] == 1;
@@ -3451,6 +3481,12 @@ fn poll_theme(watcher: &mut ThemeWatcher, theme: &mut Theme, view: &mut View) ->
     }
 }
 
+/// The argument of a `/model` draft, which may be empty.
+fn model_command(draft: &str) -> Option<&str> {
+    let rest = draft.trim().strip_prefix("/model")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
 /// Show the model and provider the companion reports for the conversation.
 fn adopt_model(args: &mut Cli, model: &Value) {
     if let Some(id) = model["id"].as_str() {
@@ -3732,6 +3768,14 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         {
                             view.editor.take();
                             worker.send(conversation.choose_foreground(&mut view))?;
+                        }
+                        "tui.input.submit"
+                            if model_command(&view.editor.text).is_some()
+                                && view.draft_images.is_empty() =>
+                        {
+                            conversation.change_model(&mut view, &args, |request| {
+                                worker.send(request)
+                            })?;
                         }
                         "tui.input.submit" | "app.message.followUp"
                             if matches!(
