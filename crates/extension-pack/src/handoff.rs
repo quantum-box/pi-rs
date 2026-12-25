@@ -59,12 +59,19 @@ impl Handoff {
         let edited = host
             .ui(UiRequest::Editor {
                 title: "Edit handoff prompt".into(),
-                initial_value: Some(prompt),
+                initial_value: Some(prompt.clone()),
                 timeout: None,
             })
             .await?;
         let UiResponse::Text(draft) = edited else {
-            notify(host, "Cancelled", "info").await;
+            // Some hosts cannot show an editor. The prompt was paid for, so
+            // it is still shown.
+            notify(
+                host,
+                &format!("Cancelled. The prompt was:\n\n{prompt}"),
+                "info",
+            )
+            .await;
             return Ok(());
         };
         let started = host

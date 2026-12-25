@@ -161,3 +161,15 @@ async fn nothing_is_asked_of_the_model_without_something_to_work_on() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_prompt_that_cannot_be_edited_is_still_shown() {
+    let (_root, host) = fixture("m");
+    let dialogs = answering([UiResponse::Cancelled]);
+    command(&Handoff::new(&host), "ship it", &conversation(), &dialogs)
+        .await
+        .unwrap();
+    let last = notices(&dialogs).pop().unwrap();
+    assert!(last.starts_with("Cancelled. The prompt was:"), "{last}");
+    assert!(last.contains("ship it"), "{last}");
+}

@@ -9729,7 +9729,13 @@ async fn run_terminal(
                         Err(error) => view.append(&error.to_string()),
                     }
                 }
-                Some(Handoff::Draft(draft)) => view.paste_editor_text(&draft),
+                Some(Handoff::Draft(draft)) => {
+                    // Never send what was typed meanwhile as part of it.
+                    if !view.editor.text.is_empty() {
+                        view.append("Your unsent text was replaced. Undo brings it back");
+                    }
+                    view.editor.replace(draft);
+                }
                 None => {}
             }
             dirty = true;
@@ -11498,6 +11504,16 @@ async fn run_terminal(
                             }
                         } else if is_busy(&worker) && auth_command {
                             view.append("Wait for the current operation before changing provider authentication");
+                        } else if worker.as_ref().is_some_and(|active| active.busy)
+                            && command_name.strip_prefix('/').is_some_and(|name| {
+                                view.dynamic_autocomplete.extension_commands.contains(name)
+                            })
+                        {
+                            // The worker refuses a queued command, so keep it.
+                            view.append(&format!(
+                                "Wait for the current turn to end before running {command_name}"
+                            ));
+                            view.editor.replace(input);
                         } else if worker.as_ref().is_some_and(|active| active.busy) {
                             let kind = if action == "app.message.followUp" {
                                 pi_rs::InputKind::FollowUp

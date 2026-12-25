@@ -83,14 +83,14 @@ impl Extension for Qna {
         };
         notify(&host, "Extracting questions...", "info").await;
         let questions = self.model.answer(INSTRUCTIONS, reply).await?;
+        // Shown as well, for a host that has no editor to set.
+        let message = format!(
+            "Questions from the last reply. Edit them in the editor and submit; \
+             undo brings back anything they replaced.\n\n{questions}"
+        );
         host.ui(UiRequest::SetEditorText { text: questions })
             .await?;
-        notify(
-            &host,
-            "Questions loaded. Edit and submit when ready.",
-            "info",
-        )
-        .await;
+        notify(&host, &message, "info").await;
         Ok(ExtensionCommandEffects::default())
     }
 

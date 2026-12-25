@@ -217,6 +217,12 @@ impl Registry {
         };
         check()?;
         let extension = command_extension(self, &command.extension_id, &command.name)?;
+        if extension.handles_conversation_command(&command.name) {
+            return Err(CommandDispatchError::Callback {
+                id: command.extension_id.clone(),
+                message: format!("/{} runs after the current turn ends", command.name),
+            });
+        }
         let migrated =
             extension.migrate_with_cancellation(previous.as_ref(), admission.cancellation());
         // Migration can block while the command's run is cancelled or settles.
