@@ -343,6 +343,14 @@ impl RpcPhase {
     }
 }
 
+/// What extensions say about a session change.
+pub(super) enum TransitionCheck {
+    Proceed,
+    Cancelled,
+    /// An extension opened a dialog. The answer carries this ID.
+    Asking(Value),
+}
+
 pub(super) struct Worker {
     pub(super) compacting: bool,
     pub(super) bashing: bool,
@@ -364,6 +372,8 @@ pub(super) struct Worker {
     refresh_barrier: tempfile::NamedTempFile,
     events: Receiver<Value>,
     pending_events: Vec<Value>,
+    /// The session change whose answer waits on a dialog.
+    awaited_transition: Option<Value>,
     pub(super) chrome_renderers: [Option<uuid::Uuid>; 2],
     pub(super) pending_widget_renders: std::collections::BTreeMap<String, uuid::Uuid>,
     pub(super) pending_chrome_renders: [Option<uuid::Uuid>; 2],
@@ -744,6 +754,7 @@ impl Worker {
             refresh_barrier,
             events,
             pending_events: startup_warnings,
+            awaited_transition: None,
             chrome_renderers: [None; 2],
             pending_widget_renders: Default::default(),
             pending_chrome_renders: [None; 2],
@@ -902,12 +913,20 @@ impl Worker {
             self.follow_up_mode
         })
     }
+    /// The session change whose answer this worker still owes.
+    pub(super) fn awaited_transition(&self) -> Option<&Value> {
+        self.awaited_transition.as_ref()
+    }
+
     pub(super) fn drain_events(&mut self) -> Vec<Value> {
         let mut events = std::mem::take(&mut self.pending_events);
         events.extend(
             self.events
                 .try_iter()
-                .filter(|event| event["type"] != "session_transition_checked"),
+                .filter(|event| {
+                    event["type"] != "session_transition_checked"
+                        || self.awaited_transition.as_ref() == Some(&event["id"])
+                }),
         );
         events
             .into_iter()
@@ -964,20 +983,50 @@ impl Worker {
         Self::check_session_transition_cancellable(None, slot, args, event)
     }
 
+    /// Check a transition for a host that serves dialogs. An extension that
+    /// asks something leaves the check running: the dialog and then the
+    /// `session_transition_checked` answer arrive through `drain_events`.
+    pub(super) fn ask_session_transition(
+        slot: Option<&mut Option<Self>>,
+        args: &Cli,
+        event: pi_rs::BeforeSessionTransition,
+    ) -> Result<TransitionCheck> {
+        Self::run_session_transition(None, slot, args, event, true)
+    }
+
     pub(super) fn check_session_transition_cancellable(
         cancelled: Option<&std::sync::atomic::AtomicBool>,
         slot: Option<&mut Option<Self>>,
         args: &Cli,
         event: pi_rs::BeforeSessionTransition,
     ) -> Result<bool> {
+        match Self::run_session_transition(cancelled, slot, args, event, false)? {
+            TransitionCheck::Proceed => Ok(false),
+            TransitionCheck::Cancelled => Ok(true),
+            TransitionCheck::Asking(_) => Err(Error::Config(
+                "session transition asked without a dialog host".into(),
+            )),
+        }
+    }
+
+    fn run_session_transition(
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+        slot: Option<&mut Option<Self>>,
+        args: &Cli,
+        event: pi_rs::BeforeSessionTransition,
+        dialogs: bool,
+    ) -> Result<TransitionCheck> {
         let Some(slot) = slot else {
-            return Ok(false);
+            return Ok(TransitionCheck::Proceed);
         };
         let Some(active) = Self::extension_worker(slot, args)? else {
-            return Ok(false);
+            return Ok(TransitionCheck::Proceed);
         };
         let id = json!(uuid::Uuid::new_v4());
-        active.send(json!({"type":"check_session_transition","id":id,"event":event}))?;
+        active.awaited_transition = None;
+        active.send(
+            json!({"type":"check_session_transition","id":id,"event":event,"dialogs":dialogs}),
+        )?;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             if TERMINAL_INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst)
@@ -1011,9 +1060,23 @@ impl Worker {
                 if let Some(error) = event["error"].as_str() {
                     return Err(Error::Config(error.to_owned()));
                 }
-                return Ok(event["cancelled"] == true);
+                return Ok(if event["cancelled"] == true {
+                    TransitionCheck::Cancelled
+                } else {
+                    TransitionCheck::Proceed
+                });
             }
+            let asks = dialogs
+                && event["type"] == "extension_ui_request"
+                && matches!(
+                    event["method"].as_str(),
+                    Some("select" | "confirm" | "input" | "editor" | "custom")
+                );
             active.pending_events.push(event);
+            if asks {
+                active.awaited_transition = Some(id.clone());
+                return Ok(TransitionCheck::Asking(id));
+            }
         }
     }
     pub(super) fn extension_worker<'a>(
@@ -1032,7 +1095,18 @@ impl Worker {
             .extensions
             .iter()
             .any(|extension| !super::resource_paths::named_extension(extension));
-        Ok(explicit || !super::resources::Resources::load(args)?.extensions.is_empty())
+        // A built-in that hears about session changes needs its worker too.
+        let watching = args
+            .extensions
+            .iter()
+            .any(|name| pi_rs_extension_pack::watches_sessions(name))
+            || !args.no_extensions
+                && args
+                    .settings
+                    .strings("extensions")
+                    .iter()
+                    .any(|name| pi_rs_extension_pack::watches_sessions(name));
+        Ok(explicit || watching || !super::resources::Resources::load(args)?.extensions.is_empty())
     }
 
     pub(super) fn transition_rpc(
@@ -1726,6 +1800,7 @@ pub(super) mod tests {
             stdin,
             events,
             pending_events: Vec::new(),
+            awaited_transition: None,
             chrome_renderers: [None; 2],
             pending_widget_renders: Default::default(),
             pending_chrome_renders: [None; 2],

@@ -2735,6 +2735,9 @@ fn command_cancellable(
                     None,
                 )
             };
+            // The worker opens the journal to ask its extensions.
+            drop(entries);
+            drop(session);
             if Worker::check_session_transition_cancellable(
                 cancelled,
                 Some(worker),
@@ -2743,6 +2746,7 @@ fn command_cancellable(
             )? {
                 return Ok((Some(json!({"cancelled":true})), None));
             }
+            let session = Session::open(&args.session)?;
             let destination = if args.no_session {
                 args.session
                     .with_file_name(format!("{}.jsonl", uuid::Uuid::new_v4()))

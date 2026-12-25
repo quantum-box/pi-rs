@@ -126,8 +126,15 @@ struct Worker {
 
 impl Worker {
     fn start(root: &Path, endpoint: &str) -> Self {
-        let mut child = pi(root, endpoint)
-            .args(["--terminal-managed-worker", "--stdin-control", "serve"])
+        Self::spawn(pi(root, endpoint).args([
+            "--terminal-managed-worker",
+            "--stdin-control",
+            "serve",
+        ]))
+    }
+
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -308,4 +315,79 @@ fn without_a_ui_a_dangerous_command_is_blocked() {
     assert!(output.status.success(), "{output:?}");
     assert!(results.recv().unwrap().contains("no UI for confirmation"));
     assert!(root.join("victim").exists());
+}
+
+/// Ask the worker about a new session, answering any confirmation.
+fn check_new_session(worker: &mut Worker, dialogs: bool, answer: bool) -> (bool, usize) {
+    worker.send(&json!({
+        "type":"check_session_transition","id":uuid::Uuid::new_v4(),"dialogs":dialogs,
+        "event":{"type":"session_before_switch","reason":"new"}
+    }));
+    let mut asked = 0;
+    loop {
+        let event = worker
+            .events
+            .recv_timeout(Duration::from_secs(60))
+            .expect("worker event");
+        match event["type"].as_str() {
+            Some("extension_ui_request") if event["method"] == "confirm" => {
+                asked += 1;
+                worker.send(&json!({
+                    "type":"extension_ui_response","id":event["id"],
+                    "value":pi_rs::UiResponse::Confirmed(answer)
+                }));
+            }
+            Some("session_transition_checked") => {
+                assert!(event["error"].is_null(), "{event}");
+                return (event["cancelled"] == true, asked);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_session_change_waits_for_the_answer_only_where_dialogs_are_served() {
+    let (_directory, root) = workspace();
+    let (results, _received) = channel();
+    let endpoint = model(results);
+    let mut worker = Worker::spawn(pi(&root, &endpoint).args([
+        "--extension",
+        "confirm-destructive",
+        "--terminal-managed-worker",
+        "--stdin-control",
+        "serve",
+    ]));
+    assert_eq!(check_new_session(&mut worker, true, false), (true, 1));
+    assert_eq!(check_new_session(&mut worker, true, true), (false, 1));
+    assert_eq!(check_new_session(&mut worker, false, false), (false, 0));
+}
+
+/// The extensions read the journal while the fork waits for them.
+#[test]
+fn an_rpc_clone_asks_the_extensions_and_forks() {
+    let (_directory, root) = workspace();
+    let (results, _received) = channel();
+    let endpoint = model(results);
+    let mut worker = Worker::spawn(pi(&root, &endpoint).args([
+        "--extension",
+        "confirm-destructive",
+        "--mode",
+        "rpc",
+    ]));
+    worker.send(&json!({"type":"prompt","id":"p","message":"delegate nothing"}));
+    let wait = |worker: &mut Worker, found: &dyn Fn(&Value) -> bool| loop {
+        let event = worker
+            .events
+            .recv_timeout(Duration::from_secs(60))
+            .expect("rpc event");
+        if found(&event) {
+            return event;
+        }
+    };
+    wait(&mut worker, &|event| event["type"] == "agent_settled");
+    worker.send(&json!({"type":"clone","id":"c"}));
+    let answer = wait(&mut worker, &|event| event["id"] == "c");
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["data"]["cancelled"], false, "{answer}");
 }

@@ -14,6 +14,9 @@ or list the names under `extensions` in `settings.json`.
 | Name | Behavior |
 | --- | --- |
 | `claude-rules` | Lists the Markdown files in `.claude/rules/` in the system prompt, for the model to read as needed. |
+| `confirm-destructive` | Asks before `/new`, `/resume` or `/fork` leaves the session. It asks on every resume, where Pi asks only after a message was sent. |
+| `dirty-repo-guard` | Asks before those commands while `git status` shows uncommitted changes. Where no dialog can be shown, including RPC, the change is refused. |
+| `git-checkpoint` | Keeps the tracked changes each prompt started from and offers to restore them when you fork from that prompt. Pi drops its checkpoints when a run settles; here they last until the session changes. Untracked files are not kept. |
 | `inline-bash` | Replaces `!{command}` in a prompt you send with the command's output. Text that other extensions submit is left alone, unlike in Pi. |
 | `notify` | Sends a terminal desktop notification when the agent is waiting for input. |
 | `permission-gate` | Asks before `bash` or `powershell` runs `rm -r`, `sudo`, or `chmod`/`chown` with `777`, or PowerShell deletes recursively. Without a UI the command is blocked. |
@@ -21,6 +24,9 @@ or list the names under `extensions` in `settings.json`.
 | `question` | A tool the model uses to ask one question with options or a written answer. |
 | `questionnaire` | The same for several questions, asked one after another where Pi shows tabs. |
 | `subagent` | A tool that runs tasks in separate `pi` processes, one at a time, in parallel, or as a chain. |
+
+The questions before a session change are shown by the terminal. RPC and print
+runs have no dialog there, so `confirm-destructive` lets the change through.
 
 ## Subagents
 

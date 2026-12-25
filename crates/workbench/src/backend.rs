@@ -140,6 +140,9 @@ enum Request {
     CheckSessionTransition {
         id: Uuid,
         event: pi_rs::BeforeSessionTransition,
+        /// The host serves UI requests while it waits for the answer.
+        #[serde(default)]
+        dialogs: bool,
     },
     SessionInfoChanged {
         session: PathBuf,
@@ -1997,23 +2000,35 @@ async fn run_worker(
             }
             continue;
         }
-        if let Request::CheckSessionTransition { id, event } = request {
+        if let Request::CheckSessionTransition { id, event, dialogs } = request {
             let result = tokio::select! {
                 result = async {
                     if runtime.registry.has_session_transition_hooks() {
                         match args.open_session() {
                             Ok(mut session) if session.host_binding().is_none() => {
-                                let result = runtime
-                                    .registry
-                                    .session_transition_cancelled_in_session(
-                                        &event,
-                                        &mut session,
-                                        args.tool_timeout(),
-                                        &mut |notification| {
-                                            observe_snapshot(notification, args.trace, &snapshot)
-                                        },
-                                    )
-                                    .await;
+                                let observer = &mut |notification: pi_rs::Notification<'_>| {
+                                    observe_snapshot(notification, args.trace, &snapshot)
+                                };
+                                let result = if dialogs {
+                                    runtime
+                                        .registry
+                                        .session_transition_cancelled_with_dialogs(
+                                            &event,
+                                            &mut session,
+                                            observer,
+                                        )
+                                        .await
+                                } else {
+                                    runtime
+                                        .registry
+                                        .session_transition_cancelled_in_session(
+                                            &event,
+                                            &mut session,
+                                            args.tool_timeout(),
+                                            observer,
+                                        )
+                                        .await
+                                };
                                 pending_discovery_trigger = session.pending_custom_trigger();
                                 result
                             }

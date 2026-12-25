@@ -4258,9 +4258,35 @@ impl Registry {
         timeout: std::time::Duration,
         observer: &mut crate::Observer<'_>,
     ) -> Result<bool> {
+        let timeout = timeout.min(std::time::Duration::from_secs(10));
+        self.session_transition_check(event, session, None, timeout, observer)
+            .await
+    }
+
+    /// The same check for a host that can show dialogs while it waits.
+    /// Hooks get the registry's UI, and the deadline allows for a person's
+    /// answer. The caller must keep serving UI requests until this returns.
+    pub async fn session_transition_cancelled_with_dialogs(
+        &self,
+        event: &crate::BeforeSessionTransition,
+        session: &mut crate::Session,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<bool> {
+        let timeout = std::time::Duration::from_secs(60 * 60);
+        self.session_transition_check(event, session, self.ui.clone(), timeout, observer)
+            .await
+    }
+
+    async fn session_transition_check(
+        &self,
+        event: &crate::BeforeSessionTransition,
+        session: &mut crate::Session,
+        ui: Option<Arc<dyn crate::ExtensionUi>>,
+        timeout: std::time::Duration,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<bool> {
         let states = session.extension_states();
-        let deadline =
-            platform_time::Instant::now() + timeout.min(std::time::Duration::from_secs(10));
+        let deadline = platform_time::Instant::now() + timeout;
         let mut errors = Vec::new();
         let mut cancelled = false;
         for extension in self
@@ -4277,7 +4303,7 @@ impl Registry {
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),
-                    ui: None,
+                    ui: ui.clone(),
                 }),
                 entries: entry_sender,
             });
