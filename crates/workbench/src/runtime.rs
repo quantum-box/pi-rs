@@ -3572,7 +3572,7 @@ async fn configure_after(
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
         // After other pre-tool hooks, so the user sees the final arguments.
-        if args.acp_permissions {
+        if args.acp_permissions || args.remote_approvals {
             extensions.push(Arc::new(super::acp::permission::Permissions));
         }
         let extension_sources: std::collections::BTreeMap<_, _> = extensions

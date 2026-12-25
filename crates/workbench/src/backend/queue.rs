@@ -296,7 +296,10 @@ impl Processor {
     pub async fn handle(&self, request: Request, active_input: Option<PendingActiveInput>) {
         let steering = matches!(&request, Request::Steer { .. });
         match request {
-            Request::Steer { content, images } | Request::Followup { content, images } => {
+            Request::Steer {
+                content, images, ..
+            }
+            | Request::Followup { content, images } => {
                 let message = QueuedMessage {
                     input: QueuedInput {
                         id: Uuid::new_v4(),
@@ -352,7 +355,10 @@ impl Processor {
         &self,
         request: &Request,
     ) -> Option<PendingActiveInput> {
-        let (Request::Steer { content, images } | Request::Followup { content, images }) = request
+        let (Request::Steer {
+            content, images, ..
+        }
+        | Request::Followup { content, images }) = request
         else {
             return None;
         };
@@ -1384,6 +1390,7 @@ mod tests {
             let processing = processor.handle(
                 Request::Steer {
                     content: "while working".into(),
+                    remote: false,
                     images: Vec::new(),
                 },
                 None,

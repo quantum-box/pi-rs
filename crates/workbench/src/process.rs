@@ -639,6 +639,9 @@ impl Worker {
                 command.arg("--acp-permissions");
             }
         }
+        if args.remote_approvals {
+            command.arg("--remote-approvals");
+        }
         for (name, value) in args.ordered_extension_flags() {
             match value {
                 pi_rs::ExtensionFlagValue::Boolean(true) => command.arg(format!("--{name}")),

@@ -3663,6 +3663,11 @@ fn available_models(args: &Cli, include_details: bool) -> Result<AvailableModels
     available_models_at(args.clone(), include_details, next_model_generation(args))
 }
 
+/// The model rows that `get_available_models` lists.
+pub(super) fn model_rows(args: &mut Cli) -> Result<Value> {
+    Ok(available_models(args, true)?.list_response(args)["models"].take())
+}
+
 fn cycle_model(
     args: &mut Cli,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
