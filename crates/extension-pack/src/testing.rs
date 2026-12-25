@@ -7,23 +7,24 @@ use pi_rs_core::{
 };
 use serde_json::Value;
 
-/// A hook host that records dialogs and gives one fixed answer.
+/// A host that records dialogs and answers them in order, repeating the last.
 pub(crate) struct Host {
-    answer: Option<UiResponse>,
+    answers: Mutex<Vec<UiResponse>>,
     requests: Mutex<Vec<UiRequest>>,
 }
 
 impl Host {
     pub(crate) fn headless() -> Self {
-        Self {
-            answer: None,
-            requests: Mutex::default(),
-        }
+        Self::script([])
     }
 
     pub(crate) fn answering(answer: UiResponse) -> Self {
+        Self::script([answer])
+    }
+
+    pub(crate) fn script(answers: impl IntoIterator<Item = UiResponse>) -> Self {
         Self {
-            answer: Some(answer),
+            answers: Mutex::new(answers.into_iter().collect()),
             requests: Mutex::default(),
         }
     }
@@ -44,12 +45,17 @@ impl ToolHost for Host {
     }
 
     fn has_ui(&self) -> bool {
-        self.answer.is_some()
+        !self.answers.lock().unwrap().is_empty()
     }
 
     async fn ui(&self, request: UiRequest) -> ExtensionResult<UiResponse> {
         self.requests.lock().unwrap().push(request);
-        self.answer.clone().ok_or_else(|| "no UI".into())
+        let mut answers = self.answers.lock().unwrap();
+        match answers.len() {
+            0 => Err("no UI".into()),
+            1 => Ok(answers[0].clone()),
+            _ => Ok(answers.remove(0)),
+        }
     }
 }
 

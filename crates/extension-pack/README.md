@@ -13,9 +13,13 @@ or list the names under `extensions` in `settings.json`.
 
 | Name | Behavior |
 | --- | --- |
+| `notify` | Sends a terminal desktop notification when the agent is waiting for input. |
 | `permission-gate` | Asks before `bash` runs `rm -r`, `sudo`, or `chmod`/`chown` with `777`. Without a UI the command is blocked. |
 | `protected-paths` | Blocks `write` and `edit` on paths containing `.env`, `.git/` or `node_modules/`. A shell command can still change them. |
+| `question` | A tool the model uses to ask one question with options or a written answer. |
+| `questionnaire` | The same for several questions, asked one after another where Pi shows tabs. |
 
-Both are conveniences for a trusted directory. Neither is a sandbox.
+`permission-gate` and `protected-paths` are conveniences for a trusted
+directory. Neither is a sandbox.
 
 Ported code follows upstream Pi, under the MIT license in `PI-LICENSE`.

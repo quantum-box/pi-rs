@@ -3,8 +3,12 @@
 //!
 //! None of them is on by default. A host selects one by the same name as the
 //! upstream file, for example `pi --extension permission-gate`.
+mod ask;
+mod notify;
 mod permission_gate;
 mod protected_paths;
+mod question;
+mod questionnaire;
 
 #[cfg(test)]
 mod testing;
@@ -13,14 +17,20 @@ use std::sync::Arc;
 
 use pi_rs_core::Extension;
 
+pub use notify::Notify;
 pub use permission_gate::PermissionGate;
 pub use protected_paths::ProtectedPaths;
+pub use question::Question;
+pub use questionnaire::Questionnaire;
 
 type Constructor = fn() -> Arc<dyn Extension>;
 
 const EXTENSIONS: &[(&str, Constructor)] = &[
+    ("notify", || Arc::new(Notify)),
     ("permission-gate", || Arc::new(PermissionGate::default())),
     ("protected-paths", || Arc::new(ProtectedPaths)),
+    ("question", || Arc::new(Question)),
+    ("questionnaire", || Arc::new(Questionnaire)),
 ];
 
 /// Whether `name` selects an extension of this pack.
