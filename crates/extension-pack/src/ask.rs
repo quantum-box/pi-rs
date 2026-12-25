@@ -24,6 +24,16 @@ pub(crate) enum Answer {
     Cancelled,
 }
 
+/// Tell the person something. A host that cannot show it loses nothing else.
+pub(crate) async fn notify(host: &Arc<dyn ToolHost>, message: &str, level: &str) {
+    let _ = host
+        .ui(UiRequest::Notify {
+            message: message.to_owned(),
+            level: Some(level.to_owned()),
+        })
+        .await;
+}
+
 /// Show `question` until the user picks, writes, or cancels. Leaving the text
 /// input returns to the options, as upstream does.
 pub(crate) async fn ask(

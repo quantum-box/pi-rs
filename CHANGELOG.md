@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added `confirm-destructive`, `dirty-repo-guard` and `git-checkpoint` to the extension pack. Native extensions can now open dialogs in the terminal before a session is replaced or forked.
+- Fixed `/fork`, `/clone` and RPC `fork` failing with `cannot lock journal` when an extension watches session changes.
 - Added `subagent` to the extension pack, with `scout`, `planner`, `reviewer` and `worker` agent definitions.
 - Added `claude-rules` and `inline-bash` to the extension pack.
 - Added `question`, `questionnaire` and `notify` to the extension pack, ports of pi's example extensions.

@@ -5,6 +5,10 @@
 //! upstream file, for example `pi --extension permission-gate`.
 mod ask;
 mod claude_rules;
+mod confirm_destructive;
+mod dirty_repo_guard;
+mod git;
+mod git_checkpoint;
 mod inline_bash;
 mod notify;
 mod permission_gate;
@@ -22,6 +26,9 @@ use std::sync::Arc;
 use pi_rs_core::Extension;
 
 pub use claude_rules::ClaudeRules;
+pub use confirm_destructive::ConfirmDestructive;
+pub use dirty_repo_guard::DirtyRepoGuard;
+pub use git_checkpoint::GitCheckpoint;
 pub use inline_bash::InlineBash;
 pub use notify::Notify;
 pub use permission_gate::PermissionGate;
@@ -55,6 +62,13 @@ const EXTENSIONS: &[(&str, Constructor)] = &[
     ("claude-rules", |host| {
         Arc::new(ClaudeRules::new(&host.workspace))
     }),
+    ("confirm-destructive", |_| Arc::new(ConfirmDestructive)),
+    ("dirty-repo-guard", |host| {
+        Arc::new(DirtyRepoGuard::new(&host.workspace))
+    }),
+    ("git-checkpoint", |host| {
+        Arc::new(GitCheckpoint::new(&host.workspace))
+    }),
     ("inline-bash", |host| {
         Arc::new(InlineBash::new(&host.workspace))
     }),
@@ -70,6 +84,15 @@ const EXTENSIONS: &[(&str, Constructor)] = &[
 /// after every extension that can still rewrite the arguments.
 pub fn is_gate(id: &str) -> bool {
     matches!(id, "permission-gate" | "protected-paths")
+}
+
+/// Whether `name` selects an extension that hears about session changes. A
+/// host has to run it before the first prompt too.
+pub fn watches_sessions(name: &str) -> bool {
+    matches!(
+        name,
+        "confirm-destructive" | "dirty-repo-guard" | "git-checkpoint"
+    )
 }
 
 /// Whether `name` selects an extension of this pack.

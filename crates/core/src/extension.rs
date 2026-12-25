@@ -2,7 +2,7 @@ use crate::runtime::time as platform_time;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{
     Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
@@ -332,6 +332,47 @@ pub(crate) struct SessionEntryHost {
     pub(crate) usage_scope: Option<CancellationToken>,
     pub(crate) messages: Arc<dyn ToolHost>,
     pub(crate) entries: tokio::sync::mpsc::Sender<SessionEntryRequest>,
+    /// Counts the dialogs waiting for a person, for a hook whose time limit
+    /// leaves them out.
+    pub(crate) asking: Option<Arc<AtomicUsize>>,
+}
+
+/// One dialog waiting for its answer.
+struct Asking<'a>(&'a AtomicUsize);
+
+impl<'a> Asking<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait for a hook, taking from `budget` only the time no dialog was open.
+async fn within_budget<F: std::future::Future>(
+    future: F,
+    budget: &mut std::time::Duration,
+    asking: &AtomicUsize,
+) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    loop {
+        let started = platform_time::Instant::now();
+        let slice = (*budget).min(std::time::Duration::from_millis(50));
+        let waited = platform_time::timeout_at(started + slice, future.as_mut()).await;
+        if asking.load(Ordering::SeqCst) == 0 {
+            *budget = budget.saturating_sub(started.elapsed());
+        }
+        match waited {
+            Ok(output) => return Some(output),
+            Err(_) if budget.is_zero() => return None,
+            Err(_) => {}
+        }
+    }
 }
 
 /// Model usage incurred outside the session's own messages.
@@ -558,6 +599,11 @@ impl ToolHost for SessionEntryHost {
         self.messages.has_ui()
     }
     async fn ui(&self, request: crate::UiRequest) -> ExtensionResult<crate::UiResponse> {
+        let _asking = self
+            .asking
+            .as_deref()
+            .filter(|_| request.needs_response())
+            .map(Asking::begin);
         self.messages.ui(request).await
     }
     async fn call(&self, name: &str, arguments: Value) -> Outcome {
@@ -585,6 +631,7 @@ impl ToolHost for SessionEntryHost {
             usage_scope: Some(lifetime),
             messages: self.messages.clone(),
             entries: self.entries.clone(),
+            asking: self.asking.clone(),
         }))
     }
 
@@ -4169,6 +4216,7 @@ impl Registry {
                         ui: None,
                     }),
                     entries: entry_sender,
+                    asking: None,
                 });
                 drive_session_entry_callback(session, observer, incoming, entries, discover(host))
                     .await?
@@ -4258,9 +4306,36 @@ impl Registry {
         timeout: std::time::Duration,
         observer: &mut crate::Observer<'_>,
     ) -> Result<bool> {
+        self.session_transition_check(event, session, None, timeout, observer)
+            .await
+    }
+
+    /// The same check for a host that can show dialogs while it waits.
+    /// Hooks get the registry's UI, and the time they wait for a person's
+    /// answer does not count against their limit. The caller must keep serving
+    /// UI requests until this returns.
+    pub async fn session_transition_cancelled_with_dialogs(
+        &self,
+        event: &crate::BeforeSessionTransition,
+        session: &mut crate::Session,
+        timeout: std::time::Duration,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<bool> {
+        self.session_transition_check(event, session, self.ui.clone(), timeout, observer)
+            .await
+    }
+
+    async fn session_transition_check(
+        &self,
+        event: &crate::BeforeSessionTransition,
+        session: &mut crate::Session,
+        ui: Option<Arc<dyn crate::ExtensionUi>>,
+        timeout: std::time::Duration,
+        observer: &mut crate::Observer<'_>,
+    ) -> Result<bool> {
         let states = session.extension_states();
-        let deadline =
-            platform_time::Instant::now() + timeout.min(std::time::Duration::from_secs(10));
+        let mut budget = timeout.min(std::time::Duration::from_secs(10));
+        let asking = Arc::new(AtomicUsize::new(0));
         let mut errors = Vec::new();
         let mut cancelled = false;
         for extension in self
@@ -4277,27 +4352,29 @@ impl Registry {
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),
-                    ui: None,
+                    ui: ui.clone(),
                 }),
                 entries: entry_sender,
+                asking: Some(asking.clone()),
             });
-            let future = platform_time::timeout_at(
-                deadline,
+            let future = within_budget(
                 extension.before_session_transition_with_host(
                     event,
                     states.get(extension.id()),
                     host,
                 ),
+                &mut budget,
+                &asking,
             );
             match drive_session_entry_callback(session, observer, incoming, entries, future).await?
             {
-                Ok(Ok(true)) => {
+                Some(Ok(true)) => {
                     cancelled = true;
                     break;
                 }
-                Ok(Ok(false)) => {}
-                Ok(Err(error)) => errors.push((extension.id().to_owned(), error)),
-                Err(_) => errors.push((
+                Some(Ok(false)) => {}
+                Some(Err(error)) => errors.push((extension.id().to_owned(), error)),
+                None => errors.push((
                     extension.id().to_owned(),
                     "session transition hook timed out".into(),
                 )),
@@ -4549,6 +4626,7 @@ impl Registry {
                 ui: None,
             }),
             entries,
+            asking: None,
         });
         drive_session_entry_callback(
             session,

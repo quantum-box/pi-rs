@@ -51,7 +51,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use super::{
-    Cli, Provider, TuiMode, changelog, openrouter_catalog, process::Worker, radius_auth, sessions,
+    Cli, Provider, TuiMode, changelog, openrouter_catalog,
+    process::{TransitionCheck, Worker},
+    radius_auth, sessions,
 };
 use crate::ui::cell_width::{grapheme_width, text_width};
 
@@ -1843,6 +1845,10 @@ struct View {
     live_model_applied: Option<Cli>,
     async_transitions: bool,
     pending_transition: Option<std::sync::mpsc::Receiver<Result<Cli>>>,
+    /// A session change waiting for the answer to an extension's dialog.
+    transition_check: Option<TransitionQuestion>,
+    /// The command whose session change the extensions just allowed.
+    approved_transition: Option<String>,
     regular: RegularState,
     active_hotkeys: Option<String>,
     detected_hyperlinks: Cell<Option<bool>>,
@@ -7456,6 +7462,69 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
 const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
+struct TransitionQuestion {
+    id: Value,
+    /// Run again once the change is allowed.
+    command: String,
+}
+
+/// Ask the extensions about the session change `command` makes. `false` stops
+/// the command: it was cancelled, or a dialog is open and it runs again later.
+fn session_change_allowed(
+    args: &Cli,
+    view: &mut View,
+    worker: Option<&mut Option<Worker>>,
+    event: pi_rs::BeforeSessionTransition,
+    command: &str,
+) -> Result<bool> {
+    if view.approved_transition.take().as_deref() == Some(command) {
+        return Ok(true);
+    }
+    let cancelled = session_change_cancelled_text(&event);
+    // Only the event loop can show a dialog while the check is running.
+    if !view.async_transitions {
+        if Worker::check_session_transition(worker, args, event)? {
+            view.append(cancelled);
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+    match Worker::ask_session_transition(worker, args, event)? {
+        TransitionCheck::Proceed => Ok(true),
+        TransitionCheck::Cancelled => {
+            view.append(cancelled);
+            Ok(false)
+        }
+        TransitionCheck::Asking(id) => {
+            view.transition_check = Some(TransitionQuestion {
+                id,
+                command: command.to_owned(),
+            });
+            Ok(false)
+        }
+    }
+}
+
+fn session_change_cancelled_text(event: &pi_rs::BeforeSessionTransition) -> &'static str {
+    match event {
+        pi_rs::BeforeSessionTransition::Switch {
+            reason: pi_rs::SessionSwitchReason::New,
+            ..
+        } => "New session cancelled",
+        pi_rs::BeforeSessionTransition::Switch { .. } => "Session resume cancelled",
+        pi_rs::BeforeSessionTransition::Fork { .. } => "Session fork cancelled",
+    }
+}
+
+/// The text for a `session_transition_checked` answer that refused `command`.
+fn refused_change_text(command: &str) -> &'static str {
+    match command.split_once(' ').map_or(command, |(name, _)| name) {
+        "/new" => "New session cancelled",
+        "/resume" => "Session resume cancelled",
+        _ => "Session fork cancelled",
+    }
+}
+
 fn slash(
     draft: &str,
     args: &mut Cli,
@@ -7627,14 +7696,19 @@ fn slash(
                     None,
                 )
             };
-            if Worker::check_session_transition(
-                worker,
+            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
+            // The worker opens the journal to ask its extensions.
+            drop(session);
+            if !session_change_allowed(
                 args,
+                view,
+                worker,
                 pi_rs::BeforeSessionTransition::Fork { entry_id, position },
+                draft,
             )? {
-                view.append("Session fork cancelled");
                 return Ok(None);
             }
+            let session = args.open_session()?;
             let destination = session_path(&args.workspace, args.session_dir.as_deref());
             sessions::fork(
                 &session,
@@ -7643,7 +7717,6 @@ fn slash(
                 &destination,
                 &args.workspace,
             )?;
-            let input = input.map(|(content, images)| (content.to_owned(), images.to_vec()));
             drop(session);
             args.session = destination;
             args.restore_session_model(&args.open_session()?)?;
@@ -8075,15 +8148,16 @@ fn slash(
             )?;
         }
         "/new" => {
-            if Worker::check_session_transition(
-                worker,
+            if !session_change_allowed(
                 args,
+                view,
+                worker,
                 pi_rs::BeforeSessionTransition::Switch {
                     reason: pi_rs::SessionSwitchReason::New,
                     target_session_file: None,
                 },
+                draft,
             )? {
-                view.append("New session cancelled");
                 return Ok(None);
             }
             let mut next = args.clone();
@@ -9026,7 +9100,12 @@ async fn run_terminal(
         }
         if worker
             .as_ref()
-            .is_some_and(|active| !active.busy && !active.bashing && !active.matches(&args))
+            .is_some_and(|active| {
+                !active.busy
+                    && !active.bashing
+                    && active.awaited_transition().is_none()
+                    && !active.matches(&args)
+            })
             && let Some(mut old) = worker.take()
         {
             if old.markdown_transformers
@@ -9272,6 +9351,7 @@ async fn run_terminal(
             }
         }
         dirty |= view.refresh_model_argument_completion(&args, worker.as_mut());
+        let mut checked_transition = None;
         if let Some(active) = &mut worker {
             for section in ChromeSection::ALL {
                 let index = section.index();
@@ -9338,6 +9418,14 @@ async fn run_terminal(
                     )
                 ) {
                     dirty |= view.receive_chrome_event(active, &value, &args, &theme);
+                    continue;
+                }
+                if value["type"] == "session_transition_checked" {
+                    if let Some(check) =
+                        view.transition_check.take_if(|check| check.id == value["id"])
+                    {
+                        checked_transition = Some((check.command, value));
+                    }
                     continue;
                 }
                 if value["type"] == "tool_rendered" {
@@ -9589,6 +9677,30 @@ async fn run_terminal(
                 dirty = true;
             }
         }
+        if view.transition_check.as_ref().is_some_and(|check| {
+            worker.as_ref().and_then(Worker::awaited_transition) != Some(&check.id)
+        }) {
+            // The worker that was asking is gone, so nothing will answer.
+            view.transition_check = None;
+        }
+        if let Some((command, answer)) = checked_transition.take() {
+            if let Some(error) = answer["error"].as_str() {
+                view.append(error);
+            } else if answer["cancelled"] == true {
+                view.append(refused_change_text(&command));
+            } else if is_busy(&worker) {
+                view.append("Session change cancelled: a turn started while it waited");
+            } else {
+                view.approved_transition = Some(command.clone());
+                match slash(&command, &mut args, &mut view, Some(&mut worker)) {
+                    Ok(Some(next)) => worker = Some(next),
+                    Ok(None) => {}
+                    Err(error) => view.append(&error.to_string()),
+                }
+                view.approved_transition = None;
+            }
+            dirty = true;
+        }
         if !is_busy(&worker)
             && view
                 .tree_handoff
@@ -9754,6 +9866,7 @@ async fn run_terminal(
         if !args.trust_pending
             && view.picker.is_none()
             && view.pending_transition.is_none()
+            && view.transition_check.is_none()
             && !is_busy(&worker)
             && let Some((prompt, images)) = initial.pop_front()
         {
@@ -10102,6 +10215,25 @@ async fn run_terminal(
             )
         {
             continue;
+        }
+        // Once its dialog is answered the check can still be running. Nothing
+        // else starts in the session it may be about to leave.
+        if view.transition_check.is_some()
+            && view.dialog().is_none()
+            && view.local_editor.is_none()
+        {
+            match &event {
+                Event::Key(key) if key.code == KeyCode::Esc => {
+                    view.transition_check = None;
+                    // Ends the hooks along with the worker that runs them.
+                    worker = None;
+                    view.append("Session change cancelled");
+                    dirty = true;
+                    continue;
+                }
+                Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => continue,
+                _ => {}
+            }
         }
         if view.pending_transition.is_some() {
             match &event {
@@ -11634,7 +11766,10 @@ fn serve_phone(
         match asked {
             Asked::Prompt { id, text } => {
                 let busy = worker.as_ref().is_some_and(|worker| worker.busy);
-                let result = if args.trust_pending || view.pending_transition.is_some() {
+                let result = if args.trust_pending
+                    || view.pending_transition.is_some()
+                    || view.transition_check.is_some()
+                {
                     Err("answer the open question on the Mac first".to_owned())
                 } else if busy {
                     Worker::control(
@@ -11684,7 +11819,10 @@ fn serve_phone(
                 });
             }
             Asked::Model { id, provider, model } => {
-                let result = if is_busy(worker) || view.pending_transition.is_some() {
+                let result = if is_busy(worker)
+                    || view.pending_transition.is_some()
+                    || view.transition_check.is_some()
+                {
                     Err("wait until the current turn ends".to_owned())
                 } else {
                     select_model_row(
@@ -14677,15 +14815,17 @@ fn resume_session(
     if !path.is_file() {
         return Err(Error::Config("session file not found".into()));
     }
-    if Worker::check_session_transition(
-        worker,
+    let command = format!("/resume {}", path.display());
+    if !session_change_allowed(
         args,
+        view,
+        worker,
         pi_rs::BeforeSessionTransition::Switch {
             reason: pi_rs::SessionSwitchReason::Resume,
             target_session_file: Some(path.clone()),
         },
+        &command,
     )? {
-        view.append("Session resume cancelled");
         return Ok(());
     }
     switch_session(args, view, path)
