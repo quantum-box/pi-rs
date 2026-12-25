@@ -33,6 +33,12 @@ const EXTENSIONS: &[(&str, Constructor)] = &[
     ("questionnaire", || Arc::new(Questionnaire)),
 ];
 
+/// Whether `id` names an extension that vets tool calls. A host runs these
+/// after every extension that can still rewrite the arguments.
+pub fn is_gate(id: &str) -> bool {
+    matches!(id, "permission-gate" | "protected-paths")
+}
+
 /// Whether `name` selects an extension of this pack.
 pub fn contains(name: &str) -> bool {
     EXTENSIONS.iter().any(|(candidate, _)| *candidate == name)
