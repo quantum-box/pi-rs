@@ -3521,16 +3521,9 @@ fn choose_durable_conversation(
     else {
         return Ok(());
     };
-    let chosen = std::process::Command::new(companion)
-        .args(&*arguments)
-        .arg("--print-selected-conversation")
-        .stdin(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
-    if !chosen.status.success() {
-        return Err(std::io::Error::other("no conversation was resumed"));
-    }
-    let id = String::from_utf8_lossy(&chosen.stdout).trim().to_owned();
+    let id = interactive::pick_durable_conversation(companion, arguments)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("no conversation was resumed"))?;
     arguments.splice(index..=index, ["--conversation".into(), id.into()]);
     Ok(())
 }

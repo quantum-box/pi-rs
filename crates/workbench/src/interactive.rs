@@ -56,6 +56,7 @@ use super::{
 use crate::ui::cell_width::{grapheme_width, text_width};
 
 mod durable;
+pub(super) use durable::pick_conversation as pick_durable_conversation;
 pub(super) use durable::run as run_durable;
 
 pub(crate) fn plain_notice_text(text: &str) -> String {
