@@ -1719,13 +1719,17 @@ async fn run_worker(
     if args.terminal_managed_worker {
         // Slash catalogs can also offer literal paths. The worker owns the
         // inventory of registered extension commands.
-        let names: Vec<_> = runtime
-            .registry
-            .registered_commands()
+        let commands = runtime.registry.registered_commands();
+        let idle: Vec<_> = commands
+            .iter()
+            .filter(|command| runtime.registry.is_conversation_command(command))
+            .map(|command| command.invocation_name.clone())
+            .collect();
+        let names: Vec<_> = commands
             .into_iter()
             .map(|command| command.invocation_name)
             .collect();
-        output(json!({"type":"autocomplete_extension_commands","names":names}));
+        output(json!({"type":"autocomplete_extension_commands","names":names,"idle":idle}));
     }
     let startup = async {
         notify_worker_start(

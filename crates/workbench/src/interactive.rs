@@ -1849,6 +1849,8 @@ struct View {
     transition_check: Option<TransitionQuestion>,
     /// The command whose session change the extensions just allowed.
     approved_transition: Option<String>,
+    /// Extension commands that run only between turns.
+    idle_commands: BTreeSet<String>,
     /// A new session an extension command asked for, with its draft.
     handoff: Option<Handoff>,
     regular: RegularState,
@@ -9452,6 +9454,8 @@ async fn run_terminal(
                 if value["type"] == "autocomplete_extension_commands" {
                     view.dynamic_autocomplete.extension_commands =
                         serde_json::from_value(value["names"].take()).unwrap_or_default();
+                    view.idle_commands =
+                        serde_json::from_value(value["idle"].take()).unwrap_or_default();
                     continue;
                 }
                 if value["type"] == "autocomplete_fallback" {
@@ -11506,11 +11510,11 @@ async fn run_terminal(
                         } else if is_busy(&worker) && auth_command {
                             view.append("Wait for the current operation before changing provider authentication");
                         } else if worker.as_ref().is_some_and(|active| active.busy)
-                            && command_name.strip_prefix('/').is_some_and(|name| {
-                                view.dynamic_autocomplete.extension_commands.contains(name)
-                            })
+                            && command_name
+                                .strip_prefix('/')
+                                .is_some_and(|name| view.idle_commands.contains(name))
                         {
-                            // The worker refuses a queued command, so keep it.
+                            // The worker refuses it mid-turn, so keep it.
                             view.append(&format!(
                                 "Wait for the current turn to end before running {command_name}"
                             ));

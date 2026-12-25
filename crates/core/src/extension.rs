@@ -4795,6 +4795,15 @@ impl Registry {
             .map(AsRef::as_ref)
     }
 
+    /// Whether `command` reads the conversation, so it runs only between turns.
+    #[doc(hidden)]
+    pub fn is_conversation_command(&self, command: &crate::RegisteredCommand) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension.id() == command.extension_id
+                && extension.handles_conversation_command(&command.name)
+        })
+    }
+
     #[doc(hidden)]
     pub fn command_accepts_active_input(&self, command: &RegisteredCommand) -> bool {
         self.active_input_extension(command).is_some()
