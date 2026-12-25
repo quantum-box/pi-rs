@@ -3481,10 +3481,14 @@ fn poll_theme(watcher: &mut ThemeWatcher, theme: &mut Theme, view: &mut View) ->
     }
 }
 
-/// The argument of a `/model` draft, which may be empty.
-fn model_command(draft: &str) -> Option<&str> {
-    let rest = draft.trim().strip_prefix("/model")?;
+/// The argument of a `command` draft, which may be empty.
+fn slash_argument<'a>(draft: &'a str, command: &str) -> Option<&'a str> {
+    let rest = draft.trim().strip_prefix(command)?;
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+fn model_command(draft: &str) -> Option<&str> {
+    slash_argument(draft, "/model")
 }
 
 /// Show the model and provider the companion reports for the conversation.
@@ -3505,12 +3509,81 @@ fn adopt_model(args: &mut Cli, model: &Value) {
     }
 }
 
+/// What ends one view of a conversation.
+enum Leave {
+    Exit,
+    /// Start a conversation with the current model.
+    New { provider: String, model: String },
+    /// Choose a saved conversation; `current` stays if none is chosen.
+    Resume { current: String },
+}
+
 pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Err(Error::Config(
             "the Durable terminal interface requires a terminal".into(),
         ));
     }
+    let mut options = options.to_vec();
+    loop {
+        match run_conversation(executable, &options)? {
+            Leave::Exit => return Ok(()),
+            Leave::New { provider, model } => {
+                options = reopened(
+                    &options,
+                    ["--provider".into(), provider.into(), "--model".into(), model.into()],
+                );
+            }
+            Leave::Resume { current } => {
+                let listing = reopened(&options, ["--resume".into()]);
+                let chosen = pick_conversation(executable, &listing)?.unwrap_or(current);
+                options = reopened(&options, ["--conversation".into(), chosen.into()]);
+            }
+        }
+    }
+}
+
+/// `options` with their choice of conversation and model replaced by `choice`.
+fn reopened(options: &[OsString], choice: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    const VALUED: [&str; 4] = ["--conversation", "--session-id", "--model", "--provider"];
+    const SWITCHES: [&str; 4] = ["--continue", "-c", "--resume", "-r"];
+    let mut kept = Vec::new();
+    let mut arguments = options.iter();
+    while let Some(argument) = arguments.next() {
+        let text = argument.to_string_lossy();
+        if VALUED.contains(&text.as_ref()) {
+            arguments.next();
+        } else if !SWITCHES.contains(&text.as_ref())
+            && !VALUED
+                .iter()
+                .any(|name| text.strip_prefix(name).is_some_and(|rest| rest.starts_with('=')))
+        {
+            kept.push(argument.clone());
+        }
+    }
+    kept.extend(choice);
+    kept
+}
+
+/// Run the companion's `--resume` list on this terminal. The companion's other
+/// pipes belong to the interface, so it asks before the interface starts.
+pub(crate) fn pick_conversation(executable: &Path, options: &[OsString]) -> Result<Option<String>> {
+    let chosen = Command::new(executable)
+        .args(options)
+        .arg("--print-selected-conversation")
+        .stdin(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .output()?;
+    let id = String::from_utf8_lossy(&chosen.stdout).trim().to_owned();
+    Ok((chosen.status.success() && !id.is_empty()).then_some(id))
+}
+
+fn run_conversation(executable: &Path, options: &[OsString]) -> Result<Leave> {
+    // Each conversation has its own database unless one was named.
+    let named_database = options.iter().any(|argument| {
+        let argument = argument.to_string_lossy();
+        argument == "--db" || argument.starts_with("--db=")
+    });
     let mut args = Cli::try_parse_from(["pi", "--no-session"])
         .map_err(|error| Error::Config(error.to_string()))?;
     args.workspace = std::env::current_dir()?;
@@ -3580,7 +3653,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
     let mut dirty = true;
     let mut last_theme_check = Instant::now();
     let mut last_retry_seconds = None;
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<Leave> {
         loop {
             loop {
                 match worker.events.try_recv() {
@@ -3719,7 +3792,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         continue;
                     }
                     match action {
-                        "app.exit" => return Ok(()),
+                        "app.exit" => return Ok(Leave::Exit),
                         "app.message.copy" => conversation.request_copy(&mut worker, true)?,
                         "app.clear" => {
                             conversation.draft_image_origins.clear();
@@ -3768,6 +3841,46 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
                         {
                             view.editor.take();
                             worker.send(conversation.choose_foreground(&mut view))?;
+                        }
+                        "tui.input.submit"
+                            if matches!(view.editor.text.trim(), "/new" | "/resume")
+                                && view.draft_images.is_empty() =>
+                        {
+                            match conversation.session_id.clone() {
+                                _ if named_database => view.append(
+                                    "This terminal was started with --db, which holds its own conversations.",
+                                ),
+                                Some(current) if !conversation.busy() => {
+                                    return Ok(if view.editor.take().trim() == "/new" {
+                                        Leave::New {
+                                            provider: args.provider.id().to_owned(),
+                                            model: args.model.clone(),
+                                        }
+                                    } else {
+                                        Leave::Resume { current }
+                                    });
+                                }
+                                _ => view.append("Wait for the current operation to finish."),
+                            }
+                        }
+                        "tui.input.submit"
+                            if slash_argument(&view.editor.text, "/name").is_some()
+                                && view.draft_images.is_empty() =>
+                        {
+                            let name = view.editor.take();
+                            match slash_argument(&name, "/name").unwrap_or_default() {
+                                "" => view.append(&match &view.session_name {
+                                    Some(name) => format!("Session name: {name}"),
+                                    None => "Usage: /name <name>".into(),
+                                }),
+                                name => {
+                                    worker.send(json!({
+                                        "type":"set_session_name", "id":Uuid::new_v4(), "name":name
+                                    }))?;
+                                    view.session_name = Some(pi_rs::sanitize_session_name(name));
+                                    view.append(&format!("Session name: {name}"));
+                                }
+                            }
                         }
                         "tui.input.submit"
                             if model_command(&view.editor.text).is_some()
@@ -3912,7 +4025,7 @@ pub(crate) fn run(executable: &Path, options: &[OsString]) -> Result<()> {
         }
     })();
     let finish = finish_terminal(&mut view, args.tui_mode);
-    outcome.and(finish)
+    outcome.and_then(|leave| finish.map(|()| leave))
 }
 
 #[cfg(test)]
