@@ -21658,3 +21658,109 @@ else:
         assert_eq!(journal.statistics().tokens.total, 5 * notes.len() as u64);
     }
 }
+
+#[test]
+fn a_new_prompt_continues_past_an_interrupted_tool_call() {
+    for rpc in [false, true] {
+        continue_past_interrupted_tool_call(rpc);
+    }
+}
+
+// Print mode runs in-process; RPC goes through the worker the TUI also uses.
+fn continue_past_interrupted_tool_call(rpc: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::fs::write(
+        root.path().join("models.json"),
+        json!({"providers":{"relay":{
+            "baseUrl":base, "api":"openai-completions", "apiKey":"fixture",
+            "models":[{"id":"fixture-model"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let session = root.path().join("session.jsonl");
+    let server = std::thread::spawn(move || {
+        let (mut socket, mut reader, _) = accept_proxy_request(listener);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert!(body.contains("may have partially run"), "{body}");
+        let events = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"continued\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).unwrap();
+    });
+    let operation_id = "57574251-c585-466c-bda8-358c23f7edc1";
+    let journal: String = [
+        json!({"type":"created","session_id":operation_id}),
+        json!({"type":"user","content":"run it"}),
+        json!({"type":"assistant","content":"","invocations":[{
+            "operation_id":operation_id,
+            "call":{"id":"call","name":"bash","arguments":"{}"}
+        }]}),
+        json!({"type":"tool_started","operation_id":operation_id}),
+        json!({"type":"tool_finished","operation_id":operation_id,"outcome":{
+            "status":"unknown","detail":"cancelled after dispatch was committed"
+        }}),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, event)| {
+        let record = json!({
+            "version":5, "id":index + 1, "parent":(index > 0).then_some(index),
+            "run_id":operation_id, "timestamp":"2026-01-01T00:00:00.000Z", "event":event
+        });
+        format!("{record}\n")
+    })
+    .collect();
+    std::fs::write(&session, journal).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .current_dir(root.path())
+        .env("PI_RS_HOME", root.path())
+        .args(["--no-mcp", "--no-trust", "--offline", "--provider", "relay"])
+        .args(["--model", "fixture-model", "--session"])
+        .arg(&session);
+    if rpc {
+        command.args(["--mode", "rpc"]);
+    } else {
+        command.args(["--print", "continue"]);
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut seen = String::new();
+    if rpc {
+        writeln!(stdin, r#"{{"type":"prompt","message":"continue"}}"#).unwrap();
+        while !seen.contains("continued") {
+            assert_ne!(stdout.read_line(&mut seen).unwrap(), 0, "{seen}");
+        }
+    }
+    drop(stdin);
+    stdout.read_to_string(&mut seen).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(seen.contains("continued"), "{seen}");
+    server.join().unwrap();
+}
