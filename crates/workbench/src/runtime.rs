@@ -2915,6 +2915,59 @@ pub async fn configure(args: &Cli, interactive_mcp: bool) -> Result<Runtime> {
     configure_after(args, interactive_mcp, std::future::ready(()), None).await
 }
 
+/// What a pack extension needs to know, given the `selected` extension names.
+fn extension_pack_host(args: &Cli, selected: &[String]) -> pi_rs_extension_pack::Host {
+    let mut arguments = Vec::new();
+    if let Some(thinking) = &args.thinking {
+        arguments.extend(["--thinking".to_owned(), thinking.clone()]);
+    }
+    // A child is held to the same limits as this session.
+    for (set, flag) in [
+        (args.allow_commands, "--allow-commands"),
+        (args.coding_tools, "--coding-tools"),
+        (args.no_tools, "--no-tools"),
+        (args.no_builtin_tools, "--no-builtin-tools"),
+        (args.no_extensions, "--no-extensions"),
+        (args.no_mcp, "--no-mcp"),
+    ] {
+        if set {
+            arguments.push(flag.into());
+        }
+    }
+    if let Some(excluded) = &args.exclude_tools {
+        arguments.extend(["--exclude-tools".to_owned(), excluded.clone()]);
+    }
+    for name in args
+        .disable_extension
+        .iter()
+        .filter(|name| pi_rs_extension_pack::contains(name))
+    {
+        arguments.extend(["--disable-extension".to_owned(), name.clone()]);
+    }
+    // The checks chosen by flag or by settings. A child in another directory
+    // would not read this project's settings, so name them.
+    for name in selected
+        .iter()
+        .filter(|name| pi_rs_extension_pack::is_gate(name))
+        .filter(|name| !args.disable_extension.contains(name))
+    {
+        arguments.extend(["--extension".to_owned(), name.clone()]);
+    }
+    pi_rs_extension_pack::Host {
+        program: std::env::current_exe().unwrap_or_else(|_| "pi".into()),
+        workspace: args.workspace.clone(),
+        agent_dir: super::config::agent_dir(),
+        provider: args.provider.id().to_owned(),
+        model: args.model.clone(),
+        endpoint: args
+            .explicit_endpoint_for(&args.provider)
+            .map(str::to_owned),
+        trusted: args.trusted,
+        tools: args.tools.clone(),
+        arguments,
+    }
+}
+
 async fn load_configured_extensions(
     args: &Cli,
     resources: &resources::Resources,
@@ -2952,7 +3005,8 @@ async fn load_configured_extensions(
             "notes" => extensions.push(Arc::new(pi_rs_extensions::Notes)),
             "todo" => extensions.push(Arc::new(pi_rs_extensions::TodoList)),
             name if pi_rs_extension_pack::contains(name) => {
-                extensions.extend(pi_rs_extension_pack::load(name, &args.workspace));
+                let host = extension_pack_host(args, &extension_names);
+                extensions.extend(pi_rs_extension_pack::load(name, &host));
             }
             name if name.starts_with("builtin:") => {
                 return Err(pi_rs::Error::Config(format!(
@@ -3603,7 +3657,9 @@ async fn configure_after(
             .disable_extension
             .iter()
             .filter(|id| {
-                !disabled_servers.contains(*id)
+                // Disabling a pack entry that was never selected is not an
+                // error: a child agent cannot know what its settings select.
+                !(disabled_servers.contains(*id) || pi_rs_extension_pack::contains(id))
                     || extensions
                         .iter()
                         .any(|extension| extension.id() == id.as_str())
