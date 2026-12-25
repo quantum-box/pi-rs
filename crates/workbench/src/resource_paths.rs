@@ -136,7 +136,9 @@ fn is_skill_path(args: &Cli, value: &str, path: &Path) -> bool {
     args.project.is_none() || path.exists() || has_pattern(value) || value.contains(['/', '\\'])
 }
 pub fn named_extension(value: &str) -> bool {
-    value.starts_with("builtin:") || matches!(value, "notes" | "todo")
+    value.starts_with("builtin:")
+        || matches!(value, "notes" | "todo")
+        || pi_rs_extension_pack::contains(value)
 }
 pub fn builtin_enabled(args: &Cli, name: &str) -> Result<bool> {
     if args.extensions.iter().any(|entry| entry == name) {

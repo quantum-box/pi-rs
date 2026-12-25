@@ -1534,6 +1534,7 @@ mod strict_argument_tests {
             classifier: None,
             sender,
             idle: false,
+            ui: None,
         });
         let outcome = Agent::turn_poll_authorize_and_run(
             &registry,
@@ -3091,6 +3092,7 @@ impl Agent<'_> {
             classifier: self.registry.classifier.clone(),
             sender: lifecycle_sender.clone(),
             idle: false,
+            ui: ui.clone(),
         });
         let live_model = session.live_model.clone();
         let mut futures = FuturesUnordered::<TurnFuture>::new();

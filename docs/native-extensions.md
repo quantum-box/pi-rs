@@ -15,6 +15,10 @@ load an explicitly selected Rust executable through the native process protocol.
 | Project instructions | `--project . --skill <name>` | Loads the project's AGENTS.md hierarchy and selected skills |
 | Workbench context | `--instruction <text>` | Adds a host instruction and preserves versioned tool/compaction counters |
 
+Ports of upstream Pi's example extensions live in the
+[extension pack](../crates/extension-pack/README.md). They are off until
+selected by name, for example `--extension permission-gate`.
+
 Notes and TODOs are enabled by the terminal. In one-shot CLI mode, add
 `--extension notes` or `--extension todo`. `/notes` and `/todo` without an argument
 show their saved state. `/extensions` lists the bundled terminal extensions.

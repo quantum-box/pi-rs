@@ -1,0 +1,227 @@
+//! Extension pack entries selected by name, through a terminal's worker.
+#![cfg(unix)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// Calls the tool named by the user message, then reports the tool result.
+fn model(results: Sender<String>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            if reader.read_exact(&mut body).is_err() {
+                continue;
+            }
+            let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+            let last = body["messages"]
+                .as_array()
+                .and_then(|all| all.last())
+                .cloned()
+                .unwrap_or_default();
+            let (delta, reason) = if last["role"] == "tool" {
+                let _ = results.send(last["content"].to_string());
+                (json!({"role":"assistant","content":"done"}), "stop")
+            } else {
+                let (name, arguments) = if last.to_string().contains("write env") {
+                    ("write", json!({"path":".env","content":"KEY=1"}))
+                } else {
+                    ("bash", json!({"command":"rm -rf victim"}))
+                };
+                (
+                    json!({"role":"assistant","tool_calls":[{
+                        "index":0,"id":"call","type":"function",
+                        "function":{"name":name,"arguments":arguments.to_string()}
+                    }]}),
+                    "tool_calls",
+                )
+            };
+            let chunk = |delta: Value, reason: Value| {
+                json!({"id":"x","object":"chat.completion.chunk","model":"m",
+                    "choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
+            };
+            let text = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                chunk(delta, Value::Null),
+                chunk(json!({}), json!(reason))
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+        }
+    });
+    format!("http://{address}/v1")
+}
+
+fn pi(root: &Path, endpoint: &str) -> Command {
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("models.json"),
+        json!({"providers":{"fake":{
+            "baseUrl":endpoint,"api":"openai-completions","apiKey":"fixture","models":[{"id":"m"}]
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pi"));
+    command
+        .args(["--provider", "fake", "--model", "m", "--allow-commands"])
+        .args(["--trust", "--extension", "permission-gate"])
+        .args(["--extension", "protected-paths"])
+        .arg("--session")
+        .arg(root.join("session.jsonl"))
+        .current_dir(root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home);
+    command
+}
+
+struct Worker {
+    child: Child,
+    stdin: ChildStdin,
+    events: Receiver<Value>,
+}
+
+impl Worker {
+    fn start(root: &Path, endpoint: &str) -> Self {
+        let mut child = pi(root, endpoint)
+            .args(["--terminal-managed-worker", "--stdin-control", "serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (sender, events) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str(&line)
+                    && sender.send(value).is_err()
+                {
+                    return;
+                }
+            }
+        });
+        Self {
+            child,
+            stdin,
+            events,
+        }
+    }
+
+    fn send(&mut self, value: &Value) {
+        writeln!(self.stdin, "{value}").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    /// Run a turn, answering each selection. Returns the dialogs and notices.
+    fn turn(&mut self, prompt: &str, answer: &str) -> Vec<Value> {
+        self.send(&json!({"type":"prompt","content":prompt}));
+        let mut requests = Vec::new();
+        loop {
+            let event = self
+                .events
+                .recv_timeout(Duration::from_secs(60))
+                .expect("worker event");
+            match event["type"].as_str() {
+                Some("extension_ui_request") => {
+                    if event["method"] == "select" {
+                        self.send(&json!({
+                            "type":"extension_ui_response","id":event["id"],
+                            "value":pi_rs::UiResponse::Text(answer.into())
+                        }));
+                    }
+                    requests.push(event);
+                }
+                Some("agent_settled") => return requests,
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn workspace() -> (tempfile::TempDir, std::path::PathBuf) {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("victim")).unwrap();
+    (directory, root)
+}
+
+#[test]
+fn the_terminal_is_asked_before_a_dangerous_command() {
+    let (_directory, root) = workspace();
+    let (sender, results) = channel();
+    let mut worker = Worker::start(&root, &model(sender));
+    let requests = worker.turn("remove", "No");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("rm -rf victim")
+    );
+    assert!(results.recv().unwrap().contains("Blocked by user"));
+    assert!(root.join("victim").exists());
+
+    assert_eq!(worker.turn("remove", "Yes").len(), 1);
+    results.recv().unwrap();
+    assert!(!root.join("victim").exists());
+}
+
+#[test]
+fn a_protected_path_is_not_written() {
+    let (_directory, root) = workspace();
+    let (sender, results) = channel();
+    let mut worker = Worker::start(&root, &model(sender));
+    let requests = worker.turn("write env", "Yes");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["method"], "notify");
+    assert!(results.recv().unwrap().contains("is protected"));
+    assert!(!root.join(".env").exists());
+}
+
+#[test]
+fn without_a_ui_a_dangerous_command_is_blocked() {
+    let (_directory, root) = workspace();
+    let (sender, results) = channel();
+    let output = pi(&root, &model(sender))
+        .args(["run", "remove"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(results.recv().unwrap().contains("no UI for confirmation"));
+    assert!(root.join("victim").exists());
+}
