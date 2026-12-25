@@ -2100,7 +2100,9 @@ impl Ollama {
                 yield ModelEvent::Metadata(metadata.clone());
             }
             match metadata.finish_reason.as_deref() {
-                Some("stop" | "length") if calls.is_empty() => {},
+                // The agent answers calls cut off by the output limit without running them.
+                Some("length") => {},
+                Some("stop") if calls.is_empty() => {},
                 Some("tool_calls") if !calls.is_empty() => {},
                 _ => {
                     if preserve_copilot && metadata.replay.is_some() {

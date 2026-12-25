@@ -1936,6 +1936,21 @@ impl Call {
             .ok_or_else(|| Error::Model("Anthropic tool block ended prematurely".into()))?
             .map(|call| (call, self.raw))
     }
+
+    /// A call cut off by the output limit keeps the arguments received so far.
+    /// The agent never runs it, and history sends an empty object for it.
+    fn finish_truncated(mut self) -> (ToolCall, Value) {
+        if let Some(Ok(call)) = self.completed {
+            return (call, self.raw);
+        }
+        self.raw["input"] = json!({});
+        let call = ToolCall {
+            id: self.id,
+            name: self.name,
+            arguments: self.fragments,
+        };
+        (call, self.raw)
+    }
 }
 
 #[derive(Default)]
@@ -3123,7 +3138,8 @@ impl Anthropic {
                     }
                     Some("message_stop") if started => {
                         match metadata.finish_reason.as_deref() {
-                            Some("stop" | "length") if calls.is_empty() => {}
+                            Some("length") => {}
+                            Some("stop") if calls.is_empty() => {}
                             Some("tool_calls") if !calls.is_empty() => {}
                             _ => Err(Error::Model("Anthropic response did not finish successfully".into()))?,
                         }
@@ -3143,7 +3159,11 @@ impl Anthropic {
                         }
                         let mut completed_calls = Vec::new();
                         for (index, call) in calls {
-                            let (call, raw) = call.finish()?;
+                            let (call, raw) = if metadata.finish_reason.as_deref() == Some("length") {
+                                call.finish_truncated()
+                            } else {
+                                call.finish()?
+                            };
                             if retain_replay {
                                 replay.insert(index, raw);
                             }
