@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::{
@@ -10,7 +10,8 @@ use std::{
 
 use clap::{Parser, ValueEnum};
 use pi_rs_core::{
-    HostAuthBuilder, HostCredential, HostCredentialKind, Model, ModelRequest, ModelStream, ToolSpec,
+    Extension, HostAuthBuilder, HostCredential, HostCredentialKind, Model, ModelRequest,
+    ModelStream, ToolSpec,
 };
 use pi_rs_durable::{
     anthropic_messages::AnthropicAdapter,
@@ -18,10 +19,11 @@ use pi_rs_durable::{
     model::ProviderAdapter,
     openai_responses::OpenAiResponsesAdapter,
     progress,
-    recovery::UncertainPolicy,
-    runtime::{Config, Conversation, Options, Scheduler, Status},
+    recovery::{ReplayPolicy, UncertainPolicy},
+    runtime::{Config, Conversation, Options, RegisteredTool, Scheduler, Status},
     worker_activity::WorkerKind,
 };
+use pi_rs_workbench::mcp::{McpExtension, ServerConfig};
 use pi_rs_workbench::model_bridge::{BridgeModel, Info, Request};
 use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
 use pi_rs_workbench::{coding::create_local_bash_operations, prompt_resources::ContextReadGrants};
@@ -111,6 +113,9 @@ struct Args {
     /// Enable local read, write, edit and bash in this workspace. Use the same directory on resume.
     #[arg(long, value_name = "WORKSPACE")]
     coding_tools: Option<PathBuf>,
+    /// Do not connect the MCP servers configured for `pi`.
+    #[arg(long)]
+    no_mcp: bool,
     /// Start without coding tools when --db is not given.
     #[arg(long, conflicts_with = "coding_tools")]
     no_tools: bool,
@@ -635,6 +640,15 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
         Some(workspace) => workspace.canonicalize()?,
         None => std::env::current_dir()?,
     };
+    // Without a database this is `pi` itself, with its MCP servers.
+    let mut tools = tools;
+    let mcp = match &pi {
+        Some(pi) if args.db.is_none() && !args.no_mcp && !args.no_tools => {
+            connect_mcp(pi, &std::env::current_dir()?).await
+        }
+        _ => Vec::new(),
+    };
+    add_mcp_tools(&mut tools, &mcp);
     let specs: Vec<ToolSpec> = tools
         .iter()
         .map(|registered| registered.tool.spec())
@@ -744,6 +758,9 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
         Some(driver) => tokio::task::spawn_blocking(move || driver.shutdown()).await?,
         None => Ok(()),
     };
+    for server in mcp {
+        server.close().await;
+    }
     result?;
     shutdown?;
     driver_shutdown?;
@@ -951,6 +968,67 @@ fn session_uuid(id: &str) -> Result<Uuid, String> {
         bytes.copy_from_slice(&digest[..16]);
         uuid::Builder::from_random_bytes(bytes).into_uuid()
     }))
+}
+
+/// Connect every enabled server `pi` is configured with. A server that fails
+/// is left out with a warning, as in `pi`.
+async fn connect_mcp(pi: &BridgeModel, workspace: &Path) -> Vec<McpExtension> {
+    let servers = match pi
+        .prepare(&Request::McpServers, &[])
+        .await
+        .map(|text| serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&text))
+    {
+        Ok(Ok(servers)) => servers,
+        Ok(Err(error)) => {
+            eprintln!("Warning: could not read the MCP servers: {error}");
+            return Vec::new();
+        }
+        Err(error) => {
+            eprintln!("Warning: could not read the MCP servers: {error}");
+            return Vec::new();
+        }
+    };
+    let connections = servers.into_iter().map(|(name, value)| async move {
+        let config: ServerConfig = match serde_json::from_value(value) {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("Warning: MCP server {name}: {error}");
+                return None;
+            }
+        };
+        if config.enabled == Some(false)
+            || matches!(config.exposure.as_deref(), Some("hidden" | "off"))
+        {
+            return None;
+        }
+        match McpExtension::connect(&name, &config, workspace).await {
+            Ok(server) => Some(server),
+            Err(error) => {
+                eprintln!("Warning: MCP server {name}: {error}");
+                None
+            }
+        }
+    });
+    futures_util::future::join_all(connections)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// A server's effects are unknown, so an interrupted call is never repeated.
+fn add_mcp_tools(tools: &mut Vec<RegisteredTool>, servers: &[McpExtension]) {
+    let mut names: BTreeSet<String> = tools.iter().map(|tool| tool.tool.spec().name).collect();
+    for server in servers {
+        for tool in Extension::tools(server) {
+            if tool.is_model_declarable() && names.insert(tool.spec().name) {
+                tools.push(RegisteredTool {
+                    tool,
+                    replay: ReplayPolicy::Unsafe,
+                });
+            }
+        }
+    }
 }
 
 /// Without a database this is `pi` itself, so `pi` composes the prompt, with
