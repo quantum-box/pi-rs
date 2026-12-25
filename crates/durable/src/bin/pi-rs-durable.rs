@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use clap::{Parser, ValueEnum};
@@ -29,6 +29,9 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 mod text_rpc;
+
+/// How many conversations --resume lists.
+const RESUME_CHOICES: usize = 20;
 
 /// What `pi` puts first when no system prompt is given.
 const SYSTEM_PROMPT: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
@@ -87,6 +90,15 @@ struct Args {
     /// according to --provider. Pass it again when resuming.
     #[arg(long)]
     endpoint: Option<String>,
+    /// Continue the conversation used last in this directory, or start one.
+    #[arg(long = "continue", short = 'c', conflicts_with_all = ["db", "conversation", "session_id", "resume"])]
+    continue_latest: bool,
+    /// Choose a saved conversation of this directory to resume.
+    #[arg(long, short = 'r', conflicts_with_all = ["db", "conversation", "session_id", "model"])]
+    resume: bool,
+    /// Print the ID chosen by --resume and exit, for the terminal interface.
+    #[arg(long, hide = true, requires = "resume")]
+    print_selected_conversation: bool,
     /// Model, as in `pi --model`. Defaults to the one in your settings.
     #[arg(long, conflicts_with = "conversation")]
     model: Option<String>,
@@ -157,7 +169,7 @@ struct Args {
     #[cfg(feature = "experimental-compaction-deferred")]
     #[arg(long, requires = "rpc")]
     resume_deferred_compaction_inputs: bool,
-    #[arg(required_unless_present = "rpc")]
+    #[arg(required_unless_present_any = ["rpc", "print_selected_conversation"])]
     prompt: Option<String>,
 }
 
@@ -281,26 +293,48 @@ fn exit_status(error: &(dyn std::error::Error + 'static)) -> u8 {
 async fn app() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = Args::parse();
     let session = args.session_id.as_deref().map(session_uuid).transpose()?;
-    let selected = args.conversation.or(session);
     // With no database named, behave like `pi`: one file per conversation for
     // this directory, with coding tools in it.
+    let cwd = std::env::current_dir()?;
+    let directory = conversation_directory(&pi_rs_workbench::agent_dir(), &cwd);
+    if args.resume {
+        let id = choose_conversation(&directory).await?;
+        if args.print_selected_conversation {
+            println!("{id}");
+            return Ok(());
+        }
+        args.conversation = Some(id);
+    } else if args.continue_latest {
+        args.conversation = latest_conversation(&directory).await?;
+    }
     let (db, new_id) = match &args.db {
         Some(db) => (db.clone(), session),
         None => {
-            let cwd = std::env::current_dir()?;
-            let directory = conversation_directory(&pi_rs_workbench::agent_dir(), &cwd);
-            let id = selected.unwrap_or_else(Uuid::new_v4);
-            let db = directory.join(format!("{id}.sqlite"));
+            let id = args.conversation.or(session).unwrap_or_else(Uuid::new_v4);
+            let db = conversation_database(&directory, id);
             if args.conversation.is_some() && !db.is_file() {
                 return Err("no saved conversation with this ID for this directory".into());
             }
             create_private_directory(&directory)?;
-            if !args.no_tools && args.coding_tools.is_none() {
-                args.coding_tools = Some(cwd);
-            }
             (db, Some(id))
         }
     };
+    let saved_config = match args.conversation.or(new_id) {
+        Some(id) if db.is_file() => saved_conversation(&db, id)
+            .await?
+            .map(|state| state.config.model),
+        _ => None,
+    };
+    // A saved conversation without coding tools resumes without them.
+    if args.db.is_none()
+        && !args.no_tools
+        && args.coding_tools.is_none()
+        && saved_config
+            .as_deref()
+            .is_none_or(|model| model.contains("|coding-tools-v1:"))
+    {
+        args.coding_tools = Some(cwd.clone());
+    }
     if args.coding_tools.is_none() {
         for (given, option) in [
             (!args.tools.is_empty(), "--tools"),
@@ -315,10 +349,11 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
-    let saved_config = match args.conversation.or(new_id) {
-        Some(id) if db.is_file() => saved_model(&db, id).await?,
-        _ => None,
-    };
+    // --continue and --resume order conversations by when they were last used.
+    // Reading a database changes its time, so this has a file of its own.
+    if args.db.is_none() {
+        std::fs::write(db.with_extension("used"), [])?;
+    }
     let requested = args.model.clone().filter(|name| !name.trim().is_empty());
     let mut default_output_tokens = 4096;
     let (route, client, mut suffix, requested): (Route, Arc<dyn Model>, String, Option<String>) =
@@ -638,8 +673,11 @@ fn pi_route(saved: &str) -> Option<(&str, &str)> {
     Some((model, rest.split('|').next()?))
 }
 
-/// The saved model identifier of `id`, read before anything recovers it.
-async fn saved_model(db: &Path, id: Uuid) -> Result<Option<String>, Box<dyn std::error::Error>> {
+/// The saved conversation `id`, read before anything recovers it.
+async fn saved_conversation(
+    db: &Path,
+    id: Uuid,
+) -> Result<Option<Conversation>, Box<dyn std::error::Error>> {
     let options = Options {
         model: Arc::new(BridgeModel::new(PathBuf::new(), Vec::new())),
         tools: Vec::new(),
@@ -649,7 +687,7 @@ async fn saved_model(db: &Path, id: Uuid) -> Result<Option<String>, Box<dyn std:
     };
     let mut saved = None;
     let opened = Scheduler::open_paused_validating_session(db, options, None, id, |state| {
-        saved = Some(state.config.model.clone());
+        saved = Some(state.clone());
         // Stop here: the real open follows once the model route is known.
         Err(pi_rs_durable::runtime::Error::Invalid("read only".into()))
     });
@@ -661,6 +699,126 @@ async fn saved_model(db: &Path, id: Uuid) -> Result<Option<String>, Box<dyn std:
         Err(_) if saved.is_some() => Ok(saved),
         Err(error) => Err(error.into()),
     }
+}
+
+fn conversation_database(directory: &Path, id: Uuid) -> PathBuf {
+    directory.join(format!("{id}.sqlite"))
+}
+
+/// The conversations saved in `directory`, last used first.
+fn saved_ids(directory: &Path) -> io::Result<Vec<(Uuid, SystemTime)>> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut saved = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".sqlite"))
+            .and_then(|name| Uuid::parse_str(name).ok())
+        else {
+            continue;
+        };
+        let used = path
+            .with_extension("used")
+            .metadata()
+            .or_else(|_| path.metadata())
+            .and_then(|data| data.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        saved.push((id, used));
+    }
+    saved.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(saved)
+}
+
+async fn latest_conversation(directory: &Path) -> Result<Option<Uuid>, Box<dyn std::error::Error>> {
+    for (id, _) in saved_ids(directory)? {
+        if saved_conversation(&conversation_database(directory, id), id)
+            .await?
+            .is_some()
+        {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// One line of the --resume list: the session name, or else the first prompt.
+fn summary(state: &Conversation) -> String {
+    let title = state
+        .session_name()
+        .map(str::to_owned)
+        .or_else(|| {
+            state
+                .submissions
+                .iter()
+                .find(|input| !input.content.trim().is_empty())
+                .map(|input| input.content.clone())
+        })
+        .unwrap_or_default();
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(60)
+        .collect();
+    let model = state.config.model.split('|').next().unwrap_or_default();
+    format!("{model}  {title}")
+}
+
+fn age(used: SystemTime) -> String {
+    let seconds = used.elapsed().map_or(0, |elapsed| elapsed.as_secs());
+    match seconds {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", seconds / 60),
+        3600..86400 => format!("{}h ago", seconds / 3600),
+        _ => format!("{}d ago", seconds / 86400),
+    }
+}
+
+/// Ask on the terminal which saved conversation to resume.
+async fn choose_conversation(directory: &Path) -> Result<Uuid, Box<dyn std::error::Error>> {
+    if !io::stdin().is_terminal() {
+        return Err("--resume needs a terminal; use --continue or --conversation ID".into());
+    }
+    let mut choices = Vec::new();
+    for (id, used) in saved_ids(directory)? {
+        if choices.len() == RESUME_CHOICES {
+            break;
+        }
+        // One that another process has open cannot be resumed now.
+        let database = conversation_database(directory, id);
+        if let Ok(Some(state)) = saved_conversation(&database, id).await {
+            eprintln!(
+                "{:>2}) {:>9}  {}",
+                choices.len() + 1,
+                age(used),
+                summary(&state)
+            );
+            choices.push(id);
+        }
+    }
+    if choices.is_empty() {
+        return Err("no saved conversation to resume in this directory".into());
+    }
+    eprint!("Resume which conversation? [1] ");
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let number = match answer.trim() {
+        "" => 1,
+        text => text.parse::<usize>().unwrap_or(0),
+    };
+    number
+        .checked_sub(1)
+        .and_then(|index| choices.get(index))
+        .copied()
+        .ok_or_else(|| "no conversation chosen".into())
 }
 
 /// A UUID is used as is; other IDs that upstream pi accepts map to a fixed one.

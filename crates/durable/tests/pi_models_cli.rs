@@ -168,3 +168,36 @@ fn a_named_database_keeps_coding_tools_opt_in() {
 fn path(path: &Path) -> &str {
     path.to_str().unwrap()
 }
+
+#[test]
+fn continue_picks_the_conversation_used_last() {
+    let fixture = Fixture::new(HOST);
+    // Nothing is saved yet, so --continue starts a conversation.
+    let first = fixture.run(&["-c", "one"]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    let second = fixture.run(&["--no-tools", "two"]);
+    let (first, second) = (conversation_id(&first), conversation_id(&second));
+    assert_ne!(first, second);
+
+    // The later one was saved without tools and resumes without them.
+    let continued = fixture.run(&["--continue", "three"]);
+    assert!(continued.status.success(), "{}", text(&continued.stderr));
+    assert_eq!(conversation_id(&continued), second);
+
+    // Using the earlier one again makes it the latest.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let resumed = fixture.run(&["--conversation", &first, "four"]);
+    assert!(resumed.status.success(), "{}", text(&resumed.stderr));
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let continued = fixture.run(&["-c", "five"]);
+    assert_eq!(conversation_id(&continued), first);
+    assert_eq!(fixture.databases().len(), 2);
+}
+
+#[test]
+fn resume_without_a_terminal_says_what_to_use() {
+    let fixture = Fixture::new(HOST);
+    let output = fixture.run(&["-r", "hi"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("--continue"));
+}

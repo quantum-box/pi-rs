@@ -9,8 +9,14 @@ session journal do not use this runtime and their format is unchanged. See
 ```sh
 pi --durable 'Explain this project'
 pi --durable --tui
-pi --durable --model ollama/qwen3 --conversation ID 'And the tests?'
+pi --durable -c 'And the tests?'
+pi --durable -r --tui
+pi --durable --model ollama/qwen3 'Same question, local model'
 ```
+
+`-c` (`--continue`) resumes the conversation used last in the current
+directory, or starts one. `-r` (`--resume`) lists the saved conversations with
+their model and first prompt and asks which to resume.
 
 It takes the provider, model, thinking level and credentials from `pi` itself:
 `--provider`, `--model` and `--thinking` mean what they do there, and without
