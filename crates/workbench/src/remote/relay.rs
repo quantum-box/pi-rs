@@ -44,6 +44,9 @@ pub(super) async fn run(
         .map_err(|_| Error::Config("invalid ticket".into()))?;
     value.set_sensitive(true);
     request.headers_mut().insert("x-realtime-ticket", value);
+    // Both `ring` and `aws-lc-rs` are linked in, so rustls panics on the first
+    // TLS connection unless one is chosen. An earlier choice stays.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(20),
         tokio_tungstenite::connect_async(request),
@@ -110,5 +113,20 @@ pub(super) async fn run(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A plain `ws` relay never reaches rustls, so only `wss` shows a missing provider.
+    #[tokio::test]
+    async fn a_tls_relay_that_hangs_up_is_an_error_and_not_a_panic() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = format!("wss://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { drop(listener.accept().await) });
+        let (_said, mut said) = mpsc::unbounded_channel();
+        assert!(run(&relay, "ticket", &mut said, |_| {}).await.is_err());
     }
 }

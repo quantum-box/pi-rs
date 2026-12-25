@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Fixed `pi remote pair`: it never came online, and then refused every phone.
 - Added `summarize`, `handoff` and `qna` to the extension pack. Native extensions can now provide commands that read the conversation and take their time, and ask the terminal to start a new session.
 - Added `confirm-destructive`, `dirty-repo-guard` and `git-checkpoint` to the extension pack. Native extensions can now open dialogs in the terminal before a session is replaced or forked.
 - Fixed `/fork`, `/clone` and RPC `fork` failing with `cannot lock journal` when an extension watches session changes.
