@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Added `claude-rules` and `inline-bash` to the extension pack.
 - Added `question`, `questionnaire` and `notify` to the extension pack, ports of pi's example extensions.
 - Added `permission-gate` and `protected-paths`, ports of pi's example extensions, selected with `--extension <name>`. Native extension hooks that run before a tool call can now open dialogs in the terminal and RPC.
 - Fixed runs on Chat Completions, Anthropic Messages and Bedrock models ending with `Model request failed` when a reply reached the output limit inside a tool call. The call is not run, and the model can request it again.
