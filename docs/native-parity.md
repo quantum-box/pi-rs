@@ -3650,9 +3650,11 @@ An authenticated HTTP fixture verifies all three operations through a model
 tool roundtrip. Server/tool exposure overrides apply to these synthetic tools.
 
 A text response that reaches the provider output limit is retained with its
-`length` finish reason and a visible limit notice. Incomplete tool-call
-responses remain unsuccessful and are not dispatched. CLI regression tests
-verify that text and provider metadata survive the output limit.
+`length` finish reason and a visible limit notice. Tool calls in such a
+response are not dispatched: each gets a failed result, and the model may
+request it again. CLI regression tests verify that text and provider metadata
+survive the output limit, and that Chat Completions and Anthropic Messages runs
+continue after a tool call was cut off.
 
 MCP tasks now persist their remote job reference before polling for a terminal
 result. Polling cancellation and timeout retain that reference, and resuming
