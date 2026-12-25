@@ -13,7 +13,13 @@ use serde_json::{Value, json};
 
 type Spanned = (Event<'static>, Range<usize>);
 
-const FRAME_TIME: Duration = Duration::from_millis(20);
+// Tests share the CPU with the rest of the suite, where 20 ms can expire and
+// leave `~~` as plain text. Expiry tests set an expired deadline instead.
+const FRAME_TIME: Duration = if cfg!(test) {
+    Duration::from_secs(5)
+} else {
+    Duration::from_millis(20)
+};
 const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 const MAX_RUN_BYTES: usize = 64 * 1024;
 const MAX_REFS: usize = 256;

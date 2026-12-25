@@ -10,6 +10,13 @@ mod settings_path;
 pub(super) const DEFAULT_CODE_BLOCK_INDENT: &str = "  ";
 
 pub fn agent_dir() -> PathBuf {
+    // Unit tests must not read the developer's own `~/.pi-rs` settings.
+    #[cfg(test)]
+    if std::env::var_os("PI_RS_HOME").is_none()
+        && std::env::var_os("PI_CODING_AGENT_DIR").is_none()
+    {
+        return std::env::temp_dir().join(format!("pi-rs-test-{}", std::process::id()));
+    }
     pi_rs_workbench::agent_dir()
 }
 
