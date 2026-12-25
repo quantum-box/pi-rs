@@ -11655,6 +11655,19 @@ impl Harness {
         self.save(&c, Expected::Version(version))?;
         Ok(true)
     }
+    fn set_model(&mut self, id: Uuid, model: String) -> Result<bool, Error> {
+        let (mut c, version) = self.load(id)?;
+        if c.config.model == model {
+            return Ok(true);
+        }
+        if !matches!(c.phase, Phase::Idle) || c.has_runnable_input() {
+            return Ok(false);
+        }
+        c.config.model = model;
+        validate_config(&c.config)?;
+        self.save(&c, Expected::Version(version))?;
+        Ok(true)
+    }
     pub(crate) fn create_conversation_with_id(
         &mut self,
         id: Uuid,
@@ -31524,6 +31537,12 @@ impl Scheduler {
     ) -> Result<bool, Error> {
         self.harness
             .set_instructions(id, system_prompt, max_output_tokens)
+    }
+
+    /// Change the model of an idle conversation. Returns false, keeping the
+    /// saved model, while a run is unfinished.
+    pub fn set_model(&mut self, id: Uuid, model: String) -> Result<bool, Error> {
+        self.harness.set_model(id, model)
     }
 
     /// Bind a capability to this owner, the selected conversation and its exact
