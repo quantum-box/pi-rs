@@ -9099,7 +9099,12 @@ async fn run_terminal(
         }
         if worker
             .as_ref()
-            .is_some_and(|active| !active.busy && !active.bashing && !active.matches(&args))
+            .is_some_and(|active| {
+                !active.busy
+                    && !active.bashing
+                    && active.awaited_transition().is_none()
+                    && !active.matches(&args)
+            })
             && let Some(mut old) = worker.take()
         {
             if old.markdown_transformers
@@ -9682,6 +9687,8 @@ async fn run_terminal(
                 view.append(error);
             } else if answer["cancelled"] == true {
                 view.append(refused_change_text(&command));
+            } else if is_busy(&worker) {
+                view.append("Session change cancelled: a turn started while it waited");
             } else {
                 view.approved_transition = Some(command.clone());
                 match slash(&command, &mut args, &mut view, Some(&mut worker)) {
@@ -10207,6 +10214,25 @@ async fn run_terminal(
             )
         {
             continue;
+        }
+        // Once its dialog is answered the check can still be running. Nothing
+        // else starts in the session it may be about to leave.
+        if view.transition_check.is_some()
+            && view.dialog().is_none()
+            && view.local_editor.is_none()
+        {
+            match &event {
+                Event::Key(key) if key.code == KeyCode::Esc => {
+                    view.transition_check = None;
+                    // Ends the hooks along with the worker that runs them.
+                    worker = None;
+                    view.append("Session change cancelled");
+                    dirty = true;
+                    continue;
+                }
+                Event::Key(_) | Event::Mouse(_) | Event::Paste(_) => continue,
+                _ => {}
+            }
         }
         if view.pending_transition.is_some() {
             match &event {

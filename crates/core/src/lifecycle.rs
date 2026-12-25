@@ -1046,6 +1046,7 @@ async fn notify_entry_hooks(
                 }),
             },
             entries: entry_sender,
+            asking: None,
         });
         enum Request {
             Entry(SessionEntryRequest),

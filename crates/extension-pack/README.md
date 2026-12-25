@@ -16,7 +16,7 @@ or list the names under `extensions` in `settings.json`.
 | `claude-rules` | Lists the Markdown files in `.claude/rules/` in the system prompt, for the model to read as needed. |
 | `confirm-destructive` | Asks before `/new`, `/resume` or `/fork` leaves the session. It asks on every resume, where Pi asks only after a message was sent. |
 | `dirty-repo-guard` | Asks before those commands while `git status` shows uncommitted changes. Where no dialog can be shown, including RPC, the change is refused. |
-| `git-checkpoint` | Keeps the tracked changes each prompt started from and offers to restore them when you fork from that prompt. Pi drops its checkpoints when a run settles; here they last until the session changes. Untracked files are not kept. |
+| `git-checkpoint` | Offers to restore the tracked files as they were when a prompt started, when you fork from that prompt. What the restore replaces goes to `git stash list`. Pi drops its checkpoints when a run settles; here they last until the session, its settings or `/reload` replace the worker, and a fork starts without them. Untracked files are not kept. |
 | `inline-bash` | Replaces `!{command}` in a prompt you send with the command's output. Text that other extensions submit is left alone, unlike in Pi. |
 | `notify` | Sends a terminal desktop notification when the agent is waiting for input. |
 | `permission-gate` | Asks before `bash` or `powershell` runs `rm -r`, `sudo`, or `chmod`/`chown` with `777`, or PowerShell deletes recursively. Without a UI the command is blocked. |

@@ -1,9 +1,9 @@
 //! Port of Pi's `git-checkpoint.ts`: keep the code each prompt started from, and
 //! offer it back when the conversation is forked from that prompt.
 //!
-//! A checkpoint is `git stash create`: it records changes to tracked files
-//! without touching the working tree. Untracked files are not in it, and a clean
-//! tree has nothing to record.
+//! A checkpoint is the commit `git stash create` makes from the tracked files,
+//! or `HEAD` where nothing had changed. Untracked files are not in it.
+//! Checkpoints live as long as the session's worker.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -78,14 +78,8 @@ impl Extension for GitCheckpoint {
                 ..
             } => {
                 // Outside a repository there is nothing to keep.
-                let Ok(created) = git(&self.workspace, &["stash", "create"]).await else {
-                    return Ok(());
-                };
-                let commit = created.trim();
-                if !commit.is_empty() {
-                    self.checkpoints()
-                        .running
-                        .insert(*run_id, commit.to_owned());
+                if let Ok(commit) = snapshot(&self.workspace).await {
+                    self.checkpoints().running.insert(*run_id, commit);
                 }
             }
             LifecycleEvent::AgentEnd {
@@ -101,8 +95,7 @@ impl Extension for GitCheckpoint {
                     checkpoints.prompts.insert(prompt.record_id, commit);
                 }
             }
-            // Another session numbers its records from the start again. A fork
-            // keeps the numbers of the history it copied.
+            // Another session numbers its records from the start again.
             LifecycleEvent::SessionStart {
                 reason: SessionStartReason::New | SessionStartReason::Resume,
                 ..
@@ -133,6 +126,13 @@ impl Extension for GitCheckpoint {
         let Some(commit) = commit.filter(|_| host.has_ui()) else {
             return Ok(false);
         };
+        // The code is already as it was, so there is nothing to offer.
+        if git(&self.workspace, &["diff", "--quiet", &commit, "--"])
+            .await
+            .is_ok()
+        {
+            return Ok(false);
+        }
         let answer = host
             .ui(UiRequest::Select {
                 title: "Restore code state?".into(),
@@ -140,17 +140,77 @@ impl Extension for GitCheckpoint {
                 timeout: None,
             })
             .await?;
-        if answer == UiResponse::Text(RESTORE.into()) {
-            match git(&self.workspace, &["stash", "apply", &commit]).await {
-                Ok(_) => crate::ask::notify(&host, "Code restored to checkpoint", "info").await,
-                Err(error) => {
-                    let message = format!("Could not restore the checkpoint: {error}");
-                    crate::ask::notify(&host, &message, "error").await;
-                }
+        if answer != UiResponse::Text(RESTORE.into()) {
+            return Ok(false);
+        }
+        match restore(&self.workspace, &commit).await {
+            Ok(saved) => {
+                let message = match saved {
+                    true => {
+                        "Code restored to checkpoint. The code it replaced is in `git stash list`"
+                    }
+                    false => "Code restored to checkpoint",
+                };
+                crate::ask::notify(&host, message, "info").await;
+                Ok(false)
+            }
+            // Staying keeps the conversation that matches the code on disk.
+            Err(error) => {
+                let message = format!("Could not restore the checkpoint: {error}");
+                crate::ask::notify(&host, &message, "error").await;
+                Ok(true)
             }
         }
-        Ok(false)
     }
+}
+
+/// A commit holding the tracked files as they are now.
+async fn snapshot(workspace: &Path) -> ExtensionResult<String> {
+    let created = git(workspace, &["stash", "create"]).await?;
+    let commit = match created.trim() {
+        "" => git(workspace, &["rev-parse", "--verify", "HEAD"]).await?,
+        _ => created,
+    };
+    Ok(commit.trim().to_owned())
+}
+
+/// Make the tracked files what they were in `commit`. What that replaces is
+/// stashed first, and `true` says there was something to stash.
+async fn restore(workspace: &Path, commit: &str) -> ExtensionResult<bool> {
+    // Git would overwrite an untracked file that the checkpoint also holds.
+    let kept = git(
+        workspace,
+        &["ls-tree", "-r", "-z", "--name-only", "--full-tree", commit],
+    )
+    .await?;
+    let kept: std::collections::HashSet<&str> =
+        kept.split('\0').filter(|path| !path.is_empty()).collect();
+    let untracked = git(
+        workspace,
+        &["ls-files", "--others", "--full-name", "-z", "--", ":/"],
+    )
+    .await?;
+    if let Some(path) = untracked.split('\0').find(|path| kept.contains(path)) {
+        return Err(format!("{path} is untracked now and would be overwritten"));
+    }
+    let current = git(workspace, &["stash", "create"]).await?;
+    let current = current.trim();
+    if !current.is_empty() {
+        git(
+            workspace,
+            &[
+                "stash",
+                "store",
+                "-m",
+                "before git-checkpoint restore",
+                current,
+            ],
+        )
+        .await?;
+    }
+    let source = format!("--source={commit}");
+    git(workspace, &["restore", &source, "--worktree", "--", ":/"]).await?;
+    Ok(!current.is_empty())
 }
 
 #[cfg(test)]
@@ -193,42 +253,88 @@ mod tests {
             .unwrap()
     }
 
+    fn restoring() -> Arc<Host> {
+        Arc::new(Host::answering(UiResponse::Text(RESTORE.into())))
+    }
+
     #[tokio::test]
     async fn a_fork_from_a_prompt_offers_the_code_it_started_from() {
         let repository = repository().await;
-        let file = repository.path().join("tracked.txt");
-        let extension = GitCheckpoint::new(repository.path());
+        let path = repository.path();
+        let file = path.join("tracked.txt");
+        let extension = GitCheckpoint::new(path);
         std::fs::write(&file, "before the prompt\n").unwrap();
         run(&extension, 4).await;
-        std::fs::write(&file, "one\n").unwrap();
+        // The run edits the same file and commits it.
+        std::fs::write(&file, "after\n").unwrap();
+        git(path, &["commit", "--quiet", "-am", "second"])
+            .await
+            .unwrap();
+        std::fs::write(&file, "later edit\n").unwrap();
 
         let keep = Arc::new(Host::answering(UiResponse::Cancelled));
         assert!(!fork(&extension, 4, keep.clone()).await);
         assert_eq!(keep.requests().len(), 1);
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "later edit\n");
 
-        let restore = Arc::new(Host::answering(UiResponse::Text(RESTORE.into())));
-        assert!(!fork(&extension, 4, restore).await);
+        assert!(!fork(&extension, 4, restoring()).await);
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             "before the prompt\n"
         );
+        let stashed = git(path, &["show", "stash@{0}:tracked.txt"]).await;
+        assert_eq!(stashed.unwrap(), "later edit\n");
     }
 
     #[tokio::test]
-    async fn nothing_is_offered_for_a_clean_start_or_a_new_session() {
+    async fn a_clean_start_is_the_commit_the_prompt_saw() {
+        let repository = repository().await;
+        let path = repository.path();
+        let extension = GitCheckpoint::new(path);
+        run(&extension, 2).await;
+        let host = restoring();
+        assert!(!fork(&extension, 2, host.clone()).await);
+        assert!(host.requests().is_empty(), "nothing has changed yet");
+        std::fs::write(path.join("tracked.txt"), "changed\n").unwrap();
+        assert!(!fork(&extension, 2, host).await);
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "one\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_untracked_file_in_the_way_stops_the_fork() {
+        let repository = repository().await;
+        let path = repository.path();
+        let extension = GitCheckpoint::new(path);
+        run(&extension, 2).await;
+        git(path, &["rm", "--quiet", "tracked.txt"]).await.unwrap();
+        std::fs::write(path.join("tracked.txt"), "mine\n").unwrap();
+        let host = restoring();
+        assert!(fork(&extension, 2, host.clone()).await);
+        assert_eq!(
+            std::fs::read_to_string(path.join("tracked.txt")).unwrap(),
+            "mine\n"
+        );
+        assert!(matches!(
+            host.requests().last(),
+            Some(UiRequest::Notify { message, .. }) if message.contains("untracked")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_new_session_drops_the_checkpoints() {
         let repository = repository().await;
         let extension = GitCheckpoint::new(repository.path());
-        run(&extension, 2).await;
-        let host = Arc::new(Host::answering(UiResponse::Cancelled));
-        assert!(!fork(&extension, 2, host.clone()).await);
-        std::fs::write(repository.path().join("tracked.txt"), "changed\n").unwrap();
         run(&extension, 6).await;
+        std::fs::write(repository.path().join("tracked.txt"), "changed\n").unwrap();
         let reset = LifecycleEvent::SessionStart {
             reason: SessionStartReason::New,
             previous_session_file: None,
         };
         extension.lifecycle(&reset, None).await.unwrap();
+        let host = restoring();
         assert!(!fork(&extension, 6, host.clone()).await);
         assert!(host.requests().is_empty());
     }

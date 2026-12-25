@@ -919,15 +919,21 @@ impl Worker {
     }
 
     pub(super) fn drain_events(&mut self) -> Vec<Value> {
+        let awaited = self.awaited_transition.clone();
         let mut events = std::mem::take(&mut self.pending_events);
         events.extend(
             self.events
                 .try_iter()
                 .filter(|event| {
                     event["type"] != "session_transition_checked"
-                        || self.awaited_transition.as_ref() == Some(&event["id"])
+                        || awaited.as_ref() == Some(&event["id"])
                 }),
         );
+        if events.iter().any(|event| {
+            event["type"] == "session_transition_checked" && awaited.as_ref() == Some(&event["id"])
+        }) {
+            self.awaited_transition = None;
+        }
         events
             .into_iter()
             .filter_map(|mut event| {

@@ -2015,6 +2015,7 @@ async fn run_worker(
                                         .session_transition_cancelled_with_dialogs(
                                             &event,
                                             &mut session,
+                                            args.tool_timeout(),
                                             observer,
                                         )
                                         .await
