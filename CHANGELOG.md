@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Added `claude-rules` and `inline-bash` to the extension pack.
 - Added `question`, `questionnaire` and `notify` to the extension pack, ports of pi's example extensions.
 - Added `permission-gate` and `protected-paths`, ports of pi's example extensions, selected with `--extension <name>`. Native extension hooks that run before a tool call can now open dialogs in the terminal and RPC.
 - Made collapsed tool output smaller, matching pi: `read` hides file contents, `bash` shows the last 5 screen rows and `!` commands the last 20. `grep` shows 15 lines, `find` and `ls` 20. Press Ctrl+O to expand.

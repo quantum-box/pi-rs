@@ -13,6 +13,8 @@ or list the names under `extensions` in `settings.json`.
 
 | Name | Behavior |
 | --- | --- |
+| `claude-rules` | Lists the Markdown files in `.claude/rules/` in the system prompt, for the model to read as needed. |
+| `inline-bash` | Replaces `!{command}` in a prompt you send with the command's output. Text that other extensions submit is left alone, unlike in Pi. |
 | `notify` | Sends a terminal desktop notification when the agent is waiting for input. |
 | `permission-gate` | Asks before `bash` runs `rm -r`, `sudo`, or `chmod`/`chown` with `777`. Without a UI the command is blocked. |
 | `protected-paths` | Blocks `write` and `edit` on paths containing `.env`, `.git/` or `node_modules/`. A shell command can still change them. |

@@ -2952,7 +2952,7 @@ async fn load_configured_extensions(
             "notes" => extensions.push(Arc::new(pi_rs_extensions::Notes)),
             "todo" => extensions.push(Arc::new(pi_rs_extensions::TodoList)),
             name if pi_rs_extension_pack::contains(name) => {
-                extensions.extend(pi_rs_extension_pack::load(name));
+                extensions.extend(pi_rs_extension_pack::load(name, &args.workspace));
             }
             name if name.starts_with("builtin:") => {
                 return Err(pi_rs::Error::Config(format!(
