@@ -8109,6 +8109,83 @@ impl<'agent> Agent<'agent> {
         })
     }
 
+    /// Run `input` if it names a command that reads the conversation. Other
+    /// input returns `None`; dispatch it as an ordinary command.
+    pub async fn try_conversation_command(
+        &self,
+        session: &mut Session,
+        input: &str,
+        rpc: bool,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> std::result::Result<Option<crate::ExtensionCommandSubmission>, CommandDispatchError> {
+        let Some((command, arguments)) = self.registry.resolve_extension_command(input) else {
+            return Ok(None);
+        };
+        self.conversation_command(
+            session,
+            &command.extension_id,
+            &command.name,
+            arguments,
+            rpc,
+            cancel,
+            observer,
+        )
+        .await
+    }
+
+    /// Run the named command if it reads the conversation, else return `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn conversation_command(
+        &self,
+        session: &mut Session,
+        extension_id: &str,
+        command: &str,
+        arguments: &str,
+        rpc: bool,
+        cancel: &CancellationToken,
+        observer: &mut Observer<'_>,
+    ) -> std::result::Result<Option<crate::ExtensionCommandSubmission>, CommandDispatchError> {
+        let extension = command_extension(self.registry, extension_id, command)?;
+        if !extension.handles_conversation_command(command) {
+            return Ok(None);
+        }
+        ensure_settled(session.operations())?;
+        let states = self.migrate(session, observer)?;
+        let conversation: Vec<Message> = crate::lifecycle::messages(session, |_| true)
+            .into_iter()
+            .map(|entry| entry.message)
+            .collect();
+        // These commands answer with effects, so the host accepts no messages.
+        let (sender, incoming) = tokio::sync::mpsc::channel(1);
+        drop(incoming);
+        let host = Arc::new(LifecycleMessageHost {
+            usage_scope: Some(cancel.clone()),
+            classifier: self.registry.classifier.clone(),
+            idle: true,
+            sender,
+            ui: self.registry.ui.clone(),
+        });
+        let effects = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled.into()),
+            effects = extension.conversation_command(
+                command,
+                arguments,
+                &conversation,
+                states.get(extension_id),
+                host,
+            ) => effects.map_err(|message| CommandDispatchError::Callback {
+                id: extension_id.to_owned(),
+                message,
+            })?,
+        };
+        let invocation = CommandInvocation::Submit { rpc };
+        let submission = validate_command_effects(&effects, invocation)?;
+        apply_command_effects(session, extension_id.into(), effects, observer, false)?;
+        Ok(Some(submission))
+    }
+
     /// Dispatch a slash command with support for extension-origin user input.
     pub fn try_extension_command_with_submission(
         &self,

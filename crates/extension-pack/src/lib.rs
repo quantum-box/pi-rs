@@ -6,16 +6,22 @@
 mod ask;
 mod claude_rules;
 mod confirm_destructive;
+#[cfg(all(test, unix))]
+mod conversation_tests;
 mod dirty_repo_guard;
 mod git;
 mod git_checkpoint;
+mod handoff;
 mod inline_bash;
+mod model;
 mod notify;
 mod permission_gate;
 mod protected_paths;
+mod qna;
 mod question;
 mod questionnaire;
 mod subagent;
+mod summarize;
 
 #[cfg(test)]
 mod testing;
@@ -29,13 +35,16 @@ pub use claude_rules::ClaudeRules;
 pub use confirm_destructive::ConfirmDestructive;
 pub use dirty_repo_guard::DirtyRepoGuard;
 pub use git_checkpoint::GitCheckpoint;
+pub use handoff::Handoff;
 pub use inline_bash::InlineBash;
 pub use notify::Notify;
 pub use permission_gate::PermissionGate;
 pub use protected_paths::ProtectedPaths;
+pub use qna::Qna;
 pub use question::Question;
 pub use questionnaire::Questionnaire;
 pub use subagent::Subagent;
+pub use summarize::Summarize;
 
 /// What the host tells an extension about the session it joins.
 #[derive(Clone, Debug, Default)]
@@ -69,15 +78,18 @@ const EXTENSIONS: &[(&str, Constructor)] = &[
     ("git-checkpoint", |host| {
         Arc::new(GitCheckpoint::new(&host.workspace))
     }),
+    ("handoff", |host| Arc::new(Handoff::new(host))),
     ("inline-bash", |host| {
         Arc::new(InlineBash::new(&host.workspace))
     }),
     ("notify", |_| Arc::new(Notify)),
     ("permission-gate", |_| Arc::new(PermissionGate::default())),
     ("protected-paths", |_| Arc::new(ProtectedPaths)),
+    ("qna", |host| Arc::new(Qna::new(host))),
     ("question", |_| Arc::new(Question)),
     ("questionnaire", |_| Arc::new(Questionnaire)),
     ("subagent", |host| Arc::new(Subagent::new(host))),
+    ("summarize", |host| Arc::new(Summarize::new(host))),
 ];
 
 /// Whether `id` names an extension that vets tool calls. A host runs these

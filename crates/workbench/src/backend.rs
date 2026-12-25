@@ -2656,12 +2656,19 @@ async fn run_worker(
                     use pi_rs::ExtensionCommandSubmission as Submission;
                     let mut extension_input = false;
                     if let Some(input) = command_probe.or(content.as_deref()) {
-                        match agent.try_extension_command_with_submission(
-                            session,
-                            input,
-                            rpc,
-                            &mut observer,
-                        ) {
+                        let dispatched = match agent
+                            .try_conversation_command(session, input, rpc, &cancel, &mut observer)
+                            .await
+                        {
+                            Ok(None) => agent.try_extension_command_with_submission(
+                                session,
+                                input,
+                                rpc,
+                                &mut observer,
+                            ),
+                            handled => handled,
+                        };
+                        match dispatched {
                             Err(pi_rs::CommandDispatchError::Callback { id, message }) => {
                                 let name = input
                                     .split_whitespace()
@@ -2931,13 +2938,28 @@ async fn run_worker(
                     arguments,
                 } => {
                     use pi_rs::ExtensionCommandSubmission as Submission;
-                    let submission = agent.extension_command_with_submission(
-                        session,
-                        &extension_id,
-                        &command,
-                        &arguments,
-                        &mut observer,
-                    )?;
+                    let submission = match agent
+                        .conversation_command(
+                            session,
+                            &extension_id,
+                            &command,
+                            &arguments,
+                            false,
+                            &cancel,
+                            &mut observer,
+                        )
+                        .await
+                        .map_err(pi_rs::CommandDispatchError::into_error)?
+                    {
+                        Some(submission) => submission,
+                        None => agent.extension_command_with_submission(
+                            session,
+                            &extension_id,
+                            &command,
+                            &arguments,
+                            &mut observer,
+                        )?,
+                    };
                     let input = match submission {
                         Submission::Handled => return Ok(()),
                         Submission::TriggerCustomMessage => None,

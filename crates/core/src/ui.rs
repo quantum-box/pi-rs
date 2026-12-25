@@ -747,6 +747,11 @@ pub enum UiRequest {
         text: String,
     },
     GetEditorText,
+    /// Start a new session once the running command ends, with `draft` left in
+    /// its editor. Only the terminal answers this; other hosts cancel it.
+    NewSession {
+        draft: String,
+    },
     /// Customize the native draft editor. Omit the component to restore defaults.
     SetEditorComponent {
         #[serde(default)]
@@ -932,6 +937,7 @@ impl UiRequest {
             (Self::Select { options, .. }, UiResponse::Text(value)) => options.contains(value),
             (
                 Self::Confirm { .. }
+                | Self::NewSession { .. }
                 | Self::GetToolsExpanded
                 | Self::SetAutocompleteProvider { .. }
                 | Self::SetAutocompleteCallback { .. },
@@ -977,6 +983,7 @@ impl UiRequest {
                 | Self::Editor { .. }
                 | Self::Custom { .. }
                 | Self::GetEditorText
+                | Self::NewSession { .. }
                 | Self::GetEditorComponent
                 | Self::GetAllThemes
                 | Self::GetTheme { .. }
