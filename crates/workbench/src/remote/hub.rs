@@ -728,7 +728,7 @@ impl Hub {
                 .and_then(|host| {
                     host.clients
                         .into_iter()
-                        .find(|client| client.public_key == key && valid_id("rc_", &client.id))
+                        .find(|client| client.public_key == key && valid_id("rhp_", &client.id))
                         // The name the owner saw, whatever the server says.
                         .map(|client| store::Client { id: client.id, label, public_key: key })
                         .ok_or_else(|| Error::Config("unexpected answer from Tachyon".into()))
@@ -1878,7 +1878,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, phone)| store::Client {
-                    id: format!("rc_{index}"),
+                    id: format!("rhp_{index}"),
                     label: "iPhone".into(),
                     public_key: phone.key.clone(),
                 })
@@ -2188,6 +2188,8 @@ mod tests {
             assert!(!names_a_command(text), "{text}");
         }
         assert!(valid_id("rh_", &format!("rh_{}", "a1".repeat(13))));
+        // As the server names a phone.
+        assert!(valid_id("rhp_", "rhp_01mapprv0a7x1v2cm94f62nyaf"));
         for id in ["rh_x&key=1&secret=2", "rh_", "\u{1b}[2J", &format!("rh_{}", "A".repeat(26))] {
             assert!(!valid_id("rh_", id), "{id}");
         }

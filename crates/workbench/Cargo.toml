@@ -83,6 +83,7 @@ oauth2 = { version = "5", default-features = false }
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 qrcode = { version = "0.14", default-features = false }
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "std", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
@@ -107,7 +108,6 @@ serde_json = "1"
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["socks"] }
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 tower = "0.5"
