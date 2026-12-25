@@ -1849,6 +1849,10 @@ struct View {
     transition_check: Option<TransitionQuestion>,
     /// The command whose session change the extensions just allowed.
     approved_transition: Option<String>,
+    /// Extension commands that run only between turns.
+    idle_commands: BTreeSet<String>,
+    /// A new session an extension command asked for, with its draft.
+    handoff: Option<Handoff>,
     regular: RegularState,
     active_hotkeys: Option<String>,
     detected_hyperlinks: Cell<Option<bool>>,
@@ -2697,6 +2701,10 @@ impl View {
                 self.pending_terminal_title = Some(title);
             }
             pi_rs::UiRequest::PasteToEditor { text } => self.paste_editor_text(&text),
+            pi_rs::UiRequest::NewSession { draft } => {
+                self.handoff = Some(Handoff::Start(draft));
+                return Ok(Some((id, pi_rs::UiResponse::Confirmed(true))));
+            }
             pi_rs::UiRequest::SetEditorText { text } => {
                 self.close_completion_menu();
                 self.editor.replace(text);
@@ -7462,6 +7470,13 @@ fn display_tool_result(outcome: &pi_rs::Outcome) -> String {
 const HELP: &str = "/help  /new  /resume [path]  /session  /model <name>  /scoped-models  /llama  /compact  /tree  /checkout <id>  /quit\n/login [provider]  /logout [provider]\n/extensions  /extension <id> <command> [arguments]\n/context-edit <id> <text>  /context-delete <id>  /debug  /changelog  /bug [description]\n/notes [text]  /todo [JSON list]  /plan <text|accept|discard>  /review <task>\nShift+Enter inserts a newline. Ctrl+PageUp/PageDown moves through the editor. Up/Down recall prompts at the editor boundaries.\nFullscreen: PageUp/PageDown scroll. See /hotkeys for transcript search and navigation.\nEnter while working steers the next model response. Alt+Enter queues a follow-up.";
 const BUG_REPORT_PICKER_TITLE: &str = "Export bug report ZIP to the launch directory";
 
+enum Handoff {
+    /// Start the new session once the command has ended.
+    Start(String),
+    /// Then leave the draft in its editor.
+    Draft(String),
+}
+
 struct TransitionQuestion {
     id: Value,
     /// Run again once the change is allowed.
@@ -9439,6 +9454,8 @@ async fn run_terminal(
                 if value["type"] == "autocomplete_extension_commands" {
                     view.dynamic_autocomplete.extension_commands =
                         serde_json::from_value(value["names"].take()).unwrap_or_default();
+                    view.idle_commands =
+                        serde_json::from_value(value["idle"].take()).unwrap_or_default();
                     continue;
                 }
                 if value["type"] == "autocomplete_fallback" {
@@ -9698,6 +9715,33 @@ async fn run_terminal(
                     Err(error) => view.append(&error.to_string()),
                 }
                 view.approved_transition = None;
+            }
+            dirty = true;
+        }
+        if view.handoff.is_some()
+            && !is_busy(&worker)
+            && view.pending_transition.is_none()
+            && view.transition_check.is_none()
+            && view.dialog().is_none()
+        {
+            match view.handoff.take() {
+                Some(Handoff::Start(draft)) => {
+                    // A refused change leaves the draft in this session.
+                    view.handoff = Some(Handoff::Draft(draft));
+                    match slash("/new", &mut args, &mut view, Some(&mut worker)) {
+                        Ok(Some(next)) => worker = Some(next),
+                        Ok(None) => {}
+                        Err(error) => view.append(&error.to_string()),
+                    }
+                }
+                Some(Handoff::Draft(draft)) => {
+                    // Never send what was typed meanwhile as part of it.
+                    if !view.editor.text.is_empty() {
+                        view.append("Your unsent text was replaced. Undo brings it back");
+                    }
+                    view.editor.replace(draft);
+                }
+                None => {}
             }
             dirty = true;
         }
@@ -11465,6 +11509,16 @@ async fn run_terminal(
                             }
                         } else if is_busy(&worker) && auth_command {
                             view.append("Wait for the current operation before changing provider authentication");
+                        } else if worker.as_ref().is_some_and(|active| active.busy)
+                            && command_name
+                                .strip_prefix('/')
+                                .is_some_and(|name| view.idle_commands.contains(name))
+                        {
+                            // The worker refuses it mid-turn, so keep it.
+                            view.append(&format!(
+                                "Wait for the current turn to end before running {command_name}"
+                            ));
+                            view.editor.replace(input);
                         } else if worker.as_ref().is_some_and(|active| active.busy) {
                             let kind = if action == "app.message.followUp" {
                                 pi_rs::InputKind::FollowUp

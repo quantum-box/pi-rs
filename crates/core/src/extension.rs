@@ -2294,6 +2294,25 @@ pub trait Extension: Send + Sync {
         self.command_effects_classified(name, arguments, previous)
     }
 
+    /// Opt a command in to reading the conversation and taking its time, for
+    /// example to ask a model. The host calls `conversation_command` for it.
+    fn handles_conversation_command(&self, _name: &str) -> bool {
+        false
+    }
+
+    /// An idle command over the current context messages. The host drops it on
+    /// cancellation. `host` shows dialogs where the host has a UI.
+    async fn conversation_command(
+        &self,
+        _name: &str,
+        _arguments: &str,
+        _conversation: &[crate::Message],
+        _state: Option<&ExtensionState>,
+        _host: Arc<dyn ToolHost>,
+    ) -> ExtensionResult<ExtensionCommandEffects> {
+        Err("extension command unavailable".into())
+    }
+
     fn tools(&self) -> Vec<Arc<dyn Tool>> {
         Vec::new()
     }
@@ -4774,6 +4793,15 @@ impl Registry {
                     && extension.command_accepts_active_input(&command.name)
             })
             .map(AsRef::as_ref)
+    }
+
+    /// Whether `command` reads the conversation, so it runs only between turns.
+    #[doc(hidden)]
+    pub fn is_conversation_command(&self, command: &crate::RegisteredCommand) -> bool {
+        self.extensions.iter().any(|extension| {
+            extension.id() == command.extension_id
+                && extension.handles_conversation_command(&command.name)
+        })
     }
 
     #[doc(hidden)]

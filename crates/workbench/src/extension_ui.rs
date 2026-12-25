@@ -748,7 +748,9 @@ impl ExtensionUi for Broker {
         if self.themes.is_none()
             && matches!(
                 request,
-                UiRequest::SetEditorComponent { .. } | UiRequest::GetEditorComponent
+                UiRequest::SetEditorComponent { .. }
+                    | UiRequest::GetEditorComponent
+                    | UiRequest::NewSession { .. }
             )
         {
             return Ok(UiResponse::Cancelled);

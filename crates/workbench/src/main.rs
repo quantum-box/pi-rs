@@ -5215,10 +5215,22 @@ async fn execute(
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            let submission = runtime.agent(&args, &session).extension_command_with_submission(
-                &mut session, extension_id, extension_command, arguments,
-                &mut observer,
-            )?;
+            let agent = runtime.agent(&args, &session);
+            let cancel = args.command_cancel.clone();
+            let submission = match agent
+                .conversation_command(
+                    &mut session, extension_id, extension_command, arguments, false,
+                    &cancel, &mut observer,
+                )
+                .await
+                .map_err(pi_rs::CommandDispatchError::into_error)?
+            {
+                Some(submission) => submission,
+                None => agent.extension_command_with_submission(
+                    &mut session, extension_id, extension_command, arguments,
+                    &mut observer,
+                )?,
+            };
             match submission {
                 Submission::Handled => return Ok(()),
                 Submission::TriggerCustomMessage => {}
@@ -5426,7 +5438,15 @@ async fn execute(
             {
                 return Err(Error::DuplicateRun(run_id));
             }
-            if images.is_empty() && let Some(submission) = agent.try_extension_command_with_submission(&mut session, prompt, false, &mut observer).map_err(pi_rs::CommandDispatchError::into_error)? {
+            let dispatched = if !images.is_empty() {
+                None
+            } else {
+                match agent.try_conversation_command(&mut session, prompt, false, &cancel, &mut observer).await.map_err(pi_rs::CommandDispatchError::into_error)? {
+                    Some(submission) => Some(submission),
+                    None => agent.try_extension_command_with_submission(&mut session, prompt, false, &mut observer).map_err(pi_rs::CommandDispatchError::into_error)?,
+                }
+            };
+            if let Some(submission) = dispatched {
                 match submission {
                     Submission::Handled => continue,
                     Submission::TriggerCustomMessage => input = None,

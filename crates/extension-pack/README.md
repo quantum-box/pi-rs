@@ -17,16 +17,23 @@ or list the names under `extensions` in `settings.json`.
 | `confirm-destructive` | Asks before `/new`, `/resume` or `/fork` leaves the session. It asks on every resume, where Pi asks only after a message was sent. |
 | `dirty-repo-guard` | Asks before those commands while `git status` shows uncommitted changes. Where no dialog can be shown, including RPC, the change is refused. |
 | `git-checkpoint` | Offers to restore the tracked files as they were when a prompt started, when you fork from that prompt. What the restore replaces goes to `git stash list`. Pi drops its checkpoints when a run settles; here they last until the session, its settings or `/reload` replace the worker, and a fork starts without them. Untracked files are not kept. |
+| `handoff` | `/handoff <goal>` writes a prompt that carries this conversation on, lets you edit it, and starts a new session with it in the editor. |
 | `inline-bash` | Replaces `!{command}` in a prompt you send with the command's output. Text that other extensions submit is left alone, unlike in Pi. |
 | `notify` | Sends a terminal desktop notification when the agent is waiting for input. |
 | `permission-gate` | Asks before `bash` or `powershell` runs `rm -r`, `sudo`, or `chmod`/`chown` with `777`, or PowerShell deletes recursively. Without a UI the command is blocked. |
 | `protected-paths` | Blocks `write` and `edit` on paths containing `.env`, `.git/` or `node_modules/`. A shell command can still change them. |
+| `qna` | `/qna` puts the questions from the last reply into the editor. |
 | `question` | A tool the model uses to ask one question with options or a written answer. |
 | `questionnaire` | The same for several questions, asked one after another where Pi shows tabs. |
 | `subagent` | A tool that runs tasks in separate `pi` processes, one at a time, in parallel, or as a chain. |
+| `summarize` | `/summarize` shows a summary of the conversation. |
 
 The questions before a session change are shown by the terminal. RPC and print
 runs have no dialog there, so `confirm-destructive` lets the change through.
+
+`/summarize`, `/handoff` and `/qna` ask the session's model through a separate
+`pi` with no tools, so their request and answer stay out of the conversation. A
+key passed only as `--api-key` is not handed on.
 
 ## Subagents
 

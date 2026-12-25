@@ -391,3 +391,25 @@ fn an_rpc_clone_asks_the_extensions_and_forks() {
     assert_eq!(answer["success"], true, "{answer}");
     assert_eq!(answer["data"]["cancelled"], false, "{answer}");
 }
+
+/// A command that reads the conversation is dispatched without a model turn.
+#[test]
+fn a_conversation_command_answers_through_the_worker() {
+    let (_directory, root) = workspace();
+    let (results, _received) = channel();
+    let endpoint = model(results);
+    let mut worker = Worker::spawn(pi(&root, &endpoint).args([
+        "--extension",
+        "qna",
+        "--terminal-managed-worker",
+        "--stdin-control",
+        "serve",
+    ]));
+    let requests = worker.turn("/qna", "");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["message"] == "No assistant messages found"),
+        "{requests:?}"
+    );
+}
