@@ -33,9 +33,11 @@ mkdir -p ~/.pi-rs/agents && cp crates/extension-pack/agents/*.md ~/.pi-rs/agents
 pi --extension subagent
 ```
 
-A child inherits the session's model, trust, and `permission-gate` and
-`protected-paths`. It has nobody to ask, so `permission-gate` blocks dangerous
-commands there, and the phone's tool approvals do not reach inside it. Unlike
+A child inherits the session's model, trust, tool limits, and
+`permission-gate` and `protected-paths`. It has nobody to ask, so
+`permission-gate` blocks dangerous commands there. Tool approvals from the
+phone or an ACP editor do not reach inside it: approving `subagent` approves
+what the agent does. Unlike
 Pi, the model cannot skip the confirmation for untrusted project agents, and
 without a UI they do not run. Pi's live per-agent progress view and usage
 totals are not ported.

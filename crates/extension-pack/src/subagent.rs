@@ -273,8 +273,11 @@ impl SubagentTool {
         for disabled in CHILD_DISABLED {
             arguments.extend(["--disable-extension".into(), (*disabled).into()]);
         }
+        // An agent's own list replaces the session's, as upstream's does.
         if !agent.tools.is_empty() {
             arguments.extend(["--tools".into(), agent.tools.join(",")]);
+        } else if let Some(tools) = &self.host.tools {
+            arguments.extend(["--tools".into(), tools.clone()]);
         }
         if let Some(path) = prompt_file {
             arguments.extend([
@@ -325,17 +328,23 @@ impl SubagentTool {
             &cwd,
             prompt.as_ref().map(tempfile::NamedTempFile::path),
         );
-        let run = exec_command(
-            &self.host.program.to_string_lossy(),
-            &arguments,
-            &cwd,
-            &ExecOptions {
-                cancellation: Some(cancellation),
+        // The host drops this future on cancellation. The child runs in its own
+        // task so it is still interrupted and can stop the commands it started.
+        let stop = cancellation.child_token();
+        let _stop_on_drop = stop.clone().drop_guard();
+        let program = self.host.program.to_string_lossy().into_owned();
+        let run = tokio::spawn(async move {
+            let _prompt = prompt;
+            let options = ExecOptions {
+                cancellation: Some(stop),
                 max_buffer: Some(8 * 1024 * 1024),
+                interrupt: true,
                 ..Default::default()
-            },
-        )
+            };
+            exec_command(&program, &arguments, &cwd, &options).await
+        })
         .await
+        .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
         if run.killed {
             return Err("Subagent was aborted".into());
@@ -593,6 +602,7 @@ mod tests {
             model: "m".into(),
             endpoint: Some("http://example".into()),
             trusted,
+            tools: None,
             arguments: vec!["--coding-tools".into()],
         };
         let tool = SubagentTool {
@@ -690,6 +700,33 @@ mod tests {
             .child_arguments(&agents[0], "go", root.path(), None)
             .join(" ");
         assert!(switched.contains("--provider other --model n --no-trust"));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_still_interrupts_the_child() {
+        let (root, tool) = fixture(false);
+        let marker = root.path().join("interrupted");
+        std::fs::write(
+            &tool.host.program,
+            format!(
+                "#!/bin/sh\ntrap 'echo yes > {}; exit 130' INT\nsleep 30 >/dev/null 2>&1 &\nwait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let call = run(&tool, json!({"agent": "scout", "task": "wait"}));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), call)
+                .await
+                .is_err()
+        );
+        for _ in 0..100 {
+            if marker.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the child was not interrupted");
     }
 
     #[test]

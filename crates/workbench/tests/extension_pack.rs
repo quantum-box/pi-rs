@@ -51,6 +51,11 @@ fn model(results: Sender<String>) -> String {
             } else {
                 let (name, arguments) = if last.to_string().contains("delegate") {
                     ("subagent", json!({"agent":"scout","task":"look around"}))
+                } else if last.to_string().contains("hand off") {
+                    (
+                        "subagent",
+                        json!({"agent":"worker","task":"clean up","cwd":"sub"}),
+                    )
                 } else if last.to_string().contains("ask me") {
                     (
                         "question",
@@ -251,6 +256,44 @@ fn a_subagent_answers_from_its_own_process() {
     assert!(worker.turn("delegate", "Yes").is_empty());
     let result = results.recv().unwrap();
     assert!(result.contains("child says hi"), "{result}");
+}
+
+#[test]
+fn a_child_elsewhere_keeps_the_gate_the_project_settings_select() {
+    let (_directory, root) = workspace();
+    std::fs::create_dir_all(root.join("home/agents")).unwrap();
+    std::fs::write(
+        root.join("home/agents/worker.md"),
+        "---\nname: worker\ndescription: works\n---\nWork.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join(".pi")).unwrap();
+    std::fs::write(
+        root.join(".pi/settings.json"),
+        r#"{"extensions":["permission-gate","subagent"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("sub/victim")).unwrap();
+    let (sender, results) = channel();
+    let endpoint = model(sender);
+    let home = root.join("home");
+    pi(&root, &endpoint); // writes models.json
+    let output = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args(["--provider", "fake", "--model", "m", "--allow-commands"])
+        .args(["--coding-tools", "--trust", "--session"])
+        .arg(root.join("session.jsonl"))
+        .args(["run", "hand off"])
+        .current_dir(&root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The child's own tool result comes first.
+    let child = results.recv().unwrap();
+    assert!(child.contains("no UI for confirmation"), "{child}");
+    assert!(root.join("sub/victim").exists());
 }
 
 #[test]

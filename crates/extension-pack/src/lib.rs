@@ -43,6 +43,8 @@ pub struct Host {
     /// Set only when the user chose an endpoint for `provider`.
     pub endpoint: Option<String>,
     pub trusted: bool,
+    /// The session's `--tools` selection, for agents that name no tools.
+    pub tools: Option<String>,
     /// Further options a child agent inherits from this session.
     pub arguments: Vec<String>,
 }

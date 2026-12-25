@@ -18,6 +18,9 @@ pub struct ExecOptions {
     pub timeout: Option<Duration>,
     pub max_buffer: Option<usize>,
     pub cancellation: Option<CancellationToken>,
+    /// Stop the child with SIGINT rather than SIGTERM, for one that cleans up
+    /// its own processes on Ctrl+C. It is still killed if it does not exit.
+    pub interrupt: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,12 +91,12 @@ pub async fn exec_command(
         }
         tokio::select! {
             _ = wait_cancel(options.cancellation.as_ref()), if !killed => {
-                terminate(&mut child);
+                terminate(&mut child, options.interrupt);
                 killed = true;
                 force_kill = Some(tokio::time::Instant::now() + FORCE_KILL);
             }
             _ = wait_deadline(deadline), if !killed && status.is_none() => {
-                terminate(&mut child);
+                terminate(&mut child, options.interrupt);
                 killed = true;
                 force_kill = Some(tokio::time::Instant::now() + FORCE_KILL);
             }
@@ -114,7 +117,7 @@ pub async fn exec_command(
                     stdout_bytes.extend_from_slice(&stdout_chunk[..count.min(remaining)]);
                     if count > remaining {
                         truncated = true; stdout = None; stderr = None;
-                        if !killed { terminate(&mut child); killed = true; force_kill = Some(tokio::time::Instant::now() + FORCE_KILL); }
+                        if !killed { terminate(&mut child, options.interrupt); killed = true; force_kill = Some(tokio::time::Instant::now() + FORCE_KILL); }
                     }
                     if status.is_some() { idle = Some(tokio::time::Instant::now() + EXIT_IDLE); }
                 }
@@ -127,7 +130,7 @@ pub async fn exec_command(
                     stderr_bytes.extend_from_slice(&stderr_chunk[..count.min(remaining)]);
                     if count > remaining {
                         truncated = true; stdout = None; stderr = None;
-                        if !killed { terminate(&mut child); killed = true; force_kill = Some(tokio::time::Instant::now() + FORCE_KILL); }
+                        if !killed { terminate(&mut child, options.interrupt); killed = true; force_kill = Some(tokio::time::Instant::now() + FORCE_KILL); }
                     }
                     if status.is_some() { idle = Some(tokio::time::Instant::now() + EXIT_IDLE); }
                 }
@@ -171,16 +174,22 @@ async fn wait_cancel(token: Option<&CancellationToken>) {
     }
 }
 
-fn terminate(child: &mut tokio::process::Child) {
+fn terminate(child: &mut tokio::process::Child, interrupt: bool) {
     #[cfg(unix)]
     if let Some(id) = child.id() {
         // Signal only the immediate process, as Pi's extension exec does.
+        let signal = if interrupt {
+            libc::SIGINT
+        } else {
+            libc::SIGTERM
+        };
         unsafe {
-            libc::kill(id as i32, libc::SIGTERM);
+            libc::kill(id as i32, signal);
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = interrupt;
         let _ = child.start_kill();
     }
 }
