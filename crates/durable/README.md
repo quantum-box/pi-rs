@@ -18,6 +18,9 @@ Naming `--model` (or `--provider`) when resuming switches the conversation to it
 and saves the choice; in the terminal interface `/model provider/id` does the
 same. `--thinking` applies to the run it is given on.
 
+In the terminal interface, `/new` starts a conversation with the current model,
+`/resume` returns to the saved list and `/name` names the conversation for it.
+
 `-c` (`--continue`) resumes the conversation used last in the current
 directory, or starts one. `-r` (`--resume`) lists the saved conversations with
 their model and first prompt and asks which to resume.
@@ -29,6 +32,14 @@ them your settings decide. That includes API keys and sign-ins saved by
 `pi` executable beside it, one short-lived process per model request
 (`pi --internal-model-bridge`), so token refresh and provider behaviour stay
 the same as in `pi`. Credentials never enter the durable database.
+
+Prompt templates (`/name args`), skills (`/skill:name`) and, on the command
+line, `@file` work as in `pi`. Without `--db`, `pi` also composes the system
+prompt, with its tool list, context files, `SYSTEM.md` settings and skill list.
+
+Without `--db`, the MCP servers configured for `pi` are connected and their
+tools are offered directly; a server that fails to start is skipped with a
+warning, and `--no-mcp` connects none. An interrupted MCP call is not repeated.
 
 Without `--db`, each conversation is one SQLite file named by its ID under
 `durable/--<current directory>--/` in the agent directory, and `read`, `write`,
@@ -59,9 +70,7 @@ in `pi`. Running again with the same `--session-id` and `--request-id` reuses
 the saved result. `AGENTS.md` and `CLAUDE.md` are read from the agent directory
 and from the workspace (or the current directory) and its parents;
 `--no-context-files` turns that off. The prompt is saved with the conversation
-and rebuilt only when a later run passes a prompt option. Without `--db` and
-`--system-prompt`, the prompt starts with `pi`'s own opening line and the
-working directory. `--max-output-tokens` defaults to what `pi` would send for
+and rebuilt only when a later run passes a prompt option. `--max-output-tokens` defaults to what `pi` would send for
 the model, or 4096 with `--endpoint`. `--max-turns` limits a run; by default there is no limit.
 
 `--json` prints `conversation`, `progress` and `result` objects, and the

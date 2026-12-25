@@ -3521,27 +3521,53 @@ fn choose_durable_conversation(
     else {
         return Ok(());
     };
-    let chosen = std::process::Command::new(companion)
-        .args(&*arguments)
-        .arg("--print-selected-conversation")
-        .stdin(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .output()?;
-    if !chosen.status.success() {
-        return Err(std::io::Error::other("no conversation was resumed"));
-    }
-    let id = String::from_utf8_lossy(&chosen.stdout).trim().to_owned();
+    let id = interactive::pick_durable_conversation(companion, arguments)
+        .map_err(std::io::Error::other)?
+        .ok_or_else(|| std::io::Error::other("no conversation was resumed"))?;
     arguments.splice(index..=index, ["--conversation".into(), id.into()]);
     Ok(())
 }
 
-/// Serve the one request on stdin with the model these flags and settings select.
+/// Serve the one request on stdin with what these flags and settings select.
 async fn serve_model_bridge(mut args: Cli) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
     let mut line = String::new();
     tokio::io::BufReader::new(tokio::io::stdin())
         .read_line(&mut line)
         .await?;
+    use pi_rs_workbench::model_bridge::{self, Request};
+    let mut output = tokio::io::stdout();
+    let request = match serde_json::from_str(&line)? {
+        Request::Prompt { tools } => {
+            let text = resources::Resources::load(&args).map(|loaded| {
+                let (preamble, sections) = loaded.system_prompt_sections(
+                    DEFAULT_SYSTEM_PROMPT,
+                    &tools,
+                    &args.workspace,
+                );
+                pi_rs::Registry::default().compose_system_prompt(preamble, sections)
+            });
+            return model_bridge::answer(text, &mut output).await;
+        }
+        Request::Input { parts } => {
+            let text = resources::Resources::load(&args).and_then(|loaded| {
+                let (text, images) = attachments::expand(&parts, &args.workspace, false, None)?;
+                if !images.is_empty() {
+                    return Err(Error::Config(
+                        "@ images are not supported with --durable; ask it to read the file".into(),
+                    ));
+                }
+                Ok(loaded.expand(&text).unwrap_or(text))
+            });
+            return model_bridge::answer(text, &mut output).await;
+        }
+        Request::McpServers => {
+            let text = mcp_config::configurations(&args)
+                .and_then(|servers| Ok(serde_json::to_string(&servers)?));
+            return model_bridge::answer(text, &mut output).await;
+        }
+        request => request,
+    };
     args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
         .await;
     thinking::adjust(&mut args);
@@ -3552,7 +3578,7 @@ async fn serve_model_bridge(mut args: Cli) -> Result<()> {
         context_window: args.effective_context_window(),
         max_output_tokens: args.effective_max_output_tokens(),
     };
-    pi_rs_workbench::model_bridge::serve(&model, info, &line, &mut tokio::io::stdout()).await
+    model_bridge::serve(&model, info, request, &mut output).await
 }
 
 fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
