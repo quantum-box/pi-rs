@@ -15,6 +15,8 @@ read -r line
 printf '%s\n' "$* $line" >> "$(dirname "$0")/requests"
 case "$line" in
   *'"op":"info"'*) echo '{"type":"info","provider":"fake","model":"fake-1","contextWindow":100000,"maxOutputTokens":1234}' ;;
+  *'"op":"prompt"'*) echo '{"type":"prepared","text":"composed by pi"}' ;;
+  *'"op":"input"'*) echo '{"type":"prepared","text":"expanded by pi"}' ;;
   *) echo 'not a reply'
      echo '{"type":"text","text":"hello from pi"}'
      echo '{"type":"complete","calls":[],"usage":null}' ;;
@@ -93,7 +95,15 @@ fn a_prompt_alone_starts_a_saved_conversation_with_coding_tools() {
     assert!(requests.contains(r#""model":"fake-1""#), "{requests}");
     assert!(requests.contains(r#""max_output_tokens":1234"#));
     assert!(requests.contains(r#""name":"bash""#));
-    assert!(requests.contains("Current working directory: "));
+    // pi composes the system prompt, reading context files itself.
+    assert!(requests.contains(r#""content":"composed by pi""#));
+    assert!(
+        requests
+            .lines()
+            .any(|line| line.contains(r#""op":"prompt""#)
+                && line.contains("--workspace")
+                && !line.contains("--no-context-files"))
+    );
     assert!(!requests.contains("--thinking"));
 
     // The ID is enough to continue: provider and model are saved.
@@ -221,6 +231,7 @@ while [ $# -gt 0 ]; do
 done
 case "$line" in
   *'"op":"info"'*) printf '{"type":"info","provider":"%s","model":"%s","contextWindow":100000,"maxOutputTokens":100}\n' "$provider" "$model" ;;
+  *'"op":"prompt"'*) echo '{"type":"prepared","text":"composed by pi"}' ;;
   *) printf '{"type":"text","text":"%s/%s"}\n' "$provider" "$model"
      echo '{"type":"complete","calls":[],"usage":null}' ;;
 esac
@@ -275,4 +286,23 @@ esac
     assert_eq!(reply("2")["data"]["model"]["id"], "third");
     let after = fixture.run(&["--conversation", &id, "hi"]);
     assert_eq!(text(&after.stdout), "fake/third\n");
+}
+
+#[test]
+fn files_and_commands_are_prepared_by_pi() {
+    let fixture = Fixture::new(HOST);
+    let output = fixture.run(&["@notes.md", "summarize"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let requests = fixture.requests();
+    assert!(requests.contains(r#""op":"input","parts":["@notes.md","summarize"]"#));
+    assert!(
+        requests.contains(r#""content":"expanded by pi""#),
+        "{requests}"
+    );
+
+    let plain = Fixture::new(HOST);
+    assert!(plain.run(&["just", "words"]).status.success());
+    let requests = plain.requests();
+    assert!(!requests.contains(r#""op":"input""#));
+    assert!(requests.contains(r#""content":"just words""#), "{requests}");
 }
