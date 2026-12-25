@@ -3563,6 +3563,7 @@ impl<'agent> Agent<'agent> {
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
+                    ui: None,
                 }),
             }),
         };
@@ -6343,6 +6344,7 @@ impl<'agent> Agent<'agent> {
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
+                    ui: None,
                 }),
             };
             let result = {
@@ -6448,6 +6450,7 @@ impl<'agent> Agent<'agent> {
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: false,
+                    ui: None,
                 }),
             };
             let result = {
@@ -7773,6 +7776,7 @@ impl<'agent> Agent<'agent> {
                 classifier: self.registry.classifier.clone(),
                 sender: sender.clone(),
                 idle: false,
+                ui: None,
             });
             let result_host = callback_root_host(
                 None,
@@ -8583,6 +8587,7 @@ impl<'agent> Agent<'agent> {
                     classifier: self.registry.classifier.clone(),
                     sender,
                     idle: true,
+                    ui: None,
                 });
                 let result = {
                     let future = platform_time::timeout_at(
@@ -9432,6 +9437,7 @@ impl<'agent> Agent<'agent> {
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
+                ui: None,
             });
             let result = serve_compaction_hook(
                 session,
@@ -9881,6 +9887,7 @@ impl<'agent> Agent<'agent> {
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
+                ui: None,
             });
             let result = serve_compaction_hook(
                 session,
@@ -9959,6 +9966,7 @@ impl<'agent> Agent<'agent> {
                 classifier: self.registry.classifier.clone(),
                 sender,
                 idle,
+                ui: None,
             });
             let result = serve_compaction_hook(
                 session,
@@ -12075,9 +12083,40 @@ pub(crate) struct LifecycleMessageHost {
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) idle: bool,
     pub(crate) sender: CallbackMessageSender,
+    /// Dialogs for hooks that run during a turn, such as `tool_call`.
+    pub(crate) ui: Option<Arc<dyn crate::ExtensionUi>>,
 }
 #[async_trait::async_trait]
 impl ToolHost for LifecycleMessageHost {
+    fn has_ui(&self) -> bool {
+        self.ui.is_some()
+            && !self
+                .usage_scope
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    async fn ui(&self, request: crate::UiRequest) -> crate::ExtensionResult<crate::UiResponse> {
+        request.validate()?;
+        let ui = self
+            .ui
+            .as_ref()
+            .ok_or("interactive extension UI is unavailable")?;
+        let cancellation = self.usage_scope.clone().unwrap_or_default();
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err("extension UI cancelled".into()),
+            result = ui.request(request.clone(), cancellation.clone()) => {
+                let response = result?;
+                if request.accepts_response(&response) {
+                    Ok(response)
+                } else {
+                    Err("invalid extension UI response".into())
+                }
+            }
+        }
+    }
+
     async fn classify(
         &self,
         request: &crate::ClassifierRequest,

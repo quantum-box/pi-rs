@@ -3336,6 +3336,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-rs-extension-pack"
+version = "0.1.1"
+dependencies = [
+ "async-trait",
+ "pi-rs-core",
+ "regex",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "pi-rs-extensions"
 version = "0.1.1"
 dependencies = [
@@ -3554,6 +3566,7 @@ dependencies = [
  "oauth2",
  "palette",
  "pi-rs",
+ "pi-rs-extension-pack",
  "pi-rs-extensions",
  "pi-rs-file-url",
  "pi-rs-fixture-tools",

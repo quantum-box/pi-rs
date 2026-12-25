@@ -2468,6 +2468,7 @@ impl SessionControl {
                 sender,
                 idle: true,
                 classifier: hooks.classifier.clone(),
+                ui: None,
             }),
             owner_id: self.owner.id,
         });
@@ -2625,6 +2626,7 @@ impl SessionControl {
                 sender,
                 idle: true,
                 classifier,
+                ui: None,
             }),
             owner_id: self.owner.id,
         });
@@ -2688,6 +2690,7 @@ impl SessionControl {
                 sender,
                 idle: true,
                 classifier: registry.classifier.clone(),
+                ui: None,
             }),
             owner_id: self.owner.id,
         });
@@ -7593,6 +7596,7 @@ async fn prepare_idle_input_with_host(
         sender,
         idle: true,
         classifier: registry.classifier.clone(),
+        ui: None,
     });
     if let Some(control) = control {
         let host: Arc<dyn crate::ToolHost> = Arc::new(OwnerBoundHost {
@@ -7919,6 +7923,7 @@ mod tests {
                 sender,
                 idle: true,
                 usage_scope: None,
+                ui: None,
             }),
         });
         let (children, mut requests) = mpsc::unbounded_channel();
@@ -19485,6 +19490,7 @@ mod tests {
                     sender,
                     idle: true,
                     classifier: None,
+                    ui: None,
                 }),
                 states: Default::default(),
                 cancellation: CancellationToken::new(),

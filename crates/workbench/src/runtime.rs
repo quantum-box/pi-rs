@@ -2951,6 +2951,9 @@ async fn load_configured_extensions(
             "builtin:mcp" | "builtin:codemode" | "builtin:tool-search" => {}
             "notes" => extensions.push(Arc::new(pi_rs_extensions::Notes)),
             "todo" => extensions.push(Arc::new(pi_rs_extensions::TodoList)),
+            name if pi_rs_extension_pack::contains(name) => {
+                extensions.extend(pi_rs_extension_pack::load(name));
+            }
             name if name.starts_with("builtin:") => {
                 return Err(pi_rs::Error::Config(format!(
                     "unsupported native built-in extension {name}"

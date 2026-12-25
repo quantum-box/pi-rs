@@ -1,0 +1,18 @@
+[package]
+name = "pi-rs-extension-pack"
+version = "0.1.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "Rust ports of Pi's example extensions, selected by name"
+
+[dependencies]
+async-trait = "0.1"
+pi-rs-core = { path = "../core", version = "0.1.1" }
+regex = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+uuid = "1"

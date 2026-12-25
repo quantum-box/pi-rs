@@ -4166,6 +4166,7 @@ impl Registry {
                         sender,
                         idle: true,
                         classifier: self.classifier.clone(),
+                        ui: None,
                     }),
                     entries: entry_sender,
                 });
@@ -4276,6 +4277,7 @@ impl Registry {
                     sender,
                     idle: true,
                     classifier: self.classifier.clone(),
+                    ui: None,
                 }),
                 entries: entry_sender,
             });
@@ -4544,6 +4546,7 @@ impl Registry {
                 classifier: self.classifier.clone(),
                 idle: true,
                 sender,
+                ui: None,
             }),
             entries,
         });

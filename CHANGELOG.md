@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Added `permission-gate` and `protected-paths`, ports of pi's example extensions, selected with `--extension <name>`. Native extension hooks that run before a tool call can now open dialogs in the terminal and RPC.
 - Made collapsed tool output smaller, matching pi: `read` hides file contents, `bash` shows the last 5 screen rows and `!` commands the last 20. `grep` shows 15 lines, `find` and `ls` 20. Press Ctrl+O to expand.
 - Fixed stderr logs from stdio MCP servers appearing as `Error ›` lines in the transcript. When a server fails to connect, the end of its stderr is written to `mcp.log`.
 - Fixed RPC `prompt` rejecting an extension command with `cannot prepare model image` when an attached image could not be decoded and the selected model resizes images. Commands are now matched before images are prepared.

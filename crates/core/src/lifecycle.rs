@@ -850,6 +850,7 @@ async fn notify_session_callback(
         sender,
         idle,
         classifier: registry.classifier.clone(),
+        ui: None,
     });
     let mut errors = Vec::new();
     let mut host_error = None;
@@ -1034,6 +1035,7 @@ async fn notify_entry_hooks(
                     classifier: registry.classifier.clone(),
                     sender,
                     idle: true,
+                    ui: None,
                 }),
                 EntryScope::Worker { interactive, .. } => std::sync::Arc::new(LifecycleUiHost {
                     extension: std::sync::Arc::downgrade(extension),
