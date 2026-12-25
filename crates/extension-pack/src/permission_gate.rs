@@ -6,7 +6,7 @@ use pi_rs_core::{
     Decision, Extension, ExtensionResult, ExtensionState, ToolContext, ToolHost, UiRequest,
     UiResponse,
 };
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 use serde_json::Value;
 
 /// The dialog stays readable and below the UI request limit.
@@ -14,6 +14,8 @@ const MAX_SHOWN_CHARS: usize = 4000;
 
 pub struct PermissionGate {
     dangerous: RegexSet,
+    /// PowerShell's recursive delete, under its aliases too.
+    powershell: Regex,
 }
 
 impl Default for PermissionGate {
@@ -25,16 +27,24 @@ impl Default for PermissionGate {
                 r"(?i)\b(chmod|chown)\b.*777",
             ])
             .expect("static patterns"),
+            powershell: Regex::new(
+                r"(?i)\b(Remove-Item|ri|rm|rmdir|rd|del|erase)\b[^\n|;]*\s-r(e(c(u(r(se?)?)?)?)?)?\b",
+            )
+            .expect("static pattern"),
         }
     }
 }
 
 impl PermissionGate {
     fn dangerous_command<'a>(&self, tool: &str, args: &'a Value) -> Option<&'a str> {
-        (tool == "bash")
+        // `powershell` is pi-rs's default shell tool on Windows.
+        matches!(tool, "bash" | "powershell")
             .then(|| args["command"].as_str())
             .flatten()
-            .filter(|command| self.dangerous.is_match(command))
+            .filter(|command| {
+                self.dangerous.is_match(command)
+                    || (tool == "powershell" && self.powershell.is_match(command))
+            })
     }
 }
 
@@ -104,7 +114,9 @@ impl Extension for PermissionGate {
             .await?;
         Ok(match response {
             UiResponse::Text(choice) if choice == "Yes" => Decision::Allow,
-            _ => Decision::Deny("Blocked by user".into()),
+            UiResponse::Text(_) => Decision::Deny("Blocked by user".into()),
+            // A host that cannot show the dialog cancels it.
+            _ => Decision::Deny("Dangerous command blocked (not confirmed)".into()),
         })
     }
 }
@@ -170,9 +182,31 @@ mod tests {
         assert!(matches!(&requests[..],
             [UiRequest::Select { title, .. }] if title.contains("sudo true")));
 
-        for answer in [UiResponse::Text("No".into()), UiResponse::Cancelled] {
+        for (answer, reason) in [
+            (UiResponse::Text("No".into()), "Blocked by user"),
+            (
+                UiResponse::Cancelled,
+                "Dangerous command blocked (not confirmed)",
+            ),
+        ] {
             let (decision, _) = decide(Host::answering(answer), "bash", "sudo true").await;
-            assert_eq!(decision, Decision::Deny("Blocked by user".into()));
+            assert_eq!(decision, Decision::Deny(reason.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn powershell_recursive_deletes_are_dangerous_too() {
+        for command in [
+            "Remove-Item build -Recurse -Force",
+            "del build -r",
+            "rm -Recurse x",
+        ] {
+            let (decision, _) = decide(Host::headless(), "powershell", command).await;
+            assert_eq!(decision, no_ui(), "{command}");
+        }
+        for command in ["Remove-Item notes.txt", "Get-ChildItem -Recurse"] {
+            let (decision, _) = decide(Host::headless(), "powershell", command).await;
+            assert_eq!(decision, Decision::Allow, "{command}");
         }
     }
 

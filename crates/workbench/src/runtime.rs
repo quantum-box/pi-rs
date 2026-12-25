@@ -3574,6 +3574,8 @@ async fn configure_after(
         if let Some(endpoint) = args.fixtures.as_deref() {
             extensions.push(Arc::new(pi_rs_fixture_tools::Fixtures::new(endpoint)?));
         }
+        // The pack's checks vet the arguments as the other extensions left them.
+        extensions.sort_by_key(|extension| pi_rs_extension_pack::is_gate(extension.id()));
         // After other pre-tool hooks, so the user sees the final arguments.
         if args.acp_permissions || args.remote_approvals {
             extensions.push(Arc::new(super::acp::permission::Permissions));
