@@ -3508,6 +3508,33 @@ fn startup_ready(ready: &mut Option<tokio::sync::oneshot::Sender<()>>) {
     }
 }
 
+/// The terminal interface talks to its companion over pipes, so `--resume`
+/// asks which conversation before it starts.
+fn choose_durable_conversation(
+    companion: &std::path::Path,
+    arguments: &mut Vec<std::ffi::OsString>,
+) -> std::io::Result<()> {
+    let Some(index) = arguments
+        .iter()
+        .take_while(|argument| *argument != "--")
+        .position(|argument| argument == "--resume" || argument == "-r")
+    else {
+        return Ok(());
+    };
+    let chosen = std::process::Command::new(companion)
+        .args(&*arguments)
+        .arg("--print-selected-conversation")
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output()?;
+    if !chosen.status.success() {
+        return Err(std::io::Error::other("no conversation was resumed"));
+    }
+    let id = String::from_utf8_lossy(&chosen.stdout).trim().to_owned();
+    arguments.splice(index..=index, ["--conversation".into(), id.into()]);
+    Ok(())
+}
+
 /// Serve the one request on stdin with the model these flags and settings select.
 async fn serve_model_bridge(mut args: Cli) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
@@ -3542,6 +3569,7 @@ fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
         // The companion asks this executable for models, settings and credentials.
         arguments.splice(0..0, ["--model-host".into(), executable.clone().into_os_string()]);
         if tui && !help {
+            choose_durable_conversation(&companion, &mut arguments)?;
             return interactive::run_durable(&companion, &arguments)
                 .map(|()| 0)
                 .map_err(std::io::Error::other);
