@@ -2094,7 +2094,9 @@ impl Bedrock {
                 }
             }
             let reason=stop.ok_or_else(|| Error::RetryableModel("Bedrock stream ended before messageStop".into()))?;
-            if !open_tools.is_empty() || (!calls.is_empty() && reason != "tool_use") || (calls.is_empty() && reason == "tool_use") { Err(Error::Model("incomplete Bedrock tool response".into()))?; }
+            // The agent answers calls cut off by the output limit without running them.
+            let truncated = matches!(reason.as_str(), "max_tokens" | "model_context_window_exceeded");
+            if (!truncated && (!open_tools.is_empty() || (!calls.is_empty() && reason != "tool_use"))) || (calls.is_empty() && reason == "tool_use") { Err(Error::Model("incomplete Bedrock tool response".into()))?; }
             if reasoning.keys().any(|i| !stopped_blocks.contains(i)) { Err(Error::Model("incomplete Bedrock reasoning block".into()))?; }
             let reasoning_text: String = reasoning.values().map(|b| if b.redacted.is_empty() { b.text.as_str() } else { REDACTED_THINKING }).collect();
             let mut ordered = BTreeMap::new();
@@ -2104,7 +2106,7 @@ impl Bedrock {
                 let value=if block.redacted.is_empty() { serde_json::json!({"type":"reasoning", "text":block.text, "signature":block.signature}) } else { serde_json::json!({"type":"reasoning", "redacted":base64::engine::general_purpose::STANDARD.encode(&block.redacted)}) };
                 ordered.insert(*i,value);
             }
-            let replay=(!reasoning.is_empty() && reason != "max_tokens" && reason != "model_context_window_exceeded").then(|| Box::new(ProviderReplay { identity:ResolvedModelIdentity {provider:"amazon-bedrock".into(),model:requested_model.clone()},blocks:ordered.into_values().collect() }));
+            let replay=(!reasoning.is_empty() && !truncated).then(|| Box::new(ProviderReplay { identity:ResolvedModelIdentity {provider:"amazon-bedrock".into(),model:requested_model.clone()},blocks:ordered.into_values().collect() }));
             let finish_reason = match reason.as_str() { "end_turn" | "stop_sequence" => "stop", "tool_use" => "tool_calls", "max_tokens" | "model_context_window_exceeded" => "length", _ => unreachable!() };
             yield (ModelEvent::Metadata(ModelMetadata {finish_reason:Some(finish_reason.into()), cached_input_tokens:cache_read, cache_creation_input_tokens:cache_write, cache_write_1h_tokens:cache_write_1h, provider_api:Some(pi_rs_core::ModelApi::BedrockConverseStream), replay_identity:Some(ResolvedModelIdentity { provider:"amazon-bedrock".into(), model:requested_model }), reasoning:(!reasoning_text.is_empty()).then_some(reasoning_text), replay, ..Default::default()})).into();
             yield (ModelEvent::Complete { calls:calls.into_values().collect(), usage }).into();
