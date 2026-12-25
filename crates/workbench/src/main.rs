@@ -3561,6 +3561,11 @@ async fn serve_model_bridge(mut args: Cli) -> Result<()> {
             });
             return model_bridge::answer(text, &mut output).await;
         }
+        Request::McpServers => {
+            let text = mcp_config::configurations(&args)
+                .and_then(|servers| Ok(serde_json::to_string(&servers)?));
+            return model_bridge::answer(text, &mut output).await;
+        }
         request => request,
     };
     args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)

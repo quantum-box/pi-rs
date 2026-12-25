@@ -37,6 +37,10 @@ Prompt templates (`/name args`), skills (`/skill:name`) and, on the command
 line, `@file` work as in `pi`. Without `--db`, `pi` also composes the system
 prompt, with its tool list, context files, `SYSTEM.md` settings and skill list.
 
+Without `--db`, the MCP servers configured for `pi` are connected and their
+tools are offered directly; a server that fails to start is skipped with a
+warning, and `--no-mcp` connects none. An interrupted MCP call is not repeated.
+
 Without `--db`, each conversation is one SQLite file named by its ID under
 `durable/--<current directory>--/` in the agent directory, and `read`, `write`,
 `edit` and `bash` are enabled in the current directory, as in `pi`.

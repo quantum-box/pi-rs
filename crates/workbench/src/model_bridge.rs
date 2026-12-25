@@ -36,6 +36,8 @@ pub enum Request {
     Input {
         parts: Vec<String>,
     },
+    /// The configured MCP servers, as a JSON object of name to configuration.
+    McpServers,
     Stream {
         /// Request and session identities, which some providers use for caching.
         #[serde(default)]
@@ -102,7 +104,7 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<(
     Ok(())
 }
 
-/// Answer a `prompt` or `input` request.
+/// Answer a `prompt`, `input` or `mcpServers` request.
 pub async fn answer(text: Result<String>, output: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
     let reply = match text {
         Ok(text) => Reply::Prepared { text },
@@ -132,7 +134,7 @@ pub async fn serve(
             request.model = info.model;
             (identity, request)
         }
-        Request::Prompt { .. } | Request::Input { .. } => {
+        Request::Prompt { .. } | Request::Input { .. } | Request::McpServers => {
             return Err(Error::Config("request needs no model".into()));
         }
     };
@@ -267,7 +269,7 @@ impl BridgeModel {
         self
     }
 
-    /// Ask for a `prompt` or `input` answer. `extra` holds more `pi` flags
+    /// Ask for a `prompt`, `input` or `mcpServers` answer. `extra` holds more `pi` flags
     /// for this request.
     pub async fn prepare(&self, request: &Request, extra: &[OsString]) -> Result<String> {
         let mut server = self.start(request, extra).await?;

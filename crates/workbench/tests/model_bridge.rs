@@ -49,6 +49,11 @@ fn prompts_files_and_commands_are_prepared_like_pi() {
     .unwrap();
     std::fs::write(home.path().join("AGENTS.md"), "fixture project rule\n").unwrap();
     std::fs::write(home.path().join("note.txt"), "attached words\n").unwrap();
+    std::fs::write(
+        home.path().join("mcp.json"),
+        r#"{"mcpServers":{"fixture":{"command":"fixture-server"}}}"#,
+    )
+    .unwrap();
     // Preparing needs no model request, so nothing listens here.
     let endpoint = "http://127.0.0.1:1/v1/chat/completions";
     let text = |request: Value| {
@@ -65,6 +70,8 @@ fn prompts_files_and_commands_are_prepared_like_pi() {
     let attached = text(json!({"op":"input","parts":["@note.txt","summarize"]}));
     assert!(attached.contains("attached words"), "{attached}");
     assert!(attached.ends_with("summarize"), "{attached}");
+    let servers: Value = serde_json::from_str(&text(json!({"op":"mcpServers"}))).unwrap();
+    assert_eq!(servers["fixture"]["command"], "fixture-server", "{servers}");
 }
 
 #[test]

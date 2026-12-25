@@ -16,6 +16,7 @@ printf '%s\n' "$* $line" >> "$(dirname "$0")/requests"
 case "$line" in
   *'"op":"info"'*) echo '{"type":"info","provider":"fake","model":"fake-1","contextWindow":100000,"maxOutputTokens":1234}' ;;
   *'"op":"prompt"'*) echo '{"type":"prepared","text":"composed by pi"}' ;;
+  *'"op":"mcpServers"'*) cat "$(dirname "$0")/mcp" 2>/dev/null || echo '{"type":"prepared","text":"{}"}' ;;
   *'"op":"input"'*) echo '{"type":"prepared","text":"expanded by pi"}' ;;
   *) echo 'not a reply'
      echo '{"type":"text","text":"hello from pi"}'
@@ -232,6 +233,7 @@ done
 case "$line" in
   *'"op":"info"'*) printf '{"type":"info","provider":"%s","model":"%s","contextWindow":100000,"maxOutputTokens":100}\n' "$provider" "$model" ;;
   *'"op":"prompt"'*) echo '{"type":"prepared","text":"composed by pi"}' ;;
+  *'"op":"mcpServers"'*) cat "$(dirname "$0")/mcp" 2>/dev/null || echo '{"type":"prepared","text":"{}"}' ;;
   *) printf '{"type":"text","text":"%s/%s"}\n' "$provider" "$model"
      echo '{"type":"complete","calls":[],"usage":null}' ;;
 esac
@@ -305,4 +307,54 @@ fn files_and_commands_are_prepared_by_pi() {
     let requests = plain.requests();
     assert!(!requests.contains(r#""op":"input""#));
     assert!(requests.contains(r#""content":"just words""#), "{requests}");
+}
+
+/// A stdio MCP server with one tool.
+const SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    if method == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "serverInfo": {"name": "fixture", "version": "1"}, "capabilities": {"tools": {}}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "lookup", "description": "Look it up",
+                             "inputSchema": {"type": "object"}}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"#;
+
+#[test]
+fn configured_mcp_servers_add_their_tools() {
+    let fixture = Fixture::new(HOST);
+    let server = fixture.root.path().join("server.py");
+    fs::write(&server, SERVER).unwrap();
+    let servers = serde_json::json!({
+        "fixture": {"command": "python3", "args": [server]},
+        "off": {"command": "false", "enabled": false},
+        "broken": {"command": "/nonexistent-mcp-server"},
+    });
+    let reply = serde_json::json!({"type": "prepared", "text": servers.to_string()});
+    fs::write(fixture.root.path().join("mcp"), format!("{reply}\n")).unwrap();
+
+    let output = fixture.run(&["hi"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let warnings = text(&output.stderr);
+    assert!(warnings.contains("MCP server broken"), "{warnings}");
+    assert!(!warnings.contains("MCP server off"), "{warnings}");
+    assert!(
+        fixture
+            .requests()
+            .contains(r#""name":"mcp__fixture__lookup""#),
+        "{}",
+        fixture.requests()
+    );
+
+    let without = fixture.run(&["--no-mcp", "hi"]);
+    assert!(without.status.success());
+    assert!(!text(&without.stderr).contains("MCP server"));
 }
