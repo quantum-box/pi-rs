@@ -3528,13 +3528,41 @@ fn choose_durable_conversation(
     Ok(())
 }
 
-/// Serve the one request on stdin with the model these flags and settings select.
+/// Serve the one request on stdin with what these flags and settings select.
 async fn serve_model_bridge(mut args: Cli) -> Result<()> {
     use tokio::io::AsyncBufReadExt;
     let mut line = String::new();
     tokio::io::BufReader::new(tokio::io::stdin())
         .read_line(&mut line)
         .await?;
+    use pi_rs_workbench::model_bridge::{self, Request};
+    let mut output = tokio::io::stdout();
+    let request = match serde_json::from_str(&line)? {
+        Request::Prompt { tools } => {
+            let text = resources::Resources::load(&args).map(|loaded| {
+                let (preamble, sections) = loaded.system_prompt_sections(
+                    DEFAULT_SYSTEM_PROMPT,
+                    &tools,
+                    &args.workspace,
+                );
+                pi_rs::Registry::default().compose_system_prompt(preamble, sections)
+            });
+            return model_bridge::answer(text, &mut output).await;
+        }
+        Request::Input { parts } => {
+            let text = resources::Resources::load(&args).and_then(|loaded| {
+                let (text, images) = attachments::expand(&parts, &args.workspace, false, None)?;
+                if !images.is_empty() {
+                    return Err(Error::Config(
+                        "@ images are not supported with --durable; ask it to read the file".into(),
+                    ));
+                }
+                Ok(loaded.expand(&text).unwrap_or(text))
+            });
+            return model_bridge::answer(text, &mut output).await;
+        }
+        request => request,
+    };
     args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
         .await;
     thinking::adjust(&mut args);
@@ -3545,7 +3573,7 @@ async fn serve_model_bridge(mut args: Cli) -> Result<()> {
         context_window: args.effective_context_window(),
         max_output_tokens: args.effective_max_output_tokens(),
     };
-    pi_rs_workbench::model_bridge::serve(&model, info, &line, &mut tokio::io::stdout()).await
+    model_bridge::serve(&model, info, request, &mut output).await
 }
 
 fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {

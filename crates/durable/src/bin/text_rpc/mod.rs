@@ -641,6 +641,21 @@ async fn run_with_input(
                         output(&response(&request, result))?;
                         None
                     }
+                    Some(Ok(mut request)) if matches!(request["type"].as_str(), Some("prompt" | "steer" | "follow_up"))
+                        && request["durableExpanded"] != true
+                        && request["message"].as_str().is_some_and(|text| text.starts_with('/')) => {
+                        match expand(model, &request).await {
+                            Ok(text) => {
+                                request["message"] = json!(text);
+                                // An unknown command comes back unchanged.
+                                request["durableExpanded"] = json!(true);
+                                // Handled like any other request on the next turn.
+                                queued.push_front(Ok(request));
+                            }
+                            Err(error) => output(&response(&request, Err(error)))?,
+                        }
+                        None
+                    }
                     Some(Ok(request)) if request["type"] == "navigate_entry" && request["summarize"] == true => {
                         match start_summary(scheduler, model, id, watching, &request) {
                             Ok(pending) => summary = Some(pending),
@@ -995,6 +1010,20 @@ fn validate_request(request: Result<Value, String>) -> Result<Value, String> {
             Err("RPC request must be an object".into())
         }
     })
+}
+
+/// A skill or template command as `pi` would send it.
+async fn expand(model: &RoutedModel, request: &Value) -> Result<String, String> {
+    let text = request["message"].as_str().unwrap_or_default();
+    let Some(pi) = model.target().pi else {
+        return Ok(text.to_owned());
+    };
+    let request = pi_rs_workbench::model_bridge::Request::Input {
+        parts: vec![text.to_owned()],
+    };
+    pi.prepare(&request, &[])
+        .await
+        .map_err(|error| error.to_string())
 }
 
 fn model_value(model: &str, route: &Route) -> Value {
@@ -3937,6 +3966,7 @@ mod compaction_publication_tests {
                 route: crate::TEST_ROUTE,
                 client,
                 suffix: String::new(),
+                pi: None,
             }),
             host: None,
             has_coding_tools: false,
@@ -4896,6 +4926,7 @@ mod occurrence_tests {
                 route: crate::TEST_ROUTE,
                 client: Arc::new(BranchSummaryFixtureModel),
                 suffix: String::new(),
+                pi: None,
             }),
             host: None,
             has_coding_tools: false,

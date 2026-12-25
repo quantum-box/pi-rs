@@ -1,9 +1,10 @@
-//! Model requests over stdio, one process per request.
+//! `pi`'s models and resources over stdio, one process per request.
 //!
 //! A companion such as `pi-rs-durable` runs `pi --internal-model-bridge` so it
-//! can use every provider, credential and setting of `pi` without linking the
-//! CLI. The companion writes one request line, reads reply lines until
-//! `complete`, `info` or `error`, and kills the process to cancel.
+//! can use every provider, credential, setting, skill and prompt template of
+//! `pi` without linking the CLI. The companion writes one request line, reads
+//! reply lines until `complete`, `info`, `prepared` or `error`, and kills the
+//! process to cancel.
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -11,7 +12,7 @@ use std::time::Duration;
 
 use pi_rs::{
     Error, Model, ModelEvent, ModelMetadata, ModelRequest, ModelStream, Result, ToolCall,
-    ToolCallDelta, Usage,
+    ToolCallDelta, ToolSpec, Usage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -26,6 +27,15 @@ const STDERR_LIMIT: u64 = 8 * 1024;
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Request {
     Info,
+    /// The system prompt `pi` would send with these tools.
+    Prompt {
+        tools: Vec<ToolSpec>,
+    },
+    /// The message `pi` would send for this command line: `@file` parts are
+    /// read, and skill and prompt template commands are expanded.
+    Input {
+        parts: Vec<String>,
+    },
     Stream {
         /// Request and session identities, which some providers use for caching.
         #[serde(default)]
@@ -48,6 +58,9 @@ pub struct Info {
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Reply {
     Info(Info),
+    Prepared {
+        text: String,
+    },
     Text {
         text: String,
     },
@@ -89,15 +102,24 @@ async fn send(output: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<(
     Ok(())
 }
 
-/// Answer one request line with `model`, which `info` describes.
+/// Answer a `prompt` or `input` request.
+pub async fn answer(text: Result<String>, output: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    let reply = match text {
+        Ok(text) => Reply::Prepared { text },
+        Err(error) => Reply::failure(&error),
+    };
+    send(output, &reply).await
+}
+
+/// Answer an `info` or `stream` request with `model`, which `info` describes.
 pub async fn serve(
     model: &dyn Model,
     mut info: Info,
-    line: &str,
+    request: Request,
     output: &mut (impl AsyncWrite + Unpin),
 ) -> Result<()> {
     use futures_util::StreamExt;
-    let request = match serde_json::from_str::<Request>(line)? {
+    let request = match request {
         Request::Info => {
             info.context_window = model
                 .context_window(&info.model)
@@ -109,6 +131,9 @@ pub async fn serve(
             let mut request = *request;
             request.model = info.model;
             (identity, request)
+        }
+        Request::Prompt { .. } | Request::Input { .. } => {
+            return Err(Error::Config("request needs no model".into()));
         }
     };
     let (identity, request) = request;
@@ -193,10 +218,14 @@ impl BridgeModel {
         }
     }
 
-    async fn start(&self, request: &Request) -> Result<Server> {
+    async fn start(&self, request: &Request, extra: &[OsString]) -> Result<Server> {
+        // Only the system prompt reads AGENTS.md and CLAUDE.md.
+        let context = matches!(request, Request::Prompt { .. });
         let mut child = Command::new(&self.program)
             .args(&self.arguments)
-            .args([FLAG, "--no-session", "--no-tools", "--no-context-files"])
+            .args(extra)
+            .args([FLAG, "--no-session", "--no-tools"])
+            .args((!context).then_some("--no-context-files"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -238,9 +267,23 @@ impl BridgeModel {
         self
     }
 
+    /// Ask for a `prompt` or `input` answer. `extra` holds more `pi` flags
+    /// for this request.
+    pub async fn prepare(&self, request: &Request, extra: &[OsString]) -> Result<String> {
+        let mut server = self.start(request, extra).await?;
+        match server.next().await? {
+            Some(Reply::Prepared { text }) => {
+                server.finish().await;
+                Ok(text)
+            }
+            Some(Reply::Error { message, .. }) => Err(Error::Config(message)),
+            _ => Err(Error::Config(server.diagnostic().await)),
+        }
+    }
+
     /// Ask what the arguments resolve to.
     pub async fn info(&self) -> Result<Info> {
-        let mut server = self.start(&Request::Info).await?;
+        let mut server = self.start(&Request::Info, &[]).await?;
         match server.next().await? {
             Some(Reply::Info(info)) => {
                 server.finish().await;
@@ -278,12 +321,11 @@ impl BridgeModel {
         identity: Option<(Uuid, Uuid)>,
         request: ModelRequest,
     ) -> Result<ModelStream> {
-        let server = self
-            .start(&Request::Stream {
-                identity,
-                request: Box::new(request),
-            })
-            .await?;
+        let request = Request::Stream {
+            identity,
+            request: Box::new(request),
+        };
+        let server = self.start(&request, &[]).await?;
         Ok(Box::pin(futures_util::stream::try_unfold(
             Some(server),
             |server| async move {
@@ -304,7 +346,7 @@ impl BridgeModel {
                         message,
                     }) => return Err(Error::RetryableModel(message)),
                     Some(Reply::Error { message, .. }) => return Err(Error::Model(message)),
-                    Some(Reply::Info(_)) => {
+                    Some(Reply::Info(_) | Reply::Prepared { .. }) => {
                         return Err(Error::Model("unexpected model process reply".into()));
                     }
                     None => return Err(Error::Model(server.diagnostic().await)),

@@ -23,7 +23,6 @@ fn bridge(home: &std::path::Path, endpoint: &str, request: &Value) -> Vec<Value>
             "--internal-model-bridge",
             "--no-session",
             "--no-tools",
-            "--no-context-files",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -37,6 +36,35 @@ fn bridge(home: &std::path::Path, endpoint: &str, request: &Value) -> Vec<Value>
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+#[test]
+fn prompts_files_and_commands_are_prepared_like_pi() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("prompts")).unwrap();
+    std::fs::write(
+        home.path().join("prompts/review.md"),
+        "Please review $1 carefully.\n",
+    )
+    .unwrap();
+    std::fs::write(home.path().join("AGENTS.md"), "fixture project rule\n").unwrap();
+    std::fs::write(home.path().join("note.txt"), "attached words\n").unwrap();
+    // Preparing needs no model request, so nothing listens here.
+    let endpoint = "http://127.0.0.1:1/v1/chat/completions";
+    let text = |request: Value| {
+        let replies = bridge(home.path(), endpoint, &request);
+        assert_eq!(replies[0]["type"], "prepared", "{replies:?}");
+        replies[0]["text"].as_str().unwrap().to_owned()
+    };
+
+    let prompt = text(json!({"op":"prompt","tools":[
+        {"name":"read","description":"Read a file","parameters":{}}]}));
+    assert!(prompt.contains("- read: Read a file"), "{prompt}");
+    let expanded = text(json!({"op":"input","parts":["/review main.rs"]}));
+    assert_eq!(expanded.trim(), "Please review main.rs carefully.");
+    let attached = text(json!({"op":"input","parts":["@note.txt","summarize"]}));
+    assert!(attached.contains("attached words"), "{attached}");
+    assert!(attached.ends_with("summarize"), "{attached}");
 }
 
 #[test]

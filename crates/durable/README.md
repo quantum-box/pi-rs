@@ -33,6 +33,10 @@ them your settings decide. That includes API keys and sign-ins saved by
 (`pi --internal-model-bridge`), so token refresh and provider behaviour stay
 the same as in `pi`. Credentials never enter the durable database.
 
+Prompt templates (`/name args`), skills (`/skill:name`) and, on the command
+line, `@file` work as in `pi`. Without `--db`, `pi` also composes the system
+prompt, with its tool list, context files, `SYSTEM.md` settings and skill list.
+
 Without `--db`, each conversation is one SQLite file named by its ID under
 `durable/--<current directory>--/` in the agent directory, and `read`, `write`,
 `edit` and `bash` are enabled in the current directory, as in `pi`.
@@ -62,9 +66,7 @@ in `pi`. Running again with the same `--session-id` and `--request-id` reuses
 the saved result. `AGENTS.md` and `CLAUDE.md` are read from the agent directory
 and from the workspace (or the current directory) and its parents;
 `--no-context-files` turns that off. The prompt is saved with the conversation
-and rebuilt only when a later run passes a prompt option. Without `--db` and
-`--system-prompt`, the prompt starts with `pi`'s own opening line and the
-working directory. `--max-output-tokens` defaults to what `pi` would send for
+and rebuilt only when a later run passes a prompt option. `--max-output-tokens` defaults to what `pi` would send for
 the model, or 4096 with `--endpoint`. `--max-turns` limits a run; by default there is no limit.
 
 `--json` prints `conversation`, `progress` and `result` objects, and the
