@@ -742,9 +742,7 @@ impl Conversation {
                         view.clear_streaming_markdown_cache();
                         view.streaming.clear();
                         self.set_session_identity(view, &event["data"]);
-                        if let Some(model) = event["data"]["model"]["id"].as_str() {
-                            args.model = model.to_owned();
-                        }
+                        adopt_model(args, &event["data"]["model"]);
                         // Start a new transcript after the already printed scrollback.
                         // A full redraw purges regular-mode scrollback.
                         view.regular.committed = 0;
@@ -854,9 +852,7 @@ impl Conversation {
                             "durableModelRetry"
                         };
                         view.durable_retry = RetryWindow::read(&event["data"][retry]);
-                        if let Some(model) = event["data"]["model"]["id"].as_str() {
-                            args.model = model.to_owned();
-                        }
+                        adopt_model(args, &event["data"]["model"]);
                         if let Some(session) = event["data"]["sessionId"].as_str() {
                             let changed = self.session_id.as_deref() != Some(session);
                             if changed {
@@ -3452,6 +3448,24 @@ fn poll_theme(watcher: &mut ThemeWatcher, theme: &mut Theme, view: &mut View) ->
             view.append(&format!("Theme reload: {error}"));
             true
         }
+    }
+}
+
+/// Show the model and provider the companion reports for the conversation.
+fn adopt_model(args: &mut Cli, model: &Value) {
+    if let Some(id) = model["id"].as_str() {
+        args.model = id.to_owned();
+    }
+    if let Some(id) = model["provider"].as_str()
+        && id != args.provider.id()
+    {
+        args.provider = args
+            .model_profiles
+            .provider(id)
+            .unwrap_or_else(|| Provider::Custom {
+                id: id.into(),
+                adapter: crate::providers::Adapter::OpenAiResponses,
+            });
     }
 }
 

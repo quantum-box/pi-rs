@@ -1,0 +1,170 @@
+//! `pi-rs-durable` without --db or --endpoint, asking a stand-in for `pi`.
+#![cfg(all(unix, feature = "text-cli"))]
+
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+/// Answers like `pi --internal-model-bridge` and logs every request.
+const HOST: &str = r#"#!/bin/sh
+read -r line
+printf '%s\n' "$* $line" >> "$(dirname "$0")/requests"
+case "$line" in
+  *'"op":"info"'*) echo '{"type":"info","provider":"fake","model":"fake-1","contextWindow":100000,"maxOutputTokens":1234}' ;;
+  *) echo 'not a reply'
+     echo '{"type":"text","text":"hello from pi"}'
+     echo '{"type":"complete","calls":[],"usage":null}' ;;
+esac
+"#;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    host: PathBuf,
+}
+
+impl Fixture {
+    fn new(script: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("work")).unwrap();
+        let host = root.path().join("pi");
+        fs::write(&host, script).unwrap();
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { root, host }
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_pi-rs-durable"))
+            .current_dir(self.root.path().join("work"))
+            .env("PI_RS_HOME", self.root.path().join("agent"))
+            .arg("--model-host")
+            .arg(&self.host)
+            .args(arguments)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn requests(&self) -> String {
+        fs::read_to_string(self.root.path().join("requests")).unwrap()
+    }
+
+    fn databases(&self) -> Vec<PathBuf> {
+        let Ok(directories) = fs::read_dir(self.root.path().join("agent/durable")) else {
+            return Vec::new();
+        };
+        directories
+            .flat_map(|directory| fs::read_dir(directory.unwrap().path()).unwrap())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|kind| kind == "sqlite"))
+            .collect()
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn conversation_id(output: &Output) -> String {
+    text(&output.stderr)
+        .lines()
+        .find_map(|line| line.strip_prefix("Conversation "))
+        .expect("conversation id")
+        .to_owned()
+}
+
+#[test]
+fn a_prompt_alone_starts_a_saved_conversation_with_coding_tools() {
+    let fixture = Fixture::new(HOST);
+    let first = fixture.run(&["hi"]);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    assert_eq!(text(&first.stdout), "hello from pi\n");
+
+    let id = conversation_id(&first);
+    let databases = fixture.databases();
+    assert_eq!(databases.len(), 1);
+    assert_eq!(databases[0].file_stem().unwrap(), id.as_str());
+    let requests = fixture.requests();
+    assert!(requests.contains("--internal-model-bridge --no-session"));
+    assert!(requests.contains("--provider fake --model fake-1"));
+    assert!(requests.contains(r#""model":"fake-1""#), "{requests}");
+    assert!(requests.contains(r#""max_output_tokens":1234"#));
+    assert!(requests.contains(r#""name":"bash""#));
+    assert!(requests.contains("Current working directory: "));
+    assert!(!requests.contains("--thinking"));
+
+    // The ID is enough to continue: provider and model are saved.
+    let second = fixture.run(&["--conversation", &id, "again"]);
+    assert!(second.status.success(), "{}", text(&second.stderr));
+    assert_eq!(conversation_id(&second), id);
+    assert_eq!(fixture.databases().len(), 1);
+    assert!(
+        fixture.requests().lines().any(
+            |line| line.starts_with("--provider fake --model fake-1") && line.contains("again")
+        )
+    );
+}
+
+#[test]
+fn flags_reach_pi_and_tools_can_be_turned_off() {
+    let fixture = Fixture::new(HOST);
+    let output = fixture.run(&[
+        "--provider",
+        "fake",
+        "--model",
+        "alias",
+        "--thinking",
+        "high",
+        "--no-tools",
+        "--session-id",
+        "notes",
+        "hi",
+    ]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let requests = fixture.requests();
+    assert!(requests.contains("--thinking high --provider fake --model alias"));
+    assert!(requests.contains(r#""tools":[]"#), "{requests}");
+
+    let again = fixture.run(&["--session-id", "notes", "--no-tools", "more"]);
+    assert!(again.status.success(), "{}", text(&again.stderr));
+    assert_eq!(conversation_id(&again), conversation_id(&output));
+}
+
+#[test]
+fn a_missing_conversation_and_a_failing_pi_say_why() {
+    let fixture = Fixture::new(HOST);
+    let missing = fixture.run(&[
+        "--conversation",
+        "00000000-0000-4000-8000-000000000000",
+        "hi",
+    ]);
+    assert!(!missing.status.success());
+    assert!(text(&missing.stderr).contains("no saved conversation"));
+    assert!(fixture.databases().is_empty());
+
+    let broken = Fixture::new("#!/bin/sh\necho 'Error: configuration: no API key' >&2\nexit 1\n");
+    let output = broken.run(&["hi"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("no API key"));
+    assert!(broken.databases().is_empty());
+}
+
+#[test]
+fn a_named_database_keeps_coding_tools_opt_in() {
+    let fixture = Fixture::new(HOST);
+    let database = fixture.root.path().join("named.sqlite");
+    let output = fixture.run(&["--db", path(&database), "hi"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(fixture.requests().contains(r#""tools":[]"#));
+    assert!(fixture.databases().is_empty());
+
+    let refused = fixture.run(&["--db", path(&database), "--tools", "read", "hi"]);
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("--tools needs --coding-tools"));
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
