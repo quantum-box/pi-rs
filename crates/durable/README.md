@@ -14,6 +14,10 @@ pi --durable -r --tui
 pi --durable --model ollama/qwen3 'Same question, local model'
 ```
 
+Naming `--model` (or `--provider`) when resuming switches the conversation to it
+and saves the choice; in the terminal interface `/model provider/id` does the
+same. `--thinking` applies to the run it is given on.
+
 `-c` (`--continue`) resumes the conversation used last in the current
 directory, or starts one. `-r` (`--resume`) lists the saved conversations with
 their model and first prompt and asks which to resume.

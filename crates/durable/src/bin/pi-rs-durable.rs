@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -21,7 +22,7 @@ use pi_rs_durable::{
     runtime::{Config, Conversation, Options, Scheduler, Status},
     worker_activity::WorkerKind,
 };
-use pi_rs_workbench::model_bridge::BridgeModel;
+use pi_rs_workbench::model_bridge::{BridgeModel, Info};
 use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
 use pi_rs_workbench::{coding::create_local_bash_operations, prompt_resources::ContextReadGrants};
 use serde_json::json;
@@ -94,13 +95,15 @@ struct Args {
     #[arg(long = "continue", short = 'c', conflicts_with_all = ["db", "conversation", "session_id", "resume"])]
     continue_latest: bool,
     /// Choose a saved conversation of this directory to resume.
-    #[arg(long, short = 'r', conflicts_with_all = ["db", "conversation", "session_id", "model"])]
+    #[arg(long, short = 'r', conflicts_with_all = ["db", "conversation", "session_id"])]
     resume: bool,
     /// Print the ID chosen by --resume and exit, for the terminal interface.
     #[arg(long, hide = true, requires = "resume")]
     print_selected_conversation: bool,
-    /// Model, as in `pi --model`. Defaults to the one in your settings.
-    #[arg(long, conflicts_with = "conversation")]
+    /// Model, as in `pi --model`. Defaults to the one in your settings, or the
+    /// saved one on resume. Without --endpoint, naming another switches a saved
+    /// conversation to it.
+    #[arg(long)]
     model: Option<String>,
     /// Thinking level, as in `pi --thinking`. Defaults to your settings.
     #[arg(long, conflicts_with = "endpoint")]
@@ -208,20 +211,100 @@ const TEST_ROUTE: Route = Route::Endpoint {
     key: String::new(),
 };
 
-struct RoutedModel {
+/// The selected route, client and saved-model suffix. --rpc can replace them
+/// while the conversation is idle.
+#[derive(Clone)]
+struct Target {
     route: Route,
     client: Arc<dyn Model>,
     suffix: String,
+}
+
+struct RoutedModel {
+    target: RwLock<Target>,
+    /// Present on `pi`'s routes.
+    host: Option<Host>,
     has_image_adapter: bool,
     has_coding_tools: bool,
     #[cfg(feature = "experimental-compaction-deferred")]
     resume_deferred_compaction_inputs: bool,
 }
 
+/// How to reach `pi`, and what stays in the saved model when it changes.
+struct Host {
+    program: PathBuf,
+    thinking: Vec<OsString>,
+    tool_suffix: String,
+}
+
+impl Host {
+    /// Resolve a model as `pi --provider --model` would.
+    async fn resolve(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> pi_rs_core::Result<(Info, Target)> {
+        let mut arguments = self.thinking.clone();
+        if let Some(provider) = provider {
+            arguments.extend(["--provider".into(), provider.into()]);
+        }
+        if let Some(model) = model {
+            arguments.extend(["--model".into(), model.into()]);
+        }
+        let info = BridgeModel::new(self.program.clone(), arguments)
+            .info()
+            .await?;
+        // Ask for exactly what was resolved from here on.
+        let mut resolved = self.thinking.clone();
+        resolved.extend([
+            "--provider".into(),
+            info.provider.clone().into(),
+            "--model".into(),
+            info.model.clone().into(),
+        ]);
+        let target = Target {
+            route: Route::Pi {
+                provider: info.provider.clone(),
+            },
+            client: Arc::new(
+                BridgeModel::new(self.program.clone(), resolved)
+                    .with_context_window(info.context_window),
+            ),
+            suffix: format!("|pi:{}{}", info.provider, self.tool_suffix),
+        };
+        Ok((info, target))
+    }
+}
+
 impl RoutedModel {
+    fn target(&self) -> Target {
+        self.target
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Use another model from the next request on. Returns what to save in the
+    /// conversation, which the caller does before calling [`Self::select`].
+    async fn switched(
+        &self,
+        provider: Option<&str>,
+        model: &str,
+    ) -> pi_rs_core::Result<(String, Target)> {
+        let host = self.host.as_ref().ok_or_else(|| {
+            pi_rs_core::Error::Config("an --endpoint conversation keeps its model".into())
+        })?;
+        let (info, target) = host.resolve(provider, Some(model)).await?;
+        Ok((format!("{}{}", info.model, target.suffix), target))
+    }
+
+    fn select(&self, target: Target) {
+        *self.target.write().unwrap_or_else(PoisonError::into_inner) = target;
+    }
+
     fn provider_model<'a>(&self, configured: &'a str) -> pi_rs_core::Result<&'a str> {
         configured
-            .strip_suffix(&self.suffix)
+            .strip_suffix(&self.target().suffix)
             .filter(|name| !name.is_empty())
             .ok_or_else(|| {
                 pi_rs_core::Error::Config(
@@ -234,14 +317,15 @@ impl RoutedModel {
 #[async_trait::async_trait]
 impl Model for RoutedModel {
     async fn context_window(&self, model: &str) -> Option<u32> {
-        self.client
+        self.target()
+            .client
             .context_window(self.provider_model(model).ok()?)
             .await
     }
 
     async fn stream(&self, mut request: ModelRequest) -> pi_rs_core::Result<ModelStream> {
         request.model = self.provider_model(&request.model)?.to_owned();
-        self.client.stream(request).await
+        self.target().client.stream(request).await
     }
 
     async fn stream_in_session(
@@ -252,10 +336,12 @@ impl Model for RoutedModel {
     ) -> pi_rs_core::Result<ModelStream> {
         request.model = self.provider_model(&request.model)?.to_owned();
         // An --endpoint route keeps sending requests as it always has.
-        match self.route {
-            Route::Endpoint { .. } => self.client.stream(request).await,
+        let target = self.target();
+        match target.route {
+            Route::Endpoint { .. } => target.client.stream(request).await,
             Route::Pi { .. } => {
-                self.client
+                target
+                    .client
                     .stream_in_session(request_id, session_id, request)
                     .await
             }
@@ -356,98 +442,94 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
     }
     let requested = args.model.clone().filter(|name| !name.trim().is_empty());
     let mut default_output_tokens = 4096;
-    let (route, client, mut suffix, requested): (Route, Arc<dyn Model>, String, Option<String>) =
-        match args.endpoint.clone() {
-            Some(endpoint) => {
-                let provider = match args.provider.as_deref() {
-                    None => Provider::Openai,
-                    Some(name) => Provider::from_str(name, true)
-                        .map_err(|_| "--endpoint needs --provider openai or anthropic")?,
-                };
-                let key = std::env::var(provider.key_variable())
-                    .map_err(|_| format!("set {}", provider.key_variable()))?;
-                let mut credentials = HostAuthBuilder::new();
-                credentials.register(
-                    provider.name(),
-                    &endpoint,
-                    HostCredential::new(HostCredentialKind::ApiKey, key.clone())?,
-                )?;
-                let client = ModelClientFactory::new(credentials.build()).client(
-                    provider.native_api(),
-                    provider.name(),
-                    &endpoint,
-                )?;
-                // Persist only a route fingerprint in the model identifier.
-                // Recovery checks it on every request before forwarding the
-                // original model name.
-                let suffix = format!(
-                    "|{}:{:x}",
-                    provider.api(),
-                    Sha256::digest(endpoint.as_bytes())
-                );
-                let route = Route::Endpoint {
+    let mut host = None;
+    // The model this run asks for, when that is not simply the saved one.
+    let (target, requested): (Option<Target>, Option<String>) = match args.endpoint.clone() {
+        Some(endpoint) => {
+            let provider = match args.provider.as_deref() {
+                None => Provider::Openai,
+                Some(name) => Provider::from_str(name, true)
+                    .map_err(|_| "--endpoint needs --provider openai or anthropic")?,
+            };
+            let key = std::env::var(provider.key_variable())
+                .map_err(|_| format!("set {}", provider.key_variable()))?;
+            let mut credentials = HostAuthBuilder::new();
+            credentials.register(
+                provider.name(),
+                &endpoint,
+                HostCredential::new(HostCredentialKind::ApiKey, key.clone())?,
+            )?;
+            let client = ModelClientFactory::new(credentials.build()).client(
+                provider.native_api(),
+                provider.name(),
+                &endpoint,
+            )?;
+            // Persist only a route fingerprint in the model identifier.
+            // Recovery checks it on every request before forwarding the
+            // original model name.
+            let suffix = format!(
+                "|{}:{:x}",
+                provider.api(),
+                Sha256::digest(endpoint.as_bytes())
+            );
+            let target = Target {
+                route: Route::Endpoint {
                     provider,
                     endpoint,
                     key,
-                };
-                (route, client, suffix, requested)
+                },
+                client,
+                suffix,
+            };
+            (Some(target), requested)
+        }
+        None => {
+            let program = match &args.model_host {
+                Some(program) => program.clone(),
+                None => default_model_host()?,
+            };
+            let saved = saved_config.as_deref().and_then(pi_route);
+            if saved_config.is_some() && saved.is_none() {
+                return Err(
+                    "this conversation was created with --endpoint; pass the same one".into(),
+                );
             }
-            None => {
-                let host = match &args.model_host {
-                    Some(host) => host.clone(),
-                    None => default_model_host()?,
-                };
-                // A saved conversation keeps its provider and model; naming
-                // others is refused below.
-                let saved = saved_config.as_deref().and_then(pi_route);
-                if saved_config.is_some() && saved.is_none() {
-                    return Err(
-                        "this conversation was created with --endpoint; pass the same one".into(),
-                    );
-                }
-                let reuse = saved.filter(|(_, provider)| {
-                    requested.is_none()
-                        && args
-                            .provider
-                            .as_deref()
-                            .is_none_or(|name| name == *provider)
-                });
-                let mut thinking: Vec<std::ffi::OsString> = Vec::new();
-                if let Some(level) = &args.thinking {
-                    thinking.extend(["--thinking".into(), level.into()]);
-                }
-                let mut arguments = thinking.clone();
-                let provider = reuse
-                    .map(|(_, provider)| provider)
-                    .or(args.provider.as_deref());
-                if let Some(provider) = provider {
-                    arguments.extend(["--provider".into(), provider.into()]);
-                }
-                if let Some(model) = reuse.map(|(model, _)| model).or(requested.as_deref()) {
-                    arguments.extend(["--model".into(), model.into()]);
-                }
-                let info = BridgeModel::new(host.clone(), arguments.clone())
-                    .info()
-                    .await?;
-                default_output_tokens = info.max_output_tokens;
-                // Ask for exactly what was resolved from here on.
-                let mut resolved = thinking;
-                resolved.extend([
-                    "--provider".into(),
-                    info.provider.clone().into(),
-                    "--model".into(),
-                    info.model.clone().into(),
-                ]);
-                let client =
-                    BridgeModel::new(host, resolved).with_context_window(info.context_window);
-                let suffix = format!("|pi:{}", info.provider);
-                let requested = reuse.is_none().then(|| info.model.clone());
-                let route = Route::Pi {
-                    provider: info.provider,
-                };
-                (route, Arc::new(client) as Arc<dyn Model>, suffix, requested)
+            // A saved conversation keeps its provider and model unless
+            // this run names others.
+            let reuse = saved.filter(|(_, provider)| {
+                requested.is_none()
+                    && args
+                        .provider
+                        .as_deref()
+                        .is_none_or(|name| name == *provider)
+            });
+            let provider = reuse
+                .map(|(_, provider)| provider)
+                .or(args.provider.as_deref());
+            let model = reuse.map(|(model, _)| model).or(requested.as_deref());
+            let mut thinking: Vec<OsString> = Vec::new();
+            if let Some(level) = &args.thinking {
+                thinking.extend(["--thinking".into(), level.into()]);
             }
-        };
+            let resolver = Host {
+                program,
+                thinking,
+                tool_suffix: String::new(),
+            };
+            let (info, resolved) = resolver.resolve(provider, model).await?;
+            default_output_tokens = info.max_output_tokens;
+            let requested = reuse.is_none().then(|| info.model.clone());
+            host = Some(resolver);
+            (Some(resolved), requested)
+        }
+    };
+    let Target {
+        route,
+        client,
+        mut suffix,
+    } = target.expect("every branch selects a target");
+    // The part of the saved model that does not depend on the provider.
+    let provider_suffix = suffix.len();
     let tools = if let Some(workspace) = &args.coding_tools {
         let workspace = workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -525,10 +607,17 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
             .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())) as _),
         Route::Pi { .. } => None,
     };
+    if let Some(host) = &mut host {
+        host.tool_suffix = suffix[provider_suffix..].to_owned();
+    }
+    let tool_suffix = suffix[provider_suffix..].to_owned();
     let model = Arc::new(RoutedModel {
-        route,
-        client,
-        suffix,
+        target: RwLock::new(Target {
+            route,
+            client,
+            suffix,
+        }),
+        host,
         has_image_adapter: adapter.is_some(),
         has_coding_tools: !tools.is_empty(),
         #[cfg(feature = "experimental-compaction-deferred")]
@@ -548,6 +637,16 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
         uncertain_policy: UncertainPolicy::InterruptedResult,
     };
     let check = |state: &Conversation| {
+        // Another of `pi`'s providers may take over, but not another endpoint
+        // or workspace.
+        let switchable = requested.is_some()
+            && model.host.is_some()
+            && pi_route(&state.config.model).is_some_and(|(name, provider)| {
+                state.config.model[name.len() + "|pi:".len() + provider.len()..] == tool_suffix
+            });
+        if switchable {
+            return Ok(());
+        }
         model
             .provider_model(&state.config.model)
             .map(|_| ())
@@ -573,12 +672,14 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
     };
     let id = match saved {
         Some(id) => {
-            let config = scheduler.conversation(id)?.config;
-            if requested
-                .as_deref()
-                .is_some_and(|name| format!("{name}{}", model.suffix) != config.model)
-            {
-                return Err("a saved conversation keeps its model".into());
+            if let Some(name) = &requested {
+                let saved = format!("{name}{}", model.target().suffix);
+                if model.host.is_none() && saved != scheduler.conversation(id)?.config.model {
+                    return Err("a saved conversation keeps its model".into());
+                }
+                if !scheduler.set_model(id, saved)? {
+                    return Err("a run is unfinished; resume it before changing the model".into());
+                }
             }
             let prompt = (args.system_prompt.is_some() || !args.append_system_prompt.is_empty())
                 .then(|| instructions(&args, &base))
@@ -593,7 +694,7 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
                 model: format!(
                     "{}{}",
                     requested.as_deref().ok_or("a model is required")?,
-                    model.suffix
+                    model.target().suffix
                 ),
                 system_prompt: instructions(&args, &base)?,
                 max_output_tokens: args.max_output_tokens.unwrap_or(default_output_tokens),

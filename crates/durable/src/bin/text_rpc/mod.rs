@@ -371,7 +371,7 @@ impl DeferredInputs {
 impl RpcInputContext {
     fn new(model: &RoutedModel) -> Self {
         Self {
-            provider: model.route.clone(),
+            provider: model.target().route,
             has_image_adapter: model.has_image_adapter,
             #[cfg(feature = "experimental-compaction-deferred")]
             deferred: if model.resume_deferred_compaction_inputs {
@@ -627,6 +627,20 @@ async fn run_with_input(
                         }
                         None
                     }
+                    Some(Ok(request)) if request["type"] == "set_model" => {
+                        let result = if watching {
+                            Err("Wait for the current run to finish before changing the model".into())
+                        } else {
+                            set_model(scheduler, model, id, &request).await
+                        };
+                        let result = result.map(|name| {
+                            provider_model = name;
+                            inputs.provider = model.target().route;
+                            Some(model_value(&provider_model, &inputs.provider))
+                        });
+                        output(&response(&request, result))?;
+                        None
+                    }
                     Some(Ok(request)) if request["type"] == "navigate_entry" && request["summarize"] == true => {
                         match start_summary(scheduler, model, id, watching, &request) {
                             Ok(pending) => summary = Some(pending),
@@ -804,7 +818,7 @@ fn start_summary(
     let instructions = request["instructions"].as_str().map(str::to_owned);
     let replace_instructions = request["replaceInstructions"] == true;
     let reserve_tokens = request["reserve_tokens"].as_u64().unwrap_or(16_384);
-    let client = model.client.clone();
+    let client = model.target().client;
     let cancellation = CancellationToken::new();
     let task_cancellation = cancellation.clone();
     let task = tokio::spawn(async move {
@@ -981,6 +995,50 @@ fn validate_request(request: Result<Value, String>) -> Result<Value, String> {
             Err("RPC request must be an object".into())
         }
     })
+}
+
+fn model_value(model: &str, route: &Route) -> Value {
+    json!({"id": model, "provider": route.name(), "api": route.api()})
+}
+
+/// Switch an idle conversation to another model and return its name.
+async fn set_model(
+    scheduler: &mut Scheduler,
+    model: &RoutedModel,
+    id: Uuid,
+    request: &Value,
+) -> Result<String, String> {
+    let requested = request["modelId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("set_model needs a modelId")?;
+    let state = scheduler
+        .conversation(id)
+        .map_err(|error| error.to_string())?;
+    // Foreground children keep the model they were started with.
+    if state
+        .extensions
+        .contains(&pi_rs_durable::foreground_subagent::extension_name(id))
+    {
+        return Err("The model cannot change while foreground subagents are enabled".into());
+    }
+    let (saved, target) = model
+        .switched(request["provider"].as_str(), requested)
+        .await
+        .map_err(|error| error.to_string())?;
+    let name = saved
+        .strip_suffix(&target.suffix)
+        .ok_or("invalid model route")?
+        .to_owned();
+    if !scheduler
+        .set_model(id, saved)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Wait for the current run to finish before changing the model".into());
+    }
+    model.select(target);
+    Ok(name)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1265,7 +1323,7 @@ async fn respond(
             let operation = state.retryable_manual_compaction();
             let mut data = json!({
                 "sessionId": id,
-                "model": {"id": model, "provider": inputs.provider.name(), "api": inputs.provider.api()},
+                "model": model_value(model, &inputs.provider),
                 "isStreaming": state.input_run_active(),
                 "isCompacting": operation.is_some(),
                 "durableCompaction": {"version": 1, "operationId": operation, "cancelWaiting": true},
@@ -3875,9 +3933,12 @@ mod compaction_publication_tests {
             .unwrap();
 
         let model = RoutedModel {
-            route: crate::TEST_ROUTE,
-            client,
-            suffix: String::new(),
+            target: std::sync::RwLock::new(super::super::Target {
+                route: crate::TEST_ROUTE,
+                client,
+                suffix: String::new(),
+            }),
+            host: None,
             has_coding_tools: false,
             has_image_adapter: true,
             resume_deferred_compaction_inputs: true,
@@ -4831,9 +4892,12 @@ mod occurrence_tests {
 
     fn branch_summary_fixture_route() -> RoutedModel {
         RoutedModel {
-            route: crate::TEST_ROUTE,
-            client: Arc::new(BranchSummaryFixtureModel),
-            suffix: String::new(),
+            target: std::sync::RwLock::new(super::super::Target {
+                route: crate::TEST_ROUTE,
+                client: Arc::new(BranchSummaryFixtureModel),
+                suffix: String::new(),
+            }),
+            host: None,
             has_coding_tools: false,
             has_image_adapter: false,
             #[cfg(feature = "experimental-compaction-deferred")]
@@ -4979,10 +5043,8 @@ mod occurrence_tests {
             .select_extensions(id, vec!["capture-branch".into()])
             .unwrap();
 
-        let route = RoutedModel {
-            client: client.clone(),
-            ..branch_summary_fixture_route()
-        };
+        let route = branch_summary_fixture_route();
+        route.target.write().unwrap().client = client.clone();
         let request = json!({"type":"navigate_entry","entryId":target,"summarize":true});
         let mut pending = start_summary(&scheduler, &route, id, false, &request).unwrap();
         let (plan, result) = (&mut pending.task).await.unwrap();
