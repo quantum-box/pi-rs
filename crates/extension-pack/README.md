@@ -20,6 +20,25 @@ or list the names under `extensions` in `settings.json`.
 | `protected-paths` | Blocks `write` and `edit` on paths containing `.env`, `.git/` or `node_modules/`. A shell command can still change them. |
 | `question` | A tool the model uses to ask one question with options or a written answer. |
 | `questionnaire` | The same for several questions, asked one after another where Pi shows tabs. |
+| `subagent` | A tool that runs tasks in separate `pi` processes, one at a time, in parallel, or as a chain. |
+
+## Subagents
+
+Agent definitions are Markdown files with `name`, `description` and optional
+`tools` and `model` frontmatter, in `~/.pi-rs/agents/` or a project's
+`.pi/agents/`. Copy the ones in [`agents/`](agents) to start:
+
+```sh
+mkdir -p ~/.pi-rs/agents && cp crates/extension-pack/agents/*.md ~/.pi-rs/agents/
+pi --extension subagent
+```
+
+A child inherits the session's model, trust, and `permission-gate` and
+`protected-paths`. It has nobody to ask, so `permission-gate` blocks dangerous
+commands there, and the phone's tool approvals do not reach inside it. Unlike
+Pi, the model cannot skip the confirmation for untrusted project agents, and
+without a UI they do not run. Pi's live per-agent progress view and usage
+totals are not ported.
 
 `permission-gate` and `protected-paths` are conveniences for a trusted
 directory. Neither is a sandbox.

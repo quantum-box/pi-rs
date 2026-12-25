@@ -2915,6 +2915,37 @@ pub async fn configure(args: &Cli, interactive_mcp: bool) -> Result<Runtime> {
     configure_after(args, interactive_mcp, std::future::ready(()), None).await
 }
 
+fn extension_pack_host(args: &Cli) -> pi_rs_extension_pack::Host {
+    let mut arguments = Vec::new();
+    if let Some(thinking) = &args.thinking {
+        arguments.extend(["--thinking".to_owned(), thinking.clone()]);
+    }
+    if args.allow_commands {
+        arguments.push("--allow-commands".into());
+    }
+    if args.coding_tools {
+        arguments.push("--coding-tools".into());
+    }
+    // A child keeps the safety checks chosen on the command line.
+    for name in ["permission-gate", "protected-paths"] {
+        if args.extensions.iter().any(|extension| extension == name) {
+            arguments.extend(["--extension".to_owned(), name.to_owned()]);
+        }
+    }
+    pi_rs_extension_pack::Host {
+        program: std::env::current_exe().unwrap_or_else(|_| "pi".into()),
+        workspace: args.workspace.clone(),
+        agent_dir: super::config::agent_dir(),
+        provider: args.provider.id().to_owned(),
+        model: args.model.clone(),
+        endpoint: args
+            .explicit_endpoint_for(&args.provider)
+            .map(str::to_owned),
+        trusted: args.trusted,
+        arguments,
+    }
+}
+
 async fn load_configured_extensions(
     args: &Cli,
     resources: &resources::Resources,
@@ -2952,7 +2983,7 @@ async fn load_configured_extensions(
             "notes" => extensions.push(Arc::new(pi_rs_extensions::Notes)),
             "todo" => extensions.push(Arc::new(pi_rs_extensions::TodoList)),
             name if pi_rs_extension_pack::contains(name) => {
-                extensions.extend(pi_rs_extension_pack::load(name, &args.workspace));
+                extensions.extend(pi_rs_extension_pack::load(name, &extension_pack_host(args)));
             }
             name if name.starts_with("builtin:") => {
                 return Err(pi_rs::Error::Config(format!(
@@ -3601,7 +3632,9 @@ async fn configure_after(
             .disable_extension
             .iter()
             .filter(|id| {
-                !disabled_servers.contains(*id)
+                // Disabling a pack entry that was never selected is not an
+                // error: a child agent cannot know what its settings select.
+                !(disabled_servers.contains(*id) || pi_rs_extension_pack::contains(id))
                     || extensions
                         .iter()
                         .any(|extension| extension.id() == id.as_str())

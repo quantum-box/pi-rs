@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Added `subagent` to the extension pack, with `scout`, `planner`, `reviewer` and `worker` agent definitions.
 - Added `claude-rules` and `inline-bash` to the extension pack.
 - Added `question`, `questionnaire` and `notify` to the extension pack, ports of pi's example extensions.
 - Added `permission-gate` and `protected-paths`, ports of pi's example extensions, selected with `--extension <name>`. Native extension hooks that run before a tool call can now open dialogs in the terminal and RPC.

@@ -43,8 +43,15 @@ fn model(results: Sender<String>) -> String {
             let (delta, reason) = if last["role"] == "tool" {
                 let _ = results.send(last["content"].to_string());
                 (json!({"role":"assistant","content":"done"}), "stop")
+            } else if last.to_string().contains("Task: look around") {
+                (
+                    json!({"role":"assistant","content":"child says hi"}),
+                    "stop",
+                )
             } else {
-                let (name, arguments) = if last.to_string().contains("ask me") {
+                let (name, arguments) = if last.to_string().contains("delegate") {
+                    ("subagent", json!({"agent":"scout","task":"look around"}))
+                } else if last.to_string().contains("ask me") {
                     (
                         "question",
                         json!({"question":"Which?","options":[{"label":"A"},{"label":"B"}]}),
@@ -97,6 +104,7 @@ fn pi(root: &Path, endpoint: &str) -> Command {
         .args(["--provider", "fake", "--model", "m", "--allow-commands"])
         .args(["--trust", "--extension", "permission-gate"])
         .args(["--extension", "protected-paths", "--extension", "question"])
+        .args(["--extension", "subagent"])
         .arg("--session")
         .arg(root.join("session.jsonl"))
         .current_dir(root)
@@ -226,6 +234,23 @@ fn the_model_can_ask_the_user_a_question() {
     assert_eq!(requests.len(), 1, "{requests:?}");
     assert_eq!(requests[0]["title"], "Which?");
     assert!(results.recv().unwrap().contains("User selected: 2. B"));
+}
+
+#[test]
+fn a_subagent_answers_from_its_own_process() {
+    let (_directory, root) = workspace();
+    let agents = root.join("home/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("scout.md"),
+        "---\nname: scout\ndescription: looks\ntools: read\n---\nBe brief.\n",
+    )
+    .unwrap();
+    let (sender, results) = channel();
+    let mut worker = Worker::start(&root, &model(sender));
+    assert!(worker.turn("delegate", "Yes").is_empty());
+    let result = results.recv().unwrap();
+    assert!(result.contains("child says hi"), "{result}");
 }
 
 #[test]

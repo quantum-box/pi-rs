@@ -9,13 +9,15 @@ description = "Rust ports of Pi's example extensions, selected by name"
 
 [dependencies]
 async-trait = "0.1"
+futures-util = "0.3"
 pi-rs-core = { path = "../core", version = "0.1.1" }
 pi-rs-extensions = { path = "../extensions" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }
 uuid = "1"
