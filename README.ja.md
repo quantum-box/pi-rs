@@ -215,6 +215,8 @@ target/release/pi-rs --session "$state/session.jsonl" --workspace "$workspace" \
 クラッシュ、キャンセル、タイムアウトの前に実行を開始した操作は、結果が不明な場合があります。
 `inspect` で操作 ID を調べ、操作先のサービスで結果を確認してから、
 `reconcile <operation-id> <succeeded|failed> <evidence>` と `resume` を実行します。
+代わりに新しいプロンプトを送ると、upstream の pi と同じく、中断した呼び出しを失敗
+（途中まで実行された可能性あり）として記録し、再実行せずに会話を続けます。
 操作を実行するかどうかはホストが決め、分岐するには履歴の確定が必要です。
 ライフサイクルと保存の詳細は [実行と拡張の契約](docs/extensions.md)を参照してください。
 

@@ -2584,6 +2584,12 @@ async fn run_worker(
                             "resume the pending run preflight before submitting a prompt".into(),
                         ));
                     }
+                    // As in upstream pi, a new prompt continues past an
+                    // interrupted tool call instead of staying blocked.
+                    let closed = session.close_interrupted_tools()?;
+                    for record in &session.records()[session.records().len() - closed..] {
+                        observer(pi_rs::Notification::Committed(record));
+                    }
                     let mut queued_start_model = None;
                     if queued_only {
                         begin_prompt_preparation()?;

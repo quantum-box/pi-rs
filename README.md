@@ -219,6 +219,8 @@ An operation dispatched before a crash, cancellation, or timeout can have an
 unknown outcome. Find its ID with `inspect`, verify its outcome with the
 service that owns the effect, then use
 `reconcile <operation-id> <succeeded|failed> <evidence>` and `resume`.
+Sending a new prompt instead, as in upstream pi, records each interrupted call
+as failed (it may have partially run), does not run it again, and continues.
 The harness leaves dispatch decisions to the host and requires a settled
 history before branching. See the [execution and extension contract](docs/extensions.md)
 for lifecycle and storage details.

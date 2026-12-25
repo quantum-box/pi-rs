@@ -4560,6 +4560,41 @@ impl Session {
         Ok(())
     }
 
+    /// Settle interrupted tool calls so the conversation can continue, without
+    /// running them again. A dispatched call becomes a failure that says it may
+    /// have partially run, and a call that never started is skipped. Pending
+    /// external operations are left alone. Returns the number of records added.
+    ///
+    /// This is a host policy: call it only when the user asks to continue.
+    pub fn close_interrupted_tools(&mut self) -> Result<usize> {
+        let mut closed = 0;
+        for (invocation, state) in self.operations() {
+            let operation_id = invocation.operation_id;
+            let detail = match state {
+                OperationState::Planned => {
+                    self.append(Event::ToolFinished {
+                        operation_id,
+                        outcome: Outcome::Skipped("Operation aborted".into()),
+                        states: Default::default(),
+                    })?;
+                    closed += 1;
+                    continue;
+                }
+                OperationState::Started => "no result was recorded".into(),
+                OperationState::Finished(Outcome::Unknown(reason)) => reason,
+                OperationState::Finished(_) => continue,
+            };
+            self.reconcile(
+                operation_id,
+                Outcome::Failed(format!(
+                    "Operation aborted ({detail}). It may have partially run and was not run again."
+                )),
+            )?;
+            closed += 1;
+        }
+        Ok(closed)
+    }
+
     pub(crate) fn path(&self, mut id: u64) -> Vec<&Record> {
         let mut branch = Vec::new();
         while id != 0 {
@@ -8693,6 +8728,67 @@ mod snapshot_tests {
         let before = std::fs::read(&path).unwrap();
         assert!(Session::snapshot(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn close_interrupted_tools_unblocks_without_rerunning() {
+        let mut session = Session::with_store(MemoryStore::default()).unwrap();
+        session
+            .append_user_with_images("hello".into(), vec![], None)
+            .unwrap();
+        let invocations: Vec<_> = (0..3)
+            .map(|index| Invocation {
+                operation_id: Uuid::new_v4(),
+                call: crate::ToolCall {
+                    id: format!("call{index}"),
+                    name: "bash".into(),
+                    arguments: "{}".into(),
+                },
+            })
+            .collect();
+        session
+            .append(Event::Assistant {
+                content: String::new(),
+                invocations: invocations.clone(),
+                usage: None,
+                request_id: None,
+            })
+            .unwrap();
+        // One call with an unknown outcome, one without a result, one unstarted.
+        for invocation in &invocations[..2] {
+            session
+                .append(Event::ToolStarted {
+                    operation_id: invocation.operation_id,
+                    tool_execution: None,
+                })
+                .unwrap();
+        }
+        session
+            .append(Event::ToolFinished {
+                operation_id: invocations[0].operation_id,
+                outcome: Outcome::Unknown("cancelled after dispatch was committed".into()),
+                states: Default::default(),
+            })
+            .unwrap();
+        assert!(session.ensure_settled().is_err());
+
+        assert_eq!(session.close_interrupted_tools().unwrap(), 3);
+        session.ensure_settled().unwrap();
+        assert_eq!(session.close_interrupted_tools().unwrap(), 0);
+        let results: Vec<_> = session
+            .current_messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    content, is_error, ..
+                } => Some((content, is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(|(_, is_error)| *is_error));
+        assert!(results[0].0.contains("may have partially run"));
+        assert!(results[2].0.contains("Operation aborted"));
     }
 
     #[test]

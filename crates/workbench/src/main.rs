@@ -5302,6 +5302,14 @@ async fn execute(
         };
         let mut observer = |event: Notification<'_>| event_observer(pi_rs::AgentEvent::Notification(event));
         let mut command_input = if index == Some(0) { extension_input.take() } else { None };
+        // As in upstream pi, a new prompt continues past an interrupted tool
+        // call. A plain resume still asks for explicit reconciliation.
+        if input.is_some() || command_input.is_some() {
+            let closed = session.close_interrupted_tools()?;
+            for record in &session.records()[session.records().len() - closed..] {
+                observer(Notification::Committed(record));
+            }
+        }
         if let Some(prompt) = &mut input {
             if index == Some(0) && skip_initial_prompt {
                 continue;
