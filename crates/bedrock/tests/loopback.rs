@@ -272,7 +272,7 @@ async fn converse_stream_sends_signed_request_and_collects_tool_and_usage() {
 }
 
 #[tokio::test]
-async fn truncated_tool_block_never_completes() {
+async fn truncated_tool_block_reports_a_length_stop() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -340,13 +340,13 @@ async fn truncated_tool_block_never_completes() {
         .await
         .unwrap()
         .collect::<Vec<_>>()
-        .await;
-    assert!(events.iter().any(|e| e.is_err()));
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, Ok(ModelEvent::Complete { .. })))
-    );
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    // The agent rejects calls from a length stop instead of running them.
+    assert!(events.iter().any(|e| matches!(e, ModelEvent::Metadata(m) if m.finish_reason.as_deref() == Some("length") && m.replay.is_none())));
+    assert!(events.iter().any(|e| matches!(e, ModelEvent::Complete { calls, .. } if calls.len() == 1 && calls[0].arguments == "{")));
     server.await.unwrap();
 }
 
