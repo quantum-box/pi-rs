@@ -4305,15 +4305,17 @@ mod session_lifecycle_tests {
                     &path,
                     &workspace,
                     &json!({}),
+                    // Long enough for the script to record its pid on a busy
+                    // machine; macOS can be slow to start a new executable.
                     if action == "timeout" {
-                        Duration::from_millis(300)
+                        Duration::from_secs(3)
                     } else {
                         Duration::from_secs(30)
                     },
                 )
                 .await
             });
-            let pid: i32 = tokio::time::timeout(Duration::from_secs(2), async {
+            let pid: i32 = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     if let Ok(contents) = std::fs::read_to_string(&marker)
                         && let Ok(pid) = contents.parse()
@@ -4343,7 +4345,7 @@ mod session_lifecycle_tests {
                 "drop" => task.abort(),
                 _ => {}
             }
-            let result = tokio::time::timeout(Duration::from_secs(2), task)
+            let result = tokio::time::timeout(Duration::from_secs(10), task)
                 .await
                 .unwrap();
             match action {

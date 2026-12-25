@@ -908,12 +908,18 @@ mod tests {
 
     #[tokio::test]
     async fn browser_login_prefers_an_available_port() {
-        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let preferred = probe.local_addr().unwrap();
-        drop(probe);
+        // Another test can take the port between releasing and reusing it.
+        for _ in 0..20 {
+            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let preferred = probe.local_addr().unwrap();
+            drop(probe);
 
-        let callback = bind_browser_callback(preferred.port()).await.unwrap();
-        assert_eq!(callback.local_addr().unwrap(), preferred);
+            let callback = bind_browser_callback(preferred.port()).await.unwrap();
+            if callback.local_addr().unwrap() == preferred {
+                return;
+            }
+        }
+        panic!("the available preferred port was never used");
     }
 
     #[tokio::test]

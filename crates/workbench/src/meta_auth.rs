@@ -729,23 +729,17 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_uses_production_30_second_request_timeout() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("auth.json");
-        fixture(&path, 1);
         let (service, server) = server_with_delay(
             "200 OK",
             r#"{"api_key":"minted-key"}"#,
             Duration::from_secs(16),
         )
         .await;
-        assert_eq!(
-            access_at(path.clone(), service, None, false).await.unwrap(),
-            "minted-key"
-        );
+        // Call `mint`, not `access_at`: a refresh holds a process-wide lock, and
+        // holding it for 16 seconds stalls every other refresh test under `cargo test`.
+        assert_eq!(service.mint("identity-secret").await.unwrap(), "minted-key");
         let request = server.await.unwrap().to_ascii_lowercase();
         assert!(request.contains("authorization: bearer identity-secret"));
-        let saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(saved["meta"]["access"], "minted-key");
     }
 
     #[tokio::test]

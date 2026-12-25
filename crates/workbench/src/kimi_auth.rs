@@ -478,7 +478,11 @@ mod tests {
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            // Fail instead of hanging `started.await` when no request arrives.
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let mut request = [0u8; 4096];
             let n = stream.read(&mut request).await.unwrap();
             assert!(String::from_utf8_lossy(&request[..n]).starts_with("POST /api/oauth/token "));
