@@ -21,6 +21,7 @@ use pi_rs_durable::{
     runtime::{Config, Conversation, Options, Scheduler, Status},
     worker_activity::WorkerKind,
 };
+use pi_rs_workbench::model_bridge::BridgeModel;
 use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
 use pi_rs_workbench::{coding::create_local_bash_operations, prompt_resources::ContextReadGrants};
 use serde_json::json;
@@ -29,7 +30,10 @@ use uuid::Uuid;
 
 mod text_rpc;
 
-/// The API the endpoint speaks. A saved conversation keeps the one it started with.
+/// What `pi` puts first when no system prompt is given.
+const SYSTEM_PROMPT: &str = "You are a coding assistant running inside pi, a coding agent harness. Help users inspect files, run commands, and modify code.";
+
+/// The API an `--endpoint` speaks. A saved conversation keeps the one it started with.
 #[derive(Clone, Copy, ValueEnum)]
 enum Provider {
     Openai,
@@ -69,25 +73,35 @@ impl Provider {
 #[derive(Parser)]
 #[command(about = "Run an experimental durable text conversation")]
 struct Args {
-    /// SQLite database for durable conversations.
+    /// SQLite database for durable conversations. Without it, each conversation
+    /// is saved under the agent directory for the current directory, and
+    /// read, write, edit and bash are enabled there.
     #[arg(long)]
-    db: PathBuf,
-    /// Model API. Pass the same value again when resuming.
-    #[arg(long, value_enum, default_value = "openai")]
-    provider: Provider,
-    /// Exact Responses or Messages endpoint. The API key comes from
-    /// OPENAI_API_KEY or ANTHROPIC_API_KEY, according to --provider.
+    db: Option<PathBuf>,
+    /// A `pi` provider, as in `pi --provider`. With --endpoint: openai (default)
+    /// or anthropic.
     #[arg(long)]
-    endpoint: String,
-    #[arg(
-        long,
-        required_unless_present_any = ["conversation", "session_id"],
-        conflicts_with = "conversation"
-    )]
+    provider: Option<String>,
+    /// Call this exact Responses or Messages URL instead of using `pi`'s
+    /// providers. The API key comes from OPENAI_API_KEY or ANTHROPIC_API_KEY,
+    /// according to --provider. Pass it again when resuming.
+    #[arg(long)]
+    endpoint: Option<String>,
+    /// Model, as in `pi --model`. Defaults to the one in your settings.
+    #[arg(long, conflicts_with = "conversation")]
     model: Option<String>,
+    /// Thinking level, as in `pi --thinking`. Defaults to your settings.
+    #[arg(long, conflicts_with = "endpoint")]
+    thinking: Option<String>,
+    /// The `pi` executable that resolves models and credentials.
+    #[arg(long, hide = true)]
+    model_host: Option<PathBuf>,
     /// Enable local read, write, edit and bash in this workspace. Use the same directory on resume.
     #[arg(long, value_name = "WORKSPACE")]
     coding_tools: Option<PathBuf>,
+    /// Start without coding tools when --db is not given.
+    #[arg(long, conflicts_with = "coding_tools")]
+    no_tools: bool,
     /// Comma-separated coding tools to enable, replacing the default
     /// read,write,edit,bash. Use the same selection on resume.
     #[arg(
@@ -96,7 +110,7 @@ struct Args {
         value_name = "TOOLS",
         value_delimiter = ',',
         value_parser = pi_rs_durable::coding_tools::TOOLS,
-        requires = "coding_tools"
+        conflicts_with = "no_tools"
     )]
     tools: Vec<String>,
     /// Conversation ID printed when the conversation was created.
@@ -114,7 +128,8 @@ struct Args {
     /// Do not read AGENTS.md or CLAUDE.md.
     #[arg(long)]
     no_context_files: bool,
-    /// Output token limit per model request (default 4096).
+    /// Output token limit per model request (default: the model's, or 4096
+    /// with --endpoint).
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     max_output_tokens: Option<u32>,
     /// Stop a run after this many model turns (default: no limit).
@@ -133,10 +148,10 @@ struct Args {
     #[arg(long)]
     foreground_subagent: bool,
     /// Allow this coding tool in foreground children; repeat for each tool.
-    #[arg(long, value_parser = pi_rs_durable::coding_tools::TOOLS, requires = "coding_tools")]
+    #[arg(long, value_parser = pi_rs_durable::coding_tools::TOOLS)]
     foreground_child_tool: Vec<String>,
     /// Run bash commands as `PROGRAM -c COMMAND` instead of the local shell.
-    #[arg(long, value_name = "PROGRAM", requires = "coding_tools")]
+    #[arg(long, value_name = "PROGRAM")]
     bash_executor: Option<PathBuf>,
     /// Allow the validated foreground RPC host to resume explicitly deferred inputs.
     #[cfg(feature = "experimental-compaction-deferred")]
@@ -146,8 +161,43 @@ struct Args {
     prompt: Option<String>,
 }
 
+/// Where model requests go.
+#[derive(Clone)]
+enum Route {
+    Endpoint {
+        provider: Provider,
+        endpoint: String,
+        key: String,
+    },
+    /// Through `pi`, which owns providers, settings and credentials.
+    Pi { provider: String },
+}
+
+impl Route {
+    fn name(&self) -> &str {
+        match self {
+            Self::Endpoint { provider, .. } => provider.name(),
+            Self::Pi { provider } => provider,
+        }
+    }
+
+    fn api(&self) -> &'static str {
+        match self {
+            Self::Endpoint { provider, .. } => provider.api(),
+            Self::Pi { .. } => "pi",
+        }
+    }
+}
+
+#[cfg(test)]
+const TEST_ROUTE: Route = Route::Endpoint {
+    provider: Provider::Openai,
+    endpoint: String::new(),
+    key: String::new(),
+};
+
 struct RoutedModel {
-    provider: Provider,
+    route: Route,
     client: Arc<dyn Model>,
     suffix: String,
     has_image_adapter: bool,
@@ -181,6 +231,24 @@ impl Model for RoutedModel {
         request.model = self.provider_model(&request.model)?.to_owned();
         self.client.stream(request).await
     }
+
+    async fn stream_in_session(
+        &self,
+        request_id: Uuid,
+        session_id: Uuid,
+        mut request: ModelRequest,
+    ) -> pi_rs_core::Result<ModelStream> {
+        request.model = self.provider_model(&request.model)?.to_owned();
+        // An --endpoint route keeps sending requests as it always has.
+        match self.route {
+            Route::Endpoint { .. } => self.client.stream(request).await,
+            Route::Pi { .. } => {
+                self.client
+                    .stream_in_session(request_id, session_id, request)
+                    .await
+            }
+        }
+    }
 }
 
 /// Exit status when running the same command again can finish the work.
@@ -211,28 +279,140 @@ fn exit_status(error: &(dyn std::error::Error + 'static)) -> u8 {
 }
 
 async fn app() -> Result<(), Box<dyn std::error::Error>> {
-    let args = Args::parse();
-    let provider = args.provider;
-    let key = std::env::var(provider.key_variable())
-        .map_err(|_| format!("set {}", provider.key_variable()))?;
-    let mut credentials = HostAuthBuilder::new();
-    credentials.register(
-        provider.name(),
-        &args.endpoint,
-        HostCredential::new(HostCredentialKind::ApiKey, key.clone())?,
-    )?;
-    let client = ModelClientFactory::new(credentials.build()).client(
-        provider.native_api(),
-        provider.name(),
-        &args.endpoint,
-    )?;
-    // Persist only a route fingerprint in the model identifier. Recovery checks
-    // it on every request before forwarding the original model name.
-    let mut suffix = format!(
-        "|{}:{:x}",
-        provider.api(),
-        Sha256::digest(args.endpoint.as_bytes())
-    );
+    let mut args = Args::parse();
+    let session = args.session_id.as_deref().map(session_uuid).transpose()?;
+    let selected = args.conversation.or(session);
+    // With no database named, behave like `pi`: one file per conversation for
+    // this directory, with coding tools in it.
+    let (db, new_id) = match &args.db {
+        Some(db) => (db.clone(), session),
+        None => {
+            let cwd = std::env::current_dir()?;
+            let directory = conversation_directory(&pi_rs_workbench::agent_dir(), &cwd);
+            let id = selected.unwrap_or_else(Uuid::new_v4);
+            let db = directory.join(format!("{id}.sqlite"));
+            if args.conversation.is_some() && !db.is_file() {
+                return Err("no saved conversation with this ID for this directory".into());
+            }
+            create_private_directory(&directory)?;
+            if !args.no_tools && args.coding_tools.is_none() {
+                args.coding_tools = Some(cwd);
+            }
+            (db, Some(id))
+        }
+    };
+    if args.coding_tools.is_none() {
+        for (given, option) in [
+            (!args.tools.is_empty(), "--tools"),
+            (
+                !args.foreground_child_tool.is_empty(),
+                "--foreground-child-tool",
+            ),
+            (args.bash_executor.is_some(), "--bash-executor"),
+        ] {
+            if given {
+                return Err(format!("{option} needs --coding-tools").into());
+            }
+        }
+    }
+    let saved_config = match args.conversation.or(new_id) {
+        Some(id) if db.is_file() => saved_model(&db, id).await?,
+        _ => None,
+    };
+    let requested = args.model.clone().filter(|name| !name.trim().is_empty());
+    let mut default_output_tokens = 4096;
+    let (route, client, mut suffix, requested): (Route, Arc<dyn Model>, String, Option<String>) =
+        match args.endpoint.clone() {
+            Some(endpoint) => {
+                let provider = match args.provider.as_deref() {
+                    None => Provider::Openai,
+                    Some(name) => Provider::from_str(name, true)
+                        .map_err(|_| "--endpoint needs --provider openai or anthropic")?,
+                };
+                let key = std::env::var(provider.key_variable())
+                    .map_err(|_| format!("set {}", provider.key_variable()))?;
+                let mut credentials = HostAuthBuilder::new();
+                credentials.register(
+                    provider.name(),
+                    &endpoint,
+                    HostCredential::new(HostCredentialKind::ApiKey, key.clone())?,
+                )?;
+                let client = ModelClientFactory::new(credentials.build()).client(
+                    provider.native_api(),
+                    provider.name(),
+                    &endpoint,
+                )?;
+                // Persist only a route fingerprint in the model identifier.
+                // Recovery checks it on every request before forwarding the
+                // original model name.
+                let suffix = format!(
+                    "|{}:{:x}",
+                    provider.api(),
+                    Sha256::digest(endpoint.as_bytes())
+                );
+                let route = Route::Endpoint {
+                    provider,
+                    endpoint,
+                    key,
+                };
+                (route, client, suffix, requested)
+            }
+            None => {
+                let host = match &args.model_host {
+                    Some(host) => host.clone(),
+                    None => default_model_host()?,
+                };
+                // A saved conversation keeps its provider and model; naming
+                // others is refused below.
+                let saved = saved_config.as_deref().and_then(pi_route);
+                if saved_config.is_some() && saved.is_none() {
+                    return Err(
+                        "this conversation was created with --endpoint; pass the same one".into(),
+                    );
+                }
+                let reuse = saved.filter(|(_, provider)| {
+                    requested.is_none()
+                        && args
+                            .provider
+                            .as_deref()
+                            .is_none_or(|name| name == *provider)
+                });
+                let mut thinking: Vec<std::ffi::OsString> = Vec::new();
+                if let Some(level) = &args.thinking {
+                    thinking.extend(["--thinking".into(), level.into()]);
+                }
+                let mut arguments = thinking.clone();
+                let provider = reuse
+                    .map(|(_, provider)| provider)
+                    .or(args.provider.as_deref());
+                if let Some(provider) = provider {
+                    arguments.extend(["--provider".into(), provider.into()]);
+                }
+                if let Some(model) = reuse.map(|(model, _)| model).or(requested.as_deref()) {
+                    arguments.extend(["--model".into(), model.into()]);
+                }
+                let info = BridgeModel::new(host.clone(), arguments.clone())
+                    .info()
+                    .await?;
+                default_output_tokens = info.max_output_tokens;
+                // Ask for exactly what was resolved from here on.
+                let mut resolved = thinking;
+                resolved.extend([
+                    "--provider".into(),
+                    info.provider.clone().into(),
+                    "--model".into(),
+                    info.model.clone().into(),
+                ]);
+                let client =
+                    BridgeModel::new(host, resolved).with_context_window(info.context_window);
+                let suffix = format!("|pi:{}", info.provider);
+                let requested = reuse.is_none().then(|| info.model.clone());
+                let route = Route::Pi {
+                    provider: info.provider,
+                };
+                (route, Arc::new(client) as Arc<dyn Model>, suffix, requested)
+            }
+        };
     let tools = if let Some(workspace) = &args.coding_tools {
         let workspace = workspace.canonicalize()?;
         if !workspace.is_dir() {
@@ -293,16 +473,25 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
             Sha256::digest(serde_json::to_vec(&args.foreground_child_tool)?)
         ));
     }
-    let adapter: Option<Arc<dyn ProviderAdapter>> = match provider {
-        Provider::Openai => OpenAiResponsesAdapter::new(&args.endpoint, key)
+    let adapter: Option<Arc<dyn ProviderAdapter>> = match &route {
+        Route::Endpoint {
+            provider: Provider::Openai,
+            endpoint,
+            key,
+        } => OpenAiResponsesAdapter::new(endpoint, key.clone())
             .ok()
             .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())) as _),
-        Provider::Anthropic => AnthropicAdapter::new(&args.endpoint, key)
+        Route::Endpoint {
+            provider: Provider::Anthropic,
+            endpoint,
+            key,
+        } => AnthropicAdapter::new(endpoint, key.clone())
             .ok()
             .map(|adapter| Arc::new(adapter.with_model_route_suffix(suffix.clone())) as _),
+        Route::Pi { .. } => None,
     };
     let model = Arc::new(RoutedModel {
-        provider,
+        route,
         client,
         suffix,
         has_image_adapter: adapter.is_some(),
@@ -310,7 +499,6 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
         #[cfg(feature = "experimental-compaction-deferred")]
         resume_deferred_compaction_inputs: args.resume_deferred_compaction_inputs,
     });
-    let session = args.session_id.as_deref().map(session_uuid).transpose()?;
     // Instructions are read at creation, and again for a saved conversation
     // only when this run passes its own prompt.
     let base = match &args.coding_tools {
@@ -330,21 +518,20 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
             .map(|_| ())
             .map_err(|error| pi_rs_durable::runtime::Error::Invalid(error.to_string()))
     };
-    let mut scheduler = match (args.conversation, session, adapter) {
+    let mut scheduler = match (args.conversation, new_id, adapter) {
         (Some(id), _, adapter) => {
-            Scheduler::open_paused_validating_conversation(&args.db, options, adapter, id, check)?
+            Scheduler::open_paused_validating_conversation(&db, options, adapter, id, check)?
         }
         (None, Some(id), adapter) => {
-            Scheduler::open_paused_validating_session(&args.db, options, adapter, id, check)?
+            Scheduler::open_paused_validating_session(&db, options, adapter, id, check)?
         }
         (None, None, Some(adapter)) => {
-            Scheduler::open_paused_with_provider_adapter(&args.db, options, adapter)?
+            Scheduler::open_paused_with_provider_adapter(&db, options, adapter)?
         }
-        (None, None, None) => Scheduler::open_paused(&args.db, options)?,
+        (None, None, None) => Scheduler::open_paused(&db, options)?,
     };
 
-    let requested = args.model.as_deref().filter(|name| !name.trim().is_empty());
-    let saved = match (args.conversation, session) {
+    let saved = match (args.conversation, new_id) {
         (Some(id), _) => Some(id),
         (None, Some(id)) if scheduler.has_conversation(id)? => Some(id),
         _ => None,
@@ -352,7 +539,10 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
     let id = match saved {
         Some(id) => {
             let config = scheduler.conversation(id)?.config;
-            if requested.is_some_and(|name| format!("{name}{}", model.suffix) != config.model) {
+            if requested
+                .as_deref()
+                .is_some_and(|name| format!("{name}{}", model.suffix) != config.model)
+            {
                 return Err("a saved conversation keeps its model".into());
             }
             let prompt = (args.system_prompt.is_some() || !args.append_system_prompt.is_empty())
@@ -367,13 +557,13 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
             let config = Config {
                 model: format!(
                     "{}{}",
-                    requested.ok_or("a model is required")?,
+                    requested.as_deref().ok_or("a model is required")?,
                     model.suffix
                 ),
                 system_prompt: instructions(&args, &base)?,
-                max_output_tokens: args.max_output_tokens.unwrap_or(4096),
+                max_output_tokens: args.max_output_tokens.unwrap_or(default_output_tokens),
             };
-            match session {
+            match new_id {
                 Some(id) => scheduler.create_conversation_with_id(id, config)?,
                 None => scheduler.create_conversation(config)?,
             }
@@ -412,6 +602,67 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Where conversations for `cwd` are saved, named like `pi`'s session folders.
+fn conversation_directory(agent_dir: &Path, cwd: &Path) -> PathBuf {
+    let name = cwd
+        .to_string_lossy()
+        .trim_start_matches(['/', '\\'])
+        .replace(['/', '\\', ':'], "-");
+    agent_dir.join("durable").join(format!("--{name}--"))
+}
+
+fn create_private_directory(directory: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(directory)
+}
+
+/// The `pi` installed beside this executable.
+fn default_model_host() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let executable = std::env::current_exe()?;
+    ["pi-rs", "pi"]
+        .into_iter()
+        .map(|name| executable.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .find(|path| path.is_file())
+        .ok_or_else(|| "install pi beside pi-rs-durable, or pass --endpoint".into())
+}
+
+/// The model and provider of a conversation saved without --endpoint.
+fn pi_route(saved: &str) -> Option<(&str, &str)> {
+    let (model, rest) = saved.split_once("|pi:")?;
+    Some((model, rest.split('|').next()?))
+}
+
+/// The saved model identifier of `id`, read before anything recovers it.
+async fn saved_model(db: &Path, id: Uuid) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let options = Options {
+        model: Arc::new(BridgeModel::new(PathBuf::new(), Vec::new())),
+        tools: Vec::new(),
+        restart_limit: 1,
+        max_turns: 1,
+        uncertain_policy: UncertainPolicy::InterruptedResult,
+    };
+    let mut saved = None;
+    let opened = Scheduler::open_paused_validating_session(db, options, None, id, |state| {
+        saved = Some(state.config.model.clone());
+        // Stop here: the real open follows once the model route is known.
+        Err(pi_rs_durable::runtime::Error::Invalid("read only".into()))
+    });
+    match opened {
+        Ok(scheduler) => {
+            scheduler.shutdown().await?;
+            Ok(None)
+        }
+        Err(_) if saved.is_some() => Ok(saved),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// A UUID is used as is; other IDs that upstream pi accepts map to a fixed one.
 fn session_uuid(id: &str) -> Result<Uuid, String> {
     let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
@@ -442,6 +693,13 @@ fn instructions(args: &Args, base: &Path) -> Result<String, Box<dyn std::error::
         }
     };
     let mut parts = Vec::new();
+    // Without a database this is `pi` itself, so start from its prompt.
+    if args.db.is_none() && args.system_prompt.is_none() {
+        parts.push(SYSTEM_PROMPT.to_owned());
+        if args.coding_tools.is_some() {
+            parts.push(format!("Current working directory: {}", base.display()));
+        }
+    }
     for input in args.system_prompt.iter().chain(&args.append_system_prompt) {
         parts.push(text(input)?);
     }

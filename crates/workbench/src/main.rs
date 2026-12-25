@@ -211,6 +211,9 @@ struct Cli {
     #[arg(long, default_value = interactive::new_session_path().into_os_string())]
     session: PathBuf,
     /// Internal OSC restore with an explicit journal and workspace binding.
+    /// Answer one model request on stdio for a companion process.
+    #[arg(long, hide = true)]
+    internal_model_bridge: bool,
     #[arg(long, hide = true, requires_all = ["session", "workspace"])]
     terminal_resume: bool,
     #[arg(long, hide = true, requires = "terminal_resume")]
@@ -3505,17 +3508,39 @@ fn startup_ready(ready: &mut Option<tokio::sync::oneshot::Sender<()>>) {
     }
 }
 
+/// Serve the one request on stdin with the model these flags and settings select.
+async fn serve_model_bridge(mut args: Cli) -> Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::io::BufReader::new(tokio::io::stdin())
+        .read_line(&mut line)
+        .await?;
+    args.load_llama_chat_catalog(operation_models::LlamaCachePolicy::ReadWrite)
+        .await;
+    thinking::adjust(&mut args);
+    let model = runtime::model_client(&args, thinking::reported(&args).is_some(), false)?;
+    let info = pi_rs_workbench::model_bridge::Info {
+        provider: args.provider.id().to_owned(),
+        model: args.model.clone(),
+        context_window: args.effective_context_window(),
+        max_output_tokens: args.effective_max_output_tokens(),
+    };
+    pi_rs_workbench::model_bridge::serve(&model, info, &line, &mut tokio::io::stdout()).await
+}
+
 fn run_durable_cli(argv: &[std::ffi::OsString]) -> Option<i32> {
     let mut arguments = argv.iter().skip(1).cloned().peekable();
     if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--durable")) {
         return None;
     }
     let tui = arguments.next_if(|arg| arg == "--tui").is_some();
-    let arguments: Vec<_> = arguments.collect();
+    let mut arguments: Vec<_> = arguments.collect();
     let help = arguments.iter().any(|arg| arg == "--help" || arg == "-h");
     let result = std::env::current_exe().and_then(|executable| {
         let companion =
             executable.with_file_name(format!("pi-rs-durable{}", std::env::consts::EXE_SUFFIX));
+        // The companion asks this executable for models, settings and credentials.
+        arguments.splice(0..0, ["--model-host".into(), executable.clone().into_os_string()]);
         if tui && !help {
             return interactive::run_durable(&companion, &arguments)
                 .map(|()| 0)
@@ -4637,6 +4662,10 @@ async fn execute(
     args.remember_initial_selection();
     if let Some(model) = retired_qwen_lookup {
         args.cli_qwen_relay_model = Some(CliQwenRelayModel::RetiredSpelling(model));
+    }
+
+    if args.internal_model_bridge {
+        return serve_model_bridge(args).await;
     }
 
     if let Some(Command::Package(command)) = args.command.as_ref() {

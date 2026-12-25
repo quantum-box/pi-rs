@@ -4,19 +4,41 @@ An independent, local durable agent runtime for pi-rs. The existing CLI and
 session journal do not use this runtime and their format is unchanged. See
 [`examples/resume.rs`](examples/resume.rs) for a runnable two-process demo.
 
-**Running the executable.** `pi-rs-durable` (feature `text-cli`) talks to OpenAI
-Responses by default, or to Anthropic Messages with `--provider anthropic`.
-`--endpoint` is the exact request URL, and the key comes from `OPENAI_API_KEY`
-or `ANTHROPIC_API_KEY`.
+**Running the executable.** `pi --durable` needs only a prompt, or `--tui`:
+
+```sh
+pi --durable 'Explain this project'
+pi --durable --tui
+pi --durable --model ollama/qwen3 --conversation ID 'And the tests?'
+```
+
+It takes the provider, model, thinking level and credentials from `pi` itself:
+`--provider`, `--model` and `--thinking` mean what they do there, and without
+them your settings decide. That includes API keys and sign-ins saved by
+`pi /login`, `models.json` providers and local servers. The companion asks the
+`pi` executable beside it, one short-lived process per model request
+(`pi --internal-model-bridge`), so token refresh and provider behaviour stay
+the same as in `pi`. Credentials never enter the durable database.
+
+Without `--db`, each conversation is one SQLite file named by its ID under
+`durable/--<current directory>--/` in the agent directory, and `read`, `write`,
+`edit` and `bash` are enabled in the current directory, as in `pi`.
+`--no-tools` turns them off. `--conversation ID` resumes with the saved provider
+and model; run it from the same directory with the same tool options.
+
+**Calling one endpoint directly.** `--endpoint` with `--provider openai`
+(default) or `anthropic` sends requests to that exact Responses or Messages URL,
+with the key from `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
 
 ```sh
 pi --durable --provider anthropic --endpoint https://api.anthropic.com/v1/messages \
   --model claude-sonnet-5-6 --db durable.sqlite --coding-tools . 'Explain this project'
 ```
 
-A saved conversation keeps its provider and endpoint. To resume it, pass
+Such a conversation keeps its provider and endpoint. To resume it, pass
 `--conversation ID` with the same `--provider`, `--endpoint` and tool options.
-Extended thinking and OAuth are not supported for Anthropic.
+Extended thinking and OAuth are not supported for Anthropic on this route. With
+`--db`, coding tools stay off unless `--coding-tools` names a workspace.
 
 `--coding-tools WORKSPACE` enables `read`, `write`, `edit` and `bash`.
 `--tools` (`-t`) replaces that list and can add `grep`, `find` and `ls`, for
@@ -27,8 +49,10 @@ in `pi`. Running again with the same `--session-id` and `--request-id` reuses
 the saved result. `AGENTS.md` and `CLAUDE.md` are read from the agent directory
 and from the workspace (or the current directory) and its parents;
 `--no-context-files` turns that off. The prompt is saved with the conversation
-and rebuilt only when a later run passes a prompt option. `--max-output-tokens`
-defaults to 4096. `--max-turns` limits a run; by default there is no limit.
+and rebuilt only when a later run passes a prompt option. Without `--db` and
+`--system-prompt`, the prompt starts with `pi`'s own opening line and the
+working directory. `--max-output-tokens` defaults to what `pi` would send for
+the model, or 4096 with `--endpoint`. `--max-turns` limits a run; by default there is no limit.
 
 `--json` prints `conversation`, `progress` and `result` objects, and the
 `tool_execution_start`, `tool_execution_update` and `tool_execution_end` events

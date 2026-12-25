@@ -51,6 +51,8 @@ mod mcp_provider_auth;
 #[doc(hidden)]
 pub mod mcp_refresh;
 mod mcp_resource_compat;
+#[doc(hidden)]
+pub mod model_bridge;
 pub mod model_factory;
 pub mod model_file;
 mod model_sampling;
