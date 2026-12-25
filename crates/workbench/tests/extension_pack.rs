@@ -44,7 +44,12 @@ fn model(results: Sender<String>) -> String {
                 let _ = results.send(last["content"].to_string());
                 (json!({"role":"assistant","content":"done"}), "stop")
             } else {
-                let (name, arguments) = if last.to_string().contains("write env") {
+                let (name, arguments) = if last.to_string().contains("ask me") {
+                    (
+                        "question",
+                        json!({"question":"Which?","options":[{"label":"A"},{"label":"B"}]}),
+                    )
+                } else if last.to_string().contains("write env") {
                     ("write", json!({"path":".env","content":"KEY=1"}))
                 } else {
                     ("bash", json!({"command":"rm -rf victim"}))
@@ -91,7 +96,7 @@ fn pi(root: &Path, endpoint: &str) -> Command {
     command
         .args(["--provider", "fake", "--model", "m", "--allow-commands"])
         .args(["--trust", "--extension", "permission-gate"])
-        .args(["--extension", "protected-paths"])
+        .args(["--extension", "protected-paths", "--extension", "question"])
         .arg("--session")
         .arg(root.join("session.jsonl"))
         .current_dir(root)
@@ -210,6 +215,17 @@ fn a_protected_path_is_not_written() {
     assert_eq!(requests[0]["method"], "notify");
     assert!(results.recv().unwrap().contains("is protected"));
     assert!(!root.join(".env").exists());
+}
+
+#[test]
+fn the_model_can_ask_the_user_a_question() {
+    let (_directory, root) = workspace();
+    let (sender, results) = channel();
+    let mut worker = Worker::start(&root, &model(sender));
+    let requests = worker.turn("ask me", "2. B");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["title"], "Which?");
+    assert!(results.recv().unwrap().contains("User selected: 2. B"));
 }
 
 #[test]

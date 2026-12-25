@@ -3342,6 +3342,7 @@ dependencies = [
  "async-trait",
  "pi-rs-core",
  "regex",
+ "serde",
  "serde_json",
  "tokio",
  "uuid",
