@@ -15,12 +15,18 @@ use std::sync::Arc;
 use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use uuid::Uuid;
 
+/// How long the keyboard must rest before an unprompted question takes a key.
+const CALM: std::time::Duration = std::time::Duration::from_millis(700);
+
 pub struct Dialog {
     pub id: Uuid,
     request: UiRequest,
     transcript: Option<Vec<TranscriptLine>>,
     editor: Editor,
     selected: usize,
+    /// Set for a question that nobody at the keyboard asked for.
+    calm_since: Option<std::time::Instant>,
+    body_scroll: usize,
     option_keys: Vec<String>,
     scroll_max: Cell<usize>,
     error: Option<String>,
@@ -115,6 +121,8 @@ impl Dialog {
             transcript: None,
             editor,
             selected: 0,
+            calm_since: None,
+            body_scroll: 0,
             option_keys: Vec::new(),
             scroll_max: Cell::new(0),
             error: None,
@@ -126,6 +134,16 @@ impl Dialog {
             browser_sign_in: None,
         }
     }
+    /// A question that appears by itself, perhaps while the person types.
+    /// It takes no key until they pause, prefers "No" and has no shortcut.
+    pub fn unprompted(mut self) -> Self {
+        self.selected = 1;
+        self.calm_since = Some(std::time::Instant::now());
+        // Not shown yet, so nothing counts as read.
+        self.scroll_max.set(usize::MAX);
+        self
+    }
+
     pub fn update_manager(&mut self, request: UiRequest, option_keys: Vec<String>) {
         if let UiRequest::Select { options, .. } = &request {
             self.selected = self
@@ -344,6 +362,32 @@ impl Dialog {
                 } else if keys.matches("tui.select.pageDown", key) {
                     self.selected = (self.selected + 8).min(count - 1);
                 }
+            }
+            UiRequest::Confirm { .. } if self.calm_since.is_some() => {
+                let calm = self.calm_since.replace(std::time::Instant::now());
+                if calm.is_some_and(|since| since.elapsed() < CALM) {
+                    return None;
+                }
+                if keys.matches("tui.select.pageUp", key) || up {
+                    self.body_scroll = self.body_scroll.saturating_sub(5);
+                } else if keys.matches("tui.select.pageDown", key) || down {
+                    self.body_scroll = (self.body_scroll + 5).min(self.scroll_max.get());
+                } else if matches!(key.code, KeyCode::Left | KeyCode::Right)
+                    || keys.matches("tui.input.tab", key)
+                {
+                    self.selected = 1 - self.selected;
+                } else if confirm {
+                    // "Yes" needs the whole text to have been on the screen.
+                    if self.selected == 1 {
+                        return Some(UiResponse::Confirmed(false));
+                    }
+                    if self.body_scroll >= self.scroll_max.get() {
+                        return Some(UiResponse::Confirmed(true));
+                    }
+                    self.body_scroll = (self.body_scroll + 5).min(self.scroll_max.get());
+                }
+                // The next key may follow at once: only a pause arms it.
+                self.calm_since = calm;
             }
             UiRequest::Confirm { .. } => {
                 if confirm {
@@ -578,6 +622,16 @@ impl Dialog {
                     }
                     lines.push(line);
                 }
+            }
+            UiRequest::Confirm { message, .. } if self.calm_since.is_some() => {
+                let rows = available.saturating_sub(1).max(1);
+                let body = wrap(&[Span::themed(message, theme, "text")], width);
+                let max = body.len().saturating_sub(rows);
+                self.scroll_max.set(max);
+                lines.extend(body.into_iter().skip(self.body_scroll.min(max)).take(rows));
+                let choice = if self.selected == 0 { "› Yes    No" } else { "  Yes  › No" };
+                let more = if self.body_scroll < max { "    ↓ more" } else { "" };
+                lines.push(Line::themed(&format!("{choice}{more}"), theme, "text"));
             }
             UiRequest::Confirm { message, .. } => {
                 // Use the hint row for the message when only three rows fit.
@@ -963,6 +1017,47 @@ mod tests {
         assert!(Dialog::validate_keys(&request(&["escape"])).is_err());
         assert!(Dialog::validate_keys(&request(&["ctrl+shift+c"])).is_err());
         assert!(Dialog::validate_keys(&request(&["enter", "return"])).is_err());
+    }
+
+    #[test]
+    fn an_unprompted_question_ignores_typing_and_needs_the_whole_text() {
+        let keys = Keys::default();
+        let theme = Theme::system();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let message = (0..40).map(|row| format!("line {row}\n")).collect::<String>();
+        let mut dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Confirm { title: "Run".into(), message, timeout: None },
+        )
+        .unprompted();
+        let rest = |dialog: &mut Dialog| {
+            dialog.calm_since = std::time::Instant::now().checked_sub(CALM * 2);
+        };
+        for code in [KeyCode::Char('m'), KeyCode::Char('y'), KeyCode::Enter] {
+            assert!(dialog.input(key(code), &keys).is_none());
+        }
+        rest(&mut dialog);
+        assert!(dialog.input(key(KeyCode::Char('y')), &keys).is_none());
+        dialog.render(&theme, 40, 12, &keys);
+        assert!(dialog.input(key(KeyCode::Tab), &keys).is_none());
+        let mut presses = 1;
+        while dialog.input(key(KeyCode::Enter), &keys).is_none() {
+            dialog.render(&theme, 40, 12, &keys);
+            presses += 1;
+            assert!(presses < 40);
+        }
+        assert!(presses > 3, "{presses}");
+        // "No" is chosen when it appears.
+        let mut dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Confirm { title: "Run".into(), message: "ls".into(), timeout: None },
+        )
+        .unprompted();
+        rest(&mut dialog);
+        assert!(matches!(
+            dialog.input(key(KeyCode::Enter), &keys),
+            Some(UiResponse::Confirmed(false))
+        ));
     }
 
     #[test]

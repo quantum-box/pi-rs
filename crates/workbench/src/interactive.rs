@@ -2733,8 +2733,12 @@ impl View {
             }
             request => {
                 self.search = None;
-                self.dialogs
-                    .push_back(crate::ui::dialog::Dialog::new(id, request));
+                let dialog = crate::ui::dialog::Dialog::new(id, request);
+                self.dialogs.push_back(if value["unprompted"] == true {
+                    dialog.unprompted()
+                } else {
+                    dialog
+                });
             }
         }
         Ok(None)
@@ -8705,6 +8709,13 @@ async fn run_terminal(
         std::fs::create_dir_all(parent)?;
     }
     let reported_settings = args.settings.diagnostics().to_vec();
+    args.remote_approvals = super::remote::enabled(&args);
+    let mut phone = args
+        .remote_approvals
+        .then(super::remote::terminal::Terminal::start);
+    if phone.is_some() {
+        super::remote::terminal::claim(&args.session)?;
+    }
     args = prepare_initial_session_async(args).await?;
     if args.trusted && super::program_resume::needs_fresh_approval(&args) {
         args.trusted = false;
@@ -9276,6 +9287,18 @@ async fn run_terminal(
             }
             let events: Vec<_> = active.drain_events();
             for mut value in events {
+                if let Some(phone) = &phone {
+                    let summary = (view.tree_navigation.is_some() || view.summarizing)
+                        && matches!(value["type"].as_str(), Some("text_delta" | "text_item_delta"));
+                    if !summary {
+                        phone.observe(&value);
+                    }
+                    if value["type"] == "extension_ui_request"
+                        && super::remote::terminal::is_permission(&value)
+                    {
+                        value = super::remote::terminal::readable(&value);
+                    }
+                }
                 if value["type"] == "backend_ready" {
                     dirty |= std::mem::take(&mut radius_waiting_for_backend);
                     if extension_changelog_session.take().as_ref() == Some(&args.session)
@@ -9521,6 +9544,9 @@ async fn run_terminal(
                     let _ = reader.join();
                 }
                 for value in finished.drain_events() {
+                    if let Some(phone) = &phone {
+                        phone.observe(&value);
+                    }
                     if value["type"] == "response" && value["command"] == "get_share_context" {
                         continue;
                     }
@@ -9528,6 +9554,10 @@ async fn run_terminal(
                 }
                 if let Some(pending) = view.pending_share.take() {
                     start_share_upload(&mut view, pending, None);
+                }
+                if let Some(phone) = &phone {
+                    // A worker that died could not say that its turn ended.
+                    phone.observe(&json!({"type":"agent_settled"}));
                 }
                 view.live_model_choices.clear();
                 view.live_model_applied = None;
@@ -9716,6 +9746,9 @@ async fn run_terminal(
         }
         if dirty {
             view.maybe_warn_about_anthropic_subscription(&args);
+        }
+        if let Some(phone) = &mut phone {
+            dirty |= serve_phone(phone, &mut args, &mut view, &mut worker);
         }
         if !args.trust_pending
             && view.picker.is_none()
@@ -10373,6 +10406,11 @@ async fn run_terminal(
                     if let Some(value) = dialog.input(key, &keys) {
                         let id = dialog.id;
                         view.dialogs.pop_front();
+                        if let (Some(phone), pi_rs::UiResponse::Confirmed(allowed)) =
+                            (&phone, &value)
+                        {
+                            phone.answered(&json!(id), *allowed);
+                        }
                         if let Some(active) = &mut worker {
                             active.send(
                                 json!({"type":"extension_ui_response","id":id,"value":value}),
@@ -11563,6 +11601,105 @@ fn start_prompt(
 }
 fn start_request(args: &Cli, request: Value, worker: &mut Option<Worker>) -> Result<()> {
     Worker::submit(worker, args, request)
+}
+
+/// Carry out what the paired phone asks of this terminal's session.
+fn serve_phone(
+    phone: &mut super::remote::terminal::Terminal,
+    args: &mut Cli,
+    view: &mut View,
+    worker: &mut Option<Worker>,
+) -> bool {
+    use super::remote::terminal::{Asked, Current};
+    let asked = phone.poll(&Current {
+        session: &args.session,
+        provider: args.provider.id(),
+        model: &args.model,
+        running: worker.as_ref().is_some_and(|worker| worker.busy),
+    });
+    // A reload clears the status line.
+    let watched = phone.phones() > 0;
+    let mut dirty = watched != view.ui_status.contains_key("remote");
+    if dirty {
+        if watched {
+            view.ui_status.insert("remote".into(), "phone connected".into());
+        } else {
+            view.ui_status.remove("remote");
+        }
+        view.footer_data.update_statuses(&view.ui_status);
+    }
+    for asked in asked {
+        dirty = true;
+        match asked {
+            Asked::Prompt { id, text } => {
+                let busy = worker.as_ref().is_some_and(|worker| worker.busy);
+                let result = if args.trust_pending || view.pending_transition.is_some() {
+                    Err("answer the open question on the Mac first".to_owned())
+                } else if busy {
+                    Worker::control(
+                        worker,
+                        args,
+                        json!({"type":"steer","content":text,"images":[],"remote":true}),
+                    )
+                    .map_err(|error| error.to_string())
+                } else {
+                    start_request(
+                        args,
+                        json!({"type":"prompt","content":text,"images":[],"remote":true}),
+                        worker,
+                    )
+                    .map_err(|error| error.to_string())
+                };
+                phone.reply(&id, result.map(|()| json!({"queued":busy})));
+            }
+            Asked::Abort => {
+                if let Some(active) = worker.as_mut().filter(|worker| worker.busy)
+                    && let Err(error) = active.send(json!({"type":"cancel"}))
+                {
+                    view.append(&error.to_string());
+                }
+            }
+            Asked::Answer { dialog, allowed } => {
+                view.cancel_extension_dialog(&dialog);
+                if let Some(active) = worker
+                    && let Err(error) = active.send(json!({
+                        "type":"extension_ui_response","id":dialog,
+                        "value":pi_rs::UiResponse::Confirmed(allowed)
+                    }))
+                {
+                    view.append(&error.to_string());
+                }
+            }
+            Asked::Models { id } => {
+                let (mut args, answer) = (args.clone(), phone.replies());
+                std::thread::spawn(move || {
+                    let current = json!({"provider":args.provider.id(),"id":args.model});
+                    let _ = answer.send(match super::rpc::model_rows(&mut args) {
+                        Ok(rows) => {
+                            json!({"type":"reply","id":id,"models":rows,"current":current})
+                        }
+                        Err(error) => json!({"type":"reply","id":id,"error":error.to_string()}),
+                    });
+                });
+            }
+            Asked::Model { id, provider, model } => {
+                let result = if is_busy(worker) || view.pending_transition.is_some() {
+                    Err("wait until the current turn ends".to_owned())
+                } else {
+                    select_model_row(
+                        args,
+                        view,
+                        worker.as_mut(),
+                        &format!("{provider}/{model}"),
+                        false,
+                    )
+                    .map_err(|error| error.to_string())
+                };
+                phone.reply(&id, result.map(|()| json!({})));
+            }
+        }
+    }
+    dirty
 }
 
 fn edit_provider_key(provider: super::Provider, view: &mut View) {
@@ -14558,17 +14695,23 @@ fn switch_session(args: &mut Cli, view: &mut View, path: PathBuf) -> Result<()> 
     next.settings.fork_worker_history();
     next.session = args.canonical_resume_path(path);
     next.session_transition = Some(pi_rs::SessionStartReason::Resume);
+    let restore = |next: &mut Cli| {
+        if next.remote_approvals {
+            super::remote::terminal::claim(&next.session)?;
+        }
+        restore_workspace(next)
+    };
     if view.async_transitions {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = restore_workspace(&mut next).map(|()| next);
+            let result = restore(&mut next).map(|()| next);
             let _ = sender.send(result);
         });
         view.pending_transition = Some(receiver);
         view.append("Preparing session (Esc to cancel)");
         return Ok(());
     }
-    restore_workspace(&mut next)?;
+    restore(&mut next)?;
     apply_session(args, view, next)
 }
 

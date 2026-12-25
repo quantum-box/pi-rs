@@ -71,6 +71,11 @@ use providers::Provider;
 mod platform;
 mod radius_auth;
 mod radius_catalog;
+#[cfg(unix)]
+mod remote;
+#[cfg(not(unix))]
+#[path = "remote/unsupported.rs"]
+mod remote;
 mod resource_paths;
 mod resources;
 mod rpc;
@@ -246,6 +251,12 @@ struct Cli {
     /// Ask the RPC client before tools run; set by the ACP frontend.
     #[arg(long, hide = true)]
     acp_permissions: bool,
+    /// Ask before tools run in a turn that a phone started.
+    #[arg(long, hide = true)]
+    remote_approvals: bool,
+    /// Keep this terminal's session off the paired phone.
+    #[arg(long, global = true)]
+    no_remote: bool,
     /// Internal frontend worker: terminal interrupts are handled by the parent.
     #[arg(long, hide = true)]
     terminal_managed_worker: bool,
@@ -3347,6 +3358,11 @@ enum Command {
         #[command(subcommand)]
         command: auth_cli::AuthCommand,
     },
+    /// Operate this computer's sessions from your phone.
+    Remote {
+        #[command(subcommand)]
+        command: Option<remote::RemoteCommand>,
+    },
     /// Sign in with OAuth and save an endpoint-bound credential.
     Login {
         #[arg(value_parser = ["radius", "openrouter", "openai-chatgpt", "openai-codex", "github-copilot", "kimi-coding", "xai", "anthropic", pi_rs::google::AI_ULTRA_PROVIDER_ID])]
@@ -3710,6 +3726,13 @@ async fn run_cli(
             let command = command.clone();
             return tokio::select! {
                 result = auth_cli::run(args, command) => result.map(|code| { cli_exit_code = code; }),
+                _ = &mut signal_rx => Err(Error::Cancelled),
+            };
+        }
+        if let Some(Command::Remote { command }) = args.command.as_ref() {
+            let command = command.clone().unwrap_or(remote::RemoteCommand::Status);
+            return tokio::select! {
+                result = remote::run(command) => result,
                 _ = &mut signal_rx => Err(Error::Cancelled),
             };
         }

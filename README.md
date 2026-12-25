@@ -121,6 +121,38 @@ device authorization, then select `--provider kimi-coding`. In the terminal,
 shared with Pi through `auth.json` and refreshed automatically. To enter an
 API key instead, use `/login kimi-coding api-key` or `KIMI_API_KEY`.
 
+## Continue a session from your phone
+
+With the Tachyon AI app for iPhone you can read this Mac's sessions, send
+messages, approve tools, see changes and stop a turn. This is a pi-rs extension;
+upstream Pi has no counterpart. macOS and Linux only.
+
+1. Install the `tachyon` CLI and run `tachyon auth login`.
+2. Run `pi remote pair` and scan the code with the app, signed in to the same
+   account and tenant. Compare the six digits and answer `y`.
+
+From then on, just use `pi`. A small background process connects while at least
+one phone is paired; without one, pi-rs contacts nothing. Everything is sealed
+between the Mac and the phone, so Tachyon's servers cannot read it.
+
+A turn that starts on the phone, or that the phone steers, asks before every
+tool except `read`, `grep`, `find` and `ls`. The question appears on the phone
+and in the terminal, and the first answer counts. Turns you type in the terminal
+run as before. In the terminal, choose with the arrow keys and Enter; a long
+command must be scrolled to its end first.
+
+You can allow file changes for the rest of a session. That covers the session's
+folder, without `.git`. Commands always ask. Commands that start with `/` run on
+the Mac only.
+
+- `pi remote status` lists the phones; `pi remote remove <id>` cuts one off.
+- `"remote": {"enabled": false}` in `settings.json` turns it off, `--no-remote`
+  does so for one run.
+
+The phone continues a session that no terminal has open, and starts new ones in
+folders where you have used pi-rs. The Mac must be awake. See
+[the protocol](docs/remote-protocol.md).
+
 ## Use pi-rs from another app (ACP)
 
 `pi --mode acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com)
