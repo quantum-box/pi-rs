@@ -506,6 +506,7 @@ impl Settings {
         &self.value
     }
     /// On unless switched off; without a paired phone it does nothing.
+    #[cfg(unix)]
     pub fn remote_enabled(&self) -> bool {
         self.value["remote"]["enabled"] != false
     }
