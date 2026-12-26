@@ -123,9 +123,9 @@ API key instead, use `/login kimi-coding api-key` or `KIMI_API_KEY`.
 
 ## Continue a session from your phone
 
-The separate `pi-remote` extension connects the Tachyon AI app for iPhone with
-the sessions on your Mac. pi-rs itself knows nothing about phones. See
-[its README](crates/pi-remote/README.md).
+The separate [pi-rs-tachyon](https://github.com/quantum-box/pi-rs-tachyon)
+extension connects the Tachyon AI app for iPhone with the sessions on your Mac.
+pi-rs itself knows nothing about phones.
 
 ## Use pi-rs from another app (ACP)
 
