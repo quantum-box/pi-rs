@@ -161,13 +161,13 @@ enum Request {
         require_command: bool,
         #[serde(default, rename = "_terminal_command_probe")]
         command_probe: Option<String>,
-        /// Typed on the owner's phone.
-        #[serde(default)]
-        remote: bool,
         #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
         #[serde(default)]
         rpc: bool,
+        /// Who wrote it, when that is not the usual writer of this mode.
+        #[serde(default)]
+        source: Option<pi_rs::InputSource>,
         id: Option<serde_json::Value>,
         #[serde(default, rename = "_rpc_operation")]
         rpc_operation: Option<u64>,
@@ -200,9 +200,9 @@ enum Request {
     Steer {
         content: String,
         #[serde(default)]
-        remote: bool,
-        #[serde(default)]
         images: Vec<pi_rs::ImageContent>,
+        #[serde(default)]
+        source: Option<pi_rs::InputSource>,
     },
     Followup {
         content: String,
@@ -315,9 +315,9 @@ impl Request {
             queued_only: true,
             require_command: false,
             command_probe: None,
-            remote: false,
             images: Vec::new(),
             rpc: false,
+            source: None,
             id: None,
             rpc_operation: None,
             preflight: None,
@@ -1611,12 +1611,8 @@ async fn run_worker(
     let base_theme_paths = runtime.resources.themes.clone();
     ui.refresh_themes(&base_theme_paths);
     runtime.registry.set_ui(ui.clone());
-    if args.acp_permissions || args.remote_approvals {
-        super::acp::permission::connect(
-            ui.clone(),
-            args.acp_permissions,
-            super::remote::terminal::registered(),
-        );
+    if args.acp_permissions {
+        super::acp::permission::connect(ui.clone());
     }
     let edit_preview = (args.terminal_managed_worker && args.stdin_control && args.mode.is_none())
         .then(|| {
@@ -1784,9 +1780,6 @@ async fn run_worker(
         emit_refreshed_entries(refreshed);
         share_ready.send_replace(true);
         let startup_trigger = pending_worker_run(&session);
-        if args.remote_approvals {
-            super::acp::permission::turn_starts(&session, startup_trigger.is_some());
-        }
         drop(session);
         *shared_resources.lock().expect("resource catalog") = runtime.resources.clone();
         *command_catalog.lock().expect("command catalog") = runtime.command_catalog(&args);
@@ -1831,6 +1824,7 @@ async fn run_worker(
             "custom_message_renderers":messages.types().collect::<Vec<_>>(),
             "custom_entry_renderers":entries.types().collect::<Vec<_>>(),
             "tool_rendering":true,
+            "session_services":&runtime.session_services,
             "markdown_transformers":!markdown.is_empty(),
             "custom_markdown_transformers":markdown.has_custom()
         }));
@@ -2548,22 +2542,6 @@ async fn run_worker(
                 cache_capture.observe(&event);
                 observe_snapshot(event, args.trace, &snapshot);
             };
-            if args.remote_approvals
-                && matches!(
-                    &request,
-                    Request::Prompt {
-                        queued_only: false,
-                        remote: false,
-                        ..
-                    } | Request::Extension { .. }
-                        | Request::Review { .. }
-                )
-            {
-                super::acp::permission::turn_starts(
-                    session,
-                    pending_worker_run(session).is_some(),
-                );
-            }
             match request {
                 Request::TriggerCustom { run_id } => {
                     if pending_worker_run(session) != Some(run_id) {
@@ -2626,6 +2604,7 @@ async fn run_worker(
                     require_command,
                     command_probe,
                     rpc,
+                    source,
                     ..
                 } => {
                     if session.pending_before_agent_start_run().is_some() {
@@ -2755,11 +2734,13 @@ async fn run_worker(
                         let event = pi_rs::InputEvent {
                             text: content.take().unwrap_or_default(),
                             images,
-                            source: if args.mode == Some(super::OutputMode::Rpc) {
-                                pi_rs::InputSource::Rpc
-                            } else {
-                                pi_rs::InputSource::Interactive
-                            },
+                            source: source.unwrap_or(
+                                if args.mode == Some(super::OutputMode::Rpc) {
+                                    pi_rs::InputSource::Rpc
+                                } else {
+                                    pi_rs::InputSource::Interactive
+                                },
+                            ),
                             streaming_behavior: None,
                         };
                         let prepared = tokio::select! {
@@ -4371,19 +4352,6 @@ fn read_requests(
                     continue;
                 }
             };
-            match &request {
-                Request::Prompt { remote: true, .. } => super::acp::permission::phone_spoke(None),
-                // The rest of the turn may follow what the phone said.
-                Request::Steer {
-                    remote: true,
-                    content,
-                    ..
-                } => super::acp::permission::phone_spoke(Some(content)),
-                Request::Prompt { .. } | Request::Extension { .. } | Request::Review { .. } => {
-                    super::acp::permission::typed_locally();
-                }
-                _ => {}
-            }
             match request {
                 Request::ActivePrompt {
                     run,

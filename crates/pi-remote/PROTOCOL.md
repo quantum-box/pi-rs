@@ -5,7 +5,7 @@ connect out to Tachyon Realtime. Everything between them is sealed end to end;
 the server sees the size and time of frames, never a conversation, a command,
 a folder or a file name.
 
-pi-rs has no upstream counterpart for this. It is a pi-rs extension.
+`pi-remote` is a separate pi-rs extension. Upstream Pi has no counterpart.
 
 ## Accounts and tickets
 
@@ -63,7 +63,7 @@ open ends the connection.
 
 ## Pairing
 
-`pi remote pair` shows a QR code that is good for 5 minutes and one phone:
+`pi-remote pair` shows a QR code that is good for 5 minutes and one phone:
 
 ```
 tachyon-ai://pi-remote?v=1&host=<host id>&key=<Mac public key>&secret=<base64url, 32 bytes>
@@ -160,6 +160,27 @@ Words from the phone make tools ask from the moment they arrive. Only a turn
 typed on the Mac ends that, and only once nothing the phone said can still be
 waiting to run, also after a failed run or a restart.
 
-The terminal shows the same question. It takes no key until the keyboard has
-rested for a moment, has "No" selected, and accepts "Yes" only after the whole
-text was on the screen.
+The terminal shows the same question with "No" selected, and the first answer
+counts. When a call is too long to show there, the other choice says so; the
+phone shows all of it.
+
+## On the Mac
+
+- The background process (`pi-remote serve`) holds the keys and the connection.
+  It listens on `remote/hub.sock` in the agent directory, for this user only.
+- Beside each open terminal session, pi-rs runs this extension as a session
+  service. It reports events to the background process and carries out what the
+  phone asks. The terminal's worker stays the only writer of the session file.
+- For a session that no terminal has open, the background process runs
+  `pi --mode rpc --acp-permissions`. It ends 10 seconds after its last use, or
+  at once when a terminal wants the session. While it works, the session file
+  is locked and the terminal cannot open it.
+- `remote/asks/` has one file for each session in which tools must ask. It is
+  written before pi-rs hears what the phone said. A `before_tool` hook reads it.
+  An `input` hook removes it when the person at the Mac starts a turn and
+  nothing of the phone can still be waiting. If the file or the session cannot
+  be read, tools ask. Without a terminal to ask in, they are refused.
+- Hooks run in the order in which extensions are loaded. An extension that
+  rewrites tool calls belongs before this one, or it changes what was allowed.
+- The hook that asks belongs to this extension. Opening a session with
+  `--no-extensions`, or after removing the extension, opens it without asking.

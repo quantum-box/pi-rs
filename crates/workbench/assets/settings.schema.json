@@ -17,12 +17,6 @@
     "outputPad": { "enum": [0, 1] },
     "editorPaddingX": { "type": "integer", "minimum": 0, "maximum": 3 },
     "sessionShareDestination": { "enum": ["auto", "radius", "gist"] },
-    "remote": {
-      "type": "object",
-      "properties": {
-        "enabled": { "type": "boolean" }
-      }
-    },
     "retry": {
       "type": "object",
       "properties": {

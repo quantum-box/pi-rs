@@ -2,7 +2,7 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use pi_rs::{Error, Result};
+use pi_rs_core::{Error, Result};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
@@ -10,19 +10,19 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 const PING: Duration = Duration::from_secs(25);
 const SILENCE: Duration = Duration::from_secs(60);
 
-pub(super) enum Heard {
+pub(crate) enum Heard {
     Text(Value),
     Frame { peer: u32, frame: Vec<u8> },
 }
 
-pub(super) enum Said {
+pub(crate) enum Said {
     Frame { peer: u32, frame: Vec<u8> },
     Drop { peer: u32 },
 }
 
 /// Why a connection ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Ended {
+pub(crate) enum Ended {
     Lost,
     Replaced,
     Renew,
@@ -30,7 +30,7 @@ pub(super) enum Ended {
 }
 
 /// Run one connection until it ends.
-pub(super) async fn run(
+pub(crate) async fn run(
     relay: &str,
     ticket: &str,
     said: &mut mpsc::UnboundedReceiver<Said>,

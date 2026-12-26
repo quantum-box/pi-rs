@@ -505,11 +505,6 @@ impl Settings {
     pub fn value(&self) -> &Value {
         &self.value
     }
-    /// On unless switched off; without a paired phone it does nothing.
-    #[cfg(unix)]
-    pub fn remote_enabled(&self) -> bool {
-        self.value["remote"]["enabled"] != false
-    }
     pub fn retry_settings(&self) -> pi_rs::RetrySettings {
         let value = &self.value["retry"];
         let defaults = pi_rs::RetrySettings::pi_defaults();

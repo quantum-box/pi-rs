@@ -15,18 +15,12 @@ use std::sync::Arc;
 use tokio::sync::oneshot::{Receiver, error::TryRecvError};
 use uuid::Uuid;
 
-/// How long the keyboard must rest before an unprompted question takes a key.
-const CALM: std::time::Duration = std::time::Duration::from_millis(700);
-
 pub struct Dialog {
     pub id: Uuid,
     request: UiRequest,
     transcript: Option<Vec<TranscriptLine>>,
     editor: Editor,
     selected: usize,
-    /// Set for a question that nobody at the keyboard asked for.
-    calm_since: Option<std::time::Instant>,
-    body_scroll: usize,
     option_keys: Vec<String>,
     scroll_max: Cell<usize>,
     error: Option<String>,
@@ -103,6 +97,10 @@ impl Dialog {
         Ok(())
     }
 
+    pub fn accepts(&self, response: &UiResponse) -> bool {
+        self.request.accepts_response(response)
+    }
+
     pub fn new(id: Uuid, request: UiRequest) -> Self {
         let mut editor = Editor::default();
         match &request {
@@ -121,8 +119,6 @@ impl Dialog {
             transcript: None,
             editor,
             selected: 0,
-            calm_since: None,
-            body_scroll: 0,
             option_keys: Vec::new(),
             scroll_max: Cell::new(0),
             error: None,
@@ -134,16 +130,6 @@ impl Dialog {
             browser_sign_in: None,
         }
     }
-    /// A question that appears by itself, perhaps while the person types.
-    /// It takes no key until they pause, prefers "No" and has no shortcut.
-    pub fn unprompted(mut self) -> Self {
-        self.selected = 1;
-        self.calm_since = Some(std::time::Instant::now());
-        // Not shown yet, so nothing counts as read.
-        self.scroll_max.set(usize::MAX);
-        self
-    }
-
     pub fn update_manager(&mut self, request: UiRequest, option_keys: Vec<String>) {
         if let UiRequest::Select { options, .. } = &request {
             self.selected = self
@@ -354,40 +340,15 @@ impl Dialog {
                 }
                 let count = options.len().max(1);
                 if up {
-                    self.selected = self.selected.checked_sub(1).unwrap_or(count - 1);
+                    // Stop at the ends, as upstream does.
+                    self.selected = self.selected.saturating_sub(1);
                 } else if down {
-                    self.selected = (self.selected + 1) % count;
+                    self.selected = (self.selected + 1).min(count - 1);
                 } else if keys.matches("tui.select.pageUp", key) {
                     self.selected = self.selected.saturating_sub(8);
                 } else if keys.matches("tui.select.pageDown", key) {
                     self.selected = (self.selected + 8).min(count - 1);
                 }
-            }
-            UiRequest::Confirm { .. } if self.calm_since.is_some() => {
-                let calm = self.calm_since.replace(std::time::Instant::now());
-                if calm.is_some_and(|since| since.elapsed() < CALM) {
-                    return None;
-                }
-                if keys.matches("tui.select.pageUp", key) || up {
-                    self.body_scroll = self.body_scroll.saturating_sub(5);
-                } else if keys.matches("tui.select.pageDown", key) || down {
-                    self.body_scroll = (self.body_scroll + 5).min(self.scroll_max.get());
-                } else if matches!(key.code, KeyCode::Left | KeyCode::Right)
-                    || keys.matches("tui.input.tab", key)
-                {
-                    self.selected = 1 - self.selected;
-                } else if confirm {
-                    // "Yes" needs the whole text to have been on the screen.
-                    if self.selected == 1 {
-                        return Some(UiResponse::Confirmed(false));
-                    }
-                    if self.body_scroll >= self.scroll_max.get() {
-                        return Some(UiResponse::Confirmed(true));
-                    }
-                    self.body_scroll = (self.body_scroll + 5).min(self.scroll_max.get());
-                }
-                // The next key may follow at once: only a pause arms it.
-                self.calm_since = calm;
             }
             UiRequest::Confirm { .. } => {
                 if confirm {
@@ -492,16 +453,20 @@ impl Dialog {
         self.error.as_deref().unwrap_or_else(|| self.title())
     }
     fn heading_height(&self, width: usize, height: usize) -> usize {
+        let room = height.saturating_sub(2 + usize::from(self.external_error.is_some()));
+        // Upstream shows all of a choice's title. Keep some options in view.
+        let most = match &self.request {
+            UiRequest::Select { options, .. } => room
+                .saturating_sub(options.len().clamp(1, 5) - 1)
+                .max(4),
+            _ => 4,
+        };
         wrap(
             &[Span::new(self.heading(), crossterm::style::Color::Reset)],
             width,
         )
         .len()
-        .min(
-            height
-                .saturating_sub(2 + usize::from(self.external_error.is_some()))
-                .clamp(1, 4),
-        )
+        .min(room.clamp(1, most))
     }
     fn details(&self, width: usize, height: usize, color: crossterm::style::Color) -> Vec<Line> {
         self.authorization_url()
@@ -590,11 +555,17 @@ impl Dialog {
         self.error_pages.set(pages);
         let start = (self.error_page.min(pages - 1) * heading_height)
             .min(heading.len().saturating_sub(heading_height));
+        let cut = matches!(self.request, UiRequest::Select { .. }) && heading.len() > heading_height;
         let mut lines: Vec<_> = heading
             .into_iter()
             .skip(start)
             .take(heading_height)
             .collect();
+        if cut && lines.len() > 1 {
+            // Never let a hidden part of the question go unnoticed.
+            lines.pop();
+            lines.push(Line::themed("… (enlarge the window to read all)", theme, "warning"));
+        }
         let details_role = if self.browser_sign_in.is_some() {
             "accent"
         } else {
@@ -622,16 +593,6 @@ impl Dialog {
                     }
                     lines.push(line);
                 }
-            }
-            UiRequest::Confirm { message, .. } if self.calm_since.is_some() => {
-                let rows = available.saturating_sub(1).max(1);
-                let body = wrap(&[Span::themed(message, theme, "text")], width);
-                let max = body.len().saturating_sub(rows);
-                self.scroll_max.set(max);
-                lines.extend(body.into_iter().skip(self.body_scroll.min(max)).take(rows));
-                let choice = if self.selected == 0 { "› Yes    No" } else { "  Yes  › No" };
-                let more = if self.body_scroll < max { "    ↓ more" } else { "" };
-                lines.push(Line::themed(&format!("{choice}{more}"), theme, "text"));
             }
             UiRequest::Confirm { message, .. } => {
                 // Use the hint row for the message when only three rows fit.
@@ -1020,47 +981,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unprompted_question_ignores_typing_and_needs_the_whole_text() {
-        let keys = Keys::default();
-        let theme = Theme::system();
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        let message = (0..40).map(|row| format!("line {row}\n")).collect::<String>();
-        let mut dialog = Dialog::new(
-            Uuid::new_v4(),
-            UiRequest::Confirm { title: "Run".into(), message, timeout: None },
-        )
-        .unprompted();
-        let rest = |dialog: &mut Dialog| {
-            dialog.calm_since = std::time::Instant::now().checked_sub(CALM * 2);
-        };
-        for code in [KeyCode::Char('m'), KeyCode::Char('y'), KeyCode::Enter] {
-            assert!(dialog.input(key(code), &keys).is_none());
-        }
-        rest(&mut dialog);
-        assert!(dialog.input(key(KeyCode::Char('y')), &keys).is_none());
-        dialog.render(&theme, 40, 12, &keys);
-        assert!(dialog.input(key(KeyCode::Tab), &keys).is_none());
-        let mut presses = 1;
-        while dialog.input(key(KeyCode::Enter), &keys).is_none() {
-            dialog.render(&theme, 40, 12, &keys);
-            presses += 1;
-            assert!(presses < 40);
-        }
-        assert!(presses > 3, "{presses}");
-        // "No" is chosen when it appears.
-        let mut dialog = Dialog::new(
-            Uuid::new_v4(),
-            UiRequest::Confirm { title: "Run".into(), message: "ls".into(), timeout: None },
-        )
-        .unprompted();
-        rest(&mut dialog);
-        assert!(matches!(
-            dialog.input(key(KeyCode::Enter), &keys),
-            Some(UiResponse::Confirmed(false))
-        ));
-    }
-
-    #[test]
     fn custom_dialog_scroll_uses_configured_page_keys() {
         let mut keys = Keys::default();
         keys.set_test_binding("tui.select.pageUp", "alt+v");
@@ -1177,6 +1097,52 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &keys),
             Some(UiResponse::Text(text)) if text == "pending edit"
         ));
+    }
+
+    #[test]
+    fn a_choice_shows_its_whole_title_or_says_that_it_is_cut() {
+        let title: Vec<_> = (1..=10).map(|line| format!("line {line}")).collect();
+        let dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Select {
+                title: title.join("\n"),
+                options: vec!["No".into(), "Yes".into()],
+                timeout: None,
+            },
+        );
+        let render = |height| -> Vec<String> {
+            dialog
+                .render(&Theme::system(), 60, height, &Keys::default())
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect()
+        };
+        let tall = render(16);
+        assert!(title.iter().all(|line| tall.contains(line)), "{tall:?}");
+        assert!(tall.iter().any(|line| line.contains("Yes")));
+        let short = render(8);
+        assert!(short.len() <= 8 && !short.contains(&title[9]));
+        assert!(short.iter().any(|line| line.contains("enlarge the window")));
+        assert!(short.iter().any(|line| line.contains("Yes")), "{short:?}");
+    }
+
+    #[test]
+    fn a_choice_stops_at_its_ends() {
+        let keys = Keys::default();
+        let mut dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Select {
+                title: "Run it?".into(),
+                options: vec!["No".into(), "Yes".into()],
+                timeout: None,
+            },
+        );
+        let mut press = |code| dialog.input(KeyEvent::new(code, KeyModifiers::NONE), &keys);
+        press(KeyCode::Up);
+        assert_eq!(press(KeyCode::Enter), Some(UiResponse::Text("No".into())));
+        press(KeyCode::Down);
+        press(KeyCode::Down);
+        assert_eq!(press(KeyCode::Enter), Some(UiResponse::Text("Yes".into())));
     }
 
     #[test]

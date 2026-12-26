@@ -1,6 +1,6 @@
 //! End-to-end encryption between this Mac and one phone. See
-//! `docs/remote-protocol.md`.
-use pi_rs::{Error, Result};
+//! `PROTOCOL.md`.
+use pi_rs_core::{Error, Result};
 
 const PROLOGUE: &[u8] = b"pi-remote-v1";
 const PAIRING: &str = "Noise_XXpsk3_25519_ChaChaPoly_SHA256";
@@ -14,12 +14,12 @@ fn failed(_: snow::Error) -> Error {
     Error::Config("the encrypted connection failed".into())
 }
 
-pub(super) struct Keypair {
+pub(crate) struct Keypair {
     pub private: Vec<u8>,
     pub public: Vec<u8>,
 }
 
-pub(super) fn generate() -> Result<Keypair> {
+pub(crate) fn generate() -> Result<Keypair> {
     let pair = snow::Builder::new(PAIRED.parse().map_err(failed)?)
         .generate_keypair()
         .map_err(failed)?;
@@ -29,12 +29,12 @@ pub(super) fn generate() -> Result<Keypair> {
     })
 }
 
-pub(super) fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Exactly 64 lowercase hexadecimal digits.
-pub(super) fn parse_key(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn parse_key(text: &str) -> Option<[u8; 32]> {
     if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
@@ -46,10 +46,10 @@ pub(super) fn parse_key(text: &str) -> Option<[u8; 32]> {
 }
 
 /// The Mac's side of a handshake. The phone always speaks first.
-pub(super) struct Handshake(Box<snow::HandshakeState>);
+pub(crate) struct Handshake(Box<snow::HandshakeState>);
 
 /// One step of the handshake: what to send back, and what the phone said.
-pub(super) struct Step {
+pub(crate) struct Step {
     pub reply: Option<Vec<u8>>,
     pub payload: Vec<u8>,
 }
@@ -114,7 +114,7 @@ impl Handshake {
     }
 }
 
-pub(super) struct Channel {
+pub(crate) struct Channel {
     state: Box<snow::TransportState>,
     partial: Vec<u8>,
 }
@@ -133,7 +133,10 @@ impl Channel {
             plain.push(u8::from(index + 1 < count));
             plain.extend_from_slice(chunk);
             let mut frame = vec![0; plain.len() + 16];
-            let length = self.state.write_message(&plain, &mut frame).map_err(failed)?;
+            let length = self
+                .state
+                .write_message(&plain, &mut frame)
+                .map_err(failed)?;
             frame.truncate(length);
             frames.push(frame);
         }
@@ -164,11 +167,15 @@ impl Channel {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The phone's side, which ships in the Tachyon AI app.
-    pub fn phone(private: &[u8], mac: Option<&[u8; 32]>, secret: Option<&[u8; 32]>) -> snow::HandshakeState {
+    pub fn phone(
+        private: &[u8],
+        mac: Option<&[u8; 32]>,
+        secret: Option<&[u8; 32]>,
+    ) -> snow::HandshakeState {
         let name = if secret.is_some() { PAIRING } else { PAIRED };
         let mut builder = snow::Builder::new(name.parse().unwrap())
             .prologue(PROLOGUE)
@@ -191,19 +198,30 @@ pub(super) mod tests {
     }
 
     fn read(state: &mut snow::HandshakeState, frame: &[u8]) {
-        state.read_message(frame, &mut vec![0; FRAME_LIMIT]).unwrap();
+        state
+            .read_message(frame, &mut vec![0; FRAME_LIMIT])
+            .unwrap();
     }
 
     fn connected() -> (Channel, Channel) {
         let (mac, phone_keys) = (generate().unwrap(), generate().unwrap());
-        let mut host = Handshake::paired(&mac.private, &phone_keys.public.clone().try_into().unwrap()).unwrap();
-        let mut client = phone(&phone_keys.private, Some(&mac.public.try_into().unwrap()), None);
+        let mut host =
+            Handshake::paired(&mac.private, &phone_keys.public.clone().try_into().unwrap())
+                .unwrap();
+        let mut client = phone(
+            &phone_keys.private,
+            Some(&mac.public.try_into().unwrap()),
+            None,
+        );
         let step = host.receive(&write(&mut client, &[])).unwrap();
         read(&mut client, &step.reply.unwrap());
         assert!(host.finished());
         (
             host.into_channel().unwrap(),
-            Channel { state: Box::new(client.into_transport_mode().unwrap()), partial: Vec::new() },
+            Channel {
+                state: Box::new(client.into_transport_mode().unwrap()),
+                partial: Vec::new(),
+            },
         )
     }
 
@@ -215,7 +233,9 @@ pub(super) mod tests {
         let mut client = phone(&phone_keys.private, None, Some(&secret));
         let step = host.receive(&write(&mut client, &[])).unwrap();
         read(&mut client, &step.reply.unwrap());
-        let step = host.receive(&write(&mut client, br#"{"label":"iPhone"}"#)).unwrap();
+        let step = host
+            .receive(&write(&mut client, br#"{"label":"iPhone"}"#))
+            .unwrap();
         assert!(step.reply.is_none());
         assert_eq!(step.payload, br#"{"label":"iPhone"}"#);
         assert_eq!(host.phone_key(), Some(hex(&phone_keys.public)));
@@ -238,8 +258,13 @@ pub(super) mod tests {
 
     #[test]
     fn a_phone_with_another_key_cannot_connect() {
-        let (mac, registered, other) = (generate().unwrap(), generate().unwrap(), generate().unwrap());
-        let mut host = Handshake::paired(&mac.private, &registered.public.try_into().unwrap()).unwrap();
+        let (mac, registered, other) = (
+            generate().unwrap(),
+            generate().unwrap(),
+            generate().unwrap(),
+        );
+        let mut host =
+            Handshake::paired(&mac.private, &registered.public.try_into().unwrap()).unwrap();
         let mut client = phone(&other.private, Some(&mac.public.try_into().unwrap()), None);
         assert!(host.receive(&write(&mut client, &[])).is_err());
     }
@@ -262,7 +287,10 @@ pub(super) mod tests {
         assert!(host.open(&first).is_err(), "replay");
         let (mut host, mut client) = connected();
         let _skipped = client.seal(b"one").unwrap();
-        assert!(host.open(&client.seal(b"two").unwrap()[0]).is_err(), "reordering");
+        assert!(
+            host.open(&client.seal(b"two").unwrap()[0]).is_err(),
+            "reordering"
+        );
         let (mut host, mut client) = connected();
         let mut frame = client.seal(b"one").unwrap().remove(0);
         frame[0] ^= 1;

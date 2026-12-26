@@ -27,6 +27,7 @@ pub struct Runtime {
     pub registry: Registry,
     pub(super) coding_workspace: std::path::PathBuf,
     pub extension_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
+    pub session_services: Vec<pi_rs_extensions::SessionServiceCommand>,
     pub(super) loaded_extension_packages: Vec<super::packages::ExtensionPackage>,
     shell: ShellConfig,
     read_image_model: ReadImageModel,
@@ -2971,8 +2972,12 @@ fn extension_pack_host(args: &Cli, selected: &[String]) -> pi_rs_extension_pack:
 async fn load_configured_extensions(
     args: &Cli,
     resources: &resources::Resources,
-) -> Result<Vec<Arc<dyn pi_rs::Extension>>> {
+) -> Result<(
+    Vec<Arc<dyn pi_rs::Extension>>,
+    Vec<pi_rs_extensions::SessionServiceCommand>,
+)> {
     let mut extensions: Vec<Arc<dyn pi_rs::Extension>> = Vec::new();
+    let mut services = Vec::new();
     let mut extension_names: Vec<_> = args
         .extensions
         .iter()
@@ -3033,6 +3038,7 @@ async fn load_configured_extensions(
                 {
                     extension.set_package_origin(origin.clone());
                 }
+                extension.set_session_file((!args.no_session).then(|| args.session.clone()));
                 if !args.disable_extension.iter().any(|id| id == extension.id()) {
                     for flag in extension.cli_flags() {
                         if !flag_names.insert(flag.name.clone()) {
@@ -3043,6 +3049,7 @@ async fn load_configured_extensions(
                         }
                     }
                     extension.apply_flags(&mut flags)?;
+                    services.extend(extension.session_service());
                 }
                 extensions.push(Arc::new(extension));
             }
@@ -3058,7 +3065,7 @@ async fn load_configured_extensions(
             super::cli_compat::unknown_extension_options(&unknown),
         ));
     }
-    Ok(extensions)
+    Ok((extensions, services))
 }
 
 const EDIT_RENDER_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -3535,7 +3542,8 @@ async fn configure_after(
     for warning in &local_resources.warnings {
         report_resource_warning(args, warning);
     }
-    let configured_extensions = load_configured_extensions(args, &local_resources).await?;
+    let (configured_extensions, session_services) =
+        load_configured_extensions(args, &local_resources).await?;
     let mcp_enabled = mcp_config::mcp_enabled(args)?;
     let mut discovered = {
         // Extension composition needs its declared dependencies before session hooks run.
@@ -3631,7 +3639,7 @@ async fn configure_after(
         // The pack's checks vet the arguments as the other extensions left them.
         extensions.sort_by_key(|extension| pi_rs_extension_pack::is_gate(extension.id()));
         // After other pre-tool hooks, so the user sees the final arguments.
-        if args.acp_permissions || args.remote_approvals {
+        if args.acp_permissions {
             extensions.push(Arc::new(super::acp::permission::Permissions));
         }
         let extension_sources: std::collections::BTreeMap<_, _> = extensions
@@ -3864,6 +3872,7 @@ async fn configure_after(
             registry,
             coding_workspace,
             extension_sources,
+            session_services,
             loaded_extension_packages,
             shell,
             system_prompt,

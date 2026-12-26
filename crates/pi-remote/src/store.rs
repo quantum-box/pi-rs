@@ -3,18 +3,18 @@
 //! The list here decides who is admitted. The server can only shorten it.
 use std::path::{Path, PathBuf};
 
-use pi_rs::{Error, Result};
+use pi_rs_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Client {
+pub(crate) struct Client {
     pub id: String,
     pub label: String,
     pub public_key: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Host {
+pub(crate) struct Host {
     /// Set once the server knows this Mac.
     pub id: Option<String>,
     pub label: String,
@@ -26,19 +26,19 @@ pub(super) struct Host {
 
 impl Host {
     pub fn new(label: String, tenant: String) -> Result<Self> {
-        let pair = super::cipher::generate()?;
+        let pair = crate::cipher::generate()?;
         Ok(Self {
             id: None,
             label,
             tenant,
-            private_key: super::cipher::hex(&pair.private),
-            public_key: super::cipher::hex(&pair.public),
+            private_key: crate::cipher::hex(&pair.private),
+            public_key: crate::cipher::hex(&pair.public),
             clients: Vec::new(),
         })
     }
 
     pub fn private(&self) -> Result<[u8; 32]> {
-        super::cipher::parse_key(&self.private_key)
+        crate::cipher::parse_key(&self.private_key)
             .ok_or_else(|| Error::Config("the remote device key is damaged".into()))
     }
 
@@ -49,11 +49,21 @@ impl Host {
     }
 }
 
-pub(super) fn directory() -> PathBuf {
-    crate::config::agent_dir().join("remote")
+/// Where pi-rs keeps its own files.
+pub(crate) fn agent_dir() -> PathBuf {
+    ["PI_RS_HOME", "PI_CODING_AGENT_DIR"]
+        .into_iter()
+        .find_map(std::env::var_os)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".pi-rs")))
+        .unwrap_or_else(|| std::env::temp_dir().join("pi-rs"))
 }
 
-pub(super) fn load(directory: &Path) -> Result<Option<Host>> {
+pub(crate) fn directory() -> PathBuf {
+    agent_dir().join("remote")
+}
+
+pub(crate) fn load(directory: &Path) -> Result<Option<Host>> {
     match std::fs::read(directory.join("host.json")) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
@@ -66,9 +76,11 @@ pub(super) fn load(directory: &Path) -> Result<Option<Host>> {
 /// The key sits next to pi-rs's provider credentials with the same protection:
 /// readable by its owner only. Keychain access would ask again after every
 /// update of the unsigned executable, while nobody is at the Mac.
-pub(super) fn save(directory: &Path, host: &Host) -> Result<()> {
+pub(crate) fn save(directory: &Path, host: &Host) -> Result<()> {
     prepare(directory)?;
-    let mut file = tempfile::Builder::new().prefix(".host").tempfile_in(directory)?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".host")
+        .tempfile_in(directory)?;
     serde_json::to_writer(&mut file, host)?;
     file.as_file().sync_all()?;
     file.persist(directory.join("host.json"))
@@ -76,7 +88,7 @@ pub(super) fn save(directory: &Path, host: &Host) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn prepare(directory: &Path) -> Result<()> {
+pub(crate) fn prepare(directory: &Path) -> Result<()> {
     std::fs::create_dir_all(directory)?;
     #[cfg(unix)]
     {
