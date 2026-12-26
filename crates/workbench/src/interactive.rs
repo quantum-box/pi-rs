@@ -2748,12 +2748,8 @@ impl View {
             }
             request => {
                 self.search = None;
-                let dialog = crate::ui::dialog::Dialog::new(id, request);
-                self.dialogs.push_back(if value["unprompted"] == true {
-                    dialog.unprompted()
-                } else {
-                    dialog
-                });
+                self.dialogs
+                    .push_back(crate::ui::dialog::Dialog::new(id, request));
             }
         }
         Ok(None)
@@ -8799,13 +8795,7 @@ async fn run_terminal(
         std::fs::create_dir_all(parent)?;
     }
     let reported_settings = args.settings.diagnostics().to_vec();
-    args.remote_approvals = super::remote::enabled(&args);
-    let mut phone = args
-        .remote_approvals
-        .then(super::remote::terminal::Terminal::start);
-    if phone.is_some() {
-        super::remote::terminal::claim(&args.session)?;
-    }
+    let mut services = super::session_services::SessionServices::new();
     args = prepare_initial_session_async(args).await?;
     if args.trusted && super::program_resume::needs_fresh_approval(&args) {
         args.trusted = false;
@@ -9383,17 +9373,11 @@ async fn run_terminal(
             }
             let events: Vec<_> = active.drain_events();
             for mut value in events {
-                if let Some(phone) = &phone {
-                    let summary = (view.tree_navigation.is_some() || view.summarizing)
-                        && matches!(value["type"].as_str(), Some("text_delta" | "text_item_delta"));
-                    if !summary {
-                        phone.observe(&value);
-                    }
-                    if value["type"] == "extension_ui_request"
-                        && super::remote::terminal::is_permission(&value)
-                    {
-                        value = super::remote::terminal::readable(&value);
-                    }
+                // The text of a branch summary is not part of the conversation.
+                let summary = (view.tree_navigation.is_some() || view.summarizing)
+                    && matches!(value["type"].as_str(), Some("text_delta" | "text_item_delta"));
+                if !summary {
+                    services.observe(&value);
                 }
                 if value["type"] == "backend_ready" {
                     dirty |= std::mem::take(&mut radius_waiting_for_backend);
@@ -9650,9 +9634,7 @@ async fn run_terminal(
                     let _ = reader.join();
                 }
                 for value in finished.drain_events() {
-                    if let Some(phone) = &phone {
-                        phone.observe(&value);
-                    }
+                    services.observe(&value);
                     if value["type"] == "response" && value["command"] == "get_share_context" {
                         continue;
                     }
@@ -9661,10 +9643,8 @@ async fn run_terminal(
                 if let Some(pending) = view.pending_share.take() {
                     start_share_upload(&mut view, pending, None);
                 }
-                if let Some(phone) = &phone {
-                    // A worker that died could not say that its turn ended.
-                    phone.observe(&json!({"type":"agent_settled"}));
-                }
+                // A worker that died could not say that its turn ended.
+                services.observe(&json!({"type":"agent_settled"}));
                 view.live_model_choices.clear();
                 view.live_model_applied = None;
                 view.settle();
@@ -9904,9 +9884,7 @@ async fn run_terminal(
         if dirty {
             view.maybe_warn_about_anthropic_subscription(&args);
         }
-        if let Some(phone) = &mut phone {
-            dirty |= serve_phone(phone, &mut args, &mut view, &mut worker);
-        }
+        dirty |= serve_extensions(&mut services, &mut args, &mut view, &mut worker);
         if !args.trust_pending
             && view.picker.is_none()
             && view.pending_transition.is_none()
@@ -10583,11 +10561,7 @@ async fn run_terminal(
                     if let Some(value) = dialog.input(key, &keys) {
                         let id = dialog.id;
                         view.dialogs.pop_front();
-                        if let (Some(phone), pi_rs::UiResponse::Confirmed(allowed)) =
-                            (&phone, &value)
-                        {
-                            phone.answered(&json!(id), *allowed);
-                        }
+                        services.observe(&json!({"type":"dialog_answered","id":id,"value":value}));
                         if let Some(active) = &mut worker {
                             active.send(
                                 json!({"type":"extension_ui_response","id":id,"value":value}),
@@ -11790,89 +11764,86 @@ fn start_request(args: &Cli, request: Value, worker: &mut Option<Worker>) -> Res
     Worker::submit(worker, args, request)
 }
 
-/// Carry out what the paired phone asks of this terminal's session.
-fn serve_phone(
-    phone: &mut super::remote::terminal::Terminal,
+/// Carry out what extensions beside this session ask of it.
+fn serve_extensions(
+    services: &mut super::session_services::SessionServices,
     args: &mut Cli,
     view: &mut View,
     worker: &mut Option<Worker>,
 ) -> bool {
-    use super::remote::terminal::{Asked, Current};
-    let asked = phone.poll(&Current {
+    use pi_rs::SessionAction;
+    let asked = services.poll(&super::session_services::Current {
         session: &args.session,
         provider: args.provider.id(),
         model: &args.model,
         running: worker.as_ref().is_some_and(|worker| worker.busy),
     });
-    // A reload clears the status line.
-    let watched = phone.phones() > 0;
-    let mut dirty = watched != view.ui_status.contains_key("remote");
-    if dirty {
-        if watched {
-            view.ui_status.insert("remote".into(), "phone connected".into());
-        } else {
-            view.ui_status.remove("remote");
-        }
-        view.footer_data.update_statuses(&view.ui_status);
+    let warnings = services.take_warnings();
+    let dirty = !asked.is_empty() || !warnings.is_empty();
+    for warning in warnings {
+        view.append(&format!("Warning: {warning}"));
     }
-    for asked in asked {
-        dirty = true;
-        match asked {
-            Asked::Prompt { id, text } => {
+    for (extension, action) in asked {
+        match action {
+            SessionAction::SendUserMessage { id, content } => {
                 let busy = worker.as_ref().is_some_and(|worker| worker.busy);
                 let result = if args.trust_pending
                     || view.pending_transition.is_some()
                     || view.transition_check.is_some()
                 {
-                    Err("answer the open question on the Mac first".to_owned())
+                    Err("a question is open in the terminal".to_owned())
                 } else if busy {
                     Worker::control(
                         worker,
                         args,
-                        json!({"type":"steer","content":text,"images":[],"remote":true}),
+                        json!({"type":"steer","content":content,"images":[],"source":"extension"}),
                     )
                     .map_err(|error| error.to_string())
                 } else {
                     start_request(
                         args,
-                        json!({"type":"prompt","content":text,"images":[],"remote":true}),
+                        json!({"type":"prompt","content":content,"images":[],"source":"extension"}),
                         worker,
                     )
                     .map_err(|error| error.to_string())
                 };
-                phone.reply(&id, result.map(|()| json!({"queued":busy})));
+                services.reply(&extension, &id, result.map(|()| json!({"queued":busy})));
             }
-            Asked::Abort => {
+            SessionAction::Abort => {
                 if let Some(active) = worker.as_mut().filter(|worker| worker.busy)
                     && let Err(error) = active.send(json!({"type":"cancel"}))
                 {
                     view.append(&error.to_string());
                 }
             }
-            Asked::Answer { dialog, allowed } => {
-                view.cancel_extension_dialog(&dialog);
-                if let Some(active) = worker
-                    && let Err(error) = active.send(json!({
-                        "type":"extension_ui_response","id":dialog,
-                        "value":pi_rs::UiResponse::Confirmed(allowed)
-                    }))
-                {
-                    view.append(&error.to_string());
+            SessionAction::AnswerDialog { dialog, value } => {
+                // The first answer counts, so one that comes late does nothing.
+                let open = view.dialogs.iter().any(|open| {
+                    json!(open.id) == dialog && open.accepts(&value)
+                });
+                if open {
+                    view.cancel_extension_dialog(&dialog);
+                    if let Some(active) = worker
+                        && let Err(error) = active.send(
+                            json!({"type":"extension_ui_response","id":dialog,"value":value}),
+                        )
+                    {
+                        view.append(&error.to_string());
+                    }
                 }
             }
-            Asked::Models { id } => {
-                let (mut args, answer) = (args.clone(), phone.replies());
+            SessionAction::ListModels { id } => {
+                let (mut args, replies) = (args.clone(), services.replies());
                 std::thread::spawn(move || {
                     let current = json!({"provider":args.provider.id(),"id":args.model});
-                    let _ = answer.send(match super::rpc::model_rows(&mut args) {
-                        Ok(rows) => {
-                            json!({"type":"reply","id":id,"models":rows,"current":current})
-                        }
-                        Err(error) => json!({"type":"reply","id":id,"error":error.to_string()}),
-                    });
+                    let result = super::rpc::model_rows(&mut args)
+                        .map(|models| json!({"models":models,"current":current}))
+                        .map_err(|error| error.to_string());
+                    let _ = replies
+                        .send((extension, super::session_services::action_result(&id, result)));
                 });
             }
-            Asked::Model { id, provider, model } => {
+            SessionAction::SetModel { id, provider, model } => {
                 let result = if is_busy(worker)
                     || view.pending_transition.is_some()
                     || view.transition_check.is_some()
@@ -11888,7 +11859,14 @@ fn serve_phone(
                     )
                     .map_err(|error| error.to_string())
                 };
-                phone.reply(&id, result.map(|()| json!({})));
+                services.reply(&extension, &id, result.map(|()| json!({})));
+            }
+            SessionAction::SetStatus { text } => {
+                match text {
+                    Some(text) => view.ui_status.insert(extension, text),
+                    None => view.ui_status.remove(&extension),
+                };
+                view.footer_data.update_statuses(&view.ui_status);
             }
         }
     }
@@ -14890,23 +14868,17 @@ fn switch_session(args: &mut Cli, view: &mut View, path: PathBuf) -> Result<()> 
     next.settings.fork_worker_history();
     next.session = args.canonical_resume_path(path);
     next.session_transition = Some(pi_rs::SessionStartReason::Resume);
-    let restore = |next: &mut Cli| {
-        if next.remote_approvals {
-            super::remote::terminal::claim(&next.session)?;
-        }
-        restore_workspace(next)
-    };
     if view.async_transitions {
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = restore(&mut next).map(|()| next);
+            let result = restore_workspace(&mut next).map(|()| next);
             let _ = sender.send(result);
         });
         view.pending_transition = Some(receiver);
         view.append("Preparing session (Esc to cancel)");
         return Ok(());
     }
-    restore(&mut next)?;
+    restore_workspace(&mut next)?;
     apply_session(args, view, next)
 }
 

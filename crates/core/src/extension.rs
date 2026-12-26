@@ -1902,6 +1902,42 @@ pub enum InputSource {
     Extension,
 }
 
+/// What an extension may ask of the session it runs beside. The counterparts of
+/// upstream's `pi.sendUserMessage`, `ctx.abort`, `pi.setModel` and
+/// `ctx.modelRegistry`, plus an answer to a question this extension asked.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionAction {
+    /// Starts a turn, or steers the running one.
+    SendUserMessage {
+        id: Value,
+        content: String,
+    },
+    Abort,
+    ListModels {
+        id: Value,
+    },
+    SetModel {
+        id: Value,
+        provider: String,
+        model: String,
+    },
+    AnswerDialog {
+        dialog: Value,
+        value: crate::UiResponse,
+    },
+    SetStatus {
+        text: Option<String>,
+    },
+}
+
+/// Both directions of a session service. Events are the JSON objects of RPC
+/// mode, preceded by `session_opened` and mixed with `action_result`.
+pub struct SessionServiceHost {
+    pub events: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    pub actions: tokio::sync::mpsc::UnboundedSender<SessionAction>,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InputEvent {
@@ -2183,6 +2219,18 @@ pub trait Extension: Send + Sync {
     /// The settings declaration that selected this file-backed extension.
     fn command_package_origin(&self) -> Option<&ExtensionPackageOrigin> {
         None
+    }
+
+    /// Opt in to `session_service`.
+    fn handles_session_service(&self) -> bool {
+        false
+    }
+
+    /// Run beside an open terminal session until it closes or changes, as an
+    /// upstream extension does between `session_start` and `session_shutdown`.
+    /// Return once `events` ends.
+    async fn session_service(&self, _: SessionServiceHost) -> ExtensionResult<()> {
+        Ok(())
     }
 
     /// Whether this in-process extension is supplied as a host built-in.

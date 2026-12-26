@@ -32,7 +32,9 @@ use super::json_size::MAX_NESTED_ARGUMENT_BYTES;
 // representation may expand to six times its original size when escaped.
 const MAX_REQUEST: u64 = 64 * 1024 * 1024;
 const PROTOCOL: u16 = 1;
-const FLAGS_ENV: &str = "PI_RS_NATIVE_EXTENSION_FLAGS";
+pub(crate) const FLAGS_ENV: &str = "PI_RS_NATIVE_EXTENSION_FLAGS";
+/// The session file of the worker that calls a hook, when it has one.
+pub const SESSION_FILE_ENV: &str = "PI_SESSION_FILE";
 
 /// Read a configured flag in a native executable extension callback.
 pub fn extension_flag(name: &str) -> Option<ExtensionFlagValue> {
@@ -51,6 +53,7 @@ struct Endpoint {
     #[cfg(target_os = "macos")]
     admitted_bytes: Option<Arc<[u8]>>,
     flags: Option<Arc<str>>,
+    session_file: Option<PathBuf>,
     pi_lifecycle_fields: bool,
     compaction_overflow_reason_v1: bool,
     usage_records_v1: bool,
@@ -110,6 +113,11 @@ impl Endpoint {
         } else {
             command.env_remove(FLAGS_ENV);
         }
+        // A value inherited from an outer session would name the wrong file.
+        match &self.session_file {
+            Some(path) => command.env(SESSION_FILE_ENV, path),
+            None => command.env_remove(SESSION_FILE_ENV),
+        };
         command
             .arg(protocol)
             .stdin(Stdio::piped())
@@ -598,6 +606,8 @@ struct Description {
     tool_execution_lifecycle_hook: bool,
     #[serde(default)]
     tool_execution_update_hook: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    session_service_v1: bool,
     #[serde(default)]
     ui_prompt_lifecycle_hook: bool,
     #[serde(default)]
@@ -1003,6 +1013,23 @@ impl ExecutableExtension {
         extension.endpoint.tool_host_calls = extension.description.host_calls;
         extension.apply_flags(&mut BTreeMap::new())?;
         Ok(extension)
+    }
+
+    /// Tell the executable's hooks which session calls them, as upstream's
+    /// `ctx.sessionManager.getSessionFile()` does.
+    pub fn set_session_file(&mut self, path: Option<PathBuf>) {
+        self.endpoint.session_file = path;
+    }
+
+    /// How the terminal runs this executable beside a session, if it asked to.
+    pub fn session_service(&self) -> Option<crate::SessionServiceCommand> {
+        self.description
+            .session_service_v1
+            .then(|| crate::SessionServiceCommand {
+                extension: self.description.id.clone(),
+                path: self.endpoint.path.clone(),
+                flags: self.endpoint.flags.as_deref().map(str::to_owned),
+            })
     }
 
     /// Attach the host's selected package declaration to this executable.
@@ -4901,6 +4928,9 @@ fn serve_extension_inner(
     extension: Arc<dyn Extension>,
     trust_hook: Option<&ProjectTrustHook<'_>>,
 ) -> Result<()> {
+    if std::env::args().any(|argument| argument == crate::session_service::PROTOCOL) {
+        return crate::session_service::serve(extension);
+    }
     if std::env::args().any(|argument| argument == "--pi-rs-extension-bash-v1") {
         return serve_bash_stream(extension);
     }
@@ -5095,6 +5125,7 @@ async fn dispatch_inner(
             user_bash_stream_host_calls: true,
             tool_execution_lifecycle_hook: extension.handles_tool_execution_lifecycle(),
             tool_execution_update_hook: extension.handles_tool_execution_updates(),
+            session_service_v1: extension.handles_session_service(),
             ui_prompt_lifecycle_hook: extension.handles_ui_prompt_lifecycle(),
             model_selection_hook: extension.handles_model_selection(),
             after_provider_response_hook: extension.handles_after_provider_response(),

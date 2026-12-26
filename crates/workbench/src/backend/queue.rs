@@ -295,6 +295,10 @@ impl Processor {
 
     pub async fn handle(&self, request: Request, active_input: Option<PendingActiveInput>) {
         let steering = matches!(&request, Request::Steer { .. });
+        let source = match &request {
+            Request::Steer { source, .. } => *source,
+            _ => None,
+        };
         match request {
             Request::Steer {
                 content, images, ..
@@ -320,7 +324,10 @@ impl Processor {
                             .map_err(CommandDispatchError::into_error)?;
                         return wait_for_journal(replies).await;
                     }
-                    if let Some(message) = self.prepare(message, InputSource::Interactive).await? {
+                    if let Some(message) = self
+                        .prepare(message, source.unwrap_or(InputSource::Interactive))
+                        .await?
+                    {
                         self.inputs
                             .try_send(message.into())
                             .map_err(|_| queue_full())?;
@@ -1390,8 +1397,8 @@ mod tests {
             let processing = processor.handle(
                 Request::Steer {
                     content: "while working".into(),
-                    remote: false,
                     images: Vec::new(),
+                    source: None,
                 },
                 None,
             );

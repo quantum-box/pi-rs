@@ -3189,6 +3189,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pi-remote"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "clap",
+ "futures-util",
+ "http 1.5.0",
+ "indexmap",
+ "libc",
+ "pi-rs-core",
+ "pi-rs-extensions",
+ "qrcode",
+ "reqwest 0.12.28",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "snow",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
+
+[[package]]
 name = "pi-rs"
 version = "0.1.1"
 dependencies = [
@@ -3582,13 +3610,11 @@ dependencies = [
  "pi-rs-review",
  "process-wrap",
  "pulldown-cmark",
- "qrcode",
  "regex",
  "reqwest 0.12.28",
  "reqwest 0.13.5",
  "rmcp",
  "rquickjs",
- "rustls 0.23.46",
  "ryu-js",
  "same-file",
  "serde",
@@ -3598,12 +3624,10 @@ dependencies = [
  "shell-words",
  "signal-hook-registry",
  "similar",
- "snow",
  "sse-stream",
  "syntect",
  "tempfile",
  "tokio",
- "tokio-tungstenite",
  "toml",
  "tower",
  "unicase",

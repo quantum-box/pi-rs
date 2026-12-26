@@ -809,6 +809,49 @@ pi -e ./target/debug/examples/parallel_read
 The `parallel_read` tool accepts a `paths` array and reads those files through
 the host's registered `read` tool.
 
+## Run beside an open terminal session
+
+Upstream extensions live as long as their session, so they can watch a file or a
+socket and call `pi.sendUserMessage`, `ctx.abort` or `pi.setModel` at any time. A
+native executable does this in a session service. Return `true` from
+`handles_session_service` and implement `session_service`:
+
+```rust,ignore
+async fn session_service(&self, mut host: SessionServiceHost) -> ExtensionResult<()> {
+    while let Some(event) = host.events.recv().await {
+        if event["type"] == "session_opened" {
+            let _ = host.actions.send(SessionAction::SendUserMessage {
+                id: json!(1),
+                content: "Say hello".into(),
+            });
+        }
+    }
+    Ok(())
+}
+```
+
+The terminal starts one process per open session and ends it when the session
+closes or changes. `events` first carries `session_opened` with `path`,
+`running`, `provider`, `model` and pi-rs's own `executable`, then the events of
+RPC mode, `model_changed` and `dialog_answered`. When `events` ends, return; the
+process is killed half a second later.
+
+| Action | Upstream | Effect |
+| --- | --- | --- |
+| `SendUserMessage` | `pi.sendUserMessage` | Starts a turn, or steers the running one |
+| `Abort` | `ctx.abort` | Stops the running turn |
+| `ListModels` | `ctx.modelRegistry` | Answers with the available models |
+| `SetModel` | `pi.setModel` | Changes the model between turns |
+| `SetStatus` | `ctx.ui.setStatus` | Shows a text in the footer |
+| `AnswerDialog` | none | Answers an open question, unless someone already did |
+
+Actions with an `id` are answered by an `action_result` event with that `id` and
+a `result` or an `error`. Messages sent this way reach `input` hooks with the
+source `extension`. Print, JSON and RPC mode start no session services.
+
+Hooks of an executable find the file of the calling session in `PI_SESSION_FILE`
+(`SESSION_FILE_ENV`), the counterpart of `ctx.sessionManager.getSessionFile()`.
+
 ## Vote on project trust at terminal startup
 
 On macOS, a user can admit a specific executable to answer a terminal's

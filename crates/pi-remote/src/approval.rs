@@ -6,21 +6,21 @@
 /// Tools whose whole effect is a file change that the phone can show.
 const FILE_CHANGE_TOOLS: &[&str] = &["edit", "write"];
 
-pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+pub(crate) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-pub(super) fn changes_files(tool: &str) -> bool {
+pub(crate) fn changes_files(tool: &str) -> bool {
     FILE_CHANGE_TOOLS.contains(&tool)
 }
 
 /// Whether a tool that already needs permission may skip the question.
 /// Only file changes can be allowed for a whole session: the next `bash` call
 /// is a different command.
-pub(super) fn allowed_for_session(file_change: bool, session_allows_changes: bool) -> bool {
+pub(crate) fn allowed_for_session(file_change: bool, session_allows_changes: bool) -> bool {
     file_change && session_allows_changes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Decision {
+pub(crate) enum Decision {
     AllowOnce,
     AllowSession,
     Deny,
@@ -28,7 +28,7 @@ pub(super) enum Decision {
 
 /// The state of a request when an answer arrives.
 #[derive(Clone, Copy)]
-pub(super) struct Asked {
+pub(crate) struct Asked {
     /// The phone is on this Mac's own list.
     pub registered: bool,
     /// Not answered, cancelled or expired.
@@ -39,7 +39,7 @@ pub(super) struct Asked {
 }
 
 /// Whether the answer may run the tool.
-pub(super) fn may_run(asked: Asked, decision: Decision, verified: bool) -> bool {
+pub(crate) fn may_run(asked: Asked, decision: Decision, verified: bool) -> bool {
     let within_scope = match decision {
         Decision::AllowOnce => true,
         Decision::AllowSession => asked.file_change,
@@ -71,7 +71,11 @@ mod tests {
                     || !verified
                     || decision == Decision::Deny
                     || (decision == Decision::AllowSession && !asked.file_change);
-                assert_eq!(may_run(asked, decision, verified), !stopped, "{bits:05b} {decision:?}");
+                assert_eq!(
+                    may_run(asked, decision, verified),
+                    !stopped,
+                    "{bits:05b} {decision:?}"
+                );
             }
         }
     }

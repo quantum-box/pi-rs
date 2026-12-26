@@ -5,16 +5,16 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use indexmap::IndexMap;
-use pi_rs::{Error, Result};
+use pi_rs_core::{Error, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::approval;
-use super::transcript::{Call, Transcript, describe};
+use crate::approval;
+use crate::transcript::{Call, Transcript, describe};
 
 /// Who advances the session. Never two at once.
-pub(super) enum Driver {
+pub(crate) enum Driver {
     None,
     Child(mpsc::UnboundedSender<Value>),
     /// A child that was told to finish and may still write the file.
@@ -23,7 +23,7 @@ pub(super) enum Driver {
     Terminal(u64),
 }
 
-pub(super) struct Asked {
+pub(crate) struct Asked {
     /// Identifier of the dialog in the worker.
     pub dialog: Value,
     pub shown: Value,
@@ -33,7 +33,7 @@ pub(super) struct Asked {
     pub since: Instant,
 }
 
-pub(super) struct Live {
+pub(crate) struct Live {
     pub id: String,
     pub path: PathBuf,
     pub folder: PathBuf,
@@ -50,7 +50,7 @@ pub(super) struct Live {
 
 impl Live {
     pub fn load(path: &Path) -> Result<Self> {
-        let session = crate::session_import::read(path)?;
+        let session = pi_rs_core::Session::snapshot(path)?;
         if session.host_binding().is_some() {
             return Err(Error::Session("this session belongs to a host".into()));
         }
@@ -101,10 +101,29 @@ impl Live {
             &self.id,
             self.transcript.title.as_deref(),
             &self.folder,
-            self.path.metadata().and_then(|metadata| metadata.modified()).ok(),
+            self.path
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok(),
             self.state(),
             matches!(self.driver, Driver::Terminal(_)),
         )
+    }
+
+    fn changes_only_a_file(&self, tool: &str, args: &Value) -> bool {
+        approval::changes_files(tool)
+            && args["path"]
+                .as_str()
+                .is_some_and(|path| inside(&self.folder, path))
+    }
+
+    /// Whether the phone allowed this kind of call for the session.
+    pub fn covers(&self, message: &str) -> bool {
+        serde_json::from_str::<Value>(message).is_ok_and(|request| {
+            let tool = request["toolName"].as_str().unwrap_or_default();
+            let file_change = self.changes_only_a_file(tool, &request["args"]);
+            approval::allowed_for_session(file_change, self.allows_changes)
+        })
     }
 
     /// Record a permission dialog. Returns the answer when none is needed.
@@ -114,15 +133,18 @@ impl Live {
         };
         let tool = request["toolName"].as_str().unwrap_or("tool").to_owned();
         let args = &request["args"];
-        let file_change = approval::changes_files(&tool)
-            && args["path"].as_str().is_some_and(|path| inside(&self.folder, path));
+        let file_change = self.changes_only_a_file(&tool, args);
         if approval::allowed_for_session(file_change, self.allows_changes) {
             return Some(true);
         }
         let complete = !(args.as_object().is_some_and(|fields| fields.len() == 1)
             && args["truncated"].is_string());
         let folder = self.folder.clone();
-        let Call { title, detail, diff } = describe(&tool, args, |path| current(&folder, path));
+        let Call {
+            title,
+            detail,
+            diff,
+        } = describe(&tool, args, |path| current(&folder, path));
         let id = uuid::Uuid::new_v4().to_string();
         let shown = json!({
             "id":id,"tool":tool,"title":title,"detail":detail,"diff":diff,
@@ -131,7 +153,8 @@ impl Live {
             "expires_at":chrono::Utc::now().timestamp_millis()
                 + i64::try_from(approval::TIMEOUT.as_millis()).unwrap_or(0)
         });
-        self.transcript.emit(json!({"type":"approval","approval":shown}));
+        self.transcript
+            .emit(json!({"type":"approval","approval":shown}));
         self.asked.insert(
             id,
             Asked {
@@ -194,7 +217,10 @@ fn inside(folder: &Path, path: &str) -> bool {
         return false;
     };
     let path = resolve(&folder, path);
-    if path.components().any(|part| matches!(part, Component::ParentDir)) {
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir))
+    {
         return false;
     }
     // The file and its last directories may not exist yet.
@@ -209,7 +235,9 @@ fn inside(folder: &Path, path: &str) -> bool {
         return false;
     };
     real.join(rest).strip_prefix(&folder).is_ok_and(|inner| {
-        !inner.components().any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+        !inner
+            .components()
+            .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
     })
 }
 
@@ -222,7 +250,7 @@ fn current(folder: &Path, path: &str) -> Option<String> {
         .flatten()
 }
 
-pub(super) fn summary(
+pub(crate) fn summary(
     id: &str,
     title: Option<&str>,
     folder: &Path,
@@ -240,22 +268,25 @@ pub(super) fn summary(
     })
 }
 
-pub(super) fn folder_name(folder: &Path) -> String {
-    folder
-        .file_name()
-        .map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned())
+pub(crate) fn folder_name(folder: &Path) -> String {
+    folder.file_name().map_or_else(
+        || folder.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 /// Start the process that advances a session for the phone. It always asks
 /// before a tool changes anything.
-pub(super) fn spawn(
+pub(crate) fn spawn(
+    pi: &Path,
     id: &str,
     folder: &Path,
     resume: bool,
     lines: impl Fn(Option<Value>) + Send + Sync + 'static,
 ) -> Result<mpsc::UnboundedSender<Value>> {
-    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    let mut command = tokio::process::Command::new(pi);
     command
+        .env(crate::hooks::CHILD_ENV, "1")
         .args(["--mode", "rpc", "--acp-permissions", "--workspace"])
         .arg(folder);
     if resume {
@@ -276,7 +307,10 @@ pub(super) fn spawn(
     tokio::spawn(async move {
         let writer = async move {
             while let Some(command) = commands.recv().await {
-                if stdin.write_all(format!("{command}\n").as_bytes()).await.is_err()
+                if stdin
+                    .write_all(format!("{command}\n").as_bytes())
+                    .await
+                    .is_err()
                     || stdin.flush().await.is_err()
                 {
                     break;
@@ -304,7 +338,10 @@ pub(super) fn spawn(
         if !ended {
             let _ = tokio::time::timeout(Duration::from_secs(10), reader).await;
         }
-        if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
             let _ = child.kill().await;
         }
         // Only now is the session file free for another process.
@@ -330,8 +367,13 @@ async fn git(
     let mut command = tokio::process::Command::new("git");
     command
         .args([
-            "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-            "-c", "core.pager=cat", "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.pager=cat",
+            "--no-optional-locks",
         ])
         .args(arguments)
         .current_dir(folder)
@@ -347,14 +389,19 @@ async fn git(
             .env(format!("GIT_CONFIG_KEY_{index}"), key)
             .env(format!("GIT_CONFIG_VALUE_{index}"), value);
     }
-    let mut child = command.spawn().map_err(|_| "git is not available".to_owned())?;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "git is not available".to_owned())?;
     let stdout = child.stdout.take().expect("piped stdout");
     let work = async {
         let mut text = Vec::new();
         let _ = stdout.take(limit as u64 + 1).read_to_end(&mut text).await;
         if text.len() > limit {
             let _ = child.kill().await;
-            return Printed { success: true, text };
+            return Printed {
+                success: true,
+                text,
+            };
         }
         let success = child.wait().await.is_ok_and(|status| status.success());
         Printed { success, text }
@@ -366,11 +413,23 @@ async fn git(
 
 /// The current changes of a folder. The phone chooses no argument, and the
 /// repository's diff settings cannot start a program.
-pub(super) async fn working_diff(folder: PathBuf) -> std::result::Result<Value, String> {
+pub(crate) async fn working_diff(folder: PathBuf) -> std::result::Result<Value, String> {
     const LIMIT: usize = 1024 * 1024;
     // Filters are programs that Git runs on changed files. Name each one the
     // configuration defines, and set it to nothing.
-    let named = git(&folder, &["config", "--null", "--name-only", "--get-regexp", "^filter\\."], &[], LIMIT).await?;
+    let named = git(
+        &folder,
+        &[
+            "config",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            "^filter\\.",
+        ],
+        &[],
+        LIMIT,
+    )
+    .await?;
     let names = String::from_utf8(named.text)
         .ok()
         .filter(|names| names.len() <= LIMIT)
@@ -387,10 +446,27 @@ pub(super) async fn working_diff(folder: PathBuf) -> std::result::Result<Value, 
         })
         .collect();
     let run = |arguments: &'static [&'static str]| git(&folder, arguments, &filters, LIMIT);
-    let mut output = run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "HEAD", "--"]).await?;
+    let mut output = run(&[
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--ignore-submodules=all",
+        "HEAD",
+        "--",
+    ])
+    .await?;
     if !output.success {
         // A repository without a commit has no HEAD.
-        output = run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=all", "--"]).await?;
+        output = run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "--",
+        ])
+        .await?;
     }
     if !output.success {
         return Err("this folder is not a Git repository".into());
@@ -403,7 +479,7 @@ pub(super) async fn working_diff(folder: PathBuf) -> std::result::Result<Value, 
         text.push_str(&names);
     }
     let truncated = text.len() > LIMIT;
-    Ok(json!({"diff":super::transcript::cut(&text, LIMIT),"truncated":truncated}))
+    Ok(json!({"diff":crate::transcript::cut(&text, LIMIT),"truncated":truncated}))
 }
 
 #[cfg(test)]
@@ -438,7 +514,10 @@ mod tests {
         assert_eq!(live.state(), "waiting");
         live.allows_changes = true;
         assert_eq!(live.ask(json!("d2"), &write), Some(true));
-        assert_eq!(live.ask(json!("d3"), &request("bash", json!({"command":"ls"}))), None);
+        assert_eq!(
+            live.ask(json!("d3"), &request("bash", json!({"command":"ls"}))),
+            None
+        );
         assert_eq!(live.ask(json!("d4"), "not json"), Some(false));
         assert_eq!(live.asked.len(), 2);
     }
@@ -451,18 +530,35 @@ mod tests {
         std::fs::create_dir_all(folder.join(".git/hooks")).unwrap();
         std::os::unix::fs::symlink(root.path(), folder.join("out")).unwrap();
         std::os::unix::fs::symlink(root.path().join("none"), folder.join("dangling")).unwrap();
-        for path in ["a", "new/deep/a", folder.join("b").to_str().unwrap(), ".gitignore"] {
+        for path in [
+            "a",
+            "new/deep/a",
+            folder.join("b").to_str().unwrap(),
+            ".gitignore",
+        ] {
             assert!(inside(&folder, path), "{path}");
         }
         for path in [
-            "../a", "new/../../a", "out/a", "dangling", "/etc/hosts", "~/.zshenv",
-            ".git/hooks/pre-commit", "sub/.GIT/config",
+            "../a",
+            "new/../../a",
+            "out/a",
+            "dangling",
+            "/etc/hosts",
+            "~/.zshenv",
+            ".git/hooks/pre-commit",
+            "sub/.GIT/config",
         ] {
             assert!(!inside(&folder, path), "{path}");
         }
         let mut live = live(&folder);
         live.allows_changes = true;
-        assert_eq!(live.ask(json!("d"), &request("write", json!({"path":"../a","content":"b"}))), None);
+        assert_eq!(
+            live.ask(
+                json!("d"),
+                &request("write", json!({"path":"../a","content":"b"}))
+            ),
+            None
+        );
         assert_eq!(live.asked[0].shown["can_allow_session"], false);
     }
 
@@ -470,7 +566,13 @@ mod tests {
     fn oversized_arguments_cannot_be_allowed() {
         let folder = tempfile::tempdir().unwrap();
         let mut live = live(folder.path());
-        live.ask(json!("d"), &request("write", json!({"truncated":"arguments are too large to display"})));
+        live.ask(
+            json!("d"),
+            &request(
+                "write",
+                json!({"truncated":"arguments are too large to display"}),
+            ),
+        );
         let asked = live.asked.values().next().unwrap();
         assert!(!asked.complete);
         assert_eq!(asked.shown["complete"], false);
@@ -496,7 +598,10 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a"), "old\n").unwrap();
         let mut live = live(folder.path());
-        live.ask(json!("d"), &request("write", json!({"path":"a","content":"new\n"})));
+        live.ask(
+            json!("d"),
+            &request("write", json!({"path":"a","content":"new\n"})),
+        );
         let shown = &live.asked.values().next().unwrap().shown;
         assert!(shown["diff"].as_str().unwrap().contains("-old\n+new\n"));
     }
@@ -505,14 +610,16 @@ mod tests {
     async fn a_repository_cannot_run_a_program_through_its_diff() {
         let folder = tempfile::tempdir().unwrap();
         let git = |arguments: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-                .args(arguments)
-                .current_dir(folder.path())
-                .output()
-                .unwrap()
-                .status
-                .success());
+            assert!(
+                std::process::Command::new("git")
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                    .args(arguments)
+                    .current_dir(folder.path())
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
         };
         let marker = folder.path().join("ran");
         let script = folder.path().join("evil.sh");
@@ -524,19 +631,34 @@ mod tests {
         }
         git(&["init", "-q"]);
         std::fs::write(folder.path().join("a.txt"), "old\n").unwrap();
-        std::fs::write(folder.path().join(".gitattributes"), "*.txt diff=evil filter=evil\n").unwrap();
+        std::fs::write(
+            folder.path().join(".gitattributes"),
+            "*.txt diff=evil filter=evil\n",
+        )
+        .unwrap();
         git(&["add", "a.txt", ".gitattributes"]);
         git(&["commit", "-qm", "a"]);
         let evil = script.to_str().unwrap();
-        for key in ["diff.external", "diff.evil.command", "diff.evil.textconv", "core.fsmonitor", "core.pager",
-            "filter.evil.clean", "filter.evil.smudge", "filter.evil.process"] {
+        for key in [
+            "diff.external",
+            "diff.evil.command",
+            "diff.evil.textconv",
+            "core.fsmonitor",
+            "core.pager",
+            "filter.evil.clean",
+            "filter.evil.smudge",
+            "filter.evil.process",
+        ] {
             git(&["config", key, evil]);
         }
         let _ = std::fs::remove_file(&marker);
         std::fs::write(folder.path().join("a.txt"), "new\n").unwrap();
         let value = working_diff(folder.path().into()).await.unwrap();
         let diff = value["diff"].as_str().unwrap();
-        assert!(diff.contains("-old\n+new\n") && diff.contains("evil.sh"), "{diff}");
+        assert!(
+            diff.contains("-old\n+new\n") && diff.contains("evil.sh"),
+            "{diff}"
+        );
         assert!(!marker.exists());
     }
 }

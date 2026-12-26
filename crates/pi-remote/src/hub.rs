@@ -7,31 +7,32 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use pi_rs::{Error, Result};
+use pi_rs_core::{Error, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 
-use super::account::Account;
-use super::approval::{self, Decision};
-use super::cipher::{Channel, Handshake};
-use super::relay::{Ended, Heard, Said};
-use super::session::{self, Driver, Live, spawn};
-use super::store::{self, Host};
-use super::transcript::{Applied, Transcript};
+use crate::account::Account;
+use crate::approval::{self, Decision};
+use crate::cipher::{Channel, Handshake};
+use crate::gate::Gate;
+use crate::relay::{Ended, Heard, Said};
+use crate::session::{self, Driver, Live, spawn};
+use crate::store::{self, Host};
+use crate::transcript::{Applied, Transcript};
 
 const FLUSH: Duration = Duration::from_millis(100);
+/// How the child's own permission gate (`--acp-permissions`) titles a question.
+const DIALOG_TITLE: &str = "pi-rs:acp-permission";
 const PAIRING_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// A finished child keeps the session file; let go of it soon.
-const IDLE_CHILD: Duration = Duration::from_secs(60);
+const IDLE_CHILD: Duration = Duration::from_secs(10);
 const UNUSED_SESSION: Duration = Duration::from_secs(30 * 60);
 const REMEMBERED: usize = 512;
 const TEXT_LIMIT: usize = 256 * 1024;
 /// Terminals that already run find this process within this time.
 const TERMINALS_ARRIVE: Duration = Duration::from_secs(6);
-/// A terminal that may open a session file prepares its workspace first.
-const RESERVED: Duration = Duration::from_secs(30);
 const MOST_SHAKING: usize = 8;
 const SHAKING_LIFETIME: Duration = Duration::from_secs(10);
 
@@ -48,16 +49,33 @@ enum Input {
     Listed(Option<Vec<String>>),
     Child(String, Option<Value>),
     /// The result of work done beside the loop, for one phone's request.
-    Finished { phone: String, id: Value, answer: Answer },
+    Finished {
+        phone: String,
+        id: Value,
+        answer: Answer,
+    },
     PairingReady(u64, std::result::Result<Host, String>),
     Paired(u64, u32, std::result::Result<store::Client, String>),
 }
 
 enum Phone {
-    Shaking { handshake: Box<Handshake>, key: Option<String>, since: Instant },
+    Shaking {
+        handshake: Box<Handshake>,
+        key: Option<String>,
+        since: Instant,
+    },
     /// Waits for the owner's answer on the Mac.
-    Confirming { channel: Channel, key: String, label: String, code: String },
-    Ready { channel: Channel, key: String, open: Option<Open> },
+    Confirming {
+        channel: Channel,
+        key: String,
+        label: String,
+        code: String,
+    },
+    Ready {
+        channel: Channel,
+        key: String,
+        open: Option<Open>,
+    },
 }
 
 /// The session a phone looks at, and the last event it was sent.
@@ -71,6 +89,8 @@ struct Request {
     session: String,
     phone: String,
     id: Value,
+    /// A message that joins the running turn, if there is one.
+    steer: Option<String>,
 }
 
 /// A phone's request that waits until the session has one clear owner.
@@ -116,10 +136,10 @@ struct Hub {
     phones: HashMap<u32, Phone>,
     replies: HashMap<String, Replies>,
     sessions: HashMap<String, Live>,
-    /// Terminals waiting for a child to let go of its session.
-    claims: HashMap<String, Vec<u64>>,
-    /// Files that a terminal was told it may open.
-    reserved: HashMap<PathBuf, Instant>,
+    /// Questions that hooks announced, by title: session and request.
+    announced: HashMap<String, (String, String)>,
+    /// The pi-rs of the last terminal; it also runs sessions for the phone.
+    pi: PathBuf,
     later: HashMap<String, Vec<Later>>,
     /// Terminals may still be on their way to this process.
     waits_for_terminals: Instant,
@@ -134,12 +154,12 @@ struct Hub {
     awake: Option<std::process::Child>,
 }
 
-pub(super) fn socket(directory: &Path) -> PathBuf {
+pub(crate) fn socket(directory: &Path) -> PathBuf {
     directory.join("hub.sock")
 }
 
 /// Serve until no phone is paired. Returns at once when another hub runs.
-pub(super) async fn serve(directory: PathBuf) -> Result<()> {
+pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
     store::prepare(&directory)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -182,8 +202,8 @@ pub(super) async fn serve(directory: PathBuf) -> Result<()> {
         phones: HashMap::new(),
         replies: HashMap::new(),
         sessions: HashMap::new(),
-        claims: HashMap::new(),
-        reserved: HashMap::new(),
+        announced: HashMap::new(),
+        pi: "pi".into(),
         later: HashMap::new(),
         waits_for_terminals: Instant::now(),
         asked: HashMap::new(),
@@ -201,7 +221,10 @@ pub(super) async fn serve(directory: PathBuf) -> Result<()> {
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     let mut unused_since = Instant::now();
     loop {
-        let streaming = hub.sessions.values().any(|live| live.transcript.has_unsent());
+        let streaming = hub
+            .sessions
+            .values()
+            .any(|live| live.transcript.has_unsent());
         tokio::select! {
             Some(input) = received.recv() => {
                 hub.handle(input);
@@ -239,7 +262,11 @@ async fn local(id: u64, stream: UnixStream, inputs: mpsc::UnboundedSender<Input>
     }
     let writer = tokio::spawn(async move {
         while let Some(line) = lines.recv().await {
-            if write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+            if write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -275,11 +302,20 @@ async fn stay_connected(
         let attempt = async {
             let listed = account.hosts(&host.tenant).await?;
             if !listed.enabled {
-                return Err(Error::Config("remote is not enabled for this tenant yet".into()));
+                return Err(Error::Config(
+                    "remote is not enabled for this tenant yet".into(),
+                ));
             }
             let own = listed.hosts.into_iter().find(|listed| listed.id == id);
-            let matches = own.as_ref().is_some_and(|own| own.public_key == host.public_key);
-            let keys = own.map(|own| own.clients.into_iter().map(|client| client.public_key).collect());
+            let matches = own
+                .as_ref()
+                .is_some_and(|own| own.public_key == host.public_key);
+            let keys = own.map(|own| {
+                own.clients
+                    .into_iter()
+                    .map(|client| client.public_key)
+                    .collect()
+            });
             let _ = inputs.send(Input::Listed(keys.filter(|_| matches)));
             if !matches {
                 return Err(Error::Config("this Mac is no longer registered".into()));
@@ -288,7 +324,7 @@ async fn stay_connected(
             // Frames for phones of an earlier connection mean nothing now.
             while said.try_recv().is_ok() {}
             let heard = inputs.clone();
-            super::relay::run(&account.relay, &ticket, &mut said, move |message| {
+            crate::relay::run(&account.relay, &ticket, &mut said, move |message| {
                 let _ = heard.send(Input::Relay(message));
             })
             .await
@@ -310,7 +346,11 @@ async fn stay_connected(
         if ended == Some(Ended::Renew) {
             continue;
         }
-        let pause = if ended == Some(Ended::Replaced) { Duration::from_secs(30) } else { wait };
+        let pause = if ended == Some(Ended::Replaced) {
+            Duration::from_secs(30)
+        } else {
+            wait
+        };
         wait = (wait * 2).min(Duration::from_secs(120));
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
@@ -322,7 +362,11 @@ async fn stay_connected(
 async fn no_longer(wants: &mut watch::Receiver<Option<Host>>, id: &str) {
     loop {
         if wants.changed().await.is_err()
-            || wants.borrow_and_update().as_ref().and_then(|host| host.id.as_deref()) != Some(id)
+            || wants
+                .borrow_and_update()
+                .as_ref()
+                .and_then(|host| host.id.as_deref())
+                != Some(id)
         {
             return;
         }
@@ -392,7 +436,9 @@ impl Hub {
         let Some(host) = &mut self.host else { return };
         let before = host.clients.len();
         match keys {
-            Some(keys) => host.clients.retain(|client| keys.contains(&client.public_key)),
+            Some(keys) => host
+                .clients
+                .retain(|client| keys.contains(&client.public_key)),
             None => {
                 host.clients.clear();
                 host.id = None;
@@ -443,13 +489,12 @@ impl Hub {
         }
     }
 
-    // --- Local connections: terminals and `pi remote` ---
+    // --- Local connections: terminals, hooks and `pi-remote` ---
 
     fn local(&mut self, id: u64, value: &Value) {
         match value["type"].as_str() {
-            Some("claim") => self.claim(id, value),
+            Some("ask") => self.announce(id, value),
             Some("open") => self.terminal_open(id, value),
-            Some("leave") => self.terminal_left(id),
             Some("event") => {
                 if let Some(session) = self.held_by(id) {
                     self.worker_event(&session, &value["value"]);
@@ -465,19 +510,37 @@ impl Hub {
             }
             Some("answered") => {
                 if let Some(live) = self.held_by(id).and_then(|id| self.sessions.get_mut(&id)) {
-                    let decision = if value["allowed"] == true { "allowed" } else { "denied" };
+                    let decision = if value["allowed"] == true {
+                        "allowed"
+                    } else {
+                        "denied"
+                    };
                     live.close_dialog(&value["dialog"], decision, "terminal");
                 }
             }
             Some("reply") => {
-                if let Some(Request { session, phone, id: request }) =
-                    value["id"].as_str().and_then(|id| self.asked.remove(id))
+                if let Some(Request {
+                    session,
+                    phone,
+                    id: request,
+                    steer,
+                }) = value["id"].as_str().and_then(|id| self.asked.remove(id))
                 {
+                    // Refused, or it started a turn of its own.
+                    if value["result"]["queued"] != true
+                        && let Some(text) = steer
+                        && let Some(live) = self.sessions.get(&session)
+                    {
+                        let _ = Gate::new(&self.directory, &live.path).not_a_steer(&text);
+                    }
                     let answer = match value["error"].as_str() {
                         Some(error) => Err(("failed", error.to_owned())),
                         None if value["models"].is_array() => {
-                            let current = value["current"]["provider"].as_str().zip(value["current"]["id"].as_str());
-                            let current = current.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
+                            let current = value["current"]["provider"]
+                                .as_str()
+                                .zip(value["current"]["id"].as_str());
+                            let current =
+                                current.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
                             Ok(model_list(value, current))
                         }
                         None => {
@@ -502,10 +565,13 @@ impl Hub {
                         _ => None,
                     })
                     .collect();
-                self.tell(id, json!({
-                    "type":"status","version":env!("CARGO_PKG_VERSION"),
-                    "connected":self.connected,"problem":self.problem,"phones":phones
-                }));
+                self.tell(
+                    id,
+                    json!({
+                        "type":"status","version":env!("CARGO_PKG_VERSION"),
+                        "connected":self.connected,"problem":self.problem,"phones":phones
+                    }),
+                );
             }
             Some("reload") => {
                 match store::load(&self.directory) {
@@ -518,8 +584,8 @@ impl Hub {
             }
             // An updated pi-rs replaces an idle older hub.
             Some("replace") => {
-                let idle = self.pairing.is_none()
-                    && self.sessions.values().all(|live| !live.busy());
+                let idle =
+                    self.pairing.is_none() && self.sessions.values().all(|live| !live.busy());
                 self.tell(id, json!({"type":"replacing","ok":idle}));
                 if idle {
                     let _ = std::fs::remove_file(socket(&self.directory));
@@ -537,31 +603,25 @@ impl Hub {
             .map(|live| live.id.clone())
     }
 
-    /// A terminal is about to open this session file.
-    fn claim(&mut self, local: u64, value: &Value) {
+    /// A hook is about to ask in the terminal. It learns whether the phone
+    /// already allowed this kind of call.
+    fn announce(&mut self, local: u64, value: &Value) {
         let path = PathBuf::from(value["path"].as_str().unwrap_or_default());
-        let Some(live) = self.sessions.values_mut().find(|live| live.path == path) else {
-            self.reserved.insert(path, Instant::now());
-            self.tell(local, json!({"type":"claimed","ok":true}));
-            return;
-        };
-        match &live.driver {
-            Driver::Child(_) if live.busy() => {
-                self.tell(local, json!({"type":"claimed","ok":false}));
+        let path = path.canonicalize().unwrap_or(path);
+        let request = value["request"].to_string();
+        let live = self.sessions.values().find(|live| {
+            matches!(live.driver, Driver::Terminal(_))
+                && (live.path == path || live.path.canonicalize().is_ok_and(|real| real == path))
+        });
+        let allowed = live.is_some_and(|live| live.covers(&request));
+        if let (false, Some(live), Some(title)) = (allowed, live, value["title"].as_str()) {
+            if self.announced.len() >= REMEMBERED {
+                self.announced.clear();
             }
-            Driver::Child(_) => {
-                // Dropping its input ends the child; `child` answers the claim.
-                live.driver = Driver::Closing;
-                self.claims.entry(live.id.clone()).or_default().push(local);
-            }
-            Driver::Closing => {
-                self.claims.entry(live.id.clone()).or_default().push(local);
-            }
-            _ => {
-                self.reserved.insert(path, Instant::now());
-                self.tell(local, json!({"type":"claimed","ok":true}));
-            }
+            self.announced
+                .insert(title.into(), (live.id.clone(), request));
         }
+        self.tell(local, json!({"type":"announced","allowed":allowed}));
     }
 
     fn terminal_open(&mut self, local: u64, value: &Value) {
@@ -572,18 +632,25 @@ impl Hub {
             self.tell(local, json!({"type":"unavailable"}));
             return;
         };
-        if let Some(held) = self.sessions.get(&live.id) {
+        if let Some(pi) = value["pi"].as_str() {
+            self.pi = pi.into();
+        }
+        if let Some(held) = self.sessions.get_mut(&live.id) {
             if matches!(held.driver, Driver::Child(_) | Driver::Closing) {
+                if !held.busy() {
+                    // Dropping its input ends the child.
+                    held.driver = Driver::Closing;
+                }
                 self.tell(local, json!({"type":"unavailable"}));
                 return;
             }
             // The terminal's file is the truth; phones read it again.
             live.allows_changes = held.allows_changes;
         }
-        self.reserved.remove(&path);
         live.driver = Driver::Terminal(local);
         live.running = value["running"] == true;
-        if let (Some(provider), Some(model)) = (value["provider"].as_str(), value["model"].as_str()) {
+        if let (Some(provider), Some(model)) = (value["provider"].as_str(), value["model"].as_str())
+        {
             live.transcript.select_model(provider, model);
         }
         let id = live.id.clone();
@@ -594,7 +661,9 @@ impl Hub {
     }
 
     fn terminal_left(&mut self, local: u64) {
-        let Some(id) = self.held_by(local) else { return };
+        let Some(id) = self.held_by(local) else {
+            return;
+        };
         if let Some(live) = self.sessions.get_mut(&id) {
             live.settle();
             live.driver = Driver::None;
@@ -607,10 +676,11 @@ impl Hub {
     fn local_closed(&mut self, id: u64) {
         self.terminal_left(id);
         self.locals.remove(&id);
-        for waiting in self.claims.values_mut() {
-            waiting.retain(|local| *local != id);
-        }
-        if self.pairing.as_ref().is_some_and(|pairing| pairing.local == id) {
+        if self
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.local == id)
+        {
             self.end_pairing(false);
         }
     }
@@ -619,7 +689,10 @@ impl Hub {
 
     fn start_pairing(&mut self, local: u64, value: &Value) {
         if self.pairing.is_some() {
-            self.tell(local, json!({"type":"failed","message":"pairing is already in progress"}));
+            self.tell(
+                local,
+                json!({"type":"failed","message":"pairing is already in progress"}),
+            );
             return;
         }
         let account = self.account.clone();
@@ -629,7 +702,8 @@ impl Hub {
         let inputs = self.inputs.clone();
         tokio::spawn(async move {
             let ready = async {
-                let tenant = match tenant.or_else(|| known.as_ref().map(|host| host.tenant.clone())) {
+                let tenant = match tenant.or_else(|| known.as_ref().map(|host| host.tenant.clone()))
+                {
                     Some(tenant) => tenant,
                     None => account.tenant().await?,
                 };
@@ -644,13 +718,20 @@ impl Hub {
                 };
                 let listed = account.hosts(&tenant).await?;
                 if !listed.enabled {
-                    return Err(Error::Config("remote is not enabled for this tenant yet".into()));
+                    return Err(Error::Config(
+                        "remote is not enabled for this tenant yet".into(),
+                    ));
                 }
                 let registered = host.id.as_ref().is_some_and(|id| {
-                    listed.hosts.iter().any(|own| &own.id == id && own.public_key == host.public_key)
+                    listed
+                        .hosts
+                        .iter()
+                        .any(|own| &own.id == id && own.public_key == host.public_key)
                 });
                 if !registered {
-                    let own = account.register(&tenant, &host.label, &host.public_key).await?;
+                    let own = account
+                        .register(&tenant, &host.label, &host.public_key)
+                        .await?;
                     host.id = Some(own.id);
                     host.clients.clear();
                 }
@@ -664,7 +745,10 @@ impl Hub {
     fn pairing_ready(&mut self, local: u64, result: std::result::Result<Host, String>) {
         let host = match result {
             Ok(host) if !host.id.as_deref().is_some_and(|id| valid_id("rh_", id)) => {
-                self.tell(local, json!({"type":"failed","message":"unexpected answer from Tachyon"}));
+                self.tell(
+                    local,
+                    json!({"type":"failed","message":"unexpected answer from Tachyon"}),
+                );
                 return;
             }
             Ok(host) if self.locals.contains_key(&local) && self.pairing.is_none() => host,
@@ -675,11 +759,14 @@ impl Hub {
             }
         };
         // A fresh private key is 32 bytes from the system's generator.
-        let secret = super::cipher::generate()
+        let secret = crate::cipher::generate()
             .ok()
             .and_then(|pair| <[u8; 32]>::try_from(pair.private).ok());
         let Some(secret) = secret else {
-            self.tell(local, json!({"type":"failed","message":"could not create a code"}));
+            self.tell(
+                local,
+                json!({"type":"failed","message":"could not create a code"}),
+            );
             return;
         };
         use base64::Engine;
@@ -702,11 +789,18 @@ impl Hub {
     }
 
     fn confirm(&mut self, local: u64, shown: Option<&str>, accept: bool) {
-        let Some(pairing) = self.pairing.as_ref().filter(|pairing| pairing.local == local) else {
+        let Some(pairing) = self
+            .pairing
+            .as_ref()
+            .filter(|pairing| pairing.local == local)
+        else {
             return;
         };
         let Some(peer) = pairing.peer else { return };
-        let Some(Phone::Confirming { key, label, code, .. }) = self.phones.get(&peer) else {
+        let Some(Phone::Confirming {
+            key, label, code, ..
+        }) = self.phones.get(&peer)
+        else {
             return;
         };
         // The answer is about the digits on the screen. Another phone may have
@@ -730,7 +824,11 @@ impl Hub {
                         .into_iter()
                         .find(|client| client.public_key == key && valid_id("rhp_", &client.id))
                         // The name the owner saw, whatever the server says.
-                        .map(|client| store::Client { id: client.id, label, public_key: key })
+                        .map(|client| store::Client {
+                            id: client.id,
+                            label,
+                            public_key: key,
+                        })
                         .ok_or_else(|| Error::Config("unexpected answer from Tachyon".into()))
                 })
                 .map_err(|error| error.to_string());
@@ -738,7 +836,12 @@ impl Hub {
         });
     }
 
-    fn paired(&mut self, local: u64, peer: u32, result: std::result::Result<store::Client, String>) {
+    fn paired(
+        &mut self,
+        local: u64,
+        peer: u32,
+        result: std::result::Result<store::Client, String>,
+    ) {
         let client = match result {
             Ok(client) => client,
             Err(message) => {
@@ -747,10 +850,14 @@ impl Hub {
                 return;
             }
         };
-        let current = self.pairing.as_ref().is_some_and(|pairing| pairing.peer == Some(peer));
+        let current = self
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.peer == Some(peer));
         let label = client.label.clone();
         if let Some(host) = self.host.as_mut().filter(|_| current) {
-            host.clients.retain(|held| held.public_key != client.public_key);
+            host.clients
+                .retain(|held| held.public_key != client.public_key);
             host.clients.push(client);
             self.save();
             self.waits_for_terminals = Instant::now();
@@ -758,12 +865,17 @@ impl Hub {
             self.tell(local, json!({"type":"paired","label":label}));
         } else {
             // The phone left while the owner confirmed. It can pair again.
-            self.tell(local, json!({"type":"failed","message":"the phone disconnected"}));
+            self.tell(
+                local,
+                json!({"type":"failed","message":"the phone disconnected"}),
+            );
         }
     }
 
     fn end_pairing(&mut self, accepted: bool) {
-        let Some(pairing) = self.pairing.take() else { return };
+        let Some(pairing) = self.pairing.take() else {
+            return;
+        };
         self.pairing_ended = Some(Instant::now());
         if let Some(peer) = pairing.peer {
             let label = self.host.as_ref().map(|host| host.label.clone());
@@ -791,7 +903,9 @@ impl Hub {
     // --- Phones ---
 
     fn relay_text(&mut self, value: &Value) {
-        let peer = value["peer"].as_u64().and_then(|peer| u32::try_from(peer).ok());
+        let peer = value["peer"]
+            .as_u64()
+            .and_then(|peer| u32::try_from(peer).ok());
         match (value["type"].as_str(), peer) {
             (Some("ready"), _) => {
                 self.connected = true;
@@ -800,7 +914,11 @@ impl Hub {
             (Some("joined"), Some(peer)) => self.joined(peer, value),
             (Some("left"), Some(peer)) => {
                 self.phones.remove(&peer);
-                if let Some(pairing) = self.pairing.as_mut().filter(|pairing| pairing.peer == Some(peer)) {
+                if let Some(pairing) = self
+                    .pairing
+                    .as_mut()
+                    .filter(|pairing| pairing.peer == Some(peer))
+                {
                     pairing.peer = None;
                     let local = pairing.local;
                     self.tell(local, json!({"type":"left"}));
@@ -825,13 +943,17 @@ impl Hub {
             // The relay names the key; this Mac's own list admits it.
             Some("client") => {
                 let known = value["key"].as_str().filter(|key| {
-                    self.host.as_ref().is_some_and(|host| host.client(key).is_some())
+                    self.host
+                        .as_ref()
+                        .is_some_and(|host| host.client(key).is_some())
                 });
-                let Some((key, bytes)) = known.and_then(|key| Some((key, super::cipher::parse_key(key)?)))
+                let Some((key, bytes)) =
+                    known.and_then(|key| Some((key, crate::cipher::parse_key(key)?)))
                 else {
                     return self.drop_phone(peer);
                 };
-                Handshake::paired(&private, &bytes).map(|handshake| (handshake, Some(key.to_owned())))
+                Handshake::paired(&private, &bytes)
+                    .map(|handshake| (handshake, Some(key.to_owned())))
             }
             _ => return self.drop_phone(peer),
         };
@@ -852,7 +974,11 @@ impl Hub {
                 }
                 self.phones.insert(
                     peer,
-                    Phone::Shaking { handshake: Box::new(handshake), key, since: Instant::now() },
+                    Phone::Shaking {
+                        handshake: Box::new(handshake),
+                        key,
+                        since: Instant::now(),
+                    },
                 );
             }
             Err(_) => self.drop_phone(peer),
@@ -903,13 +1029,22 @@ impl Hub {
             let older: Vec<u32> = self
                 .phones
                 .iter()
-                .filter(|(_, phone)| matches!(phone, Phone::Ready { key: held, .. } if *held == key))
+                .filter(
+                    |(_, phone)| matches!(phone, Phone::Ready { key: held, .. } if *held == key),
+                )
                 .map(|(peer, _)| *peer)
                 .collect();
             for peer in older {
                 self.drop_phone(peer);
             }
-            self.phones.insert(peer, Phone::Ready { channel, key, open: None });
+            self.phones.insert(
+                peer,
+                Phone::Ready {
+                    channel,
+                    key,
+                    open: None,
+                },
+            );
             self.count_phones();
             return;
         }
@@ -918,7 +1053,9 @@ impl Hub {
             .and_then(|value| value["label"].as_str().map(clean_label))
             .filter(|label| !label.is_empty());
         let (Some(pairing), Some(key), Some(label)) = (
-            self.pairing.as_mut().filter(|pairing| pairing.peer.is_none()),
+            self.pairing
+                .as_mut()
+                .filter(|pairing| pairing.peer.is_none()),
             phone_key,
             label,
         ) else {
@@ -926,7 +1063,15 @@ impl Hub {
         };
         pairing.peer = Some(peer);
         let local = pairing.local;
-        self.phones.insert(peer, Phone::Confirming { channel, key, label: label.clone(), code: code.clone() });
+        self.phones.insert(
+            peer,
+            Phone::Confirming {
+                channel,
+                key,
+                label: label.clone(),
+                code: code.clone(),
+            },
+        );
         self.tell(local, json!({"type":"confirm","label":label,"code":code}));
     }
 
@@ -976,7 +1121,11 @@ impl Hub {
         let method = request["method"].as_str().unwrap_or_default();
         if matches!(
             method,
-            "session.create" | "session.prompt" | "session.abort" | "session.model" | "approval.answer"
+            "session.create"
+                | "session.prompt"
+                | "session.abort"
+                | "session.model"
+                | "approval.answer"
         ) {
             let replies = self.replies.entry(phone.to_owned()).or_default();
             if let Some(held) = replies.answers.get(text) {
@@ -1000,7 +1149,14 @@ impl Hub {
     }
 
     /// `None` when the answer follows later.
-    fn perform(&mut self, peer: u32, phone: &str, id: &Value, method: &str, params: &Value) -> Option<Answer> {
+    fn perform(
+        &mut self,
+        peer: u32,
+        phone: &str,
+        id: &Value,
+        method: &str,
+        params: &Value,
+    ) -> Option<Answer> {
         let session = params["session"].as_str().unwrap_or_default().to_owned();
         if matches!(method, "session.prompt" | "models.list" | "session.model")
             && self.must_wait(&session)
@@ -1092,7 +1248,9 @@ impl Hub {
                 };
                 let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
                 tokio::spawn(async move {
-                    let answer = session::working_diff(folder).await.map_err(|error| ("failed", error));
+                    let answer = session::working_diff(folder)
+                        .await
+                        .map_err(|error| ("failed", error));
                     let _ = inputs.send(Input::Finished { phone, id, answer });
                 });
                 None
@@ -1110,7 +1268,11 @@ impl Hub {
     ) -> Option<Answer> {
         let (inputs, phone, id) = (self.inputs.clone(), phone.to_owned(), id.clone());
         tokio::task::spawn_blocking(move || {
-            let _ = inputs.send(Input::Finished { phone, id, answer: work() });
+            let _ = inputs.send(Input::Finished {
+                phone,
+                id,
+                answer: work(),
+            });
         });
         None
     }
@@ -1163,7 +1325,10 @@ impl Hub {
         });
         let seq = live.transcript.seq();
         if let Some(Phone::Ready { open, .. }) = self.phones.get_mut(&peer) {
-            *open = Some(Open { session: id.to_owned(), seq });
+            *open = Some(Open {
+                session: id.to_owned(),
+                seq,
+            });
         }
         Ok(answer)
     }
@@ -1172,13 +1337,21 @@ impl Hub {
     fn publish(&mut self) {
         let mut out = Vec::new();
         for (peer, phone) in &mut self.phones {
-            let Phone::Ready { open: Some(open), .. } = phone else {
+            let Phone::Ready {
+                open: Some(open), ..
+            } = phone
+            else {
                 continue;
             };
-            let Some(live) = self.sessions.get(&open.session) else { continue };
+            let Some(live) = self.sessions.get(&open.session) else {
+                continue;
+            };
             let epoch = live.transcript.epoch();
             for (seq, event) in live.transcript.since(epoch, open.seq).unwrap_or_default() {
-                out.push((*peer, json!({"event":event,"session":open.session,"epoch":epoch,"seq":seq})));
+                out.push((
+                    *peer,
+                    json!({"event":event,"session":open.session,"epoch":epoch,"seq":seq}),
+                ));
             }
             open.seq = live.transcript.seq();
         }
@@ -1190,11 +1363,15 @@ impl Hub {
 
     /// The session was read again: its new epoch makes phones start over.
     fn reopen(&mut self, id: &str) {
-        let Some(live) = self.sessions.get_mut(id) else { return };
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
         let before = live.transcript.seq();
         live.emit_state();
         for phone in self.phones.values_mut() {
-            if let Phone::Ready { open: Some(open), .. } = phone
+            if let Phone::Ready {
+                open: Some(open), ..
+            } = phone
                 && open.session == id
             {
                 open.seq = before;
@@ -1217,12 +1394,17 @@ impl Hub {
             return Some(Err(("invalid", "write a message first".into())));
         };
         if names_a_command(text) {
-            return Some(Err(("invalid", "commands that start with / run on the Mac only".into())));
+            return Some(Err((
+                "invalid",
+                "commands that start with / run on the Mac only".into(),
+            )));
         }
         // Only folders this Mac already uses with pi-rs.
         let catalog = self.catalog.clone();
         let known = tokio::task::block_in_place(|| {
-            sessions(&catalog).iter().any(|known| known.folder == folder)
+            sessions(&catalog)
+                .iter()
+                .any(|known| known.folder == folder)
         });
         if !known || !folder.is_dir() {
             return Some(Err(("not_found", "this folder is not available".into())));
@@ -1232,19 +1414,22 @@ impl Hub {
             Ok(sender) => sender,
             Err(error) => return Some(Err(("failed", error.to_string()))),
         };
-        self.sessions.insert(session.clone(), Live {
-            id: session.clone(),
-            // Its child reports the real path before anything needs it.
-            path: PathBuf::new(),
-            folder,
-            transcript: Transcript::new(),
-            driver: Driver::Child(sender),
-            running: false,
-            asked: indexmap::IndexMap::new(),
-            allows_changes: false,
-            used: Instant::now(),
-            prompted: Some(Instant::now()),
-        });
+        self.sessions.insert(
+            session.clone(),
+            Live {
+                id: session.clone(),
+                // Its child reports the real path before anything needs it.
+                path: PathBuf::new(),
+                folder,
+                transcript: Transcript::new(),
+                driver: Driver::Child(sender),
+                running: false,
+                asked: indexmap::IndexMap::new(),
+                allows_changes: false,
+                used: Instant::now(),
+                prompted: Some(Instant::now()),
+            },
+        );
         self.ask_child(&session, None, json!({"type":"get_state"}));
         self.ask_child(
             &session,
@@ -1257,14 +1442,18 @@ impl Hub {
 
     fn spawn(&self, id: &str, folder: &Path, resume: bool) -> Result<mpsc::UnboundedSender<Value>> {
         let (inputs, session) = (self.inputs.clone(), id.to_owned());
-        spawn(id, folder, resume, move |value| {
+        spawn(&self.pi, id, folder, resume, move |value| {
             let _ = inputs.send(Input::Child(session.clone(), value));
         })
     }
 
     /// Send a command to a session's child. The phone gets its answer.
     fn ask_child(&mut self, session: &str, phone: Option<(&str, &Value)>, mut command: Value) {
-        let id = format!("{}:{}", command["type"].as_str().unwrap_or_default(), uuid::Uuid::new_v4());
+        let id = format!(
+            "{}:{}",
+            command["type"].as_str().unwrap_or_default(),
+            uuid::Uuid::new_v4()
+        );
         command["id"] = json!(id);
         if let Some((phone, request)) = phone {
             self.asked.insert(
@@ -1273,10 +1462,15 @@ impl Hub {
                     session: session.to_owned(),
                     phone: phone.to_owned(),
                     id: request.clone(),
+                    steer: None,
                 },
             );
         }
-        if let Some(Live { driver: Driver::Child(sender), .. }) = self.sessions.get(session) {
+        if let Some(Live {
+            driver: Driver::Child(sender),
+            ..
+        }) = self.sessions.get(session)
+        {
             let _ = sender.send(command);
         }
     }
@@ -1300,9 +1494,18 @@ impl Hub {
             .collect();
         for session in ready {
             for later in self.later.remove(&session).unwrap_or_default() {
-                let Later { phone, id, method, params } = later;
+                let Later {
+                    phone,
+                    id,
+                    method,
+                    params,
+                } = later;
                 // The phone may have been removed while it waited.
-                if self.host.as_ref().is_none_or(|host| host.client(&phone).is_none()) {
+                if self
+                    .host
+                    .as_ref()
+                    .is_none_or(|host| host.client(&phone).is_none())
+                {
                     continue;
                 }
                 let peer = self.peer_of(&phone).unwrap_or(0);
@@ -1319,10 +1522,7 @@ impl Hub {
         if !matches!(live.driver, Driver::None) {
             return Ok(());
         }
-        let (folder, path) = (live.folder.clone(), live.path.clone());
-        if self.reserved.get(&path).is_some_and(|since| since.elapsed() < RESERVED) {
-            return Err(("busy", "a terminal is opening this session".into()));
-        }
+        let folder = live.folder.clone();
         if !folder.is_dir() {
             return Err(("not_found", "the folder of this session is gone".into()));
         }
@@ -1340,12 +1540,22 @@ impl Hub {
             return Some(Err(("invalid", "write a message first".into())));
         };
         if names_a_command(text) {
-            return Some(Err(("invalid", "commands that start with / run on the Mac only".into())));
+            return Some(Err((
+                "invalid",
+                "commands that start with / run on the Mac only".into(),
+            )));
         }
         if let Err(error) = self.driven(session) {
             return Some(Err(error));
         }
         let live = self.sessions.get_mut(session)?;
+        let steer = matches!(live.driver, Driver::Terminal(_)).then_some(text);
+        // Before pi-rs hears it: from now on, tools ask in this session.
+        if !live.path.as_os_str().is_empty()
+            && let Err(error) = Gate::new(&self.directory, &live.path).phone_speaks(steer)
+        {
+            return Some(Err(("failed", error.to_string())));
+        }
         match live.driver {
             Driver::Terminal(local) => {
                 self.ask_terminal(local, phone, id, json!({"type":"prompt","text":text}));
@@ -1372,6 +1582,7 @@ impl Hub {
                 session,
                 phone: phone.to_owned(),
                 id: id.clone(),
+                steer: command["text"].as_str().map(str::to_owned),
             },
         );
         self.tell(local, command);
@@ -1392,14 +1603,27 @@ impl Hub {
             return Some(Err(error));
         }
         match self.sessions.get(session)?.driver {
-            Driver::Terminal(local) => self.ask_terminal(local, phone, id, json!({"type":"models"})),
-            _ => self.ask_child(session, Some((phone, id)), json!({"type":"get_available_models"})),
+            Driver::Terminal(local) => {
+                self.ask_terminal(local, phone, id, json!({"type":"models"}))
+            }
+            _ => self.ask_child(
+                session,
+                Some((phone, id)),
+                json!({"type":"get_available_models"}),
+            ),
         }
         None
     }
 
-    fn select_model(&mut self, phone: &str, id: &Value, session: &str, params: &Value) -> Option<Answer> {
-        let (Some(provider), Some(model)) = (params["provider"].as_str(), params["id"].as_str()) else {
+    fn select_model(
+        &mut self,
+        phone: &str,
+        id: &Value,
+        session: &str,
+        params: &Value,
+    ) -> Option<Answer> {
+        let (Some(provider), Some(model)) = (params["provider"].as_str(), params["id"].as_str())
+        else {
             return Some(Err(("invalid", "choose a model".into())));
         };
         if let Err(error) = self.driven(session) {
@@ -1432,7 +1656,10 @@ impl Hub {
             Some("deny") => Decision::Deny,
             _ => return Err(("invalid", "unknown decision".into())),
         };
-        let registered = self.host.as_ref().is_some_and(|host| host.client(phone).is_some());
+        let registered = self
+            .host
+            .as_ref()
+            .is_some_and(|host| host.client(phone).is_some());
         let approval = params["approval"].as_str().unwrap_or_default();
         let gone = || ("not_found", "this request was already answered".to_owned());
         let live = self.sessions.get_mut(session).ok_or_else(gone)?;
@@ -1447,7 +1674,10 @@ impl Hub {
         let allowed = approval::may_run(state, decision, params["verified"] == true);
         if !allowed && decision != Decision::Deny {
             return Err(if open {
-                ("invalid", "this request cannot be allowed from the phone".into())
+                (
+                    "invalid",
+                    "this request cannot be allowed from the phone".into(),
+                )
             } else {
                 gone()
             });
@@ -1466,10 +1696,14 @@ impl Hub {
     fn respond(&self, session: &str, dialog: &Value, allowed: bool) {
         match self.sessions.get(session).map(|live| &live.driver) {
             Some(Driver::Child(sender)) => {
-                let _ = sender.send(json!({"type":"extension_ui_response","id":dialog,"confirmed":allowed}));
+                let _ = sender
+                    .send(json!({"type":"extension_ui_response","id":dialog,"confirmed":allowed}));
             }
             Some(Driver::Terminal(local)) => {
-                self.tell(*local, json!({"type":"answer","dialog":dialog,"allowed":allowed}));
+                self.tell(
+                    *local,
+                    json!({"type":"answer","dialog":dialog,"allowed":allowed}),
+                );
             }
             _ => {}
         }
@@ -1479,24 +1713,18 @@ impl Hub {
 
     fn child(&mut self, id: &str, value: Option<Value>) {
         let Some(value) = value else {
-            let waiting = self.claims.remove(id).unwrap_or_default();
             if let Some(live) = self.sessions.get_mut(id) {
                 if live.running {
-                    live.transcript.notice("error", "The pi-rs process of this session stopped.");
+                    live.transcript
+                        .notice("error", "The pi-rs process of this session stopped.");
                 }
                 live.settle();
                 live.prompted = None;
                 if matches!(live.driver, Driver::Child(_) | Driver::Closing) {
                     live.driver = Driver::None;
                 }
-                if !waiting.is_empty() {
-                    self.reserved.insert(live.path.clone(), Instant::now());
-                }
             }
             self.fail_requests(id);
-            for local in waiting {
-                self.tell(local, json!({"type":"claimed","ok":true}));
-            }
             self.sessions_changed();
             self.resume_later();
             return;
@@ -1527,19 +1755,32 @@ impl Hub {
             if let Some(live) = self.sessions.get_mut(session) {
                 if let Some(path) = value["data"]["sessionFile"].as_str() {
                     live.path = path.into();
+                    // The phone started it. A terminal may open it later.
+                    if let Err(error) = Gate::new(&self.directory, &live.path).phone_speaks(None) {
+                        live.driver = Driver::Closing;
+                        live.transcript.notice("error", &error.to_string());
+                    }
                 }
                 let model = &value["data"]["model"];
-                if let (Some(provider), Some(id)) = (model["provider"].as_str(), model["id"].as_str()) {
+                if let (Some(provider), Some(id)) =
+                    (model["provider"].as_str(), model["id"].as_str())
+                {
                     live.transcript.select_model(provider, id);
                 }
             }
             return;
         }
-        let Some(Request { phone, id: request, .. }) = self.asked.remove(own) else {
+        let Some(Request {
+            phone, id: request, ..
+        }) = self.asked.remove(own)
+        else {
             return;
         };
         if value["success"] != true {
-            let message = value["error"].as_str().unwrap_or("pi-rs refused the request").to_owned();
+            let message = value["error"]
+                .as_str()
+                .unwrap_or("pi-rs refused the request")
+                .to_owned();
             self.answer(&phone, &request, Err(("failed", message)));
             return;
         }
@@ -1549,13 +1790,18 @@ impl Hub {
                 json!({"session":session,"queued":running})
             }
             Some("get_available_models") => {
-                let current = self.sessions.get(session).and_then(|live| live.transcript.model.clone());
+                let current = self
+                    .sessions
+                    .get(session)
+                    .and_then(|live| live.transcript.model.clone());
                 model_list(&value["data"], current)
             }
             Some("set_model") => {
                 if let Some(live) = self.sessions.get_mut(session)
-                    && let (Some(provider), Some(id)) =
-                        (value["data"]["provider"].as_str(), value["data"]["id"].as_str())
+                    && let (Some(provider), Some(id)) = (
+                        value["data"]["provider"].as_str(),
+                        value["data"]["id"].as_str(),
+                    )
                 {
                     live.transcript.select_model(provider, id);
                 }
@@ -1569,11 +1815,15 @@ impl Hub {
     /// Events of a terminal's worker and of a child differ only in how they
     /// name the start of a run and streamed text.
     fn worker_event(&mut self, id: &str, value: &Value) {
-        let Some(live) = self.sessions.get_mut(id) else { return };
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
         live.used = Instant::now();
         match value["type"].as_str() {
             Some("record") => {
-                let Ok(record) = serde_json::from_value::<pi_rs::Record>(value["record"].clone()) else {
+                let Ok(record) =
+                    serde_json::from_value::<pi_rs_core::Record>(value["record"].clone())
+                else {
                     return;
                 };
                 let title = live.transcript.title.clone();
@@ -1611,18 +1861,35 @@ impl Hub {
                 self.sessions_changed();
             }
             Some("error") => {
-                let text = value["message"].as_str().unwrap_or("The run failed.").to_owned();
+                let text = value["message"]
+                    .as_str()
+                    .unwrap_or("The run failed.")
+                    .to_owned();
                 live.transcript.notice("error", &text);
             }
             Some("extension_ui_request")
-                if value["method"] == "confirm" && value["title"] == crate::acp::permission::DIALOG_TITLE =>
+                if value["method"] == "confirm"
+                    && value["title"] == DIALOG_TITLE
+                    && matches!(live.driver, Driver::Child(_)) =>
             {
                 let message = value["message"].as_str().unwrap_or_default().to_owned();
                 if let Some(allowed) = live.ask(value["id"].clone(), &message) {
                     self.respond(id, &value["id"], allowed);
                 }
             }
-            Some("extension_ui_request") if matches!(live.driver, Driver::Child(_)) => {
+            // Only a question that a hook announced, not one that looks like it.
+            Some("extension_ui_request") if matches!(live.driver, Driver::Terminal(_)) => {
+                let known = value["title"]
+                    .as_str()
+                    .and_then(|title| self.announced.remove(title))
+                    .filter(|(session, _)| session == id);
+                if let Some((_, request)) = known
+                    && let Some(allowed) = live.ask(value["id"].clone(), &request)
+                {
+                    self.respond(id, &value["id"], allowed);
+                }
+            }
+            Some("extension_ui_request") => {
                 match value["method"].as_str() {
                     Some("notify") => {
                         let text = value["message"].as_str().unwrap_or_default().to_owned();
@@ -1645,7 +1912,9 @@ impl Hub {
     }
 
     fn rebuild(&mut self, id: &str) {
-        let Some(live) = self.sessions.get_mut(id) else { return };
+        let Some(live) = self.sessions.get_mut(id) else {
+            return;
+        };
         let path = live.path.clone();
         if let Ok(fresh) = tokio::task::block_in_place(|| Live::load(&path)) {
             live.transcript = fresh.transcript;
@@ -1656,7 +1925,11 @@ impl Hub {
     // --- Housekeeping ---
 
     fn sweep(&mut self) {
-        if self.pairing.as_ref().is_some_and(|pairing| pairing.since.elapsed() > PAIRING_LIFETIME) {
+        if self
+            .pairing
+            .as_ref()
+            .is_some_and(|pairing| pairing.since.elapsed() > PAIRING_LIFETIME)
+        {
             let local = self.pairing.as_ref().map(|pairing| pairing.local);
             self.end_pairing(false);
             if let Some(local) = local {
@@ -1669,7 +1942,6 @@ impl Hub {
         {
             self.update_wanted();
         }
-        self.reserved.retain(|_, since| since.elapsed() < RESERVED);
         let stalled: Vec<u32> = self
             .phones
             .iter()
@@ -1703,12 +1975,17 @@ impl Hub {
             .phones
             .values()
             .filter_map(|phone| match phone {
-                Phone::Ready { open: Some(open), .. } => Some(open.session.clone()),
+                Phone::Ready {
+                    open: Some(open), ..
+                } => Some(open.session.clone()),
                 _ => None,
             })
             .collect();
         for live in self.sessions.values_mut() {
-            if !live.busy() && matches!(live.driver, Driver::Child(_)) && live.used.elapsed() > IDLE_CHILD {
+            if !live.busy()
+                && matches!(live.driver, Driver::Child(_))
+                && live.used.elapsed() > IDLE_CHILD
+            {
                 live.driver = Driver::Closing;
             }
         }
@@ -1721,7 +1998,10 @@ impl Hub {
 
     /// Keep the Mac from sleeping by itself while a phone's work runs.
     fn keep_awake(&mut self) {
-        let phone = self.host.as_ref().is_some_and(|host| !host.clients.is_empty());
+        let phone = self
+            .host
+            .as_ref()
+            .is_some_and(|host| !host.clients.is_empty());
         let busy = phone && self.sessions.values().any(|live| live.running);
         if !busy {
             if let Some(mut child) = self.awake.take() {
@@ -1740,7 +2020,7 @@ impl Hub {
     }
 }
 
-pub(super) fn model_list(data: &Value, current: Option<(String, String)>) -> Value {
+pub(crate) fn model_list(data: &Value, current: Option<(String, String)>) -> Value {
     let models: Vec<_> = data["models"]
         .as_array()
         .into_iter()
@@ -1778,12 +2058,15 @@ fn names_a_command(text: &str) -> bool {
 /// screen, so nothing else is accepted.
 fn valid_id(prefix: &str, id: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|rest| {
-        rest.len() == 26 && rest.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        rest.len() == 26
+            && rest
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
     })
 }
 
 /// A phone chooses its own name; it must not redraw the terminal that shows it.
-pub(super) fn clean_label(label: &str) -> String {
+pub(crate) fn clean_label(label: &str) -> String {
     label
         .chars()
         .filter(|character| !character.is_control() && !matches!(character, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
@@ -1794,7 +2077,9 @@ pub(super) fn clean_label(label: &str) -> String {
 }
 
 fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
-    let catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let catalog = catalog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     catalog
         .iter()
         .find(|(_, known)| known.as_ref().is_some_and(|known| known.id == id))
@@ -1803,7 +2088,7 @@ fn path_of(catalog: &Catalog, id: &str) -> Option<PathBuf> {
 
 /// Stored sessions, newest first. A file is read again only when it changed.
 fn sessions(catalog: &Catalog) -> Vec<Known> {
-    let root = crate::config::agent_dir().join("sessions");
+    let root = store::agent_dir().join("sessions");
     let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(&root)
         .into_iter()
         .flatten()
@@ -1811,17 +2096,27 @@ fn sessions(catalog: &Catalog) -> Vec<Known> {
         .map(|entry| entry.path())
         .flat_map(|path| {
             if path.is_dir() {
-                std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+                std::fs::read_dir(path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect()
             } else {
                 vec![path]
             }
         })
-        .filter(|path| path.extension().is_some_and(|extension| extension == "jsonl"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "jsonl")
+        })
         .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
         .collect();
     files.sort_by(|left, right| right.cmp(left));
     files.truncate(200);
-    let mut catalog = catalog.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut catalog = catalog
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     catalog.retain(|path, _| files.iter().any(|(_, file)| file == path));
     for (modified, path) in &files {
         let fresh = catalog
@@ -1859,13 +2154,13 @@ mod tests {
     }
 
     struct TestPhone {
-        keys: super::super::cipher::Keypair,
+        keys: crate::cipher::Keypair,
         key: String,
     }
 
     fn phone() -> TestPhone {
-        let keys = super::super::cipher::generate().unwrap();
-        let key = super::super::cipher::hex(&keys.public);
+        let keys = crate::cipher::generate().unwrap();
+        let key = crate::cipher::hex(&keys.public);
         TestPhone { keys, key }
     }
 
@@ -1897,8 +2192,8 @@ mod tests {
                 phones: HashMap::new(),
                 replies: HashMap::new(),
                 sessions: HashMap::new(),
-                claims: HashMap::new(),
-                reserved: HashMap::new(),
+                announced: HashMap::new(),
+                pi: "pi".into(),
                 later: HashMap::new(),
                 waits_for_terminals: Instant::now() - TERMINALS_ARRIVE,
                 asked: HashMap::new(),
@@ -1920,13 +2215,13 @@ mod tests {
         }
 
         fn join(&mut self, peer: u32, phone: &TestPhone) -> bool {
-            self.hub.relay_text(&json!({"type":"joined","peer":peer,"role":"client","key":phone.key}));
+            self.hub
+                .relay_text(&json!({"type":"joined","peer":peer,"role":"client","key":phone.key}));
             if !self.hub.phones.contains_key(&peer) {
                 return false;
             }
-            let mac = super::super::cipher::parse_key(&self.hub.host.as_ref().unwrap().public_key);
-            let mut state =
-                super::super::cipher::tests::phone(&phone.keys.private, mac.as_ref(), None);
+            let mac = crate::cipher::parse_key(&self.hub.host.as_ref().unwrap().public_key);
+            let mut state = crate::cipher::tests::phone(&phone.keys.private, mac.as_ref(), None);
             let mut buffer = vec![0; 1024];
             let length = state.write_message(&[], &mut buffer).unwrap();
             self.hub.frame(peer, &buffer[..length]);
@@ -1956,6 +2251,15 @@ mod tests {
             (approval, terminal)
         }
 
+        fn session_file(&self) -> PathBuf {
+            let path = self._directory.path().join("session.jsonl");
+            let mut session = pi_rs_core::Session::open(&path).unwrap();
+            session
+                .set_working_directory(self._directory.path())
+                .unwrap();
+            path
+        }
+
         fn answers(&mut self, phone: &TestPhone, id: &str) -> Option<Value> {
             self.hub.replies[&phone.key].answers[id].clone()
         }
@@ -1976,10 +2280,15 @@ mod tests {
         assert!(matches!(world.said.try_recv(), Ok(Said::Drop { peer: 1 })));
         assert!(world.join(2, &known));
         // A relay that names another phone's key does not help either.
-        let named = TestPhone { keys: stranger.keys, key: known.key };
-        world.hub.relay_text(&json!({"type":"joined","peer":3,"role":"client","key":named.key}));
-        let mac = super::super::cipher::parse_key(&world.hub.host.as_ref().unwrap().public_key);
-        let mut state = super::super::cipher::tests::phone(&named.keys.private, mac.as_ref(), None);
+        let named = TestPhone {
+            keys: stranger.keys,
+            key: known.key,
+        };
+        world
+            .hub
+            .relay_text(&json!({"type":"joined","peer":3,"role":"client","key":named.key}));
+        let mac = crate::cipher::parse_key(&world.hub.host.as_ref().unwrap().public_key);
+        let mut state = crate::cipher::tests::phone(&named.keys.private, mac.as_ref(), None);
         let mut buffer = vec![0; 1024];
         let length = state.write_message(&[], &mut buffer).unwrap();
         world.hub.frame(3, &buffer[..length]);
@@ -1991,7 +2300,9 @@ mod tests {
         let (kept, removed, added) = (phone(), phone(), phone());
         let mut world = World::new(&[&kept, &removed]);
         assert!(world.join(1, &kept) && world.join(2, &removed));
-        world.hub.listed(Some(vec![kept.key.clone(), added.key.clone()]));
+        world
+            .hub
+            .listed(Some(vec![kept.key.clone(), added.key.clone()]));
         assert_eq!(world.hub.phones.keys().copied().collect::<Vec<_>>(), [1]);
         assert!(!world.join(3, &added));
         assert!(!world.join(4, &removed));
@@ -2008,15 +2319,27 @@ mod tests {
         let mut world = World::new(&[&owner]);
         assert!(world.join(1, &owner));
         let (approval, mut terminal) = world.waiting_session("bash");
-        world.hub.request(1, &owner.key, &answer("a", &approval, false));
-        assert_eq!(world.answers(&owner, "a").unwrap()["error"]["code"], "invalid");
+        world
+            .hub
+            .request(1, &owner.key, &answer("a", &approval, false));
+        assert_eq!(
+            world.answers(&owner, "a").unwrap()["error"]["code"],
+            "invalid"
+        );
         assert!(terminal.try_recv().is_err());
         for _ in 0..3 {
-            world.hub.request(1, &owner.key, &answer("b", &approval, true));
+            world
+                .hub
+                .request(1, &owner.key, &answer("b", &approval, true));
         }
-        world.hub.request(1, &owner.key, &answer("c", &approval, true));
+        world
+            .hub
+            .request(1, &owner.key, &answer("c", &approval, true));
         assert!(world.answers(&owner, "b").unwrap()["result"].is_object());
-        assert_eq!(world.answers(&owner, "c").unwrap()["error"]["code"], "not_found");
+        assert_eq!(
+            world.answers(&owner, "c").unwrap()["error"]["code"],
+            "not_found"
+        );
         assert_eq!(
             terminal.try_recv().unwrap(),
             json!({"type":"answer","dialog":"d","allowed":true})
@@ -2031,33 +2354,128 @@ mod tests {
         assert!(world.join(1, &owner));
         let (approval, mut terminal) = world.waiting_session("bash");
         world.hub.host.as_mut().unwrap().clients.clear();
-        world.hub.request(1, &owner.key, &answer("a", &approval, true));
-        assert_eq!(world.answers(&owner, "a").unwrap()["error"]["code"], "invalid");
+        world
+            .hub
+            .request(1, &owner.key, &answer("a", &approval, true));
+        assert_eq!(
+            world.answers(&owner, "a").unwrap()["error"]["code"],
+            "invalid"
+        );
         assert!(terminal.try_recv().is_err());
     }
 
     #[test]
-    fn a_terminal_waits_for_a_running_phone_turn() {
+    fn a_terminal_gets_a_session_that_a_child_only_kept() {
         let owner = phone();
         let mut world = World::new(&[&owner]);
         let _ = world.waiting_session("bash");
+        let path = world.session_file();
+        let id = Live::load(&path).unwrap().id;
+        let mut live = world.hub.sessions.remove("s").unwrap();
+        let (child, mut commands) = mpsc::unbounded_channel();
+        live.driver = Driver::Child(child);
+        world.hub.sessions.insert(id.clone(), live);
         let (sender, mut other) = mpsc::unbounded_channel();
         world.hub.locals.insert(2, sender);
-        let (child, mut commands) = mpsc::unbounded_channel();
-        world.hub.sessions.get_mut("s").unwrap().driver = Driver::Child(child);
-        let claim = json!({"type":"claim","path":"/s.jsonl"});
-        world.hub.local(2, &claim);
-        assert_eq!(other.try_recv().unwrap()["ok"], false);
-        world.hub.sessions.get_mut("s").unwrap().settle();
-        world.hub.local(2, &claim);
-        // Not before the child has let go of the file.
-        assert!(other.try_recv().is_err());
+        let open = json!({"type":"open","path":path});
+        world.hub.local(2, &open);
+        assert_eq!(other.try_recv().unwrap()["type"], "unavailable");
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        world.hub.sessions.get_mut(&id).unwrap().settle();
+        world.hub.local(2, &open);
         assert!(matches!(
             commands.try_recv(),
             Err(mpsc::error::TryRecvError::Disconnected)
         ));
-        world.hub.child("s", None);
-        assert_eq!(other.try_recv().unwrap()["ok"], true);
+        world.hub.child(&id, None);
+        world.hub.local(2, &open);
+        assert!(matches!(
+            world.hub.sessions[&id].driver,
+            Driver::Terminal(2)
+        ));
+    }
+
+    #[test]
+    fn a_message_from_the_phone_makes_its_session_ask_first() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        assert!(world.join(1, &owner));
+        let (_, mut terminal) = world.waiting_session("bash");
+        let path = world.session_file();
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut live = world.hub.sessions.remove("s").unwrap();
+        (live.id, live.path) = (id.clone(), path.clone());
+        world.hub.sessions.insert(id.clone(), live);
+        let gate = Gate::new(&world.hub.directory, &path);
+        assert!(!gate.asks());
+        let prompt = |request: &str| json!({"id":request,"method":"session.prompt","params":{"session":id,"text":"hi"}});
+        world.hub.request(1, &owner.key, &prompt("a"));
+        assert_eq!(world.answers(&owner, "a"), None);
+        let said = terminal.try_recv().unwrap();
+        assert_eq!(said["type"], "prompt");
+        assert!(gate.asks());
+        // It may have joined the running turn until the terminal says no.
+        gate.typed_locally().unwrap();
+        assert!(gate.asks());
+        world.hub.local(
+            1,
+            &json!({"type":"reply","id":said["id"],"result":{"queued":false}}),
+        );
+        gate.typed_locally().unwrap();
+        assert!(!gate.asks());
+        // What cannot be written down is not passed on.
+        std::fs::remove_dir_all(world.hub.directory.join("asks")).unwrap();
+        std::fs::write(world.hub.directory.join("asks"), "").unwrap();
+        world.hub.request(1, &owner.key, &prompt("b"));
+        assert_eq!(
+            world.answers(&owner, "b").unwrap()["error"]["code"],
+            "failed"
+        );
+        assert!(terminal.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_an_announced_question_reaches_the_phone() {
+        let owner = phone();
+        let mut world = World::new(&[&owner]);
+        let _ = world.waiting_session("bash");
+        world.hub.sessions.get_mut("s").unwrap().settle();
+        let (sender, mut hook) = mpsc::unbounded_channel();
+        world.hub.locals.insert(2, sender);
+        let dialog = |title: &str| {
+            json!({"type":"event","value":{
+                "type":"extension_ui_request","id":"q","method":"select","title":title,"options":["No","Yes"]
+            }})
+        };
+        world.hub.local(1, &dialog("t"));
+        assert!(world.hub.sessions["s"].asked.is_empty());
+        world.hub.local(
+            2,
+            &json!({"type":"ask","path":"/s.jsonl","title":"t",
+            "request":{"toolName":"bash","args":{"command":"make"}}}),
+        );
+        assert_eq!(hook.try_recv().unwrap()["allowed"], false);
+        world.hub.local(1, &dialog("other"));
+        assert!(world.hub.sessions["s"].asked.is_empty());
+        world.hub.local(1, &dialog("t"));
+        assert_eq!(world.hub.sessions["s"].asked.len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_was_just_sent_keeps_its_process() {
+        let mut world = World::new(&[]);
+        let _ = world.waiting_session("bash");
+        let (child, _commands) = mpsc::unbounded_channel();
+        let live = world.hub.sessions.get_mut("s").unwrap();
+        live.settle();
+        live.driver = Driver::Child(child);
+        live.used = Instant::now() - IDLE_CHILD * 2;
+        live.prompted = Some(Instant::now());
+        world.hub.sweep();
+        assert!(matches!(world.hub.sessions["s"].driver, Driver::Child(_)));
     }
 
     #[test]
@@ -2070,7 +2488,11 @@ mod tests {
     #[test]
     fn only_a_message_with_text_is_sent() {
         assert_eq!(message_text(&json!({"text":" a"})), Some(" a"));
-        for params in [json!({}), json!({"text":" \n"}), json!({"text":"a".repeat(TEXT_LIMIT + 1)})] {
+        for params in [
+            json!({}),
+            json!({"text":" \n"}),
+            json!({"text":"a".repeat(TEXT_LIMIT + 1)}),
+        ] {
             assert_eq!(message_text(&params), None);
         }
     }
@@ -2088,7 +2510,8 @@ mod tests {
         live.used = Instant::now() - IDLE_CHILD * 2;
         world.hub.sweep();
         assert!(matches!(world.hub.sessions["s"].driver, Driver::Closing));
-        let prompt = json!({"id":"p","method":"session.prompt","params":{"session":"s","text":"hi"}});
+        let prompt =
+            json!({"id":"p","method":"session.prompt","params":{"session":"s","text":"hi"}});
         world.hub.request(1, &owner.key, &prompt);
         // It waits for the old process instead of starting a second one.
         assert!(matches!(world.hub.sessions["s"].driver, Driver::Closing));
@@ -2099,42 +2522,23 @@ mod tests {
     }
 
     #[test]
-    fn a_message_that_was_just_sent_keeps_its_process() {
-        let owner = phone();
-        let mut world = World::new(&[&owner]);
-        let _ = world.waiting_session("bash");
-        let (child, _commands) = mpsc::unbounded_channel();
-        let live = world.hub.sessions.get_mut("s").unwrap();
-        live.settle();
-        live.driver = Driver::Child(child);
-        live.prompted = Some(Instant::now());
-        let (sender, mut other) = mpsc::unbounded_channel();
-        world.hub.locals.insert(2, sender);
-        world.hub.local(2, &json!({"type":"claim","path":"/s.jsonl"}));
-        assert_eq!(other.try_recv().unwrap()["ok"], false);
-    }
-
-    #[test]
-    fn a_claimed_file_is_kept_for_the_terminal() {
-        let owner = phone();
-        let mut world = World::new(&[&owner]);
-        let _ = world.waiting_session("bash");
-        world.hub.sessions.get_mut("s").unwrap().driver = Driver::None;
-        world.hub.local(1, &json!({"type":"claim","path":"/s.jsonl"}));
-        assert!(world.hub.reserved.contains_key(Path::new("/s.jsonl")));
-    }
-
-    #[test]
     fn a_yes_is_about_the_digits_on_the_screen() {
         let mut world = World::new(&[]);
         let (sender, mut screen) = mpsc::unbounded_channel();
         world.hub.locals.insert(1, sender);
         let secret = [7; 32];
-        world.hub.pairing = Some(Pairing { local: 1, secret, since: Instant::now(), peer: None });
+        world.hub.pairing = Some(Pairing {
+            local: 1,
+            secret,
+            since: Instant::now(),
+            peer: None,
+        });
         let mut shake = |peer: u32| {
-            world.hub.relay_text(&json!({"type":"joined","peer":peer,"role":"pairing"}));
+            world
+                .hub
+                .relay_text(&json!({"type":"joined","peer":peer,"role":"pairing"}));
             let phone = phone();
-            let mut state = super::super::cipher::tests::phone(&phone.keys.private, None, Some(&secret));
+            let mut state = crate::cipher::tests::phone(&phone.keys.private, None, Some(&secret));
             let mut buffer = vec![0; 1024];
             let length = state.write_message(&[], &mut buffer).unwrap();
             world.hub.frame(peer, &buffer[..length]);
@@ -2145,11 +2549,15 @@ mod tests {
                 }
             };
             state.read_message(&reply, &mut vec![0; 1024]).unwrap();
-            let length = state.write_message(br#"{"label":"iPhone"}"#, &mut buffer).unwrap();
+            let length = state
+                .write_message(br#"{"label":"iPhone"}"#, &mut buffer)
+                .unwrap();
             world.hub.frame(peer, &buffer[..length]);
             let shown = screen.try_recv().unwrap();
             assert_eq!(shown["type"], "confirm");
-            world.hub.relay_text(&json!({"type":"left","peer":if peer == 1 { 1 } else { 99 }}));
+            world
+                .hub
+                .relay_text(&json!({"type":"left","peer":if peer == 1 { 1 } else { 99 }}));
             let _ = screen.try_recv();
             shown["code"].as_str().unwrap().to_owned()
         };
@@ -2157,7 +2565,9 @@ mod tests {
         let second = shake(2);
         assert_ne!(first, second);
         // No network task starts for a stale answer: it needs a runtime.
-        world.hub.local(1, &json!({"type":"confirm","accept":true,"code":first}));
+        world
+            .hub
+            .local(1, &json!({"type":"confirm","accept":true,"code":first}));
         world.hub.local(1, &json!({"type":"confirm","accept":true}));
         assert!(world.hub.pairing.is_some());
     }
@@ -2167,7 +2577,9 @@ mod tests {
         let owner = phone();
         let mut world = World::new(&[&owner]);
         for peer in 1..=50 {
-            world.hub.relay_text(&json!({"type":"joined","peer":peer,"role":"client","key":owner.key}));
+            world
+                .hub
+                .relay_text(&json!({"type":"joined","peer":peer,"role":"client","key":owner.key}));
         }
         assert_eq!(world.hub.phones.len(), MOST_SHAKING);
         for phone in world.hub.phones.values_mut() {
@@ -2190,7 +2602,12 @@ mod tests {
         assert!(valid_id("rh_", &format!("rh_{}", "a1".repeat(13))));
         // As the server names a phone.
         assert!(valid_id("rhp_", "rhp_01mapprv0a7x1v2cm94f62nyaf"));
-        for id in ["rh_x&key=1&secret=2", "rh_", "\u{1b}[2J", &format!("rh_{}", "A".repeat(26))] {
+        for id in [
+            "rh_x&key=1&secret=2",
+            "rh_",
+            "\u{1b}[2J",
+            &format!("rh_{}", "A".repeat(26)),
+        ] {
             assert!(!valid_id("rh_", id), "{id}");
         }
     }

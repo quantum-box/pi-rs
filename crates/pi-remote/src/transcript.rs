@@ -5,7 +5,7 @@
 //! reopening a session shows what streaming it showed.
 use std::collections::{HashMap, VecDeque};
 
-use pi_rs::{ContentBlock, ContextContent, Event, Invocation, Outcome, Record};
+use pi_rs_core::{ContentBlock, ContextContent, Event, Invocation, Outcome, Record};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -15,9 +15,9 @@ const ITEM_COUNT: usize = 400;
 const ITEMS_BYTES: usize = 4 * 1024 * 1024;
 const OUTPUT_LIMIT: usize = 16 * 1024;
 const TEXT_LIMIT: usize = 256 * 1024;
-pub(super) const DENIED: &str = "The user did not allow this tool call.";
+pub(crate) const DENIED: &str = "The user did not allow this tool call.";
 
-pub(super) struct Transcript {
+pub(crate) struct Transcript {
     epoch: String,
     seq: u64,
     items: VecDeque<Value>,
@@ -34,7 +34,7 @@ pub(super) struct Transcript {
 
 /// What a record means beyond the transcript.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Applied {
+pub(crate) enum Applied {
     Shown,
     /// The conversation moved to another branch; read the session again.
     Rebuild,
@@ -57,7 +57,7 @@ impl Transcript {
         }
     }
 
-    pub fn from_session(session: &pi_rs::Session) -> Self {
+    pub fn from_session(session: &pi_rs_core::Session) -> Self {
         let mut transcript = Self::new();
         for record in session.branch() {
             transcript.apply(record);
@@ -94,7 +94,12 @@ impl Transcript {
 
     fn put(&mut self, item: Value) {
         self.flush();
-        if let Some(existing) = self.items.iter_mut().rev().find(|held| held["id"] == item["id"]) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|held| held["id"] == item["id"])
+        {
             *existing = item.clone();
         } else {
             self.items.push_back(item.clone());
@@ -110,7 +115,12 @@ impl Transcript {
         let Some(id) = self.streaming.clone() else {
             return;
         };
-        if !self.items.iter().rev().any(|item| item["id"] == id.as_str()) {
+        if !self
+            .items
+            .iter()
+            .rev()
+            .any(|item| item["id"] == id.as_str())
+        {
             self.put(json!({"id":id,"kind":"assistant","text":"","done":false}));
         }
         self.unsent.push_str(text);
@@ -124,7 +134,11 @@ impl Transcript {
         let Some(id) = self.streaming.clone() else {
             return;
         };
-        if let Some(item) = self.items.iter_mut().rev().find(|item| item["id"] == id.as_str())
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|item| item["id"] == id.as_str())
             && let Some(held) = item["text"].as_str()
         {
             item["text"] = json!(format!("{held}{text}"));
@@ -189,7 +203,10 @@ impl Transcript {
             Event::User { content, .. } | Event::UserWithImages { content, .. } => {
                 self.user(record.id, content);
             }
-            Event::ModelRequested { request_id: Some(id), .. } => {
+            Event::ModelRequested {
+                request_id: Some(id),
+                ..
+            } => {
                 self.flush();
                 self.streaming = Some(format!("a-{id}"));
             }
@@ -202,7 +219,8 @@ impl Transcript {
                 // The full text replaces what was streamed.
                 self.unsent.clear();
                 self.streaming = None;
-                let id = request_id.map_or_else(|| format!("r{}", record.id), |id| format!("a-{id}"));
+                let id =
+                    request_id.map_or_else(|| format!("r{}", record.id), |id| format!("a-{id}"));
                 self.assistant(&id, content);
                 for invocation in invocations {
                     self.planned(invocation);
@@ -230,7 +248,8 @@ impl Transcript {
                 }
             }
             Event::BashExecution { execution } => {
-                let failed = execution.cancelled || execution.exit_code.is_some_and(|code| code != 0);
+                let failed =
+                    execution.cancelled || execution.exit_code.is_some_and(|code| code != 0);
                 self.put(json!({
                     "id":format!("r{}", record.id),"kind":"tool","name":"bash",
                     "title":first_line(&execution.command),
@@ -247,8 +266,12 @@ impl Transcript {
                 provider: Some(provider),
                 ..
             } => self.select_model(provider, model),
-            Event::SessionInfo { name: Some(name), .. } => self.title = Some(name.clone()),
-            Event::SourceEntry { format, entry } if format == "pi" => self.imported(record.id, entry),
+            Event::SessionInfo {
+                name: Some(name), ..
+            } => self.title = Some(name.clone()),
+            Event::SourceEntry { format, entry } if format == "pi" => {
+                self.imported(record.id, entry)
+            }
             Event::Checkout { .. } | Event::BranchSummary { .. } => return Applied::Rebuild,
             _ => {}
         }
@@ -302,7 +325,11 @@ impl Transcript {
 
     fn planned(&mut self, invocation: &Invocation) {
         let id = format!("t-{}", invocation.operation_id);
-        if self.operations.insert(invocation.operation_id, id.clone()).is_some() {
+        if self
+            .operations
+            .insert(invocation.operation_id, id.clone())
+            .is_some()
+        {
             return;
         }
         let args = serde_json::from_str(&invocation.call.arguments).unwrap_or(Value::Null);
@@ -410,7 +437,7 @@ fn collect_text(value: &Value, parts: &mut Vec<String>) {
     }
 }
 
-pub(super) fn first_line(text: &str) -> String {
+pub(crate) fn first_line(text: &str) -> String {
     text.lines()
         .find(|line| !line.trim().is_empty())
         .unwrap_or_default()
@@ -420,7 +447,7 @@ pub(super) fn first_line(text: &str) -> String {
         .collect()
 }
 
-pub(super) fn cut(text: &str, limit: usize) -> String {
+pub(crate) fn cut(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.into();
     }
@@ -431,7 +458,7 @@ pub(super) fn cut(text: &str, limit: usize) -> String {
     format!("{}\n…", &text[..end])
 }
 
-pub(super) struct Call {
+pub(crate) struct Call {
     pub title: String,
     /// Everything the tool will do, for a person who decides about it.
     pub detail: String,
@@ -453,15 +480,14 @@ fn only(args: &Value, known: &[&str]) -> bool {
 }
 
 /// `current` reads the file a `write` replaces, so its loss is visible.
-pub(super) fn describe(
-    name: &str,
-    args: &Value,
-    current: impl Fn(&str) -> Option<String>,
-) -> Call {
+pub(crate) fn describe(name: &str, args: &Value, current: impl Fn(&str) -> Option<String>) -> Call {
     let raw = || serde_json::to_string_pretty(args).unwrap_or_default();
     let path = args["path"].as_str();
     let mut call = Call {
-        title: path.map_or_else(|| name.to_owned(), |path| format!("{name} {}", first_line(path))),
+        title: path.map_or_else(
+            || name.to_owned(),
+            |path| format!("{name} {}", first_line(path)),
+        ),
         detail: raw(),
         diff: None,
     };
@@ -539,10 +565,13 @@ mod tests {
         let mut transcript = Transcript::new();
         transcript.apply(&user(1, "\nFix the test\nplease"));
         assert_eq!(transcript.title.as_deref(), Some("Fix the test"));
-        transcript.apply(&record(2, json!({
-            "type":"model_requested","model":"m","messages":1,"tools":1,
-            "max_output_tokens":1,"request_id":request
-        })));
+        transcript.apply(&record(
+            2,
+            json!({
+                "type":"model_requested","model":"m","messages":1,"tools":1,
+                "max_output_tokens":1,"request_id":request
+            }),
+        ));
         transcript.delta("Hel");
         transcript.delta("lo");
         transcript.flush();
@@ -564,13 +593,23 @@ mod tests {
         let mut replayed: Vec<Value> = Vec::new();
         for (_, event) in transcript.since(transcript.epoch(), 0).unwrap() {
             match event["type"].as_str().unwrap() {
-                "item" => match replayed.iter_mut().find(|item| item["id"] == event["item"]["id"]) {
+                "item" => match replayed
+                    .iter_mut()
+                    .find(|item| item["id"] == event["item"]["id"])
+                {
                     Some(item) => *item = event["item"].clone(),
                     None => replayed.push(event["item"].clone()),
                 },
                 "append" => {
-                    let item = replayed.iter_mut().find(|item| item["id"] == event["id"]).unwrap();
-                    item["text"] = json!(format!("{}{}", item["text"].as_str().unwrap(), event["text"].as_str().unwrap()));
+                    let item = replayed
+                        .iter_mut()
+                        .find(|item| item["id"] == event["id"])
+                        .unwrap();
+                    item["text"] = json!(format!(
+                        "{}{}",
+                        item["text"].as_str().unwrap(),
+                        event["text"].as_str().unwrap()
+                    ));
                 }
                 _ => {}
             }
@@ -613,19 +652,30 @@ mod tests {
 
     #[test]
     fn an_approval_shows_every_argument() {
-        let call = describe("bash", &json!({"command":"make\nrm -rf x","timeout":5}), |_| None);
+        let call = describe(
+            "bash",
+            &json!({"command":"make\nrm -rf x","timeout":5}),
+            |_| None,
+        );
         assert_eq!(call.title, "make");
         assert!(call.detail.contains("rm -rf x") && call.detail.contains("\"timeout\":5"));
         let call = describe("bash", &json!({"command":"make"}), |_| None);
         assert_eq!(call.detail, "make");
-        let call = describe("edit", &json!({"path":"a.rs","edits":[{"oldText":"a\n","newText":"b\n"}]}), |_| None);
+        let call = describe(
+            "edit",
+            &json!({"path":"a.rs","edits":[{"oldText":"a\n","newText":"b\n"}]}),
+            |_| None,
+        );
         assert!(call.diff.as_ref().unwrap().contains("-a\n+b\n"));
         let write = json!({"path":"a.rs","content":"b\n"});
         let call = describe("write", &write, |_| Some("a\n".into()));
         assert!(call.diff.as_ref().unwrap().contains("-a\n+b\n"));
         // An argument this code does not know must not be hidden.
         for (name, args) in [
-            ("edit", json!({"path":"a","edits":[{"oldText":"a","newText":"b","all":true}]})),
+            (
+                "edit",
+                json!({"path":"a","edits":[{"oldText":"a","newText":"b","all":true}]}),
+            ),
             ("write", json!({"path":"a","content":"b","mode":"777"})),
             ("mcp__mail__send", json!({"to":"x"})),
         ] {

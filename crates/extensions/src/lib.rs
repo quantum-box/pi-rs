@@ -6,12 +6,14 @@ mod json_size;
 mod loader;
 mod process;
 mod schema_ref;
+mod session_service;
 pub mod tool_search;
 pub use event_bus::{EventSubscription, ExtensionEventBus};
 pub use exec::{ExecOptions, ExecResult, exec_command};
 pub use loader::{NativeExtensionLoader, NativeExtensionSource};
 pub use process::project_trust;
-pub use process::{ExecutableExtension, extension_flag, serve_extension};
+pub use process::{ExecutableExtension, SESSION_FILE_ENV, extension_flag, serve_extension};
+pub use session_service::{SessionService, SessionServiceCommand};
 use std::sync::Arc;
 
 use pi_rs_core::{

@@ -1,12 +1,12 @@
 //! Tachyon's list of this person's Macs. Sign-in stays with the Tachyon CLI.
 use std::time::Duration;
 
-use pi_rs::{Error, Result};
+use pi_rs_core::{Error, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Clone)]
-pub(super) struct Account {
+pub(crate) struct Account {
     client: reqwest::Client,
     api: String,
     pub relay: String,
@@ -14,16 +14,16 @@ pub(super) struct Account {
 }
 
 #[derive(Deserialize)]
-pub(super) struct Hosts {
+pub(crate) struct Hosts {
     pub enabled: bool,
     pub hosts: Vec<RegisteredHost>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct RegisteredHost {
+pub(crate) struct RegisteredHost {
     pub id: String,
     pub public_key: String,
-    pub clients: Vec<super::store::Client>,
+    pub clients: Vec<crate::store::Client>,
 }
 
 #[derive(Deserialize)]
@@ -42,8 +42,8 @@ fn target(name: &str, default: &str) -> Result<String> {
     let Ok(value) = std::env::var(name) else {
         return Ok(default.into());
     };
-    let url = reqwest::Url::parse(&value)
-        .map_err(|_| Error::Config(format!("{name} is not a URL")))?;
+    let url =
+        reqwest::Url::parse(&value).map_err(|_| Error::Config(format!("{name} is not a URL")))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
     // A bearer token and tickets travel here.
     if !matches!(url.scheme(), "https" | "wss") && !local {
@@ -78,7 +78,10 @@ impl Account {
         .await
         .map_err(|_| Error::Config("the Tachyon CLI did not answer".into()))?
         .map_err(|_| {
-            Error::Config("the Tachyon CLI is required; install `tachyon` and run `tachyon auth login`".into())
+            Error::Config(
+                "the Tachyon CLI is required; install `tachyon` and run `tachyon auth login`"
+                    .into(),
+            )
         })?;
         if !output.status.success() {
             return Err(Error::Config(
@@ -93,7 +96,9 @@ impl Account {
     /// The tenant of the active profile, which `*` marks.
     pub async fn tenant(&self) -> Result<String> {
         active_tenant(&self.run(&["auth", "list"]).await?).ok_or_else(|| {
-            Error::Config("no active Tachyon profile; run `tachyon auth login` or pass --tenant".into())
+            Error::Config(
+                "no active Tachyon profile; run `tachyon auth login` or pass --tenant".into(),
+            )
         })
     }
 
@@ -110,7 +115,9 @@ impl Account {
             .send()
             .await
             // The error text can name the URL but never the token.
-            .map_err(|error| Error::Config(format!("Tachyon is unreachable: {}", error.without_url())))?;
+            .map_err(|error| {
+                Error::Config(format!("Tachyon is unreachable: {}", error.without_url()))
+            })?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -125,7 +132,9 @@ impl Account {
                     .find_map(|key| body[*key].as_str().map(str::to_owned))
             })
             .unwrap_or_default();
-        Err(Error::Config(format!("Tachyon refused ({status}): {message}")))
+        Err(Error::Config(format!(
+            "Tachyon refused ({status}): {message}"
+        )))
     }
 
     pub async fn hosts(&self, tenant: &str) -> Result<Hosts> {
@@ -137,13 +146,22 @@ impl Account {
     }
 
     pub async fn register(&self, tenant: &str, label: &str, key: &str) -> Result<RegisteredHost> {
-        self.change(tenant, json!({"action":"register","label":label,"public_key":key}))
-            .await?
-            .host
-            .ok_or_else(unexpected)
+        self.change(
+            tenant,
+            json!({"action":"register","label":label,"public_key":key}),
+        )
+        .await?
+        .host
+        .ok_or_else(unexpected)
     }
 
-    pub async fn pair(&self, tenant: &str, host: &str, label: &str, key: &str) -> Result<RegisteredHost> {
+    pub async fn pair(
+        &self,
+        tenant: &str,
+        host: &str,
+        label: &str,
+        key: &str,
+    ) -> Result<RegisteredHost> {
         self.change(
             tenant,
             json!({"action":"pair","host_id":host,"label":label,"public_key":key}),
@@ -184,9 +202,11 @@ fn unexpected() -> Error {
 
 /// A background process can start with a shorter PATH than the shell's.
 fn cli() -> std::path::PathBuf {
-    let home = std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".local/bin/tachyon"));
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|path| std::env::split_paths(&path).any(|directory| directory.join("tachyon").is_file()));
+    let home = std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".local/bin/tachyon"));
+    let on_path = std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|directory| directory.join("tachyon").is_file())
+    });
     match home {
         Some(path) if !on_path && path.is_file() => path,
         _ => "tachyon".into(),
