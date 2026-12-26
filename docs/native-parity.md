@@ -1391,8 +1391,11 @@ retain the details supplied by the tool.
 
 Pull requests run the Linux tests of the crates that
 [`pr-test-plan.sh`](../.github/scripts/pr-test-plan.sh) selects, split across six
-runners. Pushes to `main` run the whole workspace on Linux, macOS and Windows, each
-built once and split the same way.
+runners. When `pion-refs.yml` has saved pion's compiler records for the merge base,
+only the unit tests that refer to the change run, plus every integration test (they
+start built executables, which references do not show). Otherwise every test of the
+selected crates runs. Pushes to `main` run the whole workspace on Linux, macOS and
+Windows, each built once and split the same way.
 
 ### Terminal test runner
 
