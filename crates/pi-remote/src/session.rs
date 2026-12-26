@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use indexmap::IndexMap;
 use pi_rs_core::{Error, Result};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use crate::approval;
@@ -289,6 +289,27 @@ pub(crate) fn folder_name(folder: &Path) -> String {
     )
 }
 
+/// The type of the event for a child that ended without a single answer.
+pub(crate) const NEVER_STARTED: &str = "never_started";
+
+/// The first line of what a program said about its failure. The rest is read
+/// too, so that the program never waits for us.
+async fn first_words(mut errors: impl tokio::io::AsyncRead + Unpin) -> String {
+    let mut start = Vec::new();
+    let _ = (&mut errors).take(4096).read_to_end(&mut start).await;
+    let _ = tokio::io::copy(&mut errors, &mut tokio::io::sink()).await;
+    String::from_utf8_lossy(&start)
+        .lines()
+        .map(|line| {
+            line.trim()
+                .chars()
+                .filter(|character| !character.is_control())
+        })
+        .map(|line| line.take(200).collect::<String>())
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+}
+
 /// Start the process that advances a session for the phone. It always asks
 /// before a tool changes anything.
 pub(crate) fn spawn(
@@ -312,9 +333,10 @@ pub(crate) fn spawn(
         .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
+    let errors = tokio::spawn(first_words(child.stderr.take().expect("piped stderr")));
     let mut stdin = child.stdin.take().expect("piped stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
     let (sender, mut commands) = mpsc::unbounded_channel::<Value>();
@@ -332,6 +354,7 @@ pub(crate) fn spawn(
             }
             // Dropping stdin tells the child to finish.
         };
+        let mut answered = false;
         let reader = async {
             let mut line = Vec::new();
             loop {
@@ -340,23 +363,31 @@ pub(crate) fn spawn(
                     break;
                 }
                 if let Ok(value) = serde_json::from_slice(&line) {
+                    answered = true;
                     lines(Some(value));
                 }
             }
         };
-        tokio::pin!(reader);
-        let ended = tokio::select! {
-            () = &mut reader => true,
-            () = writer => false,
-        };
-        if !ended {
-            let _ = tokio::time::timeout(Duration::from_secs(10), reader).await;
+        {
+            tokio::pin!(reader);
+            let ended = tokio::select! {
+                () = &mut reader => true,
+                () = writer => false,
+            };
+            if !ended {
+                let _ = tokio::time::timeout(Duration::from_secs(10), reader).await;
+            }
         }
         if tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .is_err()
         {
             let _ = child.kill().await;
+        }
+        // Something it left behind may still hold the pipe.
+        let reason = tokio::time::timeout(Duration::from_secs(1), errors).await;
+        if !answered && let Ok(Ok(reason)) = reason {
+            lines(Some(json!({"type":NEVER_STARTED,"reason":reason})));
         }
         // Only now is the session file free for another process.
         lines(None);
@@ -683,5 +714,30 @@ mod tests {
             "{diff}"
         );
         assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_does_not_start_says_why() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = tempfile::tempdir().unwrap();
+        let pi = folder.path().join("pi");
+        std::fs::write(
+            &pi,
+            "#!/bin/sh\necho >&2\necho 'No version is set' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (said, mut lines) = mpsc::unbounded_channel();
+        let _commands = spawn(&pi, "s", folder.path(), false, move |value| {
+            let _ = said.send(value);
+        })
+        .unwrap();
+        let value = lines.recv().await.unwrap().unwrap();
+        assert_eq!(
+            value,
+            json!({"type":NEVER_STARTED,"reason":"No version is set"})
+        );
+        assert!(lines.recv().await.unwrap().is_none());
     }
 }

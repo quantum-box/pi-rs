@@ -18,7 +18,7 @@ use crate::approval::{self, Decision};
 use crate::cipher::{Channel, Handshake};
 use crate::gate::Gate;
 use crate::relay::{Ended, Heard, Said};
-use crate::session::{self, Driver, Live, spawn};
+use crate::session::{self, Driver, Live, NEVER_STARTED, spawn};
 use crate::store::{self, Host};
 use crate::transcript::{Applied, Transcript};
 
@@ -205,7 +205,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         replies: HashMap::new(),
         sessions: HashMap::new(),
         announced: HashMap::new(),
-        pi: "pi".into(),
+        pi: beside(std::env::current_exe().ok().as_deref()),
         starting: HashMap::new(),
         later: HashMap::new(),
         waits_for_terminals: Instant::now(),
@@ -672,7 +672,7 @@ impl Hub {
             live.driver = Driver::None;
             live.used = Instant::now();
         }
-        self.fail_requests(&id);
+        self.fail_requests(&id, "pi-rs stopped before it answered");
         self.sessions_changed();
     }
 
@@ -1725,12 +1725,15 @@ impl Hub {
                     live.driver = Driver::None;
                 }
             }
-            self.fail_requests(id);
+            self.fail_requests(id, "pi-rs stopped before it answered");
             self.sessions_changed();
             self.resume_later();
             return;
         };
-        if value["type"] == "response" {
+        if value["type"] == NEVER_STARTED {
+            let reason = value["reason"].as_str().unwrap_or_default();
+            self.fail_requests(id, &format!("pi did not start: {reason}"));
+        } else if value["type"] == "response" {
             self.child_answered(id, &value);
         } else {
             self.worker_event(id, &value);
@@ -1738,18 +1741,17 @@ impl Hub {
     }
 
     /// Whatever would have answered these is gone.
-    fn fail_requests(&mut self, session: &str) {
+    fn fail_requests(&mut self, session: &str, reason: &str) {
         let lost: Vec<Request> = self
             .asked
             .extract_if(|_, request| request.session == session)
             .map(|(_, request)| request)
             .collect();
         if let Some((phone, id, _)) = self.starting.remove(session) {
-            let answer = Err(("failed", "pi-rs stopped before it answered".into()));
-            self.answer(&phone, &id, answer);
+            self.answer(&phone, &id, Err(("failed", reason.to_owned())));
         }
         for request in lost {
-            let answer = Err(("failed", "pi-rs stopped before it answered".into()));
+            let answer = Err(("failed", reason.to_owned()));
             self.answer(&request.phone, &request.id, answer);
         }
     }
@@ -2083,6 +2085,15 @@ fn valid_id(prefix: &str, id: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
     })
+}
+
+/// The `pi` to run until a terminal names its own. A version manager can put
+/// another `pi` first on the path, so prefer the one installed with this program.
+fn beside(program: Option<&Path>) -> PathBuf {
+    program
+        .map(|program| program.with_file_name("pi"))
+        .filter(|pi| pi.is_file())
+        .unwrap_or_else(|| "pi".into())
 }
 
 /// A phone chooses its own name; it must not redraw the terminal that shows it.
@@ -2631,5 +2642,14 @@ mod tests {
         ] {
             assert!(!valid_id("rh_", id), "{id}");
         }
+    }
+
+    #[test]
+    fn the_pi_beside_this_program_comes_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let program = folder.path().join("pi-remote");
+        assert_eq!(beside(Some(&program)), PathBuf::from("pi"));
+        std::fs::write(folder.path().join("pi"), "").unwrap();
+        assert_eq!(beside(Some(&program)), folder.path().join("pi"));
     }
 }
