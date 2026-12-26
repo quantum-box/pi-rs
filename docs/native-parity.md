@@ -5988,6 +5988,17 @@ reconnection and form-elicitation fixtures passed after the change. Workspace
 tests and all-target Clippy passed on Rust 1.89. Changes during an active model
 turn are applied at the next prompt boundary.
 
+### MCP error-response checkpoint
+
+As in Pi, a JSON-RPC error returned by an MCP server is a failed tool call. The
+model receives the error and the run continues, including when Codemode made the
+call. Pi also reports lost responses as failures. Native keeps timeouts,
+disconnections, transport failures and responses dropped by HTTP session
+recovery as unknown outcomes, because the server may have run the request. Those
+stop the run for reconciliation.
+[Pinned MCP client](https://github.com/earendil-works/pi/blob/99807607b652/packages/mcp/src/client.ts)
+[Pinned tool error handling](https://github.com/earendil-works/pi/blob/99807607b652/packages/agent/src/agent-loop.ts)
+
 ### Imported system-instruction checkpoint
 
 Upstream system messages now become typed journal checkpoints. Resuming replays

@@ -594,8 +594,8 @@ async fn http_mcp_resources_and_tool_retries_match_pi() {
         if name.ends_with("_page") {
             let error = tool.invoke(json!({"cursor":"fault"}), context()).await;
             assert!(
-                matches!(&error, Outcome::Unknown(message) if message.contains("fixture internal error")),
-                "expected the existing MCP error outcome, got {error:?}"
+                matches!(&error, Outcome::Failed(message) if message.contains("fixture internal error")),
+                "a server error response is a known failure, got {error:?}"
             );
         }
     }

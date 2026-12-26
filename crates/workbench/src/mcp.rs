@@ -1927,7 +1927,10 @@ fn mcp_projection_outcome(data: Value, field: &str) -> Outcome {
 }
 
 enum CallError {
+    /// The request may have taken effect: no response to it was received.
     Other(String),
+    /// The request ended with a JSON-RPC error, so its outcome is known.
+    Rejected(String),
     TransientHttp(String),
     Scope(Option<String>),
 }
@@ -2177,7 +2180,19 @@ fn http_transport<C: StreamableHttpClient>(
     native.progress_transport(ResourceCompatibility(transport))
 }
 
+// rmcp reports a response lost to HTTP session recovery as a server error.
+// The request may have run, so it must not be mistaken for a rejection.
+fn response_lost(error: &ErrorData) -> bool {
+    error.code == rmcp::model::ErrorCode::INTERNAL_ERROR
+        && error.message == "streamable HTTP session was re-initialized before the response arrived"
+}
+
 fn call_error(error: ServiceError) -> CallError {
+    if let ServiceError::McpError(response) = &error
+        && !response_lost(response)
+    {
+        return CallError::Rejected(error.to_string());
+    }
     if let ServiceError::TransportSend(transport) = &error {
         let mut cause = Some(transport.error.as_ref() as &dyn std::error::Error);
         while let Some(error) = cause {
@@ -2351,6 +2366,7 @@ impl McpTool {
             Err(CallError::Scope(_)) => Outcome::Failed(
                 "MCP server still requires additional OAuth scopes after reauthorization".into(),
             ),
+            Err(CallError::Rejected(error)) => Outcome::Failed(error),
             Err(CallError::Other(error) | CallError::TransientHttp(error)) => {
                 Outcome::Unknown(error)
             }
@@ -4117,6 +4133,16 @@ for line in sys.stdin:
         assert_tool_progress("cancelled").await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn server_error_response_is_a_known_failure() {
+        assert_tool_progress("rejected").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn response_lost_to_session_recovery_stays_unknown() {
+        assert_tool_progress("response-lost").await;
+    }
+
     async fn assert_tool_progress(case: &str) {
         use rmcp::transport::async_rw::AsyncRwTransport;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -4172,7 +4198,18 @@ for line in sys.stdin:
             if fixture_case == "cancelled" {
                 cancel_fixture.cancel();
             } else {
-                let reply = json!({"jsonrpc":"2.0","id":call["id"],"result":{"content":[{"type":"text","text":"done"}]}});
+                let mut reply = json!({"jsonrpc":"2.0","id":call["id"]});
+                match fixture_case.as_str() {
+                    "rejected" => {
+                        reply["error"] =
+                            json!({"code":-32000,"message":"NotFoundError: organization"});
+                    }
+                    // The error rmcp synthesizes when HTTP session recovery drops a response.
+                    "response-lost" => {
+                        reply["error"] = json!({"code":-32603,"message":"streamable HTTP session was re-initialized before the response arrived"});
+                    }
+                    _ => reply["result"] = json!({"content":[{"type":"text","text":"done"}]}),
+                }
                 let _ = server_tx.write_all(format!("{reply}\n").as_bytes()).await;
             }
             // Keep the connection open until the client receives the last message.
@@ -4244,6 +4281,14 @@ for line in sys.stdin:
             if case == "cancelled" {
                 assert!(matches!(result, Outcome::Unknown(error) if error.contains("cancelled")));
                 assert!(dispatch.lock().unwrap().closed);
+            } else if case == "rejected" {
+                assert!(
+                    matches!(&result, Outcome::Failed(error) if error.contains("NotFoundError: organization")),
+                    "{result:?}"
+                );
+                assert!(!dispatch.lock().unwrap().closed);
+            } else if case == "response-lost" {
+                assert!(matches!(result, Outcome::Unknown(_)), "{result:?}");
             } else {
                 assert!(
                     matches!(result, Outcome::Structured { data, .. } if data["content"][0]["text"] == "done")
