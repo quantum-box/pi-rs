@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Fixed a phone failing to start a session when another `pi`, such as a version manager's shim, came first on the path. `pi-remote` now runs the `pi` installed next to it, and tells the phone why a program did not start.
 - Moved phone access out of pi-rs into the `pi-remote` extension. `pi remote` is now `pi-remote`, and `--no-remote` and the `remote` setting are gone. Paired phones stay paired. See `crates/pi-remote/README.md`.
 - Choice dialogs now show the whole question and stop at the first and last option, matching pi. When the window is too small, they say that part is hidden.
 - Native extensions can now run beside an open terminal session, send messages to it, stop it and change its model, as upstream extensions do with `pi.sendUserMessage`, `ctx.abort` and `pi.setModel`.
