@@ -1023,6 +1023,11 @@ impl ExecutableExtension {
 
     /// How the terminal runs this executable beside a session, if it asked to.
     pub fn session_service(&self) -> Option<crate::SessionServiceCommand> {
+        // A service starts from its file, which verified bytes do not cover.
+        #[cfg(target_os = "macos")]
+        if self.endpoint.admitted_bytes.is_some() {
+            return None;
+        }
         self.description
             .session_service_v1
             .then(|| crate::SessionServiceCommand {

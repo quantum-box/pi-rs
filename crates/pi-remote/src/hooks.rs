@@ -18,9 +18,9 @@ use crate::{hub, service, store};
 const READ_ONLY_TOOLS: &[&str] = &["read", "read_text", "grep", "find", "ls"];
 /// The phone gets the arguments up to this size, or none of them.
 const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
-/// What surely fits on a terminal.
-const MAX_SHOWN_CHARS: usize = 1500;
-const MAX_SHOWN_LINES: usize = 16;
+/// What fits above the answers in a terminal of the usual 80 by 24.
+const SHOWN_ROWS: usize = 12;
+const SHOWN_COLUMNS: usize = 72;
 
 /// The only two answers. The words say what the person at the Mac has seen.
 pub(crate) const NO: &str = "No";
@@ -39,6 +39,30 @@ fn session() -> Option<PathBuf> {
     std::env::var_os(pi_rs_extensions::SESSION_FILE_ENV).map(PathBuf::from)
 }
 
+/// The part of `text` that takes up to `SHOWN_ROWS` rows once it is wrapped.
+fn first_rows(text: &str) -> &str {
+    let (mut row, mut column) = (1, 0);
+    for (index, character) in text.char_indices() {
+        // Anything but ASCII may be two columns wide; a tab is wider still.
+        let width = match character {
+            '\t' => 8,
+            character if character.is_ascii() => 1,
+            _ => 2,
+        };
+        if character == '\n' || column + width > SHOWN_COLUMNS {
+            row += 1;
+            column = 0;
+        }
+        if row > SHOWN_ROWS {
+            return &text[..index];
+        }
+        if character != '\n' {
+            column += width;
+        }
+    }
+    text
+}
+
 /// The question for the terminal, and whether it shows the whole call.
 fn question(tool: &str, args: &Value, code: &str) -> (String, bool) {
     let call = crate::transcript::describe(tool, args, |_| None);
@@ -46,16 +70,12 @@ fn question(tool: &str, args: &Value, code: &str) -> (String, bool) {
         Some(diff) => format!("{}\n\n{diff}", call.detail),
         None => call.detail,
     };
-    let whole = text.chars().count() <= MAX_SHOWN_CHARS && text.lines().count() <= MAX_SHOWN_LINES;
+    let start = first_rows(&text);
+    let whole = start.len() == text.len();
     let text = if whole {
         text
     } else {
-        let start: String = text.chars().take(MAX_SHOWN_CHARS).collect();
-        let start: Vec<_> = start.lines().take(MAX_SHOWN_LINES).collect();
-        format!(
-            "{}\n… There is more. The phone shows all of it.",
-            start.join("\n")
-        )
+        format!("{start}\n… There is more. The phone shows all of it.")
     };
     (
         format!("Your phone asks to run {tool} ({code})\n\n{text}"),
@@ -106,7 +126,8 @@ impl Extension for Remote {
             && let Some(session) = session()
         {
             // On failure the session keeps asking.
-            let _ = Gate::new(&store::directory(), &session).typed_locally();
+            let _ = Gate::new(&store::directory(), &session)
+                .typed_locally(std::os::unix::process::parent_id());
         }
         Ok(InputAction::Continue)
     }
@@ -195,10 +216,7 @@ mod tests {
         let (text, whole) = question("bash", &json!({"command":"make test"}), "1a2b3c4d");
         assert!(whole);
         assert_eq!(text, "Your phone asks to run bash (1a2b3c4d)\n\nmake test");
-        for command in [
-            "a".repeat(MAX_SHOWN_CHARS + 1),
-            "a\n".repeat(MAX_SHOWN_LINES + 1),
-        ] {
+        for command in ["a".repeat(900), "あ".repeat(450), "a\n".repeat(13)] {
             let (text, whole) = question("bash", &json!({"command":command}), "1");
             assert!(!whole && text.contains("There is more"));
         }

@@ -340,9 +340,10 @@ impl Dialog {
                 }
                 let count = options.len().max(1);
                 if up {
-                    self.selected = self.selected.checked_sub(1).unwrap_or(count - 1);
+                    // Stop at the ends, as upstream does.
+                    self.selected = self.selected.saturating_sub(1);
                 } else if down {
-                    self.selected = (self.selected + 1) % count;
+                    self.selected = (self.selected + 1).min(count - 1);
                 } else if keys.matches("tui.select.pageUp", key) {
                     self.selected = self.selected.saturating_sub(8);
                 } else if keys.matches("tui.select.pageDown", key) {
@@ -452,16 +453,20 @@ impl Dialog {
         self.error.as_deref().unwrap_or_else(|| self.title())
     }
     fn heading_height(&self, width: usize, height: usize) -> usize {
+        let room = height.saturating_sub(2 + usize::from(self.external_error.is_some()));
+        // Upstream shows all of a choice's title. Keep some options in view.
+        let most = match &self.request {
+            UiRequest::Select { options, .. } => room
+                .saturating_sub(options.len().clamp(1, 5) - 1)
+                .max(4),
+            _ => 4,
+        };
         wrap(
             &[Span::new(self.heading(), crossterm::style::Color::Reset)],
             width,
         )
         .len()
-        .min(
-            height
-                .saturating_sub(2 + usize::from(self.external_error.is_some()))
-                .clamp(1, 4),
-        )
+        .min(room.clamp(1, most))
     }
     fn details(&self, width: usize, height: usize, color: crossterm::style::Color) -> Vec<Line> {
         self.authorization_url()
@@ -550,11 +555,17 @@ impl Dialog {
         self.error_pages.set(pages);
         let start = (self.error_page.min(pages - 1) * heading_height)
             .min(heading.len().saturating_sub(heading_height));
+        let cut = matches!(self.request, UiRequest::Select { .. }) && heading.len() > heading_height;
         let mut lines: Vec<_> = heading
             .into_iter()
             .skip(start)
             .take(heading_height)
             .collect();
+        if cut && lines.len() > 1 {
+            // Never let a hidden part of the question go unnoticed.
+            lines.pop();
+            lines.push(Line::themed("… (enlarge the window to read all)", theme, "warning"));
+        }
         let details_role = if self.browser_sign_in.is_some() {
             "accent"
         } else {
@@ -1086,6 +1097,52 @@ mod tests {
             dialog.input(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL), &keys),
             Some(UiResponse::Text(text)) if text == "pending edit"
         ));
+    }
+
+    #[test]
+    fn a_choice_shows_its_whole_title_or_says_that_it_is_cut() {
+        let title: Vec<_> = (1..=10).map(|line| format!("line {line}")).collect();
+        let dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Select {
+                title: title.join("\n"),
+                options: vec!["No".into(), "Yes".into()],
+                timeout: None,
+            },
+        );
+        let render = |height| -> Vec<String> {
+            dialog
+                .render(&Theme::system(), 60, height, &Keys::default())
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect())
+                .collect()
+        };
+        let tall = render(16);
+        assert!(title.iter().all(|line| tall.contains(line)), "{tall:?}");
+        assert!(tall.iter().any(|line| line.contains("Yes")));
+        let short = render(8);
+        assert!(short.len() <= 8 && !short.contains(&title[9]));
+        assert!(short.iter().any(|line| line.contains("enlarge the window")));
+        assert!(short.iter().any(|line| line.contains("Yes")), "{short:?}");
+    }
+
+    #[test]
+    fn a_choice_stops_at_its_ends() {
+        let keys = Keys::default();
+        let mut dialog = Dialog::new(
+            Uuid::new_v4(),
+            UiRequest::Select {
+                title: "Run it?".into(),
+                options: vec!["No".into(), "Yes".into()],
+                timeout: None,
+            },
+        );
+        let mut press = |code| dialog.input(KeyEvent::new(code, KeyModifiers::NONE), &keys);
+        press(KeyCode::Up);
+        assert_eq!(press(KeyCode::Enter), Some(UiResponse::Text("No".into())));
+        press(KeyCode::Down);
+        press(KeyCode::Down);
+        assert_eq!(press(KeyCode::Enter), Some(UiResponse::Text("Yes".into())));
     }
 
     #[test]

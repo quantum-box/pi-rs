@@ -202,21 +202,35 @@ impl Live {
     }
 }
 
-fn resolve(folder: &Path, path: &str) -> PathBuf {
-    match path.strip_prefix("~/").zip(std::env::var_os("HOME")) {
-        Some((rest, home)) => PathBuf::from(home).join(rest),
-        None => folder.join(path),
+/// Where the file tools of pi-rs would look for `path`.
+fn resolve(folder: &Path, path: &str) -> Option<PathBuf> {
+    if path.starts_with("file://") {
+        return pi_rs_file_url::to_file_path(path).ok();
     }
+    if path == "~" || path.starts_with("~/") {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        return Some(home.join(path[1..].trim_start_matches('/')));
+    }
+    Some(folder.join(path))
 }
 
 /// Whether a write stays among the files the person allowed changes to. Links
 /// are followed. Git's own directory can hold programs, so it is not covered.
+/// `edit` also tries other spellings of a name, so each of them must stay.
 fn inside(folder: &Path, path: &str) -> bool {
+    pi_rs_file_url::tool_spellings(path)
+        .iter()
+        .all(|spelling| stays_inside(folder, spelling))
+}
+
+fn stays_inside(folder: &Path, path: &str) -> bool {
     use std::path::Component;
     let Ok(folder) = folder.canonicalize() else {
         return false;
     };
-    let path = resolve(&folder, path);
+    let Some(path) = resolve(&folder, path) else {
+        return false;
+    };
     if path
         .components()
         .any(|part| matches!(part, Component::ParentDir))
@@ -243,7 +257,7 @@ fn inside(folder: &Path, path: &str) -> bool {
 
 /// The text a `write` replaces, when it is small enough to compare.
 fn current(folder: &Path, path: &str) -> Option<String> {
-    let path = resolve(folder, path);
+    let path = resolve(folder, path)?;
     let metadata = path.metadata().ok()?;
     (metadata.is_file() && metadata.len() <= 1024 * 1024)
         .then(|| std::fs::read_to_string(path).ok())
@@ -545,11 +559,20 @@ mod tests {
             "dangling",
             "/etc/hosts",
             "~/.zshenv",
+            "~",
+            "file:///etc/hosts",
+            "file:///etc/%68osts",
+            "file://elsewhere/a",
             ".git/hooks/pre-commit",
             "sub/.GIT/config",
         ] {
             assert!(!inside(&folder, path), "{path}");
         }
+        let url =
+            |path: &str| format!("file://{}/{path}", folder.canonicalize().unwrap().display());
+        assert!(inside(&folder, &url("a")));
+        assert!(!inside(&folder, &url(".git/config")));
+        assert!(!inside(&folder, &url("../a")));
         let mut live = live(&folder);
         live.allows_changes = true;
         assert_eq!(

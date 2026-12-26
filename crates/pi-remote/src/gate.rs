@@ -4,6 +4,7 @@
 //! goes away only when the person at the Mac starts a turn and nothing of the
 //! phone can still be waiting to run: a failed run, a restarted worker or an
 //! automatic continuation may pick up such input later. Unreadable means ask.
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -15,7 +16,17 @@ use sha2::{Digest, Sha256};
 #[derive(Default, Deserialize, Serialize)]
 struct Spoken {
     /// Additions to a running turn that the journal has not shown yet.
-    steers: Vec<String>,
+    steers: Vec<Steer>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Steer {
+    text: String,
+    /// The journal's last record before it. Older records are other messages.
+    after: Option<u64>,
+    /// The worker that ran when a local turn first found it unrecorded. Once
+    /// that worker is gone, an unrecorded message is lost and cannot run.
+    worker: Option<u32>,
 }
 
 pub(crate) struct Gate {
@@ -82,7 +93,16 @@ impl Gate {
         } else {
             Spoken::default()
         };
-        spoken.steers.extend(steer.map(str::to_owned));
+        spoken.steers.extend(steer.map(|text| {
+            Steer {
+                text: text.into(),
+                // Unknown matches nothing, so it keeps asking.
+                after: Session::snapshot(&self.session)
+                    .ok()
+                    .and_then(|session| Some(session.records().last()?.id)),
+                worker: None,
+            }
+        }));
         self.write(&spoken)
     }
 
@@ -91,7 +111,7 @@ impl Gate {
         let _lock = self.lock()?;
         if self.asks() {
             let mut spoken = self.read()?;
-            if let Some(index) = spoken.steers.iter().position(|steer| steer == text) {
+            if let Some(index) = spoken.steers.iter().rposition(|steer| steer.text == text) {
                 spoken.steers.remove(index);
                 self.write(&spoken)?;
             }
@@ -99,15 +119,20 @@ impl Gate {
         Ok(())
     }
 
-    /// The person at the Mac starts a turn.
-    pub fn typed_locally(&self) -> Result<()> {
+    /// The person at the Mac starts a turn in this worker process.
+    pub fn typed_locally(&self, worker: u32) -> Result<()> {
         if !self.asks() {
             return Ok(());
         }
         let _lock = self.lock()?;
         let mut spoken = self.read()?;
         let session = Session::snapshot(&self.session)?;
-        spoken.steers.retain(|steer| !recorded(&session, steer));
+        let mut seen = HashSet::new();
+        spoken.steers.retain_mut(|steer| {
+            let lost = steer.worker.is_some_and(|before| before != worker);
+            steer.worker = Some(worker);
+            !lost && !recorded(&session, steer, &mut seen)
+        });
         if spoken.steers.is_empty() && !waiting(&session) {
             std::fs::remove_file(&self.file)?;
         } else {
@@ -117,15 +142,22 @@ impl Gate {
     }
 }
 
-fn recorded(session: &Session, steer: &str) -> bool {
+/// Each record accounts for one message, also when two say the same.
+fn recorded(session: &Session, steer: &Steer, seen: &mut HashSet<u64>) -> bool {
+    let Some(after) = steer.after else {
+        return false;
+    };
     session
         .records()
         .iter()
-        .rev()
-        .any(|record| match &record.event {
-            Event::InputQueued { input } => input.content == steer,
-            Event::InputQueuedWithImages { input } => input.input.content == steer,
-            _ => false,
+        .filter(|record| record.id > after)
+        .any(|record| {
+            let text = match &record.event {
+                Event::InputQueued { input } => &input.content,
+                Event::InputQueuedWithImages { input } => &input.input.content,
+                _ => return false,
+            };
+            *text == steer.text && seen.insert(record.id)
         })
 }
 
@@ -191,7 +223,7 @@ mod tests {
     fn a_session_the_phone_never_used_does_not_ask() {
         let world = World::new();
         assert!(!world.gate().asks());
-        world.gate().typed_locally().unwrap();
+        world.gate().typed_locally(1).unwrap();
         assert!(!world.gate().asks());
         // Looking leaves nothing behind.
         assert!(!world.root.path().join("remote").exists());
@@ -202,7 +234,7 @@ mod tests {
         let world = World::new();
         world.gate().phone_speaks(None).unwrap();
         assert!(world.gate().asks());
-        world.gate().typed_locally().unwrap();
+        world.gate().typed_locally(1).unwrap();
         assert!(!world.gate().asks());
     }
 
@@ -211,12 +243,34 @@ mod tests {
         let world = World::new();
         let gate = world.gate();
         gate.phone_speaks(Some("x")).unwrap();
-        gate.typed_locally().unwrap();
+        gate.typed_locally(1).unwrap();
         assert!(gate.asks(), "not recorded");
         let _root = world.queue("x");
-        gate.typed_locally().unwrap();
+        gate.typed_locally(1).unwrap();
         assert!(gate.asks(), "recorded, but still queued");
         assert!(gate.read().unwrap().steers.is_empty());
+    }
+
+    #[test]
+    fn an_older_message_with_the_same_words_does_not_count() {
+        let world = World::new();
+        let gate = world.gate();
+        let _root = world.queue("continue");
+        gate.phone_speaks(Some("continue")).unwrap();
+        gate.typed_locally(1).unwrap();
+        assert_eq!(gate.read().unwrap().steers.len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_was_lost_with_its_worker_stops_asking() {
+        let world = World::new();
+        let gate = world.gate();
+        gate.phone_speaks(Some("/skill:x y")).unwrap();
+        gate.typed_locally(1).unwrap();
+        gate.typed_locally(1).unwrap();
+        assert!(gate.asks(), "its worker may still queue it");
+        gate.typed_locally(2).unwrap();
+        assert!(!gate.asks());
     }
 
     #[test]
@@ -225,11 +279,11 @@ mod tests {
         world.gate().phone_speaks(Some("x")).unwrap();
         world.gate().phone_speaks(Some("x")).unwrap();
         world.gate().not_a_steer("x").unwrap();
-        world.gate().typed_locally().unwrap();
+        world.gate().typed_locally(1).unwrap();
         assert!(world.gate().asks(), "one of the two is still open");
         world.gate().not_a_steer("x").unwrap();
         assert!(world.gate().asks(), "only a local turn ends it");
-        world.gate().typed_locally().unwrap();
+        world.gate().typed_locally(1).unwrap();
         assert!(!world.gate().asks());
     }
 
@@ -239,12 +293,12 @@ mod tests {
         let gate = world.gate();
         gate.phone_speaks(None).unwrap();
         std::fs::write(&gate.file, "{").unwrap();
-        assert!(gate.typed_locally().is_err() && gate.asks());
+        assert!(gate.typed_locally(1).is_err() && gate.asks());
         assert!(gate.phone_speaks(None).is_err() && gate.asks());
         drop(world.session);
         std::fs::write(&gate.file, r#"{"steers":[]}"#).unwrap();
         std::fs::write(world.root.path().join("s.jsonl"), "{").unwrap();
-        assert!(gate.typed_locally().is_err() && gate.asks());
+        assert!(gate.typed_locally(1).is_err() && gate.asks());
     }
 
     #[cfg(unix)]

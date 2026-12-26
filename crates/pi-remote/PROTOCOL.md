@@ -180,5 +180,7 @@ phone shows all of it.
   An `input` hook removes it when the person at the Mac starts a turn and
   nothing of the phone can still be waiting. If the file or the session cannot
   be read, tools ask. Without a terminal to ask in, they are refused.
+- Hooks run in the order in which extensions are loaded. An extension that
+  rewrites tool calls belongs before this one, or it changes what was allowed.
 - The hook that asks belongs to this extension. Opening a session with
   `--no-extensions`, or after removing the extension, opens it without asking.

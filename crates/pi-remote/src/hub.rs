@@ -140,6 +140,8 @@ struct Hub {
     announced: HashMap<String, (String, String)>,
     /// The pi-rs of the last terminal; it also runs sessions for the phone.
     pi: PathBuf,
+    /// First messages of new sessions: phone, request, text.
+    starting: HashMap<String, (String, Value, String)>,
     later: HashMap<String, Vec<Later>>,
     /// Terminals may still be on their way to this process.
     waits_for_terminals: Instant,
@@ -204,6 +206,7 @@ pub(crate) async fn serve(directory: PathBuf) -> Result<()> {
         sessions: HashMap::new(),
         announced: HashMap::new(),
         pi: "pi".into(),
+        starting: HashMap::new(),
         later: HashMap::new(),
         waits_for_terminals: Instant::now(),
         asked: HashMap::new(),
@@ -1431,11 +1434,9 @@ impl Hub {
             },
         );
         self.ask_child(&session, None, json!({"type":"get_state"}));
-        self.ask_child(
-            &session,
-            Some((phone, id)),
-            json!({"type":"prompt","message":text}),
-        );
+        // The first message waits until the session's file is known to ask.
+        let first = (phone.to_owned(), id.clone(), text.to_owned());
+        self.starting.insert(session, first);
         self.sessions_changed();
         None
     }
@@ -1743,6 +1744,10 @@ impl Hub {
             .extract_if(|_, request| request.session == session)
             .map(|(_, request)| request)
             .collect();
+        if let Some((phone, id, _)) = self.starting.remove(session) {
+            let answer = Err(("failed", "pi-rs stopped before it answered".into()));
+            self.answer(&phone, &id, answer);
+        }
         for request in lost {
             let answer = Err(("failed", "pi-rs stopped before it answered".into()));
             self.answer(&request.phone, &request.id, answer);
@@ -1753,19 +1758,34 @@ impl Hub {
         let own = value["id"].as_str().unwrap_or_default();
         if own.starts_with("get_state:") {
             if let Some(live) = self.sessions.get_mut(session) {
-                if let Some(path) = value["data"]["sessionFile"].as_str() {
-                    live.path = path.into();
-                    // The phone started it. A terminal may open it later.
-                    if let Err(error) = Gate::new(&self.directory, &live.path).phone_speaks(None) {
-                        live.driver = Driver::Closing;
-                        live.transcript.notice("error", &error.to_string());
+                // The phone started it. A terminal may open it later.
+                let ready = match value["data"]["sessionFile"].as_str() {
+                    Some(path) => {
+                        live.path = path.into();
+                        Gate::new(&self.directory, &live.path)
+                            .phone_speaks(None)
+                            .map_err(|error| error.to_string())
                     }
-                }
+                    None => Err("pi-rs did not start a session".into()),
+                };
                 let model = &value["data"]["model"];
                 if let (Some(provider), Some(id)) =
                     (model["provider"].as_str(), model["id"].as_str())
                 {
                     live.transcript.select_model(provider, id);
+                }
+                if ready.is_err() {
+                    live.driver = Driver::Closing;
+                }
+                if let Some((phone, id, text)) = self.starting.remove(session) {
+                    match ready {
+                        Ok(()) => self.ask_child(
+                            session,
+                            Some((&phone, &id)),
+                            json!({"type":"prompt","message":text}),
+                        ),
+                        Err(error) => self.answer(&phone, &id, Err(("failed", error))),
+                    }
                 }
             }
             return;
@@ -2194,6 +2214,7 @@ mod tests {
                 sessions: HashMap::new(),
                 announced: HashMap::new(),
                 pi: "pi".into(),
+                starting: HashMap::new(),
                 later: HashMap::new(),
                 waits_for_terminals: Instant::now() - TERMINALS_ARRIVE,
                 asked: HashMap::new(),
@@ -2418,13 +2439,13 @@ mod tests {
         assert_eq!(said["type"], "prompt");
         assert!(gate.asks());
         // It may have joined the running turn until the terminal says no.
-        gate.typed_locally().unwrap();
+        gate.typed_locally(1).unwrap();
         assert!(gate.asks());
         world.hub.local(
             1,
             &json!({"type":"reply","id":said["id"],"result":{"queued":false}}),
         );
-        gate.typed_locally().unwrap();
+        gate.typed_locally(1).unwrap();
         assert!(!gate.asks());
         // What cannot be written down is not passed on.
         std::fs::remove_dir_all(world.hub.directory.join("asks")).unwrap();

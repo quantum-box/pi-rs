@@ -102,6 +102,7 @@ zip = { version = "9.8.2", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 reqwest = { version = "0.12", default-features = false, features = ["socks"] }
 reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 tempfile = "3"
