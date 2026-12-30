@@ -8587,11 +8587,7 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
     assert!(output.contains("=== All rendered lines with visible widths ==="));
     assert!(output.contains("=== Agent messages (JSONL) ==="));
     std::fs::remove_file(&path).unwrap();
-    master.write_all(b"/changelog\r").unwrap();
-    output_until(&mut master, |text| {
-        text.contains("What's New") && text.contains("Added native MCP")
-    });
-    master.write_all(b"/settings\r").unwrap();
+    master.write_all(b"/changelog\r/settings\r").unwrap();
     output_until(&mut master, |text| text.contains("Settings"));
     // Kitty CSI-u for Shift+Ctrl+D, delivered while the settings picker has focus.
     master.write_all(b"\x1b[100;6u").unwrap();
@@ -8599,8 +8595,13 @@ fn debug_command_and_global_shortcut_write_session_snapshots() {
         std::fs::read_to_string(&path)
             .is_ok_and(|snapshot| snapshot.contains("=== Agent messages (JSONL) ==="))
     });
+    // The first release can scroll off the 32-row screen. The debug
+    // snapshot includes the entire transcript, even behind the picker.
+    let snapshot = std::fs::read_to_string(&path).unwrap();
+    assert!(snapshot.contains("What's New"));
+    assert!(snapshot.contains("Added native MCP"));
     master.write_all(b"\x1b").unwrap();
-    output_until(&mut master, |text| text.contains("Enter to send"));
+    output_until(&mut master, |text| text.contains("Debug log written"));
 }
 
 fn worker_start_custom_entries_preserve_terminal_ui_and_release_the_journal() {
