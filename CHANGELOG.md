@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-30
+
 - Moved phone access out of pi-rs into an extension with its own repository, [pi-rs-tachyon](https://github.com/quantum-box/pi-rs-tachyon). `pi remote` is now `pi-remote`, and `--no-remote` and the `remote` setting are gone. Paired phones stay paired.
 - Choice dialogs now show the whole question and stop at the first and last option, matching pi. When the window is too small, they say that part is hidden.
 - Native extensions can now run beside an open terminal session, send messages to it, stop it and change its model, as upstream extensions do with `pi.sendUserMessage`, `ctx.abort` and `pi.setModel`.
