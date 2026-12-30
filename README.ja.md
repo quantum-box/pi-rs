@@ -28,6 +28,11 @@ cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-work
 pi --version
 ```
 
+開発版の `pi --version` には、`pi-rs 0.1.1+dev.5836e04233f8` のように
+ビルドしたコミットの先頭12桁が付きます。バージョンに対応する `vX.Y.Z` タグから
+ビルドすると、バージョン番号だけが表示されます。リリース用 PR とタグの作成方法は
+[リリース手順](docs/releasing.md) を参照してください。
+
 シェルで `pi` が見つからない場合は、Cargo の実行ファイル用ディレクトリを `PATH` に追加します。
 既定の場所は macOS と Linux では `~/.cargo/bin`、Windows では
 `%USERPROFILE%\.cargo\bin` です。

@@ -1,7 +1,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+mod build_version;
+
 fn main() {
+    build_version::emit();
     const PROBE: &str = "tests/fixtures/native_libtest.rs";
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={PROBE}");
