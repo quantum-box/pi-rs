@@ -56,6 +56,25 @@ fn package_config_is_reserved_when_stdio_is_redirected() {
 }
 
 #[test]
+fn version_reports_the_build_revision_for_both_entry_points() {
+    let home = tempfile::tempdir().unwrap();
+    let expected = format!("pi-rs {}\n", env!("PI_RS_CLI_VERSION"));
+    for bin in [env!("CARGO_BIN_EXE_pi"), env!("CARGO_BIN_EXE_pi-rs")] {
+        for flag in ["--version", "-v", "-V"] {
+            let output = Command::new(bin)
+                .current_dir(home.path())
+                .env("PI_RS_HOME", home.path())
+                .env("PATH", home.path())
+                .arg(flag)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{bin} {flag}: {output:?}");
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+    }
+}
+
+#[test]
 fn version_takes_precedence_over_help_in_either_order() {
     let version = run(&["--version"]);
     assert!(version.status.success());

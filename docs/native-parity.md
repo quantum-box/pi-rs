@@ -7248,6 +7248,19 @@ The CLI accepts Pi's `-v`, `-nt`, `-nbt`, `-xt`, `-ne`, `-ns`, `-np`, `-nc`,
 trust controls and their conflict validation. Version output is shared with
 `--version` and `-V`.
 
+Upstream [main.ts](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/main.ts)
+prints the package version from [config.ts](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/config.ts).
+pi-rs adds `+dev.<12 hex digits>` to the CLI version for Git builds whose
+commit lacks the matching `vX.Y.Z` tag. The hash is captured at build time.
+Tagged releases and archives without Git metadata use the package version.
+The terminal, changelog and protocol version fields keep their existing values.
+
+The [release procedure](releasing.md) follows upstream
+[release.mjs](https://github.com/earendil-works/pi/blob/main/scripts/release.mjs)
+and [sync-versions.js](https://github.com/earendil-works/pi/blob/main/scripts/sync-versions.js)
+for version selection, coordinated dependency updates and changelog rotation.
+pi-rs uses a release PR for protected `main` and tags the merged commit.
+
 Multi-character aliases are recognized at option positions before native
 argument parsing. At the top level, built-in and extension flags can follow or
 appear between prompt arguments. Use `--` before prompt arguments that look
