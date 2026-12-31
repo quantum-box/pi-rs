@@ -50,6 +50,9 @@ fn main() {
         }
         return;
     }
+    // Without an installed provider reqwest falls back to ring, which has no
+    // post-quantum key exchange. Install it before any client is built.
+    let _ = tls_provider().install_default();
     let resume_token = resume_token.and_then(|token| token.into_string().ok());
     let (argv, agent_dir) = match agent_dir_arg::take(std::env::args_os().collect()) {
         Ok(value) => value,
@@ -101,6 +104,23 @@ fn main() {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(code);
+}
+
+/// The process-wide TLS provider. It offers the X25519MLKEM768 hybrid first
+/// and keeps the classical groups for servers without it.
+fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+#[cfg(test)]
+mod tls_provider_tests {
+    #[test]
+    fn offers_the_post_quantum_hybrid_first() {
+        assert_eq!(
+            super::tls_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 }
 
 include!("main.rs");
