@@ -19744,7 +19744,7 @@ fn edit_preview_preserves_eof_and_rewritten_patches_in_both_modes() {
                         && plain.contains("Structured text edit committed")
                         && plain.matches("+1 structured-text-after").count() == 1
                         && plain.contains("+1 hook-structured-text-after")
-                        && plain.contains("more lines (ctrl+o to expand)")
+                        && plain.contains("more lines (Ctrl+O to expand)")
                 })
             },
             || format!("terminal mode: {mode}"),

@@ -1235,8 +1235,8 @@ impl Entry {
                         match name.as_str() {
                             "grep" => 15,
                             "find" | "ls" => 20,
-                            // A failed read keeps upstream's 10-line preview.
-                            "read" => 10,
+                            // A failed read and edit/write keep upstream's 10-line preview.
+                            "read" | "edit" | "write" => 10,
                             _ => options.collapsed_lines.unwrap_or(5),
                         }
                     };

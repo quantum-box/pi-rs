@@ -1883,8 +1883,9 @@ non-trace CLI output.
 Collapsed tool output follows the built-in limits of upstream pi: no body for a
 successful `read` (a failed one shows 10 lines), the last 5 screen rows for
 `bash` and `powershell`, the last 20 screen rows for user `!` and `!!` commands,
-the first 15 lines for `grep`, and 20 for `find` and `ls`. Other tools show at
-most `collapsedLines` source lines (default 5, clamped to 0-100). A hint reports
+the first 15 lines for `grep`, and 20 for `find` and `ls`. Failed `read` and
+`edit`/`write` keep upstream's 10 lines; other tools show at most
+`collapsedLines` source lines (default 5, clamped to 0-100). A hint reports
 the hidden count and uses the configured `app.tools.expand` binding. Call
 headings are not truncated. Unlike upstream, `write` does not preview the
 written content, and `read` keeps the ordinary `read <path>` heading for skill,
