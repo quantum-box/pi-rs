@@ -114,18 +114,37 @@ def lockfile(path, text, names, old, new):
     return updated
 
 
-def release_plan(base, target, date):
+def release_paths(base):
     paths = git("ls-tree", "-r", "-z", "--name-only", base).split("\0")
-    files = {
-        Path(path): blob(base, path)
+    return [
+        Path(path)
         for path in paths
         if re.fullmatch(r"(?:(?:crates|fixtures)/[^/]+/)?Cargo\.(?:toml|lock)|CHANGELOG\.md", path)
-    }
+    ]
+
+
+def manifest_plan(base, old, new):
+    files = {path: blob(base, str(path)) for path in release_paths(base)}
     packages = {
         path.parent: tomllib.loads(text)["package"]["name"]
         for path, text in files.items()
         if path.name == "Cargo.toml" and path.parts[0] != "fixtures"
     }
+    changes = {}
+    for path, text in files.items():
+        if path.name == "Cargo.toml":
+            updated = manifest(path, text, packages, old, new)
+        elif path.name == "Cargo.lock":
+            updated = lockfile(path, text, packages.values(), old, new)
+        else:
+            continue
+        if updated != text:
+            changes[path] = updated
+    return changes
+
+
+def release_plan(base, target, date):
+    files = {path: blob(base, str(path)) for path in release_paths(base)}
     old = tomllib.loads(files[Path("Cargo.toml")])["package"]["version"]
     new = bump(old, target)
     notes = files[Path("CHANGELOG.md")]
@@ -136,59 +155,90 @@ def release_plan(base, target, date):
     pending = sections[1].split("\n## ", 1)[0].strip()
     if not pending:
         raise ValueError("No unreleased changes in CHANGELOG.md")
-    changes = {}
-    for path, text in files.items():
-        if path.name == "Cargo.toml":
-            updated = manifest(path, text, packages, old, new)
-        elif path.name == "Cargo.lock":
-            updated = lockfile(path, text, packages.values(), old, new)
-        else:
-            updated = f"{sections[0]}{heading}\n\n## [{new}] - {date}{sections[1]}"
-        if updated != text:
-            changes[path] = updated
+    changes = manifest_plan(base, old, new)
+    changes[Path("CHANGELOG.md")] = f"{sections[0]}{heading}\n\n## [{new}] - {date}{sections[1]}"
     return new, changes
 
 
-def check_release(branch):
-    """Recompute the single release commit from its parent, including every lockfile."""
-    if not branch.startswith("release/v"):
-        raise ValueError("Expected a release/vX.Y.Z branch")
-    version = branch.removeprefix("release/v")
-    version_tuple(version)
-    notes = blob("HEAD", "CHANGELOG.md")
-    heading = re.search(rf"^## \[{re.escape(version)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", notes, re.M)
+def check_changelog(base_notes, notes, version, date):
+    sections = re.split(r"^## \[Unreleased\]$", notes, flags=re.M)
+    if len(sections) != 2:
+        raise ValueError("Expected one Unreleased section in CHANGELOG.md")
+    heading = f"## [{version}] - {date.isoformat()}"
+    if len(re.findall(rf"^## \[{re.escape(version)}\]", notes, flags=re.M)) != 1:
+        raise ValueError(f"Expected one release section for {version}")
+    tail = sections[1]
+    parts = re.split(rf"^## \[{re.escape(version)}\] - {re.escape(date.isoformat())}$", tail, flags=re.M)
+    if len(parts) != 2 or parts[0].strip():
+        raise ValueError(f"Expected an empty Unreleased section followed by {heading}")
+    if not parts[1].split("\n## ", 1)[0].strip():
+        raise ValueError(f"No release notes under {heading}")
+    base_sections = re.split(r"^## \[Unreleased\]$", base_notes, flags=re.M)
+    if len(base_sections) != 2:
+        raise ValueError("Expected one Unreleased section in the base CHANGELOG.md")
+    older = re.search(r"^## \[", base_sections[1], flags=re.M)
+    if older and not notes.endswith(base_sections[1][older.start():]):
+        raise ValueError("Release changed historical changelog sections")
+
+
+def check_release(ref):
+    """Verify a release bump included in an implementation PR or commit."""
+    branch_version = None
+    if ref.startswith("release/v"):
+        branch_version = ref.removeprefix("release/v")
+        version_tuple(branch_version)
+        try:
+            commit = git("rev-parse", "--verify", ref)
+        except subprocess.CalledProcessError:
+            commit = git("rev-parse", "HEAD")
+    else:
+        commit = git("rev-parse", "--verify", ref)
+    base = git("rev-parse", "--verify", f"{commit}^1")
+    old = tomllib.loads(blob(base, "Cargo.toml"))["package"]["version"]
+    new = tomllib.loads(blob(commit, "Cargo.toml"))["package"]["version"]
+    if new == old:
+        if branch_version is not None:
+            raise ValueError(f"Release branch {ref} does not change the version from {old}")
+        return
+    version_tuple(new)
+    if version_tuple(new) < version_tuple(old):
+        raise ValueError(f"Version {new} is older than {old}")
+    if branch_version is not None and new != branch_version:
+        raise ValueError(f"Release branch {ref} does not match version {new}")
+    notes = blob(commit, "CHANGELOG.md")
+    heading = re.search(rf"^## \[{re.escape(new)}\] - (\d{{4}}-\d{{2}}-\d{{2}})$", notes, re.M)
     if not heading:
-        raise ValueError(f"No dated changelog entry for {version}")
+        raise ValueError(f"No dated changelog entry for {new}")
     date = dt.date.fromisoformat(heading[1])
-    _, changes = release_plan("HEAD^", version, date)
-    changed = set(git("diff", "--name-only", "--no-renames", "HEAD^", "HEAD").splitlines())
-    if changed != set(map(str, changes)):
-        raise ValueError("Release commit must contain exactly the planned release files")
-    for path, expected in changes.items():
-        if blob("HEAD", path) != expected:
-            raise ValueError(f"{path}: release commit differs from the release plan")
-    print(f"Verified v{version} at {git('rev-parse', 'HEAD')}")
+    expected_files = manifest_plan(base, old, new)
+    for path in release_paths(base):
+        if path == Path("CHANGELOG.md"):
+            check_changelog(blob(base, str(path)), notes, new, date)
+            continue
+        expected = expected_files.get(path, blob(base, str(path)))
+        if blob(commit, str(path)) != expected:
+            raise ValueError(f"{path}: release file differs from the release plan")
+    print(f"v{new}")
 
 
 def prepare(target, dry_run):
+    try:
+        branch = git("symbolic-ref", "--quiet", "--short", "HEAD")
+    except subprocess.CalledProcessError:
+        raise ValueError("Check out the implementation branch before preparing the release") from None
+    if branch == "main":
+        raise ValueError("Start the release from the implementation branch, not main")
+    if git("status", "--porcelain"):
+        raise ValueError("Commit or stash local changes before preparing the release")
     head = git("rev-parse", "HEAD")
     version, changes = release_plan(head, target, dt.datetime.now(dt.UTC).date())
     tag = f"v{version}"
-    branch = f"release/{tag}"
     if git("tag", "--list", tag):
         raise ValueError(f"Tag {tag} already exists")
-    print(f"{branch} from {head} ({len(changes)} files)")
+    print(f"Release {tag} on {branch} ({len(changes)} files)")
     if dry_run:
         print("\n".join(map(str, changes)))
         return
-
-    if git("branch", "--show-current") != "main" or git("status", "--porcelain"):
-        raise ValueError("Start the release from a clean main checkout")
-    refs = git("ls-remote", "--refs", "origin", "refs/heads/main",
-               f"refs/heads/{branch}", f"refs/tags/{tag}")
-    if refs != f"{head}\trefs/heads/main":
-        raise ValueError(f"Expected current origin/main and no existing {branch} or {tag}")
-    subprocess.run(["gh", "auth", "status", "--active"], check=True, stdout=subprocess.DEVNULL)
 
     # Do not leave half of a bump or switch branches in the caller's checkout.
     with tempfile.TemporaryDirectory(prefix="pi-rs-release-") as temp:
@@ -211,27 +261,28 @@ def prepare(target, dry_run):
             git("push", "--no-follow-tags", "origin", f"{commit}:refs/heads/{branch}")
         finally:
             git("worktree", "remove", "--force", str(tree))
-    subprocess.run(
-        ["gh", "pr", "create", "--base", "main", "--head", branch,
-         "--title", f"Release {tag}", "--body",
-         f"Update pi-rs manifests, local dependencies, lockfiles and the changelog for {tag}.\n\n"
-         f"The release workflow tags the merged commit as {tag}. "
-         "The process follows earendil-works/pi scripts/release.mjs and scripts/sync-versions.js."],
-        check=True,
-    )
+    git("merge", "--ff-only", commit)
+    print(f"Added {tag} to {branch}; push updated the PR branch")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", help="patch, minor, major or X.Y.Z")
+    parser.add_argument("target", nargs="?", help="patch, minor, major or X.Y.Z")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Preview HEAD without writes or network")
-    modes.add_argument("--check", action="store_true", help="Verify HEAD for a release/vX.Y.Z branch")
+    modes.add_argument(
+        "--check", nargs="?", const="HEAD", metavar="REF",
+        help="Verify a release bump in REF (default HEAD); print the tag or nothing",
+    )
     args = parser.parse_args()
     os.chdir(Path(__file__).resolve().parent.parent)
-    if args.check:
-        check_release(args.target)
+    if args.check is not None:
+        if args.target:
+            parser.error("--check does not take a target version")
+        check_release(args.check)
     else:
+        if not args.target:
+            parser.error("a target version is required")
         prepare(args.target, args.dry_run)
 
 

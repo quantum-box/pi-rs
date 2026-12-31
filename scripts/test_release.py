@@ -80,64 +80,92 @@ class ReleaseTests(Repository):
     def run_release(self, *args, **kwargs):
         return self.command(sys.executable, self.script, *args, **kwargs)
 
-    def test_preview_and_release_from_clean_main(self):
-        self.assertIn("release/v1.3.0", self.run_release("minor", "--dry-run"))
+    def test_preview_and_release_on_implementation_branch(self):
+        self.git("switch", "-c", "feature")
+        self.assertIn("Release v1.3.0 on feature", self.run_release("minor", "--dry-run"))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
         self.assertFalse(self.pr.exists())
-        self.assertEqual(self.git("branch", "-r"), "origin/main")
         self.run_release("minor")
         self.assertEqual(self.git("status", "--porcelain"), "")
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.head)
-        self.assertEqual(self.pr.read_text().splitlines()[:6],
-                         ["pr", "create", "--base", "main", "--head", "release/v1.3.0"])
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "Release v1.3.0")
+        self.assertEqual(self.git("rev-parse", "HEAD^"), self.head)
+        self.assertEqual(self.git("rev-parse", "origin/feature"), self.git("rev-parse", "HEAD"))
         self.assertEqual(self.git("tag"), "")
-        self.assertIn("no existing", self.run_release("minor", success=False))
-        self.git("merge", "--squash", "origin/release/v1.3.0")
-        self.commit()
-        self.run_release("--check", "release/v1.3.0")
+        self.assertNotIn("release/v1.3.0", self.git("branch", "-a"))
+        self.assertIn("No unreleased", self.run_release("minor", success=False))
+        self.assertEqual(self.run_release("--check", "HEAD"), "v1.3.0")
         self.assertIn('version = "1.3.0"', (self.repo / "crates/local/Cargo.toml").read_text())
         self.assertIn('version = "1.3.0"', (self.repo / "fixtures/only/Cargo.lock").read_text())
         notes = (self.repo / "CHANGELOG.md").read_text()
         self.assertRegex(notes, r"## \[Unreleased\]\n\n## \[1\.3\.0\] - \d{4}-\d{2}-\d{2}\n\n- New feature")
-        self.run_release("--check", "release/v1.3.1", success=False)
-        self.run_release("--check", "release/v1.3.0;exit", success=False)
-        self.write("CHANGELOG.md", notes.replace("New feature", "Edited after the bump"))
-        self.git("commit", "-qam", "Modified release notes", "--amend")
-        self.assertIn("differs", self.run_release("--check", "release/v1.3.0", success=False))
+        release = self.git("rev-parse", "HEAD")
+        self.write("crates/local/Cargo.toml",
+                   (self.repo / "crates/local/Cargo.toml").read_text().replace("1.3.0", "1.3.1"))
+        self.git("commit", "-qam", "Bad release", "--amend")
+        self.assertIn("differs", self.run_release("--check", "HEAD", success=False))
+        self.git("reset", "--hard", release)
+        self.git("switch", "main")
+        self.git("merge", "--ff-only", "feature")
+        self.assertEqual(self.run_release("--check", "HEAD"), "v1.3.0")
         self.write("src/lib.rs", "// Extra change\n")
-        self.git("commit", "-qam", "Unexpected edit", "--amend")
-        self.assertIn("exactly", self.run_release("--check", "release/v1.3.0", success=False))
+        self.git("commit", "-qam", "Extra change")
+        self.assertEqual(self.run_release("--check", "HEAD"), "")
+
+    def test_check_accepts_release_in_change_pr_with_new_changelog_entry(self):
+        self.git("switch", "-c", "feature")
+        self.write("src/lib.rs", "// Implementation change\n")
+        self.write("CHANGELOG.md", (self.repo / "CHANGELOG.md").read_text().replace(
+            "- New feature.\n", "- New feature.\n- Another change.\n"))
+        self.commit()
+        self.run_release("patch")
+        notes = (self.repo / "CHANGELOG.md").read_text()
+        self.assertIn("- Another change.", notes)
+        self.git("switch", "main")
+        self.git("merge", "--squash", "feature")
+        self.git("commit", "-qm", "Combined implementation and release")
+        self.assertEqual(self.run_release("--check", "HEAD"), "v1.2.4")
 
     def test_check_accepts_a_shallow_pull_request_merge(self):
+        self.git("switch", "-c", "feature")
         self.run_release("patch")
-        self.git("merge", "--no-ff", "-m", "Test merge", "origin/release/v1.2.4")
+        self.git("switch", "main")
+        self.git("merge", "--no-ff", "-m", "Test merge", "feature")
         checkout = self.base / "checkout"
         self.git("clone", "-q", "--depth=2", self.repo.as_uri(), str(checkout))
-        self.command(sys.executable, checkout / "scripts/release.py", "--check", "release/v1.2.4",
-                     cwd=checkout)
+        self.assertEqual(
+            self.command(sys.executable, checkout / "scripts/release.py", "--check", "HEAD",
+                         cwd=checkout),
+            "v1.2.4",
+        )
 
     def test_empty_release_notes_are_rejected(self):
+        self.git("switch", "-c", "feature")
         self.write("CHANGELOG.md", "## [Unreleased]\n## [1.2.3]\n\n- Previous change.\n")
         self.commit()
         self.assertIn("No unreleased", self.run_release("patch", "--dry-run", success=False))
 
-    def test_rejects_dirty_checkout_existing_tag_and_stale_main(self):
+    def test_rejects_dirty_checkout_existing_tag_and_main_branch(self):
+        self.git("switch", "-c", "feature")
         extra = self.write("untracked.txt", "keep")
-        self.assertIn("clean main", self.run_release("patch", success=False))
+        self.assertIn("Commit or stash", self.run_release("patch", success=False))
         self.assertEqual(extra.read_text(), "keep")
         self.commit()
-        self.assertIn("origin/main", self.run_release("patch", success=False))
         self.git("tag", "v1.2.4")
         self.assertIn("already exists", self.run_release("patch", success=False))
+        self.git("switch", "main")
+        self.assertIn("not main", self.run_release("patch", success=False))
         self.assertFalse(self.pr.exists())
 
     def test_bad_lockfile_fails_before_publication(self):
+        self.git("switch", "-c", "feature")
         self.write("Cargo.lock", 'version = 4\n[[package]]\nname = "example"\nversion = "0.9.0"\n')
         self.commit()
-        self.git("push", "origin", "main")
+        before = self.git("rev-parse", "HEAD")
         self.assertIn("expected 1.2.3", self.run_release("patch", success=False))
+        self.assertEqual(self.git("rev-parse", "HEAD"), before)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "feature"), "")
         self.assertFalse(self.pr.exists())
-        self.assertEqual(self.git("branch", "-r"), "origin/main")
-
 
 class VersionTests(unittest.TestCase):
     def test_targets(self):

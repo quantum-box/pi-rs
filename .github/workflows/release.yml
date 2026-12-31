@@ -20,18 +20,14 @@ jobs:
           persist-credentials: false
       - name: Test release tooling
         run: python3 -B -m unittest discover -s scripts
-      - name: Check the proposed release against its base
-        if: startsWith(github.head_ref, 'release/v')
-        env:
-          RELEASE_BRANCH: ${{ github.head_ref }}
-        run: python3 scripts/release.py --check "$RELEASE_BRANCH"
+      - name: Check a release bump included in this PR
+        run: python3 scripts/release.py --check HEAD
 
   tag:
     if: >-
       github.event.action == 'closed' &&
       github.event.pull_request.merged &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'release/v')
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -44,11 +40,18 @@ jobs:
           fetch-depth: 0
       - name: Verify the merged release and push only its tag
         env:
-          RELEASE_BRANCH: ${{ github.event.pull_request.head.ref }}
           MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$MERGE_SHA"
           git merge-base --is-ancestor "$MERGE_SHA" origin/main
-          python3 scripts/release.py --check "$RELEASE_BRANCH"
+          TAG="$(python3 scripts/release.py --check HEAD)"
+          if [ -z "$TAG" ]; then
+            echo "No release version bump in this PR; skipping tag"
+            exit 0
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "Unexpected release tag: $TAG"; exit 1 ;;
+          esac
           # A repeated push is harmless. Never force an existing tag to move.
-          git push origin "${MERGE_SHA}:refs/tags/${RELEASE_BRANCH#release/}"
+          git push origin "${MERGE_SHA}:refs/tags/${TAG}"
