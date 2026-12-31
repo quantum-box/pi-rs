@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Added the `collapsedLines` setting to choose how many lines other collapsed tool output shows (default 5, clamped to 0-100). Collapsed hints use the configured `app.tools.expand` binding, and custom result renderers are capped while collapsed.
+
 ## [0.1.2] - 2026-12-30
 
 - Moved phone access out of pi-rs into an extension with its own repository, [pi-rs-tachyon](https://github.com/quantum-box/pi-rs-tachyon). `pi remote` is now `pi-remote`, and `--no-remote` and the `remote` setting are gone. Paired phones stay paired.

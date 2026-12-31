@@ -543,6 +543,9 @@ pub struct TranscriptOptions<'a> {
     pub hidden_thinking_label: Option<&'a str>,
     pub expand_key: Option<crossterm::event::KeyEvent>,
     pub edit_preview_height: Option<usize>,
+    /// Source lines of fallback tool output shown while collapsed.
+    /// `None` selects the default of 5.
+    pub collapsed_lines: Option<usize>,
 }
 
 impl Entry {
@@ -1159,7 +1162,35 @@ impl Entry {
                     lines.push(Line::default());
                 }
                 if let Some(result) = custom_result {
-                    lines.extend(extension_rows(result, theme, inner));
+                    // Custom renderers receive `expanded`, but the host
+                    // still caps a misbehaving one when collapsed so a
+                    // single tool cannot flood the transcript. The cap
+                    // counts rendered rows and leaves a hint row.
+                    let collapsed_cap = if expand_tools {
+                        usize::MAX
+                    } else {
+                        options.collapsed_lines.unwrap_or(5)
+                    };
+                    let mut result_rows = extension_rows(result, theme, inner);
+                    let total_rows = result_rows.len();
+                    if total_rows > collapsed_cap {
+                        result_rows.truncate(collapsed_cap);
+                        // Drop trailing blank rows (rendering padding) so
+                        // the hint sits directly under the visible content.
+                        while result_rows
+                            .last()
+                            .is_some_and(|line| line.spans.iter().all(|span| span.text.trim().is_empty()))
+                        {
+                            result_rows.pop();
+                        }
+                        let hidden = total_rows - result_rows.len();
+                        result_rows.push(Line::themed(
+                            &format!("… {} more lines ({})", hidden, expand_hint(options.expand_key)),
+                            theme,
+                            "dim",
+                        ));
+                    }
+                    lines.extend(result_rows);
                     if let Some((protocol, limit)) = options.inline_images {
                         for part in parts {
                             if let ToolPart::Image(image) = part
@@ -1204,7 +1235,9 @@ impl Entry {
                         match name.as_str() {
                             "grep" => 15,
                             "find" | "ls" => 20,
-                            _ => 10,
+                            // A failed read keeps upstream's 10-line preview.
+                            "read" => 10,
+                            _ => options.collapsed_lines.unwrap_or(5),
                         }
                     };
                     // Shell previews keep the last screen rows, so a long wrapped line
@@ -1241,7 +1274,10 @@ impl Entry {
                         rows.drain(..hidden);
                         let kind = if user_shell { "more" } else { "earlier" };
                         let hint = (hidden > 0).then(|| {
-                            let text = format!("… {hidden} {kind} lines (ctrl+o to expand)");
+                            let text = format!(
+                                "… {hidden} {kind} lines ({})",
+                                expand_hint(options.expand_key)
+                            );
                             Line::themed(&text, theme, "dim")
                         });
                         if user_shell {
@@ -1296,8 +1332,9 @@ impl Entry {
                     {
                         lines.push(Line::themed(
                             &format!(
-                                "… {} more lines (ctrl+o to expand)",
-                                output_lines.len() - limit
+                                "… {} more lines ({})",
+                                output_lines.len() - limit,
+                                expand_hint(options.expand_key)
                             ),
                             theme,
                             "dim",
@@ -1342,6 +1379,15 @@ impl Entry {
         }
         lines
     }
+}
+
+/// Hint appended to collapsed tool output. Uses the configured
+/// `app.tools.expand` binding when known, else the default.
+fn expand_hint(expand_key: Option<crossterm::event::KeyEvent>) -> String {
+    let key = expand_key
+        .map(|key| super::keys::binding_hint(Some(key)))
+        .unwrap_or_else(|| "ctrl+o".to_string());
+    format!("{key} to expand")
 }
 
 fn compact_edit_heading([tool, path]: &mut [Span; 2], width: usize) {
@@ -8295,11 +8341,116 @@ mod tests {
         assert!(!user.contains("row-10") && user.contains("row-11"));
         assert!(user.find("row-30") < user.find("… 10 more lines"));
 
-        for (name, shown) in [("grep", 15), ("find", 20), ("ls", 20), ("other", 10)] {
+        for (name, shown) in [("grep", 15), ("find", 20), ("ls", 20), ("other", 5)] {
             let text = render(name, &numbered, false, vec![], false);
             assert!(text.contains(&format!("row-{shown:02}")), "{name}");
             assert!(!text.contains(&format!("row-{:02}", shown + 1)), "{name}");
         }
+    }
+
+    #[test]
+    fn collapsed_fallback_uses_configured_line_limit_and_expand_key() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let theme = Theme::system();
+        let entry = Entry::Tool {
+            id: "t".into(),
+            call_id: None,
+            name: "other".into(),
+            arguments: "{}".into(),
+            output: (0..8).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n"),
+            failed: false,
+            finished: true,
+            numbered_diff: None,
+            render_records: None,
+            render_call_id: None,
+            rendered: None,
+            parts: Vec::new(),
+        };
+        let collapsed = entry.render(
+            &theme,
+            40,
+            false,
+            false,
+            TranscriptOptions {
+                collapsed_lines: Some(3),
+                expand_key: Some(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+                ..Default::default()
+            },
+        );
+        let text = |lines: &[Line]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect::<String>())
+                .collect()
+        };
+        let collapsed_text = text(&collapsed);
+        assert!(collapsed_text.iter().any(|line| line.contains("line 0")), "{collapsed_text:?}");
+        assert!(collapsed_text.iter().any(|line| line.contains("line 2")), "{collapsed_text:?}");
+        assert!(!collapsed_text.iter().any(|line| line.contains("line 3")), "{collapsed_text:?}");
+        assert!(
+            collapsed_text.iter().any(|line| line.contains("5 more lines (Ctrl+G to expand)")),
+            "{collapsed_text:?}"
+        );
+        let expanded = entry.render(
+            &theme,
+            40,
+            true,
+            false,
+            TranscriptOptions { collapsed_lines: Some(3), ..Default::default() },
+        );
+        assert!(text(&expanded).iter().any(|line| line.contains("line 7")));
+    }
+
+    #[test]
+    fn collapsed_custom_result_is_host_capped() {
+        let theme = Theme::system();
+        let rows = |n: usize| pi_rs::RenderedExtensionRows {
+            lines: (0..n)
+                .map(|i| {
+                    vec![pi_rs::UiComponentSpan { text: format!("row {i}"), ..Default::default() }]
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let entry = Entry::Tool {
+            id: "t".into(),
+            call_id: None,
+            name: "search".into(),
+            arguments: "{}".into(),
+            output: "".into(),
+            failed: false,
+            finished: true,
+            numbered_diff: None,
+            render_records: None,
+            render_call_id: None,
+            rendered: Some(std::sync::Arc::new(pi_rs::RenderedTool {
+                result: Some(rows(9)),
+                ..Default::default()
+            })),
+            parts: Vec::new(),
+        };
+        let collapsed = entry.render(
+            &theme,
+            40,
+            false,
+            false,
+            TranscriptOptions { collapsed_lines: Some(3), ..Default::default() },
+        );
+        let text = collapsed
+            .iter()
+            .map(|line| line.spans.iter().map(|span| span.text.as_str()).collect::<String>())
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.contains("row 2")), "{text:?}");
+        assert!(!text.iter().any(|line| line.contains("row 3")), "{text:?}");
+        assert!(text.iter().any(|line| line.contains("more lines")), "{text:?}");
+        let expanded = entry.render(
+            &theme,
+            40,
+            true,
+            false,
+            TranscriptOptions { collapsed_lines: Some(3), ..Default::default() },
+        );
+        assert!(expanded.iter().any(|line| line.spans.iter().any(|span| span.text.contains("row 8"))));
     }
 
     #[test]

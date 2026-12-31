@@ -2349,6 +2349,7 @@ fn setting_description(selection: &Selection) -> Option<&'static str> {
             "Warn when Anthropic subscription auth may use paid extra usage."
         }
         "expandTools" => "Expand or collapse tool output in the transcript.",
+        "collapsedLines" => "Lines of tool output shown while collapsed (Ctrl+O expands).",
         "hideThinkingBlock" => "Hide thinking blocks in assistant responses.",
         "notices" => "Enable or disable individual transcript notices.",
         "notices.cacheMisses" => {

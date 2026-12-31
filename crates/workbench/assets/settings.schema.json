@@ -78,6 +78,12 @@
     "expandTools": {
       "type": "boolean"
     },
+    "collapsedLines": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Lines of fallback tool output shown while collapsed."
+    },
     "hideThinkingBlock": {
       "type": "boolean"
     },
