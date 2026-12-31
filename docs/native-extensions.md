@@ -852,6 +852,24 @@ source `extension`. Print, JSON and RPC mode start no session services.
 Hooks of an executable find the file of the calling session in `PI_SESSION_FILE`
 (`SESSION_FILE_ENV`), the counterpart of `ctx.sessionManager.getSessionFile()`.
 
+## Watch a command in the background
+
+The `monitor` example ports Claude Code's `Monitor` tool behavior. Build and
+load it in the interactive terminal:
+
+```sh
+cargo build --locked -p pi-rs-extensions --example monitor
+pi --extension ./target/debug/examples/monitor
+```
+
+The `monitor` tool accepts `action=start` (default) with `command`,
+`description`, and `timeout_ms`, `action=stop` with `id`, or `action=list`.
+The session service starts the shell command, batches its stdout/stderr lines
+and sends them to the running session as extension user messages. A watch ends
+when the command exits, at its deadline (default 5 minutes, at most 30
+minutes), or when stopped; at most 16 watches run at once. This depends on the
+terminal session service, so print, JSON and RPC modes do not run monitors.
+
 ## Vote on project trust at terminal startup
 
 On macOS, a user can admit a specific executable to answer a terminal's
