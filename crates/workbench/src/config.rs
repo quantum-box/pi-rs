@@ -670,6 +670,15 @@ impl Settings {
             .map_or(0, |padding| padding.clamp(0.0, 3.0) as usize)
     }
 
+    /// Lines of fallback tool output shown while collapsed. Defaults to 5
+    /// (upstream pi's shell preview); upstream caps other built-in tools
+    /// at 10-20 lines, so pi-rs keeps the fallback deliberately smaller.
+    pub fn collapsed_lines(&self) -> usize {
+        self.value["collapsedLines"]
+            .as_f64()
+            .map_or(5, |value| value.clamp(0.0, 100.0) as usize)
+    }
+
     pub fn output_padding(&self) -> usize {
         usize::from(self.value["outputPad"].as_f64() != Some(0.0))
     }

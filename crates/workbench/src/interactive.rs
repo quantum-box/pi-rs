@@ -6759,6 +6759,7 @@ render_call_id: None,
             inline_images: self.inline_image_options(args),
             padding: args.settings.output_padding(),
             expand_key: self.expand_key,
+            collapsed_lines: Some(args.settings.collapsed_lines()),
             edit_preview_height: None,
             mermaid: match (args.settings.mermaid_mode(), streaming) {
                 ("off", _) | ("final", true) => Mermaid::Off,
@@ -14253,6 +14254,13 @@ fn settings_items(args: &Cli, view: &View, worker: Option<&Worker>) -> Vec<Item>
         },
         Item {
             label: format!(
+                "Collapsed tool lines · {}",
+                args.settings.collapsed_lines()
+            ),
+            selection: Selection::EditSetting("collapsedLines".into()),
+        },
+        Item {
+            label: format!(
                 "Save default model · {}/{}",
                 args.provider.id(),
                 args.recorded_model()
@@ -14572,6 +14580,7 @@ fn select(
                 "externalEditor" | "shellPath" | "shellCommandPrefix" | "httpProxy" => json!(""),
                 "defaultProjectTrust" => json!("ask"),
                 "defaultTools" => json!(["read", "bash", "edit", "write"]),
+                "collapsedLines" => json!(args.settings.collapsed_lines()),
                 "modelThinkingLevels" => json!({}),
                 "steeringMode" | "followUpMode" => json!("one-at-a-time"),
                 "codemode" => json!({"mode":"on", "inlineBudget":3000}),

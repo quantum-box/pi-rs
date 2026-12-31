@@ -8,6 +8,12 @@
   fix, first check how the upstream implementation or documentation does it and
   behaves instead of assuming how it works. For TUI changes, compare the actual
   message rendering and theme behavior as well.
+- When asked how upstream pi behaves (e.g. "how does upstream pi do X?"),
+  proactively check the upstream implementation or documentation first instead
+  of answering from memory or assumption. Fetch the current upstream source
+  (e.g. via `gh api` / raw GitHub) or docs, cite the files checked, and say
+  explicitly if upstream has no corresponding feature. Do not guess upstream
+  behavior.
 - Record in the pull request description which upstream files or behavior were
   checked. If upstream has no corresponding feature, say so.
 - Preserve intentional pi-rs extensions and documented differences. When
