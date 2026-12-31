@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 - HTTPS connections made by the `pi` command now offer the post-quantum hybrid key exchange X25519MLKEM768 first. Servers without it use the classical groups as before.
+- Interactive startup now resolves the configured model scope from locally known catalogs and refreshes live provider catalogs in the background after the terminal is ready, cutting startup latency.
 
 ## [0.1.3] - 2026-12-31
 
