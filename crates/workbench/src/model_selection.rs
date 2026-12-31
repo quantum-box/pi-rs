@@ -811,6 +811,7 @@ async fn catalog_with_client(
         || super::builtin_chat::find(provider.id())
             .is_some_and(|builtin| builtin.is_default_endpoint(args.endpoint_for(&provider)));
     let mut advertised_models = None;
+    let timing = super::startup_timing_start();
     let llama_chat = super::operation_models::llama_chat_models(
         args,
         &provider,
@@ -819,6 +820,7 @@ async fn catalog_with_client(
         llama_cache,
     )
     .await;
+    super::startup_timing_elapsed(&format!("catalog_llama_{}", provider.id()), timing);
     if let Some(discovered) = &llama_chat {
         let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
         models.extend(
@@ -833,7 +835,10 @@ async fn catalog_with_client(
         && allow_live
         && ((probe && !bundled) || provider == Provider::Radius)
     {
-        match client.models(args.model_profiles.azure_api_version()).await {
+        let timing = super::startup_timing_start();
+        let discovered = client.models(args.model_profiles.azure_api_version()).await;
+        super::startup_timing_elapsed(&format!("catalog_models_{}", provider.id()), timing);
+        match discovered {
             Ok(discovered) => {
                 let mut seen: std::collections::BTreeSet<_> = models.iter().cloned().collect();
                 models.extend(
@@ -923,6 +928,7 @@ pub(super) async fn listing_catalogs(
 }
 
 async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> Result<Vec<Catalog>> {
+    let timing = super::startup_timing_start();
     let providers = std::iter::once(args.provider.clone()).chain(
         args.model_profiles
             .providers()
@@ -939,6 +945,7 @@ async fn query_catalogs(args: &Cli, automatic: bool, lookup: CatalogLookup) -> R
         .then_some(catalog_with_lookup(args, provider, probe, lookup))
     }))
     .await;
+    super::startup_timing_elapsed("query_catalogs", timing);
     let mut catalogs = Vec::new();
     let mut first_error = None;
     for entry in discovered {

@@ -7535,6 +7535,15 @@ A fixture verified the update flag, cached Git resource loading and skipped
 uncached installations with a sentinel Git executable. It also verified RPC
 startup without a remote catalog and model listing against local Ollama.
 
+Interactive startup with a configured model scope resolves its initial model
+scope from locally known catalogs and refreshes live provider catalogs in the
+background after the terminal is ready, matching upstream
+[interactive mode](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/modes/interactive/interactive-mode.ts)
+and its
+[model catalog refresh](https://github.com/earendil-works/pi/blob/9a8fec8ade29e12c7c2fb6c0ed0e383a33f20596/packages/coding-agent/src/modes/interactive/model-catalog-refresh.ts).
+When local catalogs cannot resolve the scope, or the route needs a relay
+catalog, startup keeps the synchronous live lookup.
+
 The tree's copy binding copies the full selected text and keeps the tree open.
 Shell entries copy their command, and structured tool results copy their text
 blocks. Selecting the current head is a no-op. A PTY fixture exercised full

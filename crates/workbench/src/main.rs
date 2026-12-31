@@ -3,6 +3,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub(crate) fn startup_timing_start() -> Option<std::time::Instant> {
+    std::env::var("PI_TIMING")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|_| std::time::Instant::now())
+}
+
+pub(crate) fn startup_timing_elapsed(label: &str, start: Option<std::time::Instant>) {
+    if let Some(start) = start {
+        eprintln!("startup: {label}={:.1}ms", start.elapsed().as_millis());
+    }
+}
+
 use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{FromArgMatches, Parser, Subcommand, ValueEnum};
 use pi_rs::{
@@ -122,6 +135,8 @@ struct Cli {
     selection_proxy_fingerprint: Option<String>,
     #[arg(skip)]
     selection_discovery_retry: SelectionDiscovery,
+    #[arg(skip)]
+    deferred_catalog_refresh: bool,
     #[arg(skip)]
     discovered_models: Vec<(String, String)>,
     #[arg(skip)]
@@ -4294,6 +4309,51 @@ impl Drop for RpcCancellation {
     }
 }
 
+/// Use the locally known model catalogs for interactive startup and refresh live
+/// provider catalogs in the background after the terminal is ready, matching
+/// upstream pi's post-TUI catalog refresh. Returns `None` when local data is
+/// insufficient and the synchronous live lookup must be kept.
+fn deferred_startup_catalogs(
+    args: &Cli,
+    interactive_terminal: bool,
+    degraded: bool,
+    retired_default: bool,
+    qwen_default_needs_catalog: bool,
+    patterns: &[String],
+) -> Option<Vec<model_selection::Catalog>> {
+    if !interactive_terminal
+        || !matches!(args.command, None | Some(Command::Interactive))
+        || degraded
+        || retired_default
+        || qwen_default_needs_catalog
+        || model_selection::keeps_relay_catalog(args, &args.provider)
+        || args
+            .model_profiles
+            .providers()
+            .any(|provider| model_selection::keeps_relay_catalog(args, &provider))
+    {
+        return None;
+    }
+    let catalogs = model_selection::cached_catalogs(args);
+    let (_, warnings) =
+        model_selection::scoped_choices(patterns.iter().map(String::as_str), &catalogs);
+    if !warnings.is_empty() {
+        return None;
+    }
+    if !args.model.is_empty() && !args.model_is_literal {
+        let named = model_selection::unqualified(&args.model, args.provider.id());
+        let id = model_selection::thinking_suffix(named).map_or(named, |(id, _)| id);
+        let known = catalogs
+            .iter()
+            .find(|catalog| catalog.provider == args.provider)
+            .is_some_and(|catalog| catalog.models.iter().any(|model| model == id));
+        if !known {
+            return None;
+        }
+    }
+    Some(catalogs)
+}
+
 async fn execute(
     mut args: Cli,
     output_truncated: &mut bool,
@@ -4302,6 +4362,7 @@ async fn execute(
     relay_model_reference: Option<String>,
     saved_relay_default: Option<String>,
 ) -> Result<()> {
+    let timing = startup_timing_start();
     let pi_style_invocation = args.command.is_none();
     if let Some(search) = &args.list_models {
         return model_listing::list(&args, search).await;
@@ -4323,6 +4384,7 @@ async fn execute(
         && std::io::stdout().is_terminal();
     let mut openrouter_startup_checked =
         openrouter_catalog::refresh_startup_catalog(&mut args, interactive_terminal).await;
+    startup_timing_elapsed("execute-openrouter", timing);
     let degraded = args.model_profiles.warning().is_some();
     let can_select_automatically = starts_model_session
         && !args.connection_explicit
@@ -4396,6 +4458,16 @@ async fn execute(
                 result = model_selection::catalogs(&args, true) => result?,
                 _ = args.command_cancel.cancelled() => return Err(Error::Cancelled),
             }
+        } else if let Some(catalogs) = deferred_startup_catalogs(
+            &args,
+            interactive_terminal,
+            degraded,
+            retired_default,
+            qwen_default_needs_catalog,
+            &patterns,
+        ) {
+            args.deferred_catalog_refresh = true;
+            catalogs
         } else {
             model_selection::catalogs(&args, true).await?
         }
@@ -4426,6 +4498,7 @@ async fn execute(
     } else {
         Vec::new()
     };
+    startup_timing_elapsed("execute-catalogs", timing);
     args.llama_chat_catalog = catalogs
         .iter()
         .find_map(|catalog| catalog.llama_chat.clone());
