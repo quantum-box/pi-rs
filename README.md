@@ -31,7 +31,7 @@ pi --version
 Development builds show the first 12 digits of the Git commit, for example
 `pi-rs 0.1.1+dev.5836e04233f8`. Builds from the matching `vX.Y.Z` tag show
 only the package version. See [Releasing pi-rs](docs/releasing.md) for how
-the release PR and tag are created.
+the version bump is included in a change PR and tagged after it merges.
 
 If your shell cannot find `pi`, add Cargo's bin directory to your `PATH`.
 The default is `~/.cargo/bin` on macOS and Linux and

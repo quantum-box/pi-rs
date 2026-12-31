@@ -7265,7 +7265,9 @@ The [release procedure](releasing.md) follows upstream
 [release.mjs](https://github.com/earendil-works/pi/blob/main/scripts/release.mjs)
 and [sync-versions.js](https://github.com/earendil-works/pi/blob/main/scripts/sync-versions.js)
 for version selection, coordinated dependency updates and changelog rotation.
-pi-rs uses a release PR for protected `main` and tags the merged commit.
+pi-rs includes the release commit in the change pull request and tags the
+merged commit after verifying its release files, so protected `main` needs no
+separate release pull request.
 
 Multi-character aliases are recognized at option positions before native
 argument parsing. At the top level, built-in and extension flags can follow or

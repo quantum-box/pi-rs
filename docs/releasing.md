@@ -1,8 +1,8 @@
 # Releasing pi-rs
 
-A maintainer starts a release with one command. The script prepares a pull
-request. When it merges into `main`, the Release workflow verifies the merged
-commit and pushes a lightweight Git tag named `vX.Y.Z`.
+A release is prepared on the branch of the pull request that contains the
+change. When that pull request merges into `main`, the Release workflow
+verifies the version bump and pushes a lightweight Git tag named `vX.Y.Z`.
 
 ## Preview
 
@@ -13,39 +13,36 @@ python3 scripts/release.py patch --dry-run
 ```
 
 Use `patch`, `minor`, `major` or a higher numeric version such as `1.0.0`.
-The preview reads committed files at `HEAD`, prints the target branch and
+The preview reads committed files at `HEAD`, prints the target version and
 affected paths, and makes no changes or network requests. Commit the release
 notes under `## [Unreleased]` in `CHANGELOG.md` before preparing a release.
 
-## Open the release PR
+## Prepare the release in the change PR
 
-Start from a clean `main` at the current `origin/main`. Use a checkout with
-push access to the project, a configured Git identity, Rust 1.89+ and
-[GitHub CLI](https://cli.github.com/) authenticated for the same repository.
+Start from a clean checkout of the implementation branch (not `main`) with
+push access to the project, a configured Git identity and Rust 1.89+.
 
 ```sh
 python3 scripts/release.py patch
 ```
 
-The script checks for an existing release branch or tag. In a temporary Git
-worktree it updates the root package and crates, their versioned local
+The script updates the root package and crates, their versioned local
 dependencies, and the corresponding local entries in Cargo lockfiles,
 including fixture lockfiles. It moves the pending notes under a heading
 dated in UTC and leaves an empty `[Unreleased]` section. It runs
-`cargo metadata --locked` for the affected lockfiles before pushing a single
-commit to `release/vX.Y.Z` and opening a PR. Your local branch stays in place.
-
-If GitHub CLI fails after the push, verify the remote branch and open the
-PR with `gh pr create --base main --head release/vX.Y.Z --fill`, substituting
-the generated version. Keep the branch name and the release diff intact.
+`cargo metadata --locked` for the affected lockfiles before committing the
+release as `Release vX.Y.Z`, pushing that commit to the current branch, and
+fast-forwarding the local branch. The change pull request now contains both
+the implementation and the version bump.
 
 ## Merge and verify
 
 Review the version and release notes, wait for the checks to pass, and
-merge the PR into `main`. The workflow recomputes the release from the
-merged commit's first parent and checks every changed file. It tags the
-exact merged commit even if `main` has moved on. Other PRs, closed unmerged
-PRs and PRs from forks cannot trigger the tag step.
+merge the pull request into `main`. The workflow recomputes the release from
+the merged commit's first parent and checks every release file, while allowing
+the implementation changes in the same pull request. It tags the exact merged
+commit even if `main` has moved on. Other pull requests, closed unmerged pull
+requests and pull requests from forks cannot trigger the tag step.
 
 Check the tag with `git ls-remote --tags origin refs/tags/vX.Y.Z`. Rerunning
 the tag job for the same commit is safe. An existing tag on a different
