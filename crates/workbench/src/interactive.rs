@@ -8797,7 +8797,9 @@ async fn run_terminal(
     }
     let reported_settings = args.settings.diagnostics().to_vec();
     let mut services = super::session_services::SessionServices::new();
+    let timing = super::startup_timing_start();
     args = prepare_initial_session_async(args).await?;
+    super::startup_timing_elapsed("run_terminal-prepare_initial_session", timing);
     if args.trusted && super::program_resume::needs_fresh_approval(&args) {
         args.trusted = false;
         args.trust_pending = true;
@@ -8810,7 +8812,9 @@ async fn run_terminal(
         }
     }
     super::packages::prepare(&args).await?;
+    super::startup_timing_elapsed("run_terminal-packages", timing);
     let initial_resources = super::resources::Resources::load(&args)?;
+    super::startup_timing_elapsed("run_terminal-resources", timing);
     args.theme_paths = initial_resources.themes.clone();
     #[cfg(any(unix, windows))]
     let _pending_colors = crate::ui::theme::PendingTerminalColors::new();
@@ -8875,6 +8879,7 @@ async fn run_terminal(
         #[cfg(any(unix, windows))]
         follows_terminal_appearance(args.theme_setting()),
     )?);
+    super::startup_timing_elapsed("run_terminal-terminal_enter", timing);
     let mut input = crate::ui::input::Reader::new()?;
     let terminal_signal = std::sync::Arc::new(tokio::sync::Notify::new());
     install_terminal_signal(terminal_signal.clone())?;
@@ -8886,6 +8891,10 @@ async fn run_terminal(
     let mut auth_reload: Option<AuthReload> = None;
     if !openrouter_startup_checked && openrouter_catalog::can_refresh_at_startup(&args) {
         view.start_openrouter_refresh(&args, OpenRouterRefreshSource::Background);
+    }
+    if args.deferred_catalog_refresh {
+        args.deferred_catalog_refresh = false;
+        start_model_discovery(&args, &mut view, ModelListIntent::Refresh);
     }
     let mut startup_extensions: Option<Vec<PathBuf>> = None;
     let mut packages_trusted = args.trusted;
@@ -29552,5 +29561,54 @@ exit {exit}
         view.append("new");
         assert_eq!(view.lines.len(), 4000);
         assert_eq!(view.regular.committed, 3999);
+    }
+}
+
+#[cfg(test)]
+mod deferred_startup_catalogs_tests {
+    use super::*;
+    use clap::Parser;
+
+    const PATTERN: &str = "amazon-bedrock/anthropic.claude-fable-5";
+
+    fn scoped_args(pattern: &str) -> Cli {
+        let mut args = Cli::parse_from(["pi", "--models", pattern]);
+        args.model = "qwen2.5:7b".into();
+        args.model_is_literal = true;
+        args
+    }
+
+    #[test]
+    fn interactive_scoped_startup_uses_local_catalogs() {
+        let args = scoped_args(PATTERN);
+        let patterns = vec![PATTERN.to_owned()];
+        let catalogs =
+            super::super::deferred_startup_catalogs(&args, true, false, false, false, &patterns)
+                .expect("local catalogs should satisfy the scope");
+        assert!(
+            catalogs
+                .iter()
+                .any(|catalog| catalog.provider.id() == "amazon-bedrock")
+        );
+    }
+
+    #[test]
+    fn non_interactive_startup_keeps_synchronous_catalogs() {
+        let args = scoped_args(PATTERN);
+        let patterns = vec![PATTERN.to_owned()];
+        assert!(
+            super::super::deferred_startup_catalogs(&args, false, false, false, false, &patterns)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn unresolved_scope_keeps_synchronous_catalogs() {
+        let args = scoped_args("amazon-bedrock/missing-model-not-in-local-catalog");
+        let patterns = vec!["amazon-bedrock/missing-model-not-in-local-catalog".to_owned()];
+        assert!(
+            super::super::deferred_startup_catalogs(&args, true, false, false, false, &patterns)
+                .is_none()
+        );
     }
 }
