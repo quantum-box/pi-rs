@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-31
+
 - Releases are now prepared on the implementation branch and merged in the same pull request; the merged pull request is verified and tagged automatically.
 - Added the `collapsedLines` setting to choose how many lines other collapsed tool output shows (default 5, clamped to 0-100). Collapsed hints use the configured `app.tools.expand` binding, and custom result renderers are capped while collapsed.
 
