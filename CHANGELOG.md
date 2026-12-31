@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- HTTPS connections made by the `pi` command now offer the post-quantum hybrid key exchange X25519MLKEM768 first. Servers without it use the classical groups as before.
+
 ## [0.1.3] - 2026-12-31
 
 - Releases are now prepared on the implementation branch and merged in the same pull request; the merged pull request is verified and tagged automatically.
