@@ -46,6 +46,7 @@ pub use crate::mcp_provider_auth::TokenResolver;
 use crate::mcp_resource_compat::ResourceCompatibility;
 use crate::process_cleanup::{Children, Process};
 
+pub mod apps;
 mod server_summary;
 
 /// Validate the URL before storing or connecting to a streamable HTTP server.
@@ -293,6 +294,12 @@ impl rmcp::ClientHandler for NativeClient {
             )]
             .into(),
         );
+        if apps::shown() {
+            info.capabilities
+                .extensions
+                .get_or_insert_default()
+                .insert(apps::EXTENSION_ID.to_owned(), apps::client_settings());
+        }
         info
     }
 
@@ -1384,7 +1391,7 @@ impl McpExtension {
         let mut demoted_direct_tools = BTreeSet::new();
         let mut has_deferred = false;
         for definition in &catalog.definitions {
-            if !tool_enabled(&config, &definition.name) {
+            if !tool_enabled(&config, &definition.name) || !apps::is_for_model(definition) {
                 continue;
             }
             let name = &names[definition.name.as_ref()];
@@ -1425,6 +1432,9 @@ impl McpExtension {
                 ))),
                 model_declarable,
                 resource: false,
+                app: apps::shown()
+                    .then(|| apps::resource_uri(definition))
+                    .flatten(),
             }));
         }
         if catalog.has_resources {
@@ -1496,6 +1506,7 @@ impl McpExtension {
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
+                    app: None,
                 }));
             }
         }
@@ -1548,6 +1559,7 @@ impl McpExtension {
                     script_output_schema: None,
                     model_declarable: true,
                     resource: true,
+                    app: None,
                 }));
             }
         }
@@ -1739,6 +1751,8 @@ struct McpTool {
     script_output_schema: Option<Arc<Value>>,
     model_declarable: bool,
     resource: bool,
+    /// The page that shows the tool's results, where pages are shown.
+    app: Option<String>,
 }
 enum PreparedPage {
     Inline(Value),
@@ -2233,6 +2247,22 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 }
 
 impl McpTool {
+    /// What the model reads of a completed call, and what a page gets.
+    fn completed(&self, data: Value) -> Outcome {
+        let (server, tool) = (&self.connection.name, &self.remote_name);
+        let Some(uri) = &self.app else {
+            return mcp_tool_outcome(data, server, tool);
+        };
+        let meta = data.get("_meta").cloned();
+        apps::named(
+            mcp_tool_outcome(data, server, tool),
+            server,
+            tool,
+            uri,
+            meta,
+        )
+    }
+
     fn unshortened_search_name(&self) -> Option<&str> {
         let name = self
             .exclusions
@@ -2340,9 +2370,7 @@ impl McpTool {
             }
         };
         match result {
-            Ok(CallResult::Data(data)) if !self.resource => {
-                mcp_tool_outcome(data, &self.connection.name, &self.remote_name)
-            }
+            Ok(CallResult::Data(data)) if !self.resource => self.completed(data),
             Ok(CallResult::Data(data)) if data["isError"] == true => {
                 Outcome::Failed(data.to_string())
             }
@@ -2928,11 +2956,7 @@ impl Tool for McpTool {
             };
             match response.task.payload {
                 rmcp::model::TaskPayload::Completed { result } => {
-                    return Some(mcp_tool_outcome(
-                        Value::Object(result),
-                        &self.connection.name,
-                        &self.remote_name,
-                    ));
+                    return Some(self.completed(Value::Object(result)));
                 }
                 rmcp::model::TaskPayload::Failed { error } => {
                     return Some(Outcome::Failed(Value::Object(error).to_string()));
@@ -4252,6 +4276,7 @@ for line in sys.stdin:
             script_output_schema: None,
             model_declarable: true,
             resource: false,
+            app: None,
         };
         let host = Arc::new(ProgressHost::default());
         let result = tool
@@ -4903,6 +4928,7 @@ for line in sys.stdin:
             script_output_schema: None,
             model_declarable: true,
             resource: false,
+            app: None,
         };
         let cancellation = pi_rs::CancellationToken::new();
         let context = ToolContext {

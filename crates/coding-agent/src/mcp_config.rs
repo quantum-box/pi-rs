@@ -78,6 +78,9 @@ pub enum McpCommand {
         #[arg(short = 'l', long)]
         local: bool,
     },
+    /// Answer an MCP App's page: one JSON request on stdin, one JSON answer on stdout.
+    #[command(hide = true)]
+    App { name: String },
 }
 
 #[derive(Clone, clap::Args)]
@@ -2226,10 +2229,35 @@ async fn select_inspection(
     }
 }
 
+/// The server is the one the folder configures now, under the same trust.
+async fn answer_app(args: &Cli, name: &str) -> Result<()> {
+    use std::io::{Read, Write};
+
+    const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+    let mut request = String::new();
+    std::io::stdin()
+        .take(MAX_REQUEST_BYTES)
+        .read_to_string(&mut request)?;
+    let request = serde_json::from_str(&request)?;
+    let config = configurations(args)?
+        .remove(name)
+        .and_then(|value| report_server_config(&value))
+        .filter(|config| config.enabled != Some(false))
+        .ok_or_else(|| Error::Config(format!("MCP server {name} is not configured here")))?;
+    let server = connect(args, name, &config, &args.command_cancel).await?;
+    let answer = server.answer_app(request).await;
+    server.close().await;
+    writeln!(std::io::stdout(), "{}", answer?)?;
+    Ok(())
+}
+
 pub async fn command(args: &Cli, command: McpCommand) -> Result<()> {
     match command {
         McpCommand::List { json: true } => {
             return list_json(args).await;
+        }
+        McpCommand::App { name } => {
+            return answer_app(args, &name).await;
         }
         McpCommand::List { json: false } => {
             let discovery = discover(args, true, false, None, &BTreeSet::new()).await?;
