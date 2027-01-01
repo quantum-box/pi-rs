@@ -440,15 +440,13 @@ fn agy_extension_runs_tool_and_slash_command() {
     let (results, received) = channel();
     let endpoint = model(results);
     let mut command = pi(&root, &endpoint);
-    command
-        .env("PI_AGY_BIN", &fake_agy)
-        .args([
-            "--extension",
-            "agy",
-            "--terminal-managed-worker",
-            "--stdin-control",
-            "serve",
-        ]);
+    command.env("PI_AGY_BIN", &fake_agy).args([
+        "--extension",
+        "agy",
+        "--terminal-managed-worker",
+        "--stdin-control",
+        "serve",
+    ]);
     let mut worker = Worker::spawn(&mut command);
 
     let requests = worker.turn("/agy status", "");
@@ -462,7 +460,10 @@ fn agy_extension_runs_tool_and_slash_command() {
     worker.turn("use agy", "");
     let result = received.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(result.contains("agy reply"), "{result}");
-    assert!(result.contains("[agy conversation_id: conv-agy-1]"), "{result}");
+    assert!(
+        result.contains("[agy conversation_id: conv-agy-1]"),
+        "{result}"
+    );
 }
 
 #[test]

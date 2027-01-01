@@ -315,7 +315,9 @@ impl AgyTool {
 
     async fn run_status(&self, cancellation: CancellationToken) -> Result<String, String> {
         let args = vec!["login".into(), "--status".into()];
-        let run = self.exec(args, self.workspace.clone(), cancellation).await?;
+        let run = self
+            .exec(args, self.workspace.clone(), cancellation)
+            .await?;
         let text = clean_cli_text(if !run.stdout.trim().is_empty() {
             &run.stdout
         } else {
@@ -336,7 +338,9 @@ impl AgyTool {
 
     async fn run_models(&self, cancellation: CancellationToken) -> Result<String, String> {
         let args = vec!["models".into()];
-        let run = self.exec(args, self.workspace.clone(), cancellation).await?;
+        let run = self
+            .exec(args, self.workspace.clone(), cancellation)
+            .await?;
         if run.code != 0 {
             return Err(format_process_error(&run.stdout, &run.stderr, run.code));
         }
