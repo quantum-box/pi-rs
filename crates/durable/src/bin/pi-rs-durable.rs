@@ -9,6 +9,12 @@ use std::{
 };
 
 use clap::{Parser, ValueEnum};
+use pi_rs_coding_agent::mcp::{McpExtension, ServerConfig};
+use pi_rs_coding_agent::model_bridge::{BridgeModel, Info, Request};
+use pi_rs_coding_agent::model_factory::{ModelClientFactory, NativeModelApi};
+use pi_rs_coding_agent::{
+    coding::create_local_bash_operations, prompt_resources::ContextReadGrants,
+};
 use pi_rs_core::{
     Extension, HostAuthBuilder, HostCredential, HostCredentialKind, Model, ModelRequest,
     ModelStream, ToolSpec,
@@ -23,10 +29,6 @@ use pi_rs_durable::{
     runtime::{Config, Conversation, Options, RegisteredTool, Scheduler, Status},
     worker_activity::WorkerKind,
 };
-use pi_rs_workbench::mcp::{McpExtension, ServerConfig};
-use pi_rs_workbench::model_bridge::{BridgeModel, Info, Request};
-use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
-use pi_rs_workbench::{coding::create_local_bash_operations, prompt_resources::ContextReadGrants};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -390,7 +392,7 @@ async fn app() -> Result<(), Box<dyn std::error::Error>> {
     // With no database named, behave like `pi`: one file per conversation for
     // this directory, with coding tools in it.
     let cwd = std::env::current_dir()?;
-    let directory = conversation_directory(&pi_rs_workbench::agent_dir(), &cwd);
+    let directory = conversation_directory(&pi_rs_coding_agent::agent_dir(), &cwd);
     if args.resume {
         let id = choose_conversation(&directory).await?;
         if args.print_selected_conversation {
@@ -1090,7 +1092,7 @@ fn instructions(args: &Args, base: &Path) -> Result<String, Box<dyn std::error::
         parts.push(text(input)?);
     }
     if !args.no_context_files {
-        let mut directories = vec![pi_rs_workbench::agent_dir()];
+        let mut directories = vec![pi_rs_coding_agent::agent_dir()];
         let mut ancestors: Vec<_> = base.ancestors().map(Path::to_path_buf).collect();
         ancestors.reverse();
         directories.extend(ancestors);

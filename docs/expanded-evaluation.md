@@ -66,7 +66,7 @@ AI が `pi-rs-fixture-tools` を独立crateとして追加し、合成のコー�
 
 ```sh
 npm ci --ignore-scripts --prefix evaluation
-cargo build --locked --release -p pi-rs-workbench --features evaluation-fixtures
+cargo build --locked --release -p pi-rs-coding-agent --features evaluation-fixtures
 node evaluation/compare.mjs
 node evaluation/extension-cycle.mjs
 ```

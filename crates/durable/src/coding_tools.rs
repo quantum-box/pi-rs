@@ -6,8 +6,8 @@
 
 use std::{path::Path, sync::Arc};
 
+use pi_rs_coding_agent::coding::{BashOperations, CodingTools};
 use pi_rs_core::Extension;
-use pi_rs_workbench::coding::{BashOperations, CodingTools};
 
 use crate::{recovery::ReplayPolicy, runtime::RegisteredTool};
 

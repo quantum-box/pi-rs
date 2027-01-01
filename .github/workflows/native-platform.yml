@@ -137,7 +137,7 @@ jobs:
           export PI_RS_TEST_DURABLE_BIN="$GITHUB_WORKSPACE/target/debug/pi-rs-durable"
           for name in durable_real_companion_tree_fork_preserves_regular_scrollback \
             durable_real_companion_tree_fork_preserves_image; do
-            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --list |
+            cargo +1.89.0 test --locked -p pi-rs-coding-agent --test terminal -- --list |
               grep -Fx "$name: test"
-            cargo +1.89.0 test --locked -p pi-rs-workbench --test terminal -- --exact "$name"
+            cargo +1.89.0 test --locked -p pi-rs-coding-agent --test terminal -- --exact "$name"
           done

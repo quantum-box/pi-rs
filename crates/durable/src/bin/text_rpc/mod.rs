@@ -1018,7 +1018,7 @@ async fn expand(model: &RoutedModel, request: &Value) -> Result<String, String> 
     let Some(pi) = model.target().pi else {
         return Ok(text.to_owned());
     };
-    let request = pi_rs_workbench::model_bridge::Request::Input {
+    let request = pi_rs_coding_agent::model_bridge::Request::Input {
         parts: vec![text.to_owned()],
     };
     pi.prepare(&request, &[])

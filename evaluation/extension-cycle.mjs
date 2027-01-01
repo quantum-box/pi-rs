@@ -73,7 +73,7 @@ const server = createServer(async (request, response) => {
 });
 await new Promise((done) => server.listen(0, "127.0.0.1", done));
 const endpoint = `http://127.0.0.1:${server.address().port}`;
-const build = (...flags) => exec("cargo", ["build", "--locked", "--release", "-p", "pi-rs-workbench", ...flags], {
+const build = (...flags) => exec("cargo", ["build", "--locked", "--release", "-p", "pi-rs-coding-agent", ...flags], {
   cwd: project, env: { ...process.env, CARGO_TARGET_DIR: target }, timeout: 120_000,
 });
 const cli = (binary, session, args) => exec(binary, [

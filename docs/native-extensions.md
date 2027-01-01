@@ -766,7 +766,7 @@ native protocol. Build it once, then select its executable:
 
 ```sh
 cargo build --locked -p pi-rs-extensions --example project_notes
-cargo run --locked -p pi-rs-workbench --bin pi -- \
+cargo run --locked -p pi-rs-coding-agent --bin pi -- \
   --extension ./target/debug/examples/project_notes
 ```
 
