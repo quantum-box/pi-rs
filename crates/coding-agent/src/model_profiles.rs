@@ -32,7 +32,7 @@ pub(super) struct Profiles {
     llama_router: Option<reqwest::Url>,
     google_ai_ultra_enabled: bool,
     google_ai_ultra_override_ignored: bool,
-    agy_enabled: bool,
+    extension_providers: BTreeMap<String, Arc<dyn pi_rs::ExtensionProvider>>,
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
@@ -619,6 +619,7 @@ impl ModelMetadata {
                 | Adapter::GoogleVertex
                 | Adapter::GoogleInteractions
                 | Adapter::Bedrock
+                | Adapter::Extension
         ) || self.thinking_level_map.is_empty()
         {
             return None;
@@ -745,39 +746,6 @@ static BUILTIN_MODELS: LazyLock<BTreeMap<String, Vec<ConfiguredModel>>> = LazyLo
         "amazon-bedrock".into(),
         serde_json::from_str(include_str!("../assets/bedrock-models.json"))
             .expect("bundled Pi Bedrock models"),
-    );
-    models.insert(
-        super::agy_client::AGY_PROVIDER_ID.into(),
-        super::agy_client::agy_models()
-            .iter()
-            .map(|model| ConfiguredModel {
-                id: model.id.into(),
-                kind: None,
-                base_url: None,
-                api: None,
-                metadata: ModelMetadata {
-                    name: Some(model.name.into()),
-                    context_window: Some(super::agy_client::AGY_CONTEXT_WINDOW),
-                    max_tokens: Some(super::agy_client::AGY_MAX_TOKENS),
-                    reasoning: Some(true),
-                    cost: Some(ChatPrice::default()),
-                    input: Some(vec![Modality::Text]),
-                    thinking_level_map: super::model_thinking_levels::LEVELS
-                        .iter()
-                        .map(|&level| {
-                            (
-                                level.to_owned(),
-                                model
-                                    .thinking_levels
-                                    .contains(&level)
-                                    .then(|| level.to_owned()),
-                            )
-                        })
-                        .collect(),
-                    ..ModelMetadata::default()
-                },
-            })
-            .collect(),
     );
     models.insert(
         AI_ULTRA_PROVIDER_ID.into(),
@@ -1271,10 +1239,6 @@ impl Profiles {
         if profiles.google_ai_ultra_enabled {
             profiles.revision.push_str(":google-ai-ultra");
         }
-        profiles.agy_enabled = super::agy_client::enabled(&env);
-        if profiles.agy_enabled {
-            profiles.revision.push_str(":agy");
-        }
         Ok(profiles)
     }
 
@@ -1668,7 +1632,7 @@ impl Profiles {
             llama_router: None,
             google_ai_ultra_enabled: false,
             google_ai_ultra_override_ignored,
-            agy_enabled: false,
+            extension_providers: BTreeMap::new(),
             azure_api_version: None,
             azure_deployments: BTreeMap::new(),
             operations,
@@ -1731,12 +1695,112 @@ impl Profiles {
         Ok(())
     }
 
+    pub(super) fn with_extension_providers(
+        mut self,
+        providers: Vec<Arc<dyn pi_rs::ExtensionProvider>>,
+    ) -> Self {
+        for provider in providers {
+            if !provider.is_available() {
+                continue;
+            }
+            let key = provider.id().trim().to_ascii_lowercase();
+            if key.is_empty() {
+                continue;
+            }
+            let preferred_default = provider.default_model().map(str::to_owned);
+            let mut raw_models = provider.models();
+            if let Some(default_id) = &preferred_default
+                && let Some(pos) = raw_models
+                    .iter()
+                    .position(|m| m.id.eq_ignore_ascii_case(default_id))
+                && pos > 0
+            {
+                let first = raw_models.remove(pos);
+                raw_models.insert(0, first);
+            }
+            let configured_models: Vec<ConfiguredModel> = raw_models
+                .into_iter()
+                .map(|model| ConfiguredModel {
+                    id: model.id,
+                    kind: None,
+                    base_url: None,
+                    api: None,
+                    metadata: ModelMetadata {
+                        name: Some(model.name),
+                        context_window: Some(model.context_window),
+                        max_tokens: Some(model.max_tokens),
+                        reasoning: Some(model.reasoning),
+                        cost: model.cost.or_else(|| Some(ChatPrice::default())),
+                        input: Some(if model.supports_images {
+                            vec![Modality::Text, Modality::Image]
+                        } else {
+                            vec![Modality::Text]
+                        }),
+                        thinking_level_map: super::model_thinking_levels::LEVELS
+                            .iter()
+                            .map(|&level| {
+                                (
+                                    level.to_owned(),
+                                    model
+                                        .thinking_levels
+                                        .iter()
+                                        .find(|candidate| candidate.eq_ignore_ascii_case(level))
+                                        .cloned(),
+                                )
+                            })
+                            .collect(),
+                        ..ModelMetadata::default()
+                    },
+                })
+                .collect();
+            let custom_provider = Provider::extension(&key);
+            let endpoint = format!("extension://{key}");
+            match self.entries.get_mut(&key) {
+                Some(existing) => {
+                    existing.provider = custom_provider;
+                    if existing.name.is_none() {
+                        existing.name = Some(provider.name().to_owned());
+                    }
+                    if existing.models.is_empty() {
+                        existing.models = configured_models;
+                    }
+                }
+                None => {
+                    let mut provider_endpoints = BTreeSet::new();
+                    provider_endpoints.insert(endpoint.clone());
+                    self.entries.insert(
+                        key.clone(),
+                        Profile {
+                            provider: custom_provider,
+                            name: Some(provider.name().to_owned()),
+                            endpoint,
+                            base_url: None,
+                            configured_cloudflare_base: None,
+                            provider_endpoints,
+                            model_credential_endpoints: None,
+                            api_key: None,
+                            headers: BTreeMap::new(),
+                            auth_header: false,
+                            compat: ModelCompatibility::default(),
+                            models: configured_models,
+                            model_endpoints: BTreeMap::new(),
+                            overrides: BTreeMap::new(),
+                        },
+                    );
+                }
+            }
+            self.extension_providers.insert(key, provider);
+        }
+        self
+    }
+
+    pub fn extension_provider(&self, id: &str) -> Option<&Arc<dyn pi_rs::ExtensionProvider>> {
+        self.extension_providers.get(&id.trim().to_ascii_lowercase())
+    }
+
     pub fn provider(&self, name: &str) -> Option<Provider> {
         if name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID) {
             return self.google_ai_ultra_enabled.then(Provider::google_ai_ultra);
-        }
-        if name.eq_ignore_ascii_case(super::agy_client::AGY_PROVIDER_ID) {
-            return self.agy_enabled.then(Provider::agy);
         }
         self.entries
             .get(&name.to_ascii_lowercase())
@@ -1746,10 +1810,6 @@ impl Profiles {
 
     pub fn google_ai_ultra_enabled(&self) -> bool {
         self.google_ai_ultra_enabled
-    }
-
-    pub fn agy_enabled(&self) -> bool {
-        self.agy_enabled
     }
 
     pub fn check_google_ai_ultra_configuration(&self) -> Result<()> {
@@ -1800,7 +1860,6 @@ impl Profiles {
                 self.provider("openai-chatgpt").expect("ChatGPT provider"),
             ))
             .chain(self.provider(AI_ULTRA_PROVIDER_ID))
-            .chain(self.provider(super::agy_client::AGY_PROVIDER_ID))
             .chain(builtin_chat::PROVIDERS.iter().map(|builtin| {
                 let provider = builtin.provider();
                 self.entries
@@ -2629,7 +2688,7 @@ impl Profiles {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return Vec::new();
         }
-        if provider.is_agy() && !self.agy_enabled {
+        if provider.is_extension() && !self.extension_providers.contains_key(provider.id()) {
             return Vec::new();
         }
         let mut ids: Vec<_> = self
@@ -2650,7 +2709,7 @@ impl Profiles {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return None;
         }
-        if provider.is_agy() && !self.agy_enabled {
+        if provider.is_extension() && !self.extension_providers.contains_key(provider.id()) {
             return None;
         }
         self.entries
@@ -2879,7 +2938,7 @@ fn endpoint_from_base(provider: &Provider, adapter: Adapter, base: &str) -> Resu
         Adapter::ChatCompletions | Adapter::MistralConversations => "/chat/completions",
         Adapter::OpenAiResponses | Adapter::AzureResponses => "/responses",
         Adapter::Anthropic | Adapter::PiMessages => "/messages",
-        Adapter::Bedrock | Adapter::AgyCli => return Ok(url.to_string()),
+        Adapter::Bedrock | Adapter::Extension => return Ok(url.to_string()),
         Adapter::GoogleVertex => {
             let mut segments = base.trim_end_matches('/').rsplit('/');
             let has_version = segments.any(|part| {

@@ -61,20 +61,24 @@ directory. Neither is a sandbox.
 
 ## Antigravity CLI (`agy`)
 
-`agy` is a pi-rs extension (not present in upstream Pi) that invokes the
-unmodified official Google Antigravity CLI (`agy`) binary in print mode
-(`--print --output-format json`). Install `agy` and sign in first:
+`agy` is an opt-in pi-rs extension (not present in upstream Pi) that registers
+both an `agy` model provider (via `Extension::providers()`, mirroring upstream
+Pi's `registerProvider()`) and the `/agy` command + `agy` delegation tool backed
+by the unmodified official Google Antigravity CLI (`agy`) binary. Install `agy`
+and sign in first:
 
 ```sh
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 agy login
-pi --extension agy
+pi --extension agy --provider agy --model gemini-4-neon-high
 ```
 
-In the terminal, use `/agy <prompt>`, `/agy --model gemini-4-neon-high <prompt>`,
-`/agy models`, or `/agy status`. The session model can also invoke the `agy`
-tool directly with `prompt` and optional `model`, `effort`, `mode`,
-`conversation`, `cwd`, and `sandbox` parameters. Set `PI_AGY_BIN` to override
-the executable path when `agy` is not on `PATH` or at `~/.local/bin/agy`.
+When `--extension agy` (or `"agy"` in `settings.json` `extensions`) is active,
+`agy` models appear in `/model` and `pi --list-models=agy`, and tool steps run
+inside `agy` stream live into the TUI as `agy:<tool>` entries. In sessions using
+another model, use `/agy <prompt>`, `/agy --model gemini-4-neon-high <prompt>`,
+`/agy models`, `/agy status`, or let the session model invoke the `agy` tool
+directly. Set `PI_AGY_BIN` to override the executable path when `agy` is not on
+`PATH` or at `~/.local/bin/agy`.
 
 Ported code follows upstream Pi, under the MIT license in `PI-LICENSE`.

@@ -1043,7 +1043,8 @@ impl Entry {
                             .as_ref()
                             .and_then(|value| {
                                 value
-                                    .get("path")
+                                    .get("summary")
+                                    .or_else(|| value.get("path"))
                                     .or_else(|| value.get("command"))
                                     .or_else(|| value.get("pattern"))
                             })

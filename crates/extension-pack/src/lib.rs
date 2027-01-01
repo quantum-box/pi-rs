@@ -4,6 +4,7 @@
 //! None of them is on by default. A host selects one by the same name as the
 //! upstream file, for example `pi --extension permission-gate`.
 mod agy;
+mod agy_provider;
 mod ask;
 mod claude_rules;
 mod confirm_destructive;

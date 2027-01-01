@@ -69,10 +69,6 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
         pi_rs::google::AI_ULTRA_PROVIDER_ID,
         pi_rs::google::AI_ULTRA_DEFAULT_MODEL,
     ),
-    (
-        super::agy_client::AGY_PROVIDER_ID,
-        super::agy_client::AGY_DEFAULT_MODEL,
-    ),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
@@ -647,7 +643,7 @@ async fn catalog_with_lookup(
     probe: bool,
     lookup: CatalogLookup,
 ) -> Result<Catalog> {
-    if provider.is_google_ai_ultra() || provider.is_agy() {
+    if provider.is_google_ai_ultra() || provider.is_extension() {
         return connected_catalog_with_lookup(args, provider, false, lookup).await;
     }
     if args.model_profiles.warning().is_some() {
@@ -696,7 +692,7 @@ async fn connected_catalog_with_lookup(
         provider.check_google_ai_ultra_route(provider.adapter(), args.endpoint_for(&provider))?;
         return Ok(Catalog::static_models(args, provider, models));
     }
-    if provider.is_agy() {
+    if provider.is_extension() {
         return Ok(Catalog::static_models(args, provider, models));
     }
     let mut listing_args;
@@ -785,7 +781,7 @@ async fn catalog_with_client(
                 | Credential::VertexAdc(_)
                 | Credential::BedrockProfile(_)
                 | Credential::BedrockChain
-                | Credential::AgyCli,
+                | Credential::ExtensionProvider,
             ) => false,
             None
             | Some(
@@ -1035,9 +1031,13 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         .is_ok())
                 .then(|| Catalog::static_models(args, provider, models));
             }
-            if provider.is_agy() {
-                return (!models.is_empty() && args.model_profiles.agy_enabled())
-                    .then(|| Catalog::static_models(args, provider, models));
+            if provider.is_extension() {
+                return (!models.is_empty()
+                    && args
+                        .model_profiles
+                        .extension_provider(provider.id())
+                        .is_some())
+                .then(|| Catalog::static_models(args, provider, models));
             }
             if include_workspace_models
                 && provider == Provider::Ollama

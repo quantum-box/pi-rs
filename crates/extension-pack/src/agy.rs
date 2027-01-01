@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_rs_core::{
-    CancellationToken, Extension, ExtensionCommandEffects, ExtensionResult, ExtensionState,
-    Message, Outcome, Tool, ToolContext, ToolHost, ToolSpec,
+    CancellationToken, Extension, ExtensionCommandEffects, ExtensionProvider, ExtensionResult,
+    ExtensionState, Message, Outcome, Tool, ToolContext, ToolHost, ToolSpec,
 };
 use pi_rs_extensions::{ExecOptions, exec_command};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Host;
+use crate::agy_provider::AgyProvider;
 use crate::ask::notify;
 
 /// Override the `agy` executable path (useful for custom installs and tests).
@@ -37,6 +38,7 @@ const USAGE: &str = "Usage:\n\
 
 pub struct Agy {
     tool: Arc<AgyTool>,
+    provider: Arc<AgyProvider>,
 }
 
 impl Agy {
@@ -46,6 +48,7 @@ impl Agy {
                 workspace: host.workspace.clone(),
                 program_override: None,
             }),
+            provider: Arc::new(AgyProvider::new(None)),
         }
     }
 
@@ -54,8 +57,9 @@ impl Agy {
         Self {
             tool: Arc::new(AgyTool {
                 workspace,
-                program_override: Some(program),
+                program_override: Some(program.clone()),
             }),
+            provider: Arc::new(AgyProvider::new(Some(program))),
         }
     }
 }
@@ -68,6 +72,10 @@ impl Extension for Agy {
 
     fn source_is_builtin(&self) -> bool {
         true
+    }
+
+    fn providers(&self) -> Vec<Arc<dyn ExtensionProvider>> {
+        vec![self.provider.clone()]
     }
 
     fn tools(&self) -> Vec<Arc<dyn Tool>> {

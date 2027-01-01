@@ -29,7 +29,6 @@ use uuid::Uuid;
 
 mod acp;
 mod agent_dir_arg;
-mod agy_client;
 mod anthropic_auth;
 mod anthropic_federation;
 mod attachments;
@@ -867,10 +866,11 @@ impl Cli {
                 .flatten()
                 .cloned();
         }
-        if provider.is_agy() {
+        if provider.is_extension() {
             return profiles
-                .agy_enabled()
-                .then_some(model_auth::Credential::AgyCli);
+                .extension_provider(provider.id())
+                .is_some()
+                .then_some(model_auth::Credential::ExtensionProvider);
         }
         let saved = self.model_keys.credential(provider, endpoint);
         if provider.id() == "llama.cpp"
@@ -1018,11 +1018,14 @@ impl Cli {
         model: Option<&str>,
         direct: bool,
     ) -> Result<providers::Client> {
-        if provider.is_agy() {
-            return Ok(providers::Client::Agy(agy_client::AgyClient::new(
-                self.workspace.clone(),
-                self.trusted,
-            )?));
+        if let Some(ext_provider) = self.model_profiles.extension_provider(provider.id()) {
+            return Ok(providers::Client::Extension(
+                providers::ExtensionClient::new(
+                    ext_provider.clone(),
+                    self.workspace.clone(),
+                    self.trusted,
+                ),
+            ));
         }
         let endpoint = self.model_endpoint_for(provider, model);
         let llama_router = (provider.id() == "llama.cpp")
@@ -1264,11 +1267,61 @@ impl Cli {
         }
     }
 
+    fn discover_extension_providers(
+        &self,
+    ) -> Vec<std::sync::Arc<dyn pi_rs::ExtensionProvider>> {
+        let mut names: Vec<String> = self
+            .extensions
+            .iter()
+            .filter(|entry| resource_paths::named_extension(entry))
+            .cloned()
+            .collect();
+        if !self.no_extensions {
+            names.extend(
+                self.settings
+                    .strings("extensions")
+                    .into_iter()
+                    .filter(|entry| resource_paths::named_extension(entry)),
+            );
+        }
+        if let Ok(resources) = resources::Resources::load(self) {
+            names.extend(
+                resources
+                    .extensions
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            );
+        }
+        let host = pi_rs_extension_pack::Host {
+            program: std::env::current_exe().unwrap_or_else(|_| "pi".into()),
+            workspace: self.workspace.clone(),
+            agent_dir: config::agent_dir(),
+            trusted: self.trusted,
+            tools: self.tools.clone(),
+            ..Default::default()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut providers = Vec::new();
+        for name in names {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(extension) = pi_rs_extension_pack::load(&name, &host) {
+                if self.disable_extension.iter().any(|id| id == extension.id()) {
+                    continue;
+                }
+                providers.extend(extension.providers());
+            }
+        }
+        providers
+    }
+
     fn reload_model_profiles(&mut self) -> Result<()> {
         self.apply_model_profiles(model_profiles::Profiles::load_for_cli(&self.model_keys)?)
     }
 
     fn apply_model_profiles(&mut self, profiles: model_profiles::Profiles) -> Result<()> {
+        let profiles = profiles.with_extension_providers(self.discover_extension_providers());
         let mut profiles = openrouter_catalog::reuse(self, profiles);
         profiles.relay_model_override = self.model_profiles.relay_model_override.clone();
         let provider = profiles.provider(self.provider.id()).ok_or_else(|| {
@@ -3904,7 +3957,8 @@ async fn run_cli(
             model_profiles::Profiles::load(&args.model_keys)?
         } else {
             model_profiles::Profiles::load_for_cli(&args.model_keys)?
-        };
+        }
+        .with_extension_providers(args.discover_extension_providers());
         let inline = args.api_key.is_some() || std::env::var_os("PI_RS_MODEL_TOKEN").is_some();
         if args.worker_settings_stdin {
             args.model_profiles =

@@ -178,19 +178,16 @@ pi --session /tmp/example-session.jsonl --extension notes \
 ```
 
 To use Gemini models under a Google AI Pro/Ultra or Antigravity subscription,
-install the official Google Antigravity CLI (`agy`) and sign in. Once `agy` is
-set up, the built-in `agy` provider (a pi-rs extension not present in upstream
-Pi) becomes available automatically in `/model` and via `--provider agy`:
+install the official Google Antigravity CLI (`agy`), sign in, and enable the
+opt-in `agy` extension (`--extension agy` or `"agy"` in `settings.json`
+`extensions`), which registers the `agy` model provider (`--provider agy`,
+`/model`) as well as the `/agy` command and `agy` tool:
 
 ```sh
 curl -fsSL https://antigravity.google/cli/install.sh | bash
 agy login
-pi --provider agy --model gemini-4-neon-high
+pi --extension agy --provider agy --model gemini-4-neon-high
 ```
-
-If you also want to invoke `agy` as a tool or `/agy` command from a session
-using another model, enable `--extension agy` (or add `"agy"` to `extensions`
-in `settings.json`).
 
 See [the native extension guide](docs/native-extensions.md) for the catalog,
 configuration, and the Rust API for writing and registering another extension.

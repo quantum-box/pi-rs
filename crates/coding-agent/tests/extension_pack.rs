@@ -467,7 +467,7 @@ fn agy_extension_runs_tool_and_slash_command() {
 }
 
 #[test]
-fn agy_builtin_provider_works_without_extensions() {
+fn agy_extension_registers_provider_only_when_enabled() {
     use std::os::unix::fs::PermissionsExt;
 
     let (_directory, root) = workspace();
@@ -479,6 +479,8 @@ fn agy_builtin_provider_works_without_extensions() {
         "#!/bin/sh\n\
          cat >/dev/null\n\
          printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"conv-native-1\"}'\n\
+         printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{\"name\":\"read_file\",\"parameters\":{\"Path\":\"Cargo.toml\",\"StartLine\":1,\"EndLine\":20}}}}'\n\
+         printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"duration_seconds\":0.15,\"tool_info\":{\"name\":\"read_file\",\"parameters\":{\"Path\":\"Cargo.toml\"},\"output\":\"20 lines, 500 bytes\"}}}'\n\
          printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Hello \"}}'\n\
          printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Ultra\"}}'\n\
          printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-native-1\",\"status\":\"SUCCESS\",\"response\":\"Hello Ultra\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}'\n",
@@ -486,8 +488,22 @@ fn agy_builtin_provider_works_without_extensions() {
     .unwrap();
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let list = Command::new(env!("CARGO_BIN_EXE_pi"))
+    // Without `--extension agy`, workbench core has no `agy` provider.
+    let list_without_ext = Command::new(env!("CARGO_BIN_EXE_pi"))
         .args(["--mode", "json", "--list-models=agy"])
+        .current_dir(&root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home)
+        .env("PI_AGY_BIN", &fake_agy)
+        .output()
+        .unwrap();
+    assert!(list_without_ext.status.success(), "{list_without_ext:?}");
+    let without_out = String::from_utf8_lossy(&list_without_ext.stdout);
+    assert!(!without_out.contains("gemini-4-neon-high"), "{without_out}");
+
+    // With `--extension agy`, the `agy` extension registers the `agy` provider.
+    let list = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args(["--extension", "agy", "--mode", "json", "--list-models=agy"])
         .current_dir(&root)
         .env("PI_RS_HOME", &home)
         .env("HOME", &home)
@@ -500,6 +516,8 @@ fn agy_builtin_provider_works_without_extensions() {
 
     let run = Command::new(env!("CARGO_BIN_EXE_pi"))
         .args([
+            "--extension",
+            "agy",
             "--print",
             "--no-session",
             "--provider",
@@ -520,4 +538,50 @@ fn agy_builtin_provider_works_without_extensions() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "Hello Ultra");
+
+    let json_run = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args([
+            "--extension",
+            "agy",
+            "--mode",
+            "json",
+            "--no-session",
+            "--provider",
+            "agy",
+            "--model",
+            "gemini-4-neon-high",
+            "say hello",
+        ])
+        .current_dir(&root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home)
+        .env("PI_AGY_BIN", &fake_agy)
+        .output()
+        .unwrap();
+    assert!(
+        json_run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+    let json_out = String::from_utf8_lossy(&json_run.stdout);
+    assert!(
+        json_out.contains("\"type\":\"provider_tool_start\""),
+        "{json_out}"
+    );
+    assert!(
+        json_out.contains("\"toolName\":\"read_file\""),
+        "{json_out}"
+    );
+    assert!(
+        json_out.contains("\"summary\":\"Cargo.toml:1-20\""),
+        "{json_out}"
+    );
+    assert!(
+        json_out.contains("\"type\":\"provider_tool_end\""),
+        "{json_out}"
+    );
+    assert!(
+        json_out.contains("\"output\":\"20 lines, 500 bytes\""),
+        "{json_out}"
+    );
 }

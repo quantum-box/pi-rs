@@ -139,9 +139,10 @@ fn available_levels(args: &mut Cli, discover: bool) -> Option<Vec<String>> {
             }
         }
         super::providers::Adapter::GoogleInteractions => vec!["off".into()],
-        super::providers::Adapter::AgyCli => {
-            ["low", "medium", "high", "xhigh"].map(str::to_owned).to_vec()
-        }
+        super::providers::Adapter::Extension => metadata
+            .as_ref()
+            .and_then(|model| model.levels(super::providers::Adapter::Extension))
+            .unwrap_or_else(|| vec!["off".into()]),
         super::providers::Adapter::Google | super::providers::Adapter::GoogleVertex => {
             pi_rs::google::model_thinking_levels(&args.model)
         }
