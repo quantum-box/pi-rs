@@ -2610,6 +2610,18 @@ existing OAuth controls, alongside Pi's `enabled`, `exposure`, and
 `enabled`, `exposure`, and OAuth nulls retain native's absent-value behavior, while
 non-null settings are validated. Project `auth.provider` remains forbidden.
 
+Pi renders no MCP Apps, and neither does the pi-rs terminal. As an extension
+beyond Pi, a program that shows them, such as pi-rs-tachyon on a phone, starts
+pi with `PI_RS_MCP_APPS=1`. pi-rs then offers servers the
+`io.modelcontextprotocol/ui` extension, and the details of a tool result name
+its page under `piRsMcpApp` (`server`, `tool`, `resourceUri`); the model never
+reads them. `pi mcp app NAME` answers a page: it takes one JSON request on
+stdin (`open`, `call` or `read`) and prints one JSON answer, reaching the server
+that the folder configures at that moment under the same trust. A call to a
+tool without `readOnlyHint` is answered with `confirmation_required` until the
+request says `confirmed`. With or without the variable, tools whose
+`_meta.ui.visibility` leaves out `model` are not offered to the model.
+
 Resource and template listings omit MCP App `ui://` entries and entries whose
 MIME profile starts with `mcp-app`, along with listing icons and `_meta`, matching
 pinned Pi's prefix regex. This also hides non-App profiles such as

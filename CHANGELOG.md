@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Programs that show MCP Apps, such as pi-rs-tachyon on a phone, can now ask for the pages of MCP tool results with `PI_RS_MCP_APPS=1` and `pi mcp app`. Tools that a server keeps for its pages are no longer offered to the model.
+
 ## [0.1.4] - 2026-12-31
 
 - HTTPS connections made by the `pi` command now offer the post-quantum hybrid key exchange X25519MLKEM768 first. Servers without it use the classical groups as before.
