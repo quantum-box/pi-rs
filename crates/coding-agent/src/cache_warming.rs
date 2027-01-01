@@ -193,7 +193,7 @@ impl Policy {
             | Adapter::AzureResponses
             | Adapter::CodexResponses
             | Adapter::MistralConversations
-            | Adapter::AgyCli => {
+            | Adapter::Extension => {
                 return Err("cache lifetime unavailable");
             }
         };

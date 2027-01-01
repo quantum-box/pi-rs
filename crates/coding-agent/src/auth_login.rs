@@ -298,7 +298,8 @@ pub(super) async fn login(
             "--no-browser only applies to account sign-in; omit it with --api-key.".into(),
         ));
     }
-    let profiles = model_profiles::Profiles::load(&model_auth::Keys::load_async().await?)?;
+    let profiles = model_profiles::Profiles::load(&model_auth::Keys::load_async().await?)?
+        .with_extension_providers(args.discover_extension_providers());
     if reference
         .trim()
         .eq_ignore_ascii_case(pi_rs::google::AI_ULTRA_PROVIDER_ID)
@@ -370,10 +371,11 @@ pub(super) async fn login(
         }
         openrouter_catalog::after_login(args, id).await;
     } else {
-        if provider.is_agy() {
-            return Err(Error::Config(
-                "Google Antigravity (CLI) uses `agy login` for authentication.".into(),
-            ));
+        if let Some(ext) = profiles.extension_provider(provider.id()) {
+            let message = ext
+                .login_hint()
+                .unwrap_or_else(|| format!("{name} manages its own authentication."));
+            return Err(Error::Config(message));
         }
         if provider.is_google_ai_ultra()
             || matches!(provider.id(), "openai-codex" | "openai-chatgpt")

@@ -59,7 +59,7 @@ pub(super) enum Adapter {
     GoogleInteractions,
     Bedrock,
     PiMessages,
-    AgyCli,
+    Extension,
 }
 
 impl Adapter {
@@ -76,7 +76,7 @@ impl Adapter {
             "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::Bedrock),
             "pi-messages" => Some(Self::PiMessages),
-            "agy-cli" => Some(Self::AgyCli),
+            "extension-provider" => Some(Self::Extension),
             _ => None,
         }
     }
@@ -94,7 +94,7 @@ impl Adapter {
             Self::GoogleInteractions => "google-interactions",
             Self::Bedrock => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
-            Self::AgyCli => "agy-cli",
+            Self::Extension => "extension-provider",
         }
     }
 }
@@ -138,15 +138,21 @@ impl Provider {
         self.id() == AI_ULTRA_PROVIDER_ID
     }
 
-    pub fn agy() -> Self {
+    pub fn extension(id: &str) -> Self {
         Self::Custom {
-            id: Arc::from(super::agy_client::AGY_PROVIDER_ID),
-            adapter: Adapter::AgyCli,
+            id: Arc::from(id),
+            adapter: Adapter::Extension,
         }
     }
 
-    pub fn is_agy(&self) -> bool {
-        self.id() == super::agy_client::AGY_PROVIDER_ID
+    pub fn is_extension(&self) -> bool {
+        matches!(
+            self,
+            Self::Custom {
+                adapter: Adapter::Extension,
+                ..
+            }
+        )
     }
 
     pub fn check_google_ai_ultra_route(&self, adapter: Adapter, endpoint: &str) -> Result<()> {
@@ -176,7 +182,6 @@ impl Provider {
     pub fn display_name(&self) -> &str {
         match self.id() {
             "amazon-bedrock" => "Amazon Bedrock",
-            super::agy_client::AGY_PROVIDER_ID => super::agy_client::AGY_PROVIDER_NAME,
             "ant-ling" => "Ant Ling",
             "anthropic" => "Anthropic",
             "azure" => "Azure",
@@ -226,9 +231,6 @@ impl Provider {
     }
 
     pub fn named(name: &str) -> Option<Self> {
-        if name.eq_ignore_ascii_case(super::agy_client::AGY_PROVIDER_ID) {
-            return Some(Self::agy());
-        }
         if name.eq_ignore_ascii_case("openai-chatgpt") {
             return Some(Self::Custom {
                 id: Arc::from("openai-chatgpt"),
@@ -471,12 +473,118 @@ impl Provider {
                     token.ok_or_else(missing_key)?,
                 )?))
             }
-            Adapter::AgyCli => Ok(Client::Agy(super::agy_client::AgyClient::new(
-                std::env::current_dir()?,
-                false,
-            )?)),
+            Adapter::Extension => Err(Error::Config(format!(
+                "extension provider {} is not registered",
+                self.id()
+            ))),
         };
         client?.with_cli_identity()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ExtensionClient {
+    provider: Arc<dyn pi_rs::ExtensionProvider>,
+    options: pi_rs::ExtensionProviderConnectOptions,
+}
+
+impl ExtensionClient {
+    pub fn new(
+        provider: Arc<dyn pi_rs::ExtensionProvider>,
+        workspace: std::path::PathBuf,
+        trusted: bool,
+    ) -> Self {
+        Self {
+            provider,
+            options: pi_rs::ExtensionProviderConnectOptions {
+                workspace,
+                trusted,
+                thinking: None,
+                observer: None,
+            },
+        }
+    }
+
+    pub fn provider_id(&self) -> &str {
+        self.provider.id()
+    }
+
+    pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
+        self.options.thinking = thinking.map(str::to_owned);
+        self
+    }
+
+    pub fn with_observer(mut self, observer: pi_rs::ExtensionStreamObserver) -> Self {
+        self.options.observer = Some(observer);
+        self
+    }
+
+    pub fn models(&self) -> Vec<String> {
+        self.provider.models().into_iter().map(|m| m.id).collect()
+    }
+
+    pub fn thinking_levels_for(&self, model: &str) -> Option<(Option<Vec<String>>, Option<bool>)> {
+        let trimmed = model.trim();
+        let unqualified = trimmed
+            .split_once('/')
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(self.provider.id()))
+            .map_or(trimmed, |(_, rest)| rest);
+        self.provider
+            .models()
+            .into_iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(unqualified))
+            .map(|entry| (Some(entry.thinking_levels), Some(entry.reasoning)))
+    }
+
+    fn connect(&self) -> Result<Arc<dyn pi_rs::ExtensionModel>> {
+        self.provider.connect(self.options.clone())
+    }
+
+    pub async fn stream_with_session(
+        &self,
+        request: ModelRequest,
+        summary: bool,
+        session_key: Option<&str>,
+    ) -> Result<ModelStream> {
+        self.connect()?
+            .stream_session(request, summary, session_key)
+            .await
+    }
+
+    pub fn context_identity(&self) -> Option<String> {
+        self.connect().ok()?.context_identity()
+    }
+
+    pub fn estimate_message_tokens(
+        &self,
+        request: &ModelRequest,
+        message: &pi_rs::Message,
+    ) -> u64 {
+        self.connect().map_or_else(
+            |_| pi_rs::estimate_message_tokens(message),
+            |client| client.estimate_message_tokens(request, message),
+        )
+    }
+
+    pub async fn context_window(&self, model: &str) -> Option<u32> {
+        let trimmed = model.trim();
+        let unqualified = trimmed
+            .split_once('/')
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(self.provider.id()))
+            .map_or(trimmed, |(_, rest)| rest);
+        if let Some(entry) = self
+            .provider
+            .models()
+            .into_iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(unqualified))
+        {
+            return Some(entry.context_window);
+        }
+        self.connect().ok()?.context_window(model).await
+    }
+
+    pub async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        self.connect()?.stream(request).await
     }
 }
 
@@ -488,7 +596,7 @@ pub(super) enum Client {
     Bedrock(pi_rs::bedrock::Bedrock),
     PiMessages(PiMessages),
     OpenAi(pi_rs::openai::OpenAiResponses),
-    Agy(super::agy_client::AgyClient),
+    Extension(ExtensionClient),
     Deferred(Box<Deferred>),
 }
 
@@ -1060,7 +1168,7 @@ impl Client {
                     .with_websocket_connect_timeout(settings.websocket_connect_timeout()),
             ),
             Self::Bedrock(_) => unreachable!("Bedrock handled above"),
-            Self::Agy(client) => Self::Agy(client),
+            Self::Extension(client) => Self::Extension(client),
             Self::Deferred(mut client) => {
                 client.http_settings = Some(settings.clone());
                 client.direct_http = direct;
@@ -1149,7 +1257,7 @@ impl Client {
                     Self::Google(client) => client.prepare_header_override(&headers).await,
                     Self::OpenAi(client) => client.prepare_header_override(&headers).await,
                     Self::PiMessages(client) => client.prepare_header_override(&headers).await,
-                    Self::Agy(_) => None,
+                    Self::Extension(_) => None,
                     _ => unreachable!("provider already handled during header preparation"),
                 };
                 headers = edited.unwrap_or(headers);
@@ -1239,7 +1347,7 @@ impl Client {
                     client.stream(request).await
                 }
             }
-            Self::Agy(client) => {
+            Self::Extension(client) => {
                 client
                     .stream_with_session(request, cache_disabled, session_cache_key)
                     .await
@@ -1527,7 +1635,7 @@ impl Client {
                 Ok(client) => client,
                 Err(_) => client.unsupported("invalid Bedrock custom headers"),
             }),
-            Self::Agy(client) => Self::Agy(client),
+            Self::Extension(client) => Self::Extension(client),
             Self::Deferred(_) => unreachable!("deferred provider headers resolve per request"),
         }
     }
@@ -1550,7 +1658,7 @@ impl Client {
             Self::PiMessages(client) => client.models().await,
             Self::OpenAi(client) => client.models_with_azure_version(Some(azure_version)).await,
             Self::Bedrock(_) => Ok(Vec::new()),
-            Self::Agy(client) => Ok(client.models()),
+            Self::Extension(client) => Ok(client.models()),
             Self::Deferred(client) => Box::pin(client.resolve().await?.models(azure_version)).await,
         }
     }
@@ -1607,7 +1715,7 @@ impl Client {
                     .collect()
             }
             Self::PiMessages(client) => client.model_details(models).await,
-            Self::OpenAi(_) | Self::Bedrock(_) | Self::Agy(_) => BTreeMap::new(),
+            Self::OpenAi(_) | Self::Bedrock(_) | Self::Extension(_) => BTreeMap::new(),
             Self::Deferred(client) => match client.resolve().await {
                 Ok(client) => Box::pin(client.model_details(models)).await,
                 Err(_) => BTreeMap::new(),
@@ -1623,7 +1731,7 @@ impl Client {
             Self::PiMessages(client) => Self::PiMessages(client.with_context_probe(enabled)),
             Self::OpenAi(client) => Self::OpenAi(client),
             Self::Bedrock(client) => Self::Bedrock(client),
-            Self::Agy(client) => Self::Agy(client),
+            Self::Extension(client) => Self::Extension(client),
             Self::Deferred(mut client) => {
                 client.probe_context = enabled;
                 Self::Deferred(client)
@@ -2211,7 +2319,7 @@ impl Client {
                 }
                 Self::Bedrock(client)
             }
-            Self::Agy(client) => Self::Agy(client.with_thinking(thinking)),
+            Self::Extension(client) => Self::Extension(client.with_thinking(thinking)),
             Self::Deferred(mut client) => {
                 client.options = Some((Box::new(args.clone()), reported));
                 client.estimator = Arc::new(OnceLock::new());
@@ -2246,9 +2354,7 @@ impl Client {
             }
             Self::OpenAi(_) => Some((Some(pi_rs::openai::thinking_levels(model)), None)),
             Self::Bedrock(_) => None,
-            Self::Agy(client) => client
-                .thinking_levels_for(model)
-                .map(|levels| (Some(levels), Some(true))),
+            Self::Extension(client) => client.thinking_levels_for(model),
             Self::Deferred(client) => {
                 Box::pin(client.resolve().await.ok()?.thinking_levels(model)).await
             }
@@ -2266,46 +2372,49 @@ impl Client {
             Self::PiMessages(client) => Self::PiMessages(client.observe(progress)),
             Self::OpenAi(client) => Self::OpenAi(client),
             Self::Bedrock(client) => Self::Bedrock(client),
-            Self::Agy(client) => Self::Agy(client.with_observer(|event| match event {
-                super::agy_client::AgyObserverEvent::Progress(stage) => {
-                    progress(stage);
-                }
-                super::agy_client::AgyObserverEvent::ToolStart {
-                    id,
-                    tool_name,
-                    summary,
-                    arguments,
-                } => {
-                    super::output(json!({
-                        "type": "provider_tool_start",
-                        "provider": super::agy_client::AGY_PROVIDER_ID,
-                        "id": id,
-                        "toolName": tool_name,
-                        "summary": summary,
-                        "args": arguments,
-                    }));
-                }
-                super::agy_client::AgyObserverEvent::ToolEnd {
-                    id,
-                    tool_name,
-                    output,
-                    is_error,
-                    duration_ms,
-                } => {
-                    let mut payload = json!({
-                        "type": "provider_tool_end",
-                        "provider": super::agy_client::AGY_PROVIDER_ID,
-                        "id": id,
-                        "toolName": tool_name,
-                        "output": output,
-                        "isError": is_error,
-                    });
-                    if let Some(ms) = duration_ms {
-                        payload["durationMs"] = json!(ms);
+            Self::Extension(client) => {
+                let provider_id = client.provider_id().to_owned();
+                Self::Extension(client.with_observer(Arc::new(move |notice| match notice {
+                    pi_rs::ExtensionStreamNotice::Progress(stage) => {
+                        progress(stage);
                     }
-                    super::output(payload);
-                }
-            })),
+                    pi_rs::ExtensionStreamNotice::ExternalToolStart {
+                        id,
+                        tool_name,
+                        summary,
+                        arguments,
+                    } => {
+                        super::output(json!({
+                            "type": "provider_tool_start",
+                            "provider": provider_id,
+                            "id": id,
+                            "toolName": tool_name,
+                            "summary": summary,
+                            "args": arguments,
+                        }));
+                    }
+                    pi_rs::ExtensionStreamNotice::ExternalToolEnd {
+                        id,
+                        tool_name,
+                        output,
+                        is_error,
+                        duration_ms,
+                    } => {
+                        let mut payload = json!({
+                            "type": "provider_tool_end",
+                            "provider": provider_id,
+                            "id": id,
+                            "toolName": tool_name,
+                            "output": output,
+                            "isError": is_error,
+                        });
+                        if let Some(ms) = duration_ms {
+                            payload["durationMs"] = json!(ms);
+                        }
+                        super::output(payload);
+                    }
+                })))
+            }
             Self::Deferred(mut client) => {
                 client.observed = true;
                 Self::Deferred(client)
@@ -2457,7 +2566,7 @@ impl Model for Client {
             Self::PiMessages(c) => c.context_identity(),
             Self::OpenAi(c) => c.context_identity(),
             Self::Bedrock(c) => c.context_identity(),
-            Self::Agy(c) => c.context_identity(),
+            Self::Extension(c) => c.context_identity(),
             Self::Deferred(client) => client.context_identity(),
         }
     }
@@ -2480,7 +2589,7 @@ impl Model for Client {
             Self::PiMessages(c) => c.estimate_message_tokens(request, message),
             Self::OpenAi(c) => c.estimate_message_tokens(request, message),
             Self::Bedrock(c) => c.estimate_message_tokens(request, message),
-            Self::Agy(c) => c.estimate_message_tokens(request, message),
+            Self::Extension(c) => c.estimate_message_tokens(request, message),
             Self::Deferred(c) => c.estimation_client().map_or_else(
                 || pi_rs::estimate_message_tokens(message),
                 |client| client.estimate_message_tokens(request, message),
@@ -2496,7 +2605,7 @@ impl Model for Client {
             Self::PiMessages(client) => client.context_window(model).await,
             Self::OpenAi(client) => client.context_window(model).await,
             Self::Bedrock(client) => client.context_window(model).await,
-            Self::Agy(client) => client.context_window(model).await,
+            Self::Extension(client) => client.context_window(model).await,
             Self::Deferred(client) => client.resolve().await.ok()?.context_window(model).await,
         }
     }
@@ -2587,7 +2696,7 @@ impl Model for Client {
             Self::PiMessages(client) => client.stream(request).await,
             Self::OpenAi(client) => client.stream(request).await,
             Self::Bedrock(client) => client.stream(request).await,
-            Self::Agy(client) => client.stream(request).await,
+            Self::Extension(client) => client.stream(request).await,
             Self::Deferred(_) => {
                 self.stream_with_headers(request, &HeaderMap::new(), false, None)
                     .await

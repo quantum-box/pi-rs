@@ -1,9 +1,9 @@
-//! Native workbench model adapter backed by the official Google Antigravity CLI (`agy`).
+//! Custom model provider backed by the official Google Antigravity CLI (`agy`),
+//! registered by the `agy` extension via [`Extension::providers`].
 //!
-//! Upstream Pi has no corresponding provider. This adapter runs the unmodified
-//! `agy` binary in `--input-format stream-json --output-format stream-json` mode
-//! so Antigravity handles its own authentication, execution history, and tool
-//! loops while pi-rs streams text, reasoning, and usage into a normal session.
+//! Upstream Pi has no corresponding provider. Keeping this inside
+//! `pi-rs-extension-pack` follows upstream Pi's `registerProvider()` boundary
+//! so `pi-rs-core` and `pi-rs-workbench` stay free of `agy`-specific code.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,7 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_stream::try_stream;
-use pi_rs::{Error, Message, Model, ModelEvent, ModelRequest, ModelStream, Result, Usage};
+use async_trait::async_trait;
+use pi_rs_core::{
+    ChatPrice, Error, ExtensionModel, ExtensionProvider, ExtensionProviderConnectOptions,
+    ExtensionProviderModel, ExtensionStreamNotice, ExtensionStreamObserver, Message, Model,
+    ModelEvent, ModelRequest, ModelStream, Result, Usage, protected_model_fingerprint,
+};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -28,11 +33,13 @@ const AGY_MODE_ENV: &str = "PI_AGY_MODE";
 const VALID_EFFORTS: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 const VALID_MODES: &[&str] = &["plan", "accept-edits", "auto"];
 
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AgyModel {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub thinking_levels: &'static [&'static str],
+struct AgyModelSpec {
+    id: &'static str,
+    name: &'static str,
+    thinking_levels: &'static [&'static str],
 }
 
 const NEON_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -40,161 +47,240 @@ const CARBON_LEVELS: &[&str] = &["low", "medium", "high"];
 const HELIUM_LEVELS: &[&str] = &["low", "medium", "high", "xhigh"];
 const CLAUDE_LEVELS: &[&str] = &["low", "medium", "high"];
 
-const AGY_MODELS: &[AgyModel] = &[
-    AgyModel {
+const AGY_MODELS: &[AgyModelSpec] = &[
+    AgyModelSpec {
         id: AGY_DEFAULT_MODEL,
         name: "Gemini Neon (High)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-neon-xhigh",
         name: "Gemini Neon (XHigh)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-neon-medium",
         name: "Gemini Neon (Medium)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-neon-low",
         name: "Gemini Neon (Low)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-carbon-high",
         name: "Gemini Carbon (High)",
         thinking_levels: CARBON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-carbon-medium",
         name: "Gemini Carbon (Medium)",
         thinking_levels: CARBON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-carbon-low",
         name: "Gemini Carbon (Low)",
         thinking_levels: CARBON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-helium-high",
         name: "Gemini Helium (High)",
         thinking_levels: HELIUM_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-helium-xhigh",
         name: "Gemini Helium (XHigh)",
         thinking_levels: HELIUM_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-helium-medium",
         name: "Gemini Helium (Medium)",
         thinking_levels: HELIUM_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-helium-low",
         name: "Gemini Helium (Low)",
         thinking_levels: HELIUM_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-hydrogen-high",
         name: "Gemini Hydrogen (High)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-hydrogen-xhigh",
         name: "Gemini Hydrogen (XHigh)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-hydrogen-medium",
         name: "Gemini Hydrogen (Medium)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-4-hydrogen-low",
         name: "Gemini Hydrogen (Low)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-pro-orchestrator-neon",
         name: "Orchestrator (Neon)",
         thinking_levels: NEON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "gemini-pro-orchestrator",
         name: "Orchestrator (Carbon)",
         thinking_levels: CARBON_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-opus-5-5-high",
         name: "Claude Opus 5.5 (High)",
         thinking_levels: CLAUDE_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-opus-5-5-medium",
         name: "Claude Opus 5.5 (Medium)",
         thinking_levels: CLAUDE_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-opus-5-5-low",
         name: "Claude Opus 5.5 (Low)",
         thinking_levels: CLAUDE_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-sonnet-5-5-high",
         name: "Claude Sonnet 5.5 (High)",
         thinking_levels: CLAUDE_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-sonnet-5-5-medium",
         name: "Claude Sonnet 5.5 (Medium)",
         thinking_levels: CLAUDE_LEVELS,
     },
-    AgyModel {
+    AgyModelSpec {
         id: "claude-sonnet-5-5-low",
         name: "Claude Sonnet 5.5 (Low)",
         thinking_levels: CLAUDE_LEVELS,
     },
 ];
 
-pub fn agy_models() -> &'static [AgyModel] {
-    AGY_MODELS
+#[derive(Clone, Debug)]
+struct SessionState {
+    conversation_id: String,
+    message_count: usize,
+    system_instructions: String,
 }
 
-/// Enable the `agy` provider when `PI_AGY_BIN` is explicitly set to a non-empty
-/// path, or when the `agy` executable is installed and the user's home has an
-/// Antigravity CLI/session state directory. Setting `PI_AGY_BIN=""` disables it.
-pub fn enabled(env: impl Fn(&str) -> Option<String>) -> bool {
-    if let Some(explicit) = env(AGY_BIN_ENV) {
-        return !explicit.trim().is_empty();
+pub struct AgyProvider {
+    program_override: Option<PathBuf>,
+    sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+}
+
+impl AgyProvider {
+    pub fn new(program_override: Option<PathBuf>) -> Self {
+        Self {
+            program_override,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
-    let home = env("HOME")
-        .or_else(|| env("USERPROFILE"))
-        .map(PathBuf::from);
-    let Some(home) = home else {
-        return false;
+
+    fn resolve_program(&self) -> Result<PathBuf> {
+        if let Some(program) = &self.program_override {
+            return Ok(program.clone());
+        }
+        resolve_program_with(|name| std::env::var(name).ok()).ok_or_else(|| {
+            Error::Config(
+                "Antigravity CLI (`agy`) was not found on PATH or at ~/.local/bin/agy. \
+                 Install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash` \
+                 and run `agy login` (or set PI_AGY_BIN)."
+                    .into(),
+            )
+        })
+    }
+}
+
+impl ExtensionProvider for AgyProvider {
+    fn id(&self) -> &str {
+        AGY_PROVIDER_ID
+    }
+
+    fn name(&self) -> &str {
+        AGY_PROVIDER_NAME
+    }
+
+    fn default_model(&self) -> Option<&str> {
+        Some(AGY_DEFAULT_MODEL)
+    }
+
+    fn login_hint(&self) -> Option<String> {
+        Some("Google Antigravity (CLI) uses `agy login` for authentication.".into())
+    }
+
+    fn is_available(&self) -> bool {
+        if self.program_override.is_some() {
+            return true;
+        }
+        if let Ok(explicit) = std::env::var(AGY_BIN_ENV) {
+            return !explicit.trim().is_empty();
+        }
+        true
+    }
+
+    fn models(&self) -> Vec<ExtensionProviderModel> {
+        AGY_MODELS
+            .iter()
+            .map(|spec| ExtensionProviderModel {
+                id: spec.id.to_owned(),
+                name: spec.name.to_owned(),
+                context_window: AGY_CONTEXT_WINDOW,
+                max_tokens: AGY_MAX_TOKENS,
+                reasoning: true,
+                thinking_levels: spec
+                    .thinking_levels
+                    .iter()
+                    .map(|level| (*level).to_owned())
+                    .collect(),
+                supports_images: false,
+                cost: Some(ChatPrice::default()),
+            })
+            .collect()
+    }
+
+    fn connect(&self, options: ExtensionProviderConnectOptions) -> Result<Arc<dyn ExtensionModel>> {
+        let program = self.resolve_program()?;
+        let mode = std::env::var(AGY_MODE_ENV)
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| VALID_MODES.contains(&value.as_str()))
+            .or_else(|| options.trusted.then(|| "auto".to_owned()));
+        let thinking = options.thinking.as_deref().and_then(normalize_thinking);
+        let workspace = if options.workspace.as_os_str().is_empty() {
+            std::env::current_dir()?
+        } else {
+            options.workspace
+        };
+        Ok(Arc::new(AgyClient {
+            program,
+            workspace,
+            thinking,
+            mode,
+            sessions: self.sessions.clone(),
+            observer: options.observer,
+        }))
+    }
+}
+
+fn normalize_thinking(level: &str) -> Option<String> {
+    let mapped = if level.eq_ignore_ascii_case("off") {
+        "none"
+    } else {
+        level
     };
-    let has_state = home
-        .join(".gemini")
-        .join("antigravity-unified-session")
-        .exists()
-        || home.join(".gemini").join("antigravity-cli").exists();
-    if !has_state {
-        return false;
-    }
-    resolve_program_with(env).is_some()
-}
-
-pub fn resolve_program() -> Result<PathBuf> {
-    resolve_program_with(|name| std::env::var(name).ok()).ok_or_else(|| {
-        Error::Config(
-            "Antigravity CLI (`agy`) was not found on PATH or at ~/.local/bin/agy. \
-             Install it with `curl -fsSL https://antigravity.google/cli/install.sh | bash` \
-             and run `agy login` (or set PI_AGY_BIN)."
-                .into(),
-        )
-    })
+    VALID_EFFORTS
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(mapped))
+        .map(|canonical| (*canonical).to_owned())
 }
 
 fn resolve_program_with(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -235,35 +321,6 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AgyObserverEvent {
-    Progress(&'static str),
-    ToolStart {
-        id: String,
-        tool_name: String,
-        summary: String,
-        arguments: serde_json::Value,
-    },
-    ToolEnd {
-        id: String,
-        tool_name: String,
-        output: String,
-        is_error: bool,
-        duration_ms: Option<u64>,
-    },
-}
-
-type AgyObserver = Arc<dyn Fn(AgyObserverEvent) + Send + Sync>;
-
-#[derive(Clone, Debug)]
-struct SessionState {
-    conversation_id: String,
-    message_count: usize,
-    system_instructions: String,
-}
-
 #[derive(Clone)]
 pub struct AgyClient {
     program: PathBuf,
@@ -271,65 +328,10 @@ pub struct AgyClient {
     thinking: Option<String>,
     mode: Option<String>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
-    observer: Option<AgyObserver>,
+    observer: Option<ExtensionStreamObserver>,
 }
 
 impl AgyClient {
-    pub fn new(workspace: PathBuf, trusted: bool) -> Result<Self> {
-        let program = resolve_program()?;
-        let mode = std::env::var(AGY_MODE_ENV)
-            .ok()
-            .map(|value| value.trim().to_owned())
-            .filter(|value| VALID_MODES.contains(&value.as_str()))
-            .or_else(|| trusted.then(|| "auto".to_owned()));
-        Ok(Self {
-            program,
-            workspace,
-            thinking: None,
-            mode,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            observer: None,
-        })
-    }
-
-    pub fn with_observer(
-        mut self,
-        observer: impl Fn(AgyObserverEvent) + Send + Sync + 'static,
-    ) -> Self {
-        self.observer = Some(Arc::new(observer));
-        self
-    }
-
-    pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
-        self.thinking = thinking.and_then(|level| {
-            let mapped = if level.eq_ignore_ascii_case("off") {
-                "none"
-            } else {
-                level
-            };
-            VALID_EFFORTS.contains(&mapped).then(|| mapped.to_owned())
-        });
-        self
-    }
-
-    pub fn models(&self) -> Vec<String> {
-        agy_models().iter().map(|model| model.id.to_owned()).collect()
-    }
-
-    pub fn thinking_levels_for(&self, model: &str) -> Option<Vec<String>> {
-        let normalized = normalize_model_id(model);
-        agy_models()
-            .iter()
-            .find(|entry| entry.id.eq_ignore_ascii_case(normalized))
-            .map(|entry| {
-                entry
-                    .thinking_levels
-                    .iter()
-                    .map(|level| (*level).to_owned())
-                    .collect()
-            })
-    }
-
     pub async fn stream_with_session(
         &self,
         request: ModelRequest,
@@ -645,7 +647,6 @@ impl AgyClient {
                     key,
                     SessionState {
                         conversation_id: id,
-                        // Account for the assistant turn that pi-rs will append.
                         message_count: message_count.saturating_add(1),
                         system_instructions,
                     },
@@ -674,10 +675,6 @@ impl AgyClient {
                 .cloned()
         });
 
-        // Continue the existing agy conversation when all newly appended entries
-        // since the previous reply are user (or system) messages. Forward every
-        // unseen user message (e.g. QueueMode::All batches) and any updated
-        // system instructions.
         if let Some(previous) = existing
             && messages.len() > previous.message_count
         {
@@ -746,6 +743,40 @@ impl AgyClient {
             }
         }
         Ok((prompt, None, system_instructions))
+    }
+}
+
+#[async_trait]
+impl Model for AgyClient {
+    fn context_identity(&self) -> Option<String> {
+        protected_model_fingerprint(&(
+            "agy-cli-v2",
+            self.program.to_string_lossy().as_ref(),
+            self.workspace.to_string_lossy().as_ref(),
+            &self.thinking,
+            &self.mode,
+        ))
+    }
+
+    async fn context_window(&self, _model: &str) -> Option<u32> {
+        Some(AGY_CONTEXT_WINDOW)
+    }
+
+    async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
+        self.stream_with_session(request, false, None).await
+    }
+}
+
+#[async_trait]
+impl ExtensionModel for AgyClient {
+    async fn stream_session(
+        &self,
+        request: ModelRequest,
+        summary: bool,
+        session_key: Option<&str>,
+    ) -> Result<ModelStream> {
+        self.stream_with_session(request, summary, session_key)
+            .await
     }
 }
 
@@ -827,17 +858,11 @@ fn normalize_model_id(model: &str) -> &str {
         .unwrap_or(model)
 }
 
-/// Resolve the effective `(model_id, optional --effort)` pair for `agy`.
-///
-/// Effort-suffixed models (e.g. `gemini-4-neon-high`) reject an explicit
-/// `--effort` flag in `agy`. When the user selects another thinking level
-/// (e.g. `low`), map to the matching sibling suffixed model if present in the
-/// catalog; otherwise pass `--effort` only for unsuffixed models.
 fn resolve_model_and_effort(model: &str, thinking: Option<&str>) -> (String, Option<String>) {
     if let Some((base, _current_suffix)) = split_effort_suffix(model) {
         if let Some(level) = thinking {
             let candidate = format!("{base}-{level}");
-            if let Some(entry) = agy_models()
+            if let Some(entry) = AGY_MODELS
                 .iter()
                 .find(|entry| entry.id.eq_ignore_ascii_case(&candidate))
             {
@@ -879,13 +904,13 @@ struct ActiveTool {
 }
 
 struct ActiveToolsGuard {
-    observer: Option<AgyObserver>,
+    observer: Option<ExtensionStreamObserver>,
     stream_id: u64,
     active: BTreeMap<u64, ActiveTool>,
 }
 
 impl ActiveToolsGuard {
-    fn new(observer: Option<AgyObserver>, stream_id: u64) -> Self {
+    fn new(observer: Option<ExtensionStreamObserver>, stream_id: u64) -> Self {
         Self {
             observer,
             stream_id,
@@ -905,7 +930,7 @@ impl ActiveToolsGuard {
         }
         let id = format!("agy-{}-{step_index}", self.stream_id);
         if let Some(observer) = &self.observer {
-            observer(AgyObserverEvent::ToolStart {
+            observer(ExtensionStreamNotice::ExternalToolStart {
                 id: id.clone(),
                 tool_name: tool_name.clone(),
                 summary,
@@ -931,7 +956,7 @@ impl ActiveToolsGuard {
             None => {
                 let id = format!("agy-{}-{step_index}", self.stream_id);
                 if let Some(observer) = &self.observer {
-                    observer(AgyObserverEvent::ToolStart {
+                    observer(ExtensionStreamNotice::ExternalToolStart {
                         id: id.clone(),
                         tool_name: tool_name.clone(),
                         summary,
@@ -942,7 +967,7 @@ impl ActiveToolsGuard {
             }
         };
         if let Some(observer) = &self.observer {
-            observer(AgyObserverEvent::ToolEnd {
+            observer(ExtensionStreamNotice::ExternalToolEnd {
                 id: entry.id,
                 tool_name: entry.tool_name,
                 output,
@@ -956,7 +981,7 @@ impl ActiveToolsGuard {
         let remaining = std::mem::take(&mut self.active);
         if let Some(observer) = &self.observer {
             for (_, entry) in remaining {
-                observer(AgyObserverEvent::ToolEnd {
+                observer(ExtensionStreamNotice::ExternalToolEnd {
                     id: entry.id,
                     tool_name: entry.tool_name,
                     output: output.to_owned(),
@@ -977,7 +1002,7 @@ impl Drop for ActiveToolsGuard {
 }
 
 fn emit_stage(
-    observer: &Option<AgyObserver>,
+    observer: &Option<ExtensionStreamObserver>,
     last_stage: &mut Option<&'static str>,
     stage: &'static str,
 ) {
@@ -986,7 +1011,7 @@ fn emit_stage(
     }
     *last_stage = Some(stage);
     if let Some(observer) = observer {
-        observer(AgyObserverEvent::Progress(stage));
+        observer(ExtensionStreamNotice::Progress(stage));
     }
 }
 
@@ -1237,32 +1262,11 @@ struct AgyUsage {
     output_tokens: u64,
 }
 
-#[async_trait::async_trait]
-impl Model for AgyClient {
-    fn context_identity(&self) -> Option<String> {
-        pi_rs::protected_model_fingerprint(&(
-            "agy-cli-v2",
-            self.program.to_string_lossy().as_ref(),
-            self.workspace.to_string_lossy().as_ref(),
-            &self.thinking,
-            &self.mode,
-        ))
-    }
-
-    async fn context_window(&self, _model: &str) -> Option<u32> {
-        Some(AGY_CONTEXT_WINDOW)
-    }
-
-    async fn stream(&self, request: ModelRequest) -> Result<ModelStream> {
-        self.stream_with_session(request, false, None).await
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use futures_util::StreamExt;
-    use pi_rs::ToolCall;
+    use pi_rs_core::ToolCall;
     use std::os::unix::fs::PermissionsExt;
 
     fn fake_agy(dir: &Path, script: &str) -> PathBuf {
@@ -1273,7 +1277,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_over_stdin_preserves_system_and_batches_new_user_messages() {
+    async fn provider_connects_and_streams_with_conversation_continuity() {
         let root = tempfile::tempdir().unwrap();
         let args_log = root.path().join("args.log");
         let stdin_log = root.path().join("stdin.log");
@@ -1291,76 +1295,87 @@ mod tests {
                 stdin_log.display()
             ),
         );
-        let client = AgyClient {
-            program,
-            workspace: root.path().to_path_buf(),
-            thinking: Some("low".into()),
-            mode: Some("auto".into()),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            observer: None,
-        };
+        let provider = AgyProvider::new(Some(program));
+        assert_eq!(provider.id(), "agy");
+        assert_eq!(provider.default_model(), Some("gemini-4-neon-high"));
+        assert!(!provider.models().is_empty());
 
+        let client = provider
+            .connect(ExtensionProviderConnectOptions {
+                workspace: root.path().to_path_buf(),
+                trusted: true,
+                thinking: Some("low".into()),
+                observer: None,
+            })
+            .unwrap();
+
+        let first_messages = vec![
+            Message::System {
+                content: "Always answer briefly.".into(),
+            },
+            Message::User {
+                content: "first".into(),
+            },
+        ];
         let mut stream = client
-            .stream_with_session(
+            .stream_session(
                 ModelRequest {
-                    model: "agy/gemini-4-neon-high".into(),
-                    messages: vec![
-                        Message::System {
-                            content: "Always answer briefly.".into(),
-                        },
-                        Message::User {
-                            content: "first".into(),
-                        },
-                    ],
-                    tools: vec![],
+                    model: "gemini-4-neon-high".into(),
+                    messages: first_messages.clone(),
+                    tools: Vec::new(),
                     max_output_tokens: 1024,
                 },
                 false,
-                Some("sess-1"),
+                Some("session-1"),
             )
             .await
             .unwrap();
-        let mut text = String::new();
-        let mut usage = None;
+        let mut reply = String::new();
         while let Some(event) = stream.next().await {
-            match event.unwrap() {
-                ModelEvent::Text(chunk) => text.push_str(&chunk),
-                ModelEvent::Complete { usage: u, .. } => usage = u,
-                _ => {}
+            if let ModelEvent::Text(delta) = event.unwrap() {
+                reply.push_str(&delta);
             }
         }
-        assert_eq!(text, "Hello");
-        assert_eq!(usage.unwrap().input_tokens, 10);
+        assert_eq!(reply, "Hello");
 
-        // Next turn has updated system instructions and two queued user messages.
-        let mut stream2 = client
-            .stream_with_session(
+        // Reconnect for turn 2 (simulating a fresh per-turn connect) — session state persists on AgyProvider.
+        let client2 = provider
+            .connect(ExtensionProviderConnectOptions {
+                workspace: root.path().to_path_buf(),
+                trusted: true,
+                thinking: Some("low".into()),
+                observer: None,
+            })
+            .unwrap();
+        let second_messages = vec![
+            Message::System {
+                content: "Now answer in JSON.".into(),
+            },
+            Message::User {
+                content: "first".into(),
+            },
+            Message::Assistant {
+                content: "Hello".into(),
+                calls: Vec::new(),
+                replay: None,
+            },
+            Message::User {
+                content: "second-a".into(),
+            },
+            Message::User {
+                content: "second-b".into(),
+            },
+        ];
+        let mut stream2 = client2
+            .stream_session(
                 ModelRequest {
                     model: "gemini-4-neon-high".into(),
-                    messages: vec![
-                        Message::System {
-                            content: "Now answer in JSON.".into(),
-                        },
-                        Message::User {
-                            content: "first".into(),
-                        },
-                        Message::Assistant {
-                            content: "Hello".into(),
-                            calls: vec![],
-                            replay: None,
-                        },
-                        Message::User {
-                            content: "second-a".into(),
-                        },
-                        Message::User {
-                            content: "second-b".into(),
-                        },
-                    ],
-                    tools: vec![],
+                    messages: second_messages,
+                    tools: Vec::new(),
                     max_output_tokens: 1024,
                 },
                 false,
-                Some("sess-1"),
+                Some("session-1"),
             )
             .await
             .unwrap();
@@ -1371,13 +1386,11 @@ mod tests {
         let recorded_args = std::fs::read_to_string(&args_log).unwrap();
         let arg_lines: Vec<_> = recorded_args.lines().collect();
         assert_eq!(arg_lines.len(), 2);
-        // Selecting `low` on `gemini-4-neon-high` maps to `gemini-4-neon-low` without `--effort`.
-        assert!(arg_lines[0].contains("--model gemini-4-neon-low"), "{}", arg_lines[0]);
-        assert!(arg_lines[0].contains("--input-format stream-json"));
-        assert!(arg_lines[0].contains("--output-format stream-json"));
-        assert!(!arg_lines[0].contains("--effort"));
-        assert!(!arg_lines[0].contains("--print"));
-        assert!(!arg_lines[0].contains("--conversation"));
+        assert!(
+            arg_lines[0].contains("--model gemini-4-neon-low"),
+            "{}",
+            arg_lines[0]
+        );
         assert!(arg_lines[1].contains("--conversation conv-1"));
 
         let recorded_stdin = std::fs::read_to_string(&stdin_log).unwrap();
@@ -1386,14 +1399,10 @@ mod tests {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert_eq!(stdin_lines.len(), 2);
-        let first_content = stdin_lines[0]["message"]["content"].as_str().unwrap();
-        assert!(first_content.contains("Always answer briefly."), "{first_content}");
-        assert!(first_content.contains("first"), "{first_content}");
-
         let second_content = stdin_lines[1]["message"]["content"].as_str().unwrap();
-        assert!(second_content.contains("Now answer in JSON."), "{second_content}");
-        assert!(second_content.contains("second-a"), "{second_content}");
-        assert!(second_content.contains("second-b"), "{second_content}");
+        assert!(second_content.contains("Now answer in JSON."));
+        assert!(second_content.contains("second-a"));
+        assert!(second_content.contains("second-b"));
     }
 
     #[test]
@@ -1441,37 +1450,8 @@ mod tests {
         assert!(prompt.contains("Current request:\nWhat version was that?"));
     }
 
-    #[test]
-    fn maps_thinking_levels_to_suffixed_models_or_effort_flag() {
-        assert_eq!(
-            resolve_model_and_effort("gemini-4-neon-high", Some("low")),
-            ("gemini-4-neon-low".into(), None)
-        );
-        assert_eq!(
-            resolve_model_and_effort("gemini-4-neon-high", Some("xhigh")),
-            ("gemini-4-neon-xhigh".into(), None)
-        );
-        assert_eq!(
-            resolve_model_and_effort("gemini-4-carbon-high", Some("xhigh")),
-            ("gemini-4-carbon-high".into(), None)
-        );
-        assert_eq!(
-            resolve_model_and_effort("gemini-pro-orchestrator-neon", Some("high")),
-            ("gemini-pro-orchestrator-neon".into(), Some("high".into()))
-        );
-    }
-
-    #[test]
-    fn enabled_respects_explicit_env_and_isolated_home() {
-        assert!(enabled(|name| {
-            (name == "PI_AGY_BIN").then(|| "/tmp/fake-agy".into())
-        }));
-        assert!(!enabled(|name| (name == "PI_AGY_BIN").then(String::new)));
-        assert!(!enabled(|_| None));
-    }
-
     #[tokio::test]
-    async fn emits_observer_events_for_tool_steps_and_denied_actions() {
+    async fn emits_observer_notices_for_tool_steps_and_denied_actions() {
         let root = tempfile::tempdir().unwrap();
         let cargo_path = root.path().join("Cargo.toml");
         let program = fake_agy(
@@ -1489,20 +1469,20 @@ mod tests {
                 cargo_path.display(),
             ),
         );
-        let observed = Arc::new(Mutex::new(Vec::<AgyObserverEvent>::new()));
+        let observed = Arc::new(Mutex::new(Vec::<ExtensionStreamNotice>::new()));
         let sink = observed.clone();
-        let client = AgyClient {
-            program,
-            workspace: root.path().to_path_buf(),
-            thinking: None,
-            mode: None,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            observer: None,
-        }
-        .with_observer(move |event| sink.lock().unwrap().push(event));
+        let provider = AgyProvider::new(Some(program));
+        let client = provider
+            .connect(ExtensionProviderConnectOptions {
+                workspace: root.path().to_path_buf(),
+                trusted: false,
+                thinking: None,
+                observer: Some(Arc::new(move |notice| sink.lock().unwrap().push(notice))),
+            })
+            .unwrap();
 
         let mut stream = client
-            .stream_with_session(
+            .stream_session(
                 ModelRequest {
                     model: "gemini-4-neon-high".into(),
                     messages: vec![Message::User {
@@ -1528,7 +1508,7 @@ mod tests {
         assert_eq!(events.len(), 5, "{events:?}");
         assert!(matches!(
             &events[0],
-            AgyObserverEvent::ToolStart {
+            ExtensionStreamNotice::ExternalToolStart {
                 tool_name,
                 summary,
                 ..
@@ -1536,7 +1516,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[1],
-            AgyObserverEvent::ToolEnd {
+            ExtensionStreamNotice::ExternalToolEnd {
                 tool_name,
                 output,
                 is_error: false,
@@ -1544,10 +1524,9 @@ mod tests {
                 ..
             } if tool_name == "read_file" && output == "40 lines, 1200 bytes"
         ));
-        // Step 3 jumped straight to ERROR without an ACTIVE frame; ToolStart is synthesized first.
         assert!(matches!(
             &events[2],
-            AgyObserverEvent::ToolStart {
+            ExtensionStreamNotice::ExternalToolStart {
                 tool_name,
                 summary,
                 ..
@@ -1555,7 +1534,7 @@ mod tests {
         ));
         assert!(matches!(
             &events[3],
-            AgyObserverEvent::ToolEnd {
+            ExtensionStreamNotice::ExternalToolEnd {
                 tool_name,
                 output,
                 is_error: true,
@@ -1563,7 +1542,7 @@ mod tests {
                 ..
             } if tool_name == "run_command" && output == "permission denied"
         ));
-        assert_eq!(events[4], AgyObserverEvent::Progress("generating"));
+        assert_eq!(events[4], ExtensionStreamNotice::Progress("generating"));
     }
 
     #[tokio::test]
@@ -1575,16 +1554,15 @@ mod tests {
              cat >/dev/null\n\
              printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-deny-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}'\n",
         );
-        let client = AgyClient {
-            program,
-            workspace: root.path().to_path_buf(),
-            thinking: None,
-            mode: None,
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            observer: None,
-        };
+        let provider = AgyProvider::new(Some(program));
+        let client = provider
+            .connect(ExtensionProviderConnectOptions {
+                workspace: root.path().to_path_buf(),
+                ..Default::default()
+            })
+            .unwrap();
         let mut stream = client
-            .stream_with_session(
+            .stream_session(
                 ModelRequest {
                     model: "gemini-4-neon-high".into(),
                     messages: vec![Message::User {

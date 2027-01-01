@@ -29545,8 +29545,8 @@ exit {exit}
         let mut view = View::default();
         view.receive(&json!({
             "type": "provider_tool_start",
-            "provider": "agy",
-            "id": "agy-1-2",
+            "provider": "custom",
+            "id": "ext-1-2",
             "toolName": "read_file",
             "summary": "Cargo.toml:1-40",
             "args": {"Path": "/repo/Cargo.toml", "StartLine": 1, "EndLine": 40},
@@ -29560,13 +29560,13 @@ exit {exit}
                 finished: false,
                 failed: false,
                 ..
-            }) if id == "agy-1-2" && name == "agy:read_file"
+            }) if id == "ext-1-2" && name == "custom:read_file"
         ));
 
         view.receive(&json!({
             "type": "provider_tool_end",
-            "provider": "agy",
-            "id": "agy-1-2",
+            "provider": "custom",
+            "id": "ext-1-2",
             "toolName": "read_file",
             "output": "40 lines, 1200 bytes",
             "isError": false,
@@ -29581,7 +29581,7 @@ exit {exit}
                 finished: true,
                 failed: false,
                 ..
-            }) if id == "agy-1-2" && name == "agy:read_file" && output == "40 lines, 1200 bytes"
+            }) if id == "ext-1-2" && name == "custom:read_file" && output == "40 lines, 1200 bytes"
         ));
         let rendered = view.lines[0]
             .render(&Theme::system(), 80, false, true, TranscriptOptions::default())
@@ -29589,21 +29589,24 @@ exit {exit}
             .map(|line| line.spans.into_iter().map(|s| s.text).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(rendered.contains("agy:read_file Cargo.toml:1-40"), "{rendered}");
+        assert!(
+            rendered.contains("custom:read_file Cargo.toml:1-40"),
+            "{rendered}"
+        );
         assert!(rendered.contains("40 lines, 1200 bytes"), "{rendered}");
 
         view.receive(&json!({
             "type": "provider_tool_start",
-            "provider": "agy",
-            "id": "agy-1-3",
+            "provider": "custom",
+            "id": "ext-1-3",
             "toolName": "run_command",
             "summary": "ls -la",
             "args": {"CommandLine": "ls -la"},
         }));
         view.receive(&json!({
             "type": "provider_tool_end",
-            "provider": "agy",
-            "id": "agy-1-3",
+            "provider": "custom",
+            "id": "ext-1-3",
             "toolName": "run_command",
             "output": "permission denied",
             "isError": true,
@@ -29617,7 +29620,7 @@ exit {exit}
                 finished: true,
                 failed: true,
                 ..
-            }) if id == "agy-1-3" && name == "agy:run_command" && output == "permission denied"
+            }) if id == "ext-1-3" && name == "custom:run_command" && output == "permission denied"
         ));
 
         // Ignored during summarization.
@@ -29625,8 +29628,8 @@ exit {exit}
         let count_before = view.lines.len();
         view.receive(&json!({
             "type": "provider_tool_start",
-            "provider": "agy",
-            "id": "agy-1-4",
+            "provider": "custom",
+            "id": "ext-1-4",
             "toolName": "read_file",
             "summary": "ignored",
             "args": {},

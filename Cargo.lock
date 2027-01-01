@@ -3170,6 +3170,7 @@ dependencies = [
 name = "pi-rs-extension-pack"
 version = "0.1.4"
 dependencies = [
+ "async-stream",
  "async-trait",
  "futures-util",
  "pi-rs-core",

@@ -2185,6 +2185,11 @@ pub trait Extension: Send + Sync {
         Vec::new()
     }
 
+    /// Declare custom model providers registered by this extension (upstream `pi.registerProvider()`).
+    fn providers(&self) -> Vec<Arc<dyn crate::ExtensionProvider>> {
+        Vec::new()
+    }
+
     fn dependencies(&self) -> &[&str] {
         &[]
     }
@@ -3436,6 +3441,7 @@ pub struct Registry {
     pub(crate) authorized_tool_preview: Option<Arc<dyn AuthorizedToolPreview>>,
     branch_models: Arc<RwLock<BranchModels>>,
     pub(crate) virtual_models: crate::virtual_model::VirtualModels,
+    pub(crate) extension_providers: crate::extension_provider::ExtensionProviders,
     branch_reservations: Arc<RwLock<BTreeMap<ReservedBranchModel, bool>>>,
     pub(crate) classifier: Option<Arc<dyn crate::Classifier>>,
     pub(crate) host_system_prompt: Option<Arc<crate::journal::HostSystemPrompt>>,
@@ -5381,6 +5387,7 @@ impl Registry {
             authorized_tool_preview: self.authorized_tool_preview.clone(),
             branch_models: self.branch_models.clone(),
             virtual_models: self.virtual_models.clone(),
+            extension_providers: self.extension_providers.clone(),
             branch_reservations: self.branch_reservations.clone(),
             classifier: None,
             host_system_prompt: None,
@@ -5416,6 +5423,7 @@ impl Registry {
         }
         self.extensions.remove(index);
         self.virtual_models.remove(id);
+        self.extension_providers.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
         if self
@@ -5443,6 +5451,7 @@ impl Registry {
         let mut candidate = self.clone();
         candidate.extensions.remove(index);
         candidate.virtual_models.remove(extension.id());
+        candidate.extension_providers.remove(extension.id());
         if candidate
             .registered_mcp_servers()
             .iter()
@@ -5465,6 +5474,7 @@ impl Registry {
     pub fn unregister(&mut self, id: &str) {
         self.extensions.retain(|extension| extension.id() != id);
         self.virtual_models.remove(id);
+        self.extension_providers.remove(id);
         self.remove_owned_tools(id);
         self.prune_active_tools();
     }
@@ -5525,6 +5535,10 @@ impl Registry {
         for model in extension.virtual_models() {
             virtual_models.register(id, model)?;
         }
+        let mut extension_providers = self.extension_providers.clone();
+        for provider in extension.providers() {
+            extension_providers.register(id, provider)?;
+        }
         if !self.omit_mcp_declarations {
             let servers = extension.mcp_server_declarations();
             if !servers.is_empty() {
@@ -5543,8 +5557,19 @@ impl Registry {
             Arc::make_mut(&mut self.tools).edit(|current| current.extend(tools));
         }
         self.virtual_models = virtual_models;
+        self.extension_providers = extension_providers;
         self.extensions.push(extension);
         Ok(())
+    }
+
+    /// Custom model providers registered by extensions in this registry.
+    pub fn extension_providers(&self) -> impl Iterator<Item = &Arc<dyn crate::ExtensionProvider>> {
+        self.extension_providers.list()
+    }
+
+    /// Look up a custom model provider registered by an extension.
+    pub fn extension_provider(&self, id: &str) -> Option<&Arc<dyn crate::ExtensionProvider>> {
+        self.extension_providers.get(id)
     }
 }
 

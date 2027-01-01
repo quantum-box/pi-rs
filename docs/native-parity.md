@@ -7976,34 +7976,40 @@ and account. [Google pilot guide](https://aistudio.google.com/docs/google-ai-pla
 · [Google Desktop OAuth and DPoP](https://developers.google.com/identity/protocols/oauth2/native-app)
 · [Pi provider](https://github.com/earendil-works/pi/blob/19c74a4721814d4e125d0bc8511e5df250456e0c/packages/ai/src/providers/google-ai-ultra.ts)
 
-### Google Antigravity CLI (`agy`) (pi-rs extension)
+### Native extension providers & Google Antigravity CLI (`agy`)
+
+Following upstream Pi's `pi.registerProvider()` boundary
+(`packages/coding-agent/docs/custom-provider.md`), native Rust extensions can
+register custom model providers through `Extension::providers()`
+(`ExtensionProvider` / `ExtensionModel` in `pi-rs-core`). Registered providers
+participate in startup model selection, `/model`, and `--list-models` only when
+their extension is enabled, keeping `pi-rs-core` and `pi-rs-workbench` free of
+provider-specific harness code. Provider streams can also emit
+`ExtensionStreamNotice` (`Progress`, `ExternalToolStart`, `ExternalToolEnd`),
+which Workbench forwards as `model_progress` and
+`provider_tool_start` / `provider_tool_end` events and renders in the TUI as
+`<provider>:<tool>` entries.
 
 Upstream Pi has no built-in `agy` provider or extension (and removed its direct
-Gemini CLI / Antigravity OAuth providers). pi-rs provides an intentional
-extension that drives the unmodified official Google Antigravity CLI (`agy`)
-binary in `--input-format stream-json --output-format stream-json` mode (writing
-each prompt over `stdin` to avoid `argv` size limits) so users signed in with
+Gemini CLI / Antigravity OAuth providers). In pi-rs, the opt-in
+`--extension agy` pack entry (`crates/extension-pack`) registers the `agy`
+provider alongside the `/agy` command (`/agy <prompt>`, `/agy models`,
+`/agy status`) and `agy` delegation tool. The provider drives the unmodified
+official Google Antigravity CLI (`agy`) binary in
+`--input-format stream-json --output-format stream-json` mode (writing each
+prompt over `stdin` to avoid `argv` size limits) so users signed in with
 `agy login` (including personal Google AI Pro/Ultra accounts) can select
-Antigravity models directly under the `agy` provider (`--provider agy`,
-`/model`) without extracting OAuth tokens for direct API calls.
-
-Workbench enables the `agy` provider automatically when `PI_AGY_BIN` is set to
-a non-empty path or when `agy` is installed alongside Antigravity CLI/session
-state under `~/.gemini/` (set `PI_AGY_BIN=""` to opt out). Subsequent turns in
-the same session reuse `agy`'s `conversation_id` via `--conversation` while
-forwarding all unseen user messages and any updated system instructions; fresh
-or switched sessions include system instructions, assistant tool calls, and
-tool results in the reconstructed history. Selecting a thinking level on an
-effort-suffixed model (such as `gemini-4-neon-high`) maps to the corresponding
-suffixed model ID instead of passing a conflicting `--effort` flag. Tool steps
-emitted by `agy` (`step_type: "tool"`) are forwarded as live
-`provider_tool_start` / `provider_tool_end` events and rendered in the TUI as
-`agy:<tool>` entries (pending, succeeded, or failed with output/error details),
-while headless permission denials (`denied_actions`) are surfaced when `agy`
-returns an empty response. The optional
-`--extension agy` pack entry also exposes an `agy` tool and `/agy` command
-(`/agy <prompt>`, `/agy models`, `/agy status`) for delegating from sessions
-running another model.
+Antigravity models under `--extension agy --provider agy` or `/model` without
+extracting OAuth tokens. Subsequent turns in the same session reuse `agy`'s
+`conversation_id` via `--conversation` while forwarding all unseen user
+messages and any updated system instructions; fresh or switched sessions
+include system instructions, assistant tool calls, and tool results in the
+reconstructed history. Selecting a thinking level on an effort-suffixed model
+(such as `gemini-4-neon-high`) maps to the corresponding suffixed model ID
+instead of passing a conflicting `--effort` flag. Tool steps emitted by `agy`
+(`step_type: "tool"`) render live in the TUI as `agy:<tool>` entries, and
+headless permission denials (`denied_actions`) are surfaced when `agy` returns
+an empty response.
 
 ### Interactive MCP sign-in checkpoint
 

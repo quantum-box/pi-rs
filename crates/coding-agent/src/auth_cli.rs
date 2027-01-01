@@ -259,7 +259,7 @@ async fn resolve(
                 value: None,
             }));
         }
-        if matches!(credential, super::model_auth::Credential::AgyCli) {
+        if matches!(credential, super::model_auth::Credential::ExtensionProvider) {
             return Ok((wanted.is_none()).then_some(Resolved {
                 kind: AuthType::OAuth,
                 value: None,
@@ -527,7 +527,8 @@ pub(super) async fn run(mut args: Cli, command: AuthCommand) -> Result<i32> {
     let configuration = super::model_auth::Keys::load_async()
         .await
         .and_then(|keys| {
-            let profiles = super::model_profiles::Profiles::load(&keys)?;
+            let profiles = super::model_profiles::Profiles::load(&keys)?
+                .with_extension_providers(args.discover_extension_providers());
             Ok((profiles, keys))
         });
     match configuration {
