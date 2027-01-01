@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use pi_rs_coding_agent::model_factory::builtin_openai_chat_price;
 use pi_rs_core::{
     CancellationToken, ChatPrice, Message, Model, ModelMetadata, ModelRequest, Usage,
     estimate_message_tokens,
 };
 use pi_rs_durable::model;
 use pi_rs_durable::runtime::{GeneratedBranchSummary, SessionMessageEntry};
-use pi_rs_workbench::model_factory::builtin_openai_chat_price;
 
 pub(super) struct Options {
     pub model_name: String,

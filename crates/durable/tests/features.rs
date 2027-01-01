@@ -5844,8 +5844,8 @@ async fn prototype_compaction_retry_survives_process_kill() {
 #[cfg(feature = "text-cli")]
 #[tokio::test]
 async fn prototype_compaction_retries_openai_responses_429() {
+    use pi_rs_coding_agent::model_factory::{ModelClientFactory, NativeModelApi};
     use pi_rs_core::{HostAuthBuilder, HostCredential, HostCredentialKind};
-    use pi_rs_workbench::model_factory::{ModelClientFactory, NativeModelApi};
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();

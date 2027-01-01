@@ -727,7 +727,7 @@ tool turns. Loopback CLI coverage does not replace live Xiaomi acceptance.
 
 ### Ant Ling API key checkpoint
 
-The [bundled Ant Ling entries](../crates/workbench/assets/builtin-chat-models.json#L464)
+The [bundled Ant Ling entries](../crates/coding-agent/assets/builtin-chat-models.json#L464)
 were generated from the five Ling 3.x models in the `bailing` provider snapshot
 of the [models.dev API](https://models.dev/api.json). The
 [Pi generator at `db79712854`](https://github.com/earendil-works/pi/blob/db79712854e5154f48f10564c3f235abadfcefdc/packages/ai/catalog/providers/ant-ling.ts)
@@ -1874,7 +1874,7 @@ visible links launch the platform handler without a shell; dragging selects text
 instead, and clipped or scrolled link positions are not activated.
 
 The terminal now uses Pi v1.5.0 theme assets and schema, with attribution in
-`crates/workbench/assets/NOTICE`. It renders Markdown, highlighted code, shaded
+`crates/coding-agent/assets/NOTICE`. It renders Markdown, highlighted code, shaded
 user/tool panels, collapsed tool output and separately styled reasoning.
 `Ctrl+O` and `Ctrl+T` toggle tool output and reasoning. Reasoning received from
 the provider is journaled for restoration and remains absent from ordinary
@@ -3000,7 +3000,7 @@ model/thinking defaults. `/settings-json` displays the resolved settings.
 
 ### Native SDK saved API keys
 
-`pi_rs_workbench::auth_factory::AuthFileReadGrants` reads a Pi-format
+`pi_rs_coding_agent::auth_factory::AuthFileReadGrants` reads a Pi-format
 `auth.json` into an owned `HostAuthSnapshot` for the native model client
 factory. The caller supplies one absolute file path and exact provider and
 endpoint grants. An endpointless entry is usable only on granted routes. A
@@ -3051,7 +3051,7 @@ here describes local bindings and client construction.
 ### Native SDK model file catalogs
 
 Embedded hosts can build an immutable catalog with
-`pi_rs_workbench::model_file::ModelFileReadGrants`. An explicit file path and
+`pi_rs_coding_agent::model_file::ModelFileReadGrants`. An explicit file path and
 exact provider, API, and declared base URL grants select custom chat models
 from a Pi-format JSON object with a required `providers` object. Line comments
 and trailing commas are accepted. Provider fields
@@ -5095,7 +5095,7 @@ layout intact, as in Pi v1.5.0.
 Comparison has a shared 100 ms budget per render; oversized or unfinished
 comparisons retain line-level highlighting. The Rust word-diff implementation
 derives from jsdiff 8.0.4; its BSD license is in
-`crates/workbench/src/ui/diff/JSDIFF-LICENSE.txt`.
+`crates/coding-agent/src/ui/diff/JSDIFF-LICENSE.txt`.
 
 A PTY fixture runs an actual file edit and verifies numbered output and inverse
 word highlighting in fullscreen and regular mode.
@@ -11653,7 +11653,7 @@ so a GUI can report the failure and keep the user's original input.
 
 ### Native SDK theme snapshots
 
-`pi_rs_workbench::theme_resources::ThemeReadGrants` loads an ordered snapshot
+`pi_rs_coding_agent::theme_resources::ThemeReadGrants` loads an ordered snapshot
 from explicitly granted absolute files without parent components. It shares schema validation and color
 resolution with the interactive frontend and exposes each name, source path and
 resolved color roles without selecting a theme or probing the terminal.
@@ -11681,7 +11681,7 @@ capability detection remain the host's responsibility.
 
 ### Native SDK prompt resource factory
 
-`pi_rs_workbench::prompt_resources::PromptResourceFactory` exposes the system
+`pi_rs_coding_agent::prompt_resources::PromptResourceFactory` exposes the system
 prompt resource part of Pi's `DefaultResourceLoader` to native hosts. Each
 `load` accepts current `PromptReadGrants`: an optional working directory for
 `.pi/SYSTEM.md` and `.pi/APPEND_SYSTEM.md`, and an optional agent directory for
@@ -11858,7 +11858,7 @@ candidate discovery remain separate.
 
 ### Combined native SDK resource snapshots
 
-`pi_rs_workbench::resource_factory::ResourceFactory` loads system prompts,
+`pi_rs_coding_agent::resource_factory::ResourceFactory` loads system prompts,
 context files, skill metadata, prompt templates, and themes together using the
 host's current file and directory grants. The returned snapshot preserves the
 paths exposed by the individual loaders, including skill diagnostics, and

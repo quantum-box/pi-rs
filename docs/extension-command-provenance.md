@@ -6,7 +6,7 @@ extensions default to inline. Host-supplied built-ins opt in through
 `Extension::source_is_builtin`. A declared `command_source` path takes
 precedence and produces file-backed provenance.
 
-See the [workspace setup for native hosts](sdk-embedding.md#embedding-the-native-workbench) before adding `pi-rs-workbench` to a standalone Tauri project.
+See the [workspace setup for native hosts](sdk-embedding.md#embedding-the-native-workbench) before adding `pi-rs-coding-agent` to a standalone Tauri project.
 
 ## Configured commands
 

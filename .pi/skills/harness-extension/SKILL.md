@@ -4,7 +4,7 @@ description: Add or update a compiled Rust extension and resume the current pi-r
 ---
 
 Read [the extension contract](../../../docs/extensions.md) and
-[the working examples](../../../crates/workbench/src/lib.rs). Keep the
+[the working examples](../../../crates/coding-agent/src/lib.rs). Keep the
 extension in a host crate and register it with `Registry::register`. Give
 tools a JSON object schema and return a known result only when the execution
 boundary confirms the outcome. Keep credentials in the host or adapter.

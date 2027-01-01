@@ -2263,7 +2263,7 @@ fn foreground_child_tool_opt_in_exposes_running_and_finished_progress() {
     std::fs::write(workspace.join("plain.json"), plain_json).unwrap();
     std::fs::write(
         workspace.join("sample.png"),
-        include_bytes!("../../workbench/tests/fixtures/gemini-decision-images/sample.png"),
+        include_bytes!("../../coding-agent/tests/fixtures/gemini-decision-images/sample.png"),
     )
     .unwrap();
     std::fs::write(workspace.join("block.txt"), "saved block output").unwrap();

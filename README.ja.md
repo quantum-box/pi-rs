@@ -24,7 +24,7 @@ cargo run --locked -p pi-rs-ollama --example sdk_chat
 Cargo が `pi` をソースからビルドするため、数分かかることがあります。
 
 ```sh
-cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-workbench --bin pi
+cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-coding-agent --bin pi
 pi --version
 ```
 
@@ -40,7 +40,7 @@ pi --version
 クローン済みのリポジトリからインストールする場合は、そのルートディレクトリで実行します。
 
 ```sh
-cargo install --locked --path crates/workbench --bin pi
+cargo install --locked --path crates/coding-agent --bin pi
 ```
 
 ## 対話型ターミナル
@@ -191,7 +191,7 @@ macOS と Linux では、ワークベンチの固定コマンド実行ツール�
 
 ```sh
 ollama pull qwen2.5:7b
-cargo build --locked --release -p pi-rs-workbench
+cargo build --locked --release -p pi-rs-coding-agent
 
 state="$(mktemp -d)"
 workspace="$(mktemp -d)"
@@ -243,7 +243,7 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-[ワークベンチ拡張クレート](crates/workbench/src/lib.rs)は、ツール登録、コマンド実行ポリシー、
+[coding-agent クレート](crates/coding-agent/src/lib.rs)は、ツール登録、コマンド実行ポリシー、
 バージョン付きのコンテキスト拡張を提供します。
 比較対象の Pi のバージョンと、AIP、Field、Workspace Runtime との責務の境界は
 [評価と採用](docs/evaluation.md)に記録しています。

@@ -7,7 +7,7 @@ An extension can register `Arc<dyn Tool>` values and hook context building,
 dispatch, tool results, and compaction. The workbench uses separate extensions
 for policy, tools, and context. Add another crate as a dependency of the host
 and call `registry.register(Arc::new(MyExtension))?` in the host's composition
-code. [Working implementation](../crates/workbench/src/lib.rs).
+code. [Working implementation](../crates/coding-agent/src/lib.rs).
 
 For example, a context extension can be built and registered in the host crate.
 
