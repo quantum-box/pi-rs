@@ -16,6 +16,8 @@ const MIME_TYPE: &str = "text/html;profile=mcp-app";
 const DETAILS_KEY: &str = "piRsMcpApp";
 const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+/// It is stored with the session.
+const MAX_META_BYTES: usize = 512 * 1024;
 const MAX_DOMAINS: usize = 32;
 
 /// Whether what started this process shows pages.
@@ -41,9 +43,15 @@ pub(super) fn resource_uri(tool: &Tool) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Names the page of a result in its details, which no model reads. A failed
-/// call has none.
-pub(super) fn named(outcome: Outcome, server: &str, tool: &str, uri: &str) -> Outcome {
+/// Names the page of a result in its details, which no model reads, beside the
+/// `_meta` that the server wrote for the page alone. A failed call has none.
+pub(super) fn named(
+    outcome: Outcome,
+    server: &str,
+    tool: &str,
+    uri: &str,
+    meta: Option<Value>,
+) -> Outcome {
     let (data, attachments, mut details) = match outcome {
         Outcome::Structured { data, attachments } if data["isError"] != true => {
             (data, attachments, json!({}))
@@ -56,6 +64,9 @@ pub(super) fn named(outcome: Outcome, server: &str, tool: &str, uri: &str) -> Ou
         outcome => return outcome,
     };
     details[DETAILS_KEY] = json!({"server":server,"tool":tool,"resourceUri":uri});
+    if let Some(meta) = meta.filter(|meta| meta.to_string().len() <= MAX_META_BYTES) {
+        details[DETAILS_KEY]["resultMeta"] = meta;
+    }
     Outcome::StructuredWithDetails {
         data,
         attachments,
@@ -135,7 +146,7 @@ impl McpExtension {
                     json!({"name":tool_name,"arguments":arguments.unwrap_or_default()}),
                 )?;
                 let service = self.connection.active_service().await?;
-                match service.call_tool_once(params).await {
+                match self.in_time(service.call_tool_once(params)).await? {
                     Ok(CallToolResponse::Complete(result)) => {
                         json!({"status":"result","result":result})
                     }
@@ -154,10 +165,17 @@ impl McpExtension {
         Ok(answer)
     }
 
+    /// The server's own limit for a request holds for its page too.
+    async fn in_time<T>(&self, request: impl Future<Output = T>) -> Result<T> {
+        tokio::time::timeout(self.connection.timeout, request)
+            .await
+            .map_err(|_| Error::Config("the MCP server did not answer in time".into()))
+    }
+
     async fn read_for_app(&self, uri: &str) -> Result<Value> {
         let params = serde_json::from_value(json!({"uri":uri}))?;
         let service = self.connection.active_service().await?;
-        match service.read_resource_once(params).await {
+        match self.in_time(service.read_resource_once(params)).await? {
             Ok(ReadResourceResponse::Complete(result)) => Ok(serde_json::to_value(result)?),
             Ok(_) => Err(Error::Config(
                 "the MCP resource needs more than a page can give".into(),
@@ -268,8 +286,9 @@ mod tests {
     #[test]
     fn a_result_names_its_page_beside_what_the_model_reads() {
         let name = |data: Value| {
+            let meta = data.get("_meta").cloned();
             let outcome = super::super::mcp_tool_outcome(data, "stock", "show");
-            named(outcome, "stock", "show", "ui://stock/view")
+            named(outcome, "stock", "show", "ui://stock/view", meta)
         };
         let app = json!({"server":"stock","tool":"show","resourceUri":"ui://stock/view"});
         let plain = json!({"content":[{"type":"text","text":"3 left"}]});
@@ -278,8 +297,16 @@ mod tests {
         };
         assert_eq!(
             (data, &details),
-            (plain, &json!({"piRsMcpApp":app.clone()}))
+            (plain.clone(), &json!({"piRsMcpApp":app.clone()}))
         );
+        // What the server wrote for the page alone is not in the data.
+        let mut hidden = plain.clone();
+        hidden["_meta"] = json!({"rows":[1]});
+        let Outcome::StructuredWithDetails { data, details, .. } = name(hidden) else {
+            panic!("no details");
+        };
+        assert_eq!(data, plain);
+        assert_eq!(details["piRsMcpApp"]["resultMeta"], json!({"rows":[1]}));
         // A note for the model's links stays.
         let linked = json!({"content":[{"type":"resource_link","uri":"a://b","name":"b"}]});
         let Outcome::StructuredWithDetails { details, .. } = name(linked) else {

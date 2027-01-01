@@ -2247,11 +2247,20 @@ fn scope_tokens(required: &str) -> Option<Vec<String>> {
 }
 
 impl McpTool {
-    fn with_app(&self, outcome: Outcome) -> Outcome {
-        match &self.app {
-            Some(uri) => apps::named(outcome, &self.connection.name, &self.remote_name, uri),
-            None => outcome,
-        }
+    /// What the model reads of a completed call, and what a page gets.
+    fn completed(&self, data: Value) -> Outcome {
+        let (server, tool) = (&self.connection.name, &self.remote_name);
+        let Some(uri) = &self.app else {
+            return mcp_tool_outcome(data, server, tool);
+        };
+        let meta = data.get("_meta").cloned();
+        apps::named(
+            mcp_tool_outcome(data, server, tool),
+            server,
+            tool,
+            uri,
+            meta,
+        )
     }
 
     fn unshortened_search_name(&self) -> Option<&str> {
@@ -2361,11 +2370,7 @@ impl McpTool {
             }
         };
         match result {
-            Ok(CallResult::Data(data)) if !self.resource => self.with_app(mcp_tool_outcome(
-                data,
-                &self.connection.name,
-                &self.remote_name,
-            )),
+            Ok(CallResult::Data(data)) if !self.resource => self.completed(data),
             Ok(CallResult::Data(data)) if data["isError"] == true => {
                 Outcome::Failed(data.to_string())
             }
@@ -2951,11 +2956,7 @@ impl Tool for McpTool {
             };
             match response.task.payload {
                 rmcp::model::TaskPayload::Completed { result } => {
-                    return Some(self.with_app(mcp_tool_outcome(
-                        Value::Object(result),
-                        &self.connection.name,
-                        &self.remote_name,
-                    )));
+                    return Some(self.completed(Value::Object(result)));
                 }
                 rmcp::model::TaskPayload::Failed { error } => {
                     return Some(Outcome::Failed(Value::Object(error).to_string()));
