@@ -59,6 +59,7 @@ pub(super) enum Adapter {
     GoogleInteractions,
     Bedrock,
     PiMessages,
+    AgyCli,
 }
 
 impl Adapter {
@@ -75,6 +76,7 @@ impl Adapter {
             "google-interactions" => Some(Self::GoogleInteractions),
             "bedrock-converse-stream" => Some(Self::Bedrock),
             "pi-messages" => Some(Self::PiMessages),
+            "agy-cli" => Some(Self::AgyCli),
             _ => None,
         }
     }
@@ -92,6 +94,7 @@ impl Adapter {
             Self::GoogleInteractions => "google-interactions",
             Self::Bedrock => "bedrock-converse-stream",
             Self::PiMessages => "pi-messages",
+            Self::AgyCli => "agy-cli",
         }
     }
 }
@@ -135,6 +138,17 @@ impl Provider {
         self.id() == AI_ULTRA_PROVIDER_ID
     }
 
+    pub fn agy() -> Self {
+        Self::Custom {
+            id: Arc::from(super::agy_client::AGY_PROVIDER_ID),
+            adapter: Adapter::AgyCli,
+        }
+    }
+
+    pub fn is_agy(&self) -> bool {
+        self.id() == super::agy_client::AGY_PROVIDER_ID
+    }
+
     pub fn check_google_ai_ultra_route(&self, adapter: Adapter, endpoint: &str) -> Result<()> {
         if adapter != Adapter::GoogleInteractions || endpoint != self.default_endpoint() {
             return Err(Error::Config(
@@ -162,6 +176,7 @@ impl Provider {
     pub fn display_name(&self) -> &str {
         match self.id() {
             "amazon-bedrock" => "Amazon Bedrock",
+            super::agy_client::AGY_PROVIDER_ID => super::agy_client::AGY_PROVIDER_NAME,
             "ant-ling" => "Ant Ling",
             "anthropic" => "Anthropic",
             "azure" => "Azure",
@@ -211,6 +226,9 @@ impl Provider {
     }
 
     pub fn named(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case(super::agy_client::AGY_PROVIDER_ID) {
+            return Some(Self::agy());
+        }
         if name.eq_ignore_ascii_case("openai-chatgpt") {
             return Some(Self::Custom {
                 id: Arc::from("openai-chatgpt"),
@@ -453,6 +471,10 @@ impl Provider {
                     token.ok_or_else(missing_key)?,
                 )?))
             }
+            Adapter::AgyCli => Ok(Client::Agy(super::agy_client::AgyClient::new(
+                std::env::current_dir()?,
+                false,
+            )?)),
         };
         client?.with_cli_identity()
     }
@@ -466,6 +488,7 @@ pub(super) enum Client {
     Bedrock(pi_rs::bedrock::Bedrock),
     PiMessages(PiMessages),
     OpenAi(pi_rs::openai::OpenAiResponses),
+    Agy(super::agy_client::AgyClient),
     Deferred(Box<Deferred>),
 }
 
@@ -1037,6 +1060,7 @@ impl Client {
                     .with_websocket_connect_timeout(settings.websocket_connect_timeout()),
             ),
             Self::Bedrock(_) => unreachable!("Bedrock handled above"),
+            Self::Agy(client) => Self::Agy(client),
             Self::Deferred(mut client) => {
                 client.http_settings = Some(settings.clone());
                 client.direct_http = direct;
@@ -1125,6 +1149,7 @@ impl Client {
                     Self::Google(client) => client.prepare_header_override(&headers).await,
                     Self::OpenAi(client) => client.prepare_header_override(&headers).await,
                     Self::PiMessages(client) => client.prepare_header_override(&headers).await,
+                    Self::Agy(_) => None,
                     _ => unreachable!("provider already handled during header preparation"),
                 };
                 headers = edited.unwrap_or(headers);
@@ -1213,6 +1238,11 @@ impl Client {
                 } else {
                     client.stream(request).await
                 }
+            }
+            Self::Agy(client) => {
+                client
+                    .stream_with_session(request, cache_disabled, session_cache_key)
+                    .await
             }
             Self::Deferred(client) => {
                 if client.observed {
@@ -1497,6 +1527,7 @@ impl Client {
                 Ok(client) => client,
                 Err(_) => client.unsupported("invalid Bedrock custom headers"),
             }),
+            Self::Agy(client) => Self::Agy(client),
             Self::Deferred(_) => unreachable!("deferred provider headers resolve per request"),
         }
     }
@@ -1519,6 +1550,7 @@ impl Client {
             Self::PiMessages(client) => client.models().await,
             Self::OpenAi(client) => client.models_with_azure_version(Some(azure_version)).await,
             Self::Bedrock(_) => Ok(Vec::new()),
+            Self::Agy(client) => Ok(client.models()),
             Self::Deferred(client) => Box::pin(client.resolve().await?.models(azure_version)).await,
         }
     }
@@ -1575,7 +1607,7 @@ impl Client {
                     .collect()
             }
             Self::PiMessages(client) => client.model_details(models).await,
-            Self::OpenAi(_) | Self::Bedrock(_) => BTreeMap::new(),
+            Self::OpenAi(_) | Self::Bedrock(_) | Self::Agy(_) => BTreeMap::new(),
             Self::Deferred(client) => match client.resolve().await {
                 Ok(client) => Box::pin(client.model_details(models)).await,
                 Err(_) => BTreeMap::new(),
@@ -1591,6 +1623,7 @@ impl Client {
             Self::PiMessages(client) => Self::PiMessages(client.with_context_probe(enabled)),
             Self::OpenAi(client) => Self::OpenAi(client),
             Self::Bedrock(client) => Self::Bedrock(client),
+            Self::Agy(client) => Self::Agy(client),
             Self::Deferred(mut client) => {
                 client.probe_context = enabled;
                 Self::Deferred(client)
@@ -2178,6 +2211,7 @@ impl Client {
                 }
                 Self::Bedrock(client)
             }
+            Self::Agy(client) => Self::Agy(client.with_thinking(thinking)),
             Self::Deferred(mut client) => {
                 client.options = Some((Box::new(args.clone()), reported));
                 client.estimator = Arc::new(OnceLock::new());
@@ -2212,6 +2246,9 @@ impl Client {
             }
             Self::OpenAi(_) => Some((Some(pi_rs::openai::thinking_levels(model)), None)),
             Self::Bedrock(_) => None,
+            Self::Agy(client) => client
+                .thinking_levels_for(model)
+                .map(|levels| (Some(levels), Some(true))),
             Self::Deferred(client) => {
                 Box::pin(client.resolve().await.ok()?.thinking_levels(model)).await
             }
@@ -2229,6 +2266,7 @@ impl Client {
             Self::PiMessages(client) => Self::PiMessages(client.observe(progress)),
             Self::OpenAi(client) => Self::OpenAi(client),
             Self::Bedrock(client) => Self::Bedrock(client),
+            Self::Agy(client) => Self::Agy(client),
             Self::Deferred(mut client) => {
                 client.observed = true;
                 Self::Deferred(client)
@@ -2380,6 +2418,7 @@ impl Model for Client {
             Self::PiMessages(c) => c.context_identity(),
             Self::OpenAi(c) => c.context_identity(),
             Self::Bedrock(c) => c.context_identity(),
+            Self::Agy(c) => c.context_identity(),
             Self::Deferred(client) => client.context_identity(),
         }
     }
@@ -2402,6 +2441,7 @@ impl Model for Client {
             Self::PiMessages(c) => c.estimate_message_tokens(request, message),
             Self::OpenAi(c) => c.estimate_message_tokens(request, message),
             Self::Bedrock(c) => c.estimate_message_tokens(request, message),
+            Self::Agy(c) => c.estimate_message_tokens(request, message),
             Self::Deferred(c) => c.estimation_client().map_or_else(
                 || pi_rs::estimate_message_tokens(message),
                 |client| client.estimate_message_tokens(request, message),
@@ -2417,6 +2457,7 @@ impl Model for Client {
             Self::PiMessages(client) => client.context_window(model).await,
             Self::OpenAi(client) => client.context_window(model).await,
             Self::Bedrock(client) => client.context_window(model).await,
+            Self::Agy(client) => client.context_window(model).await,
             Self::Deferred(client) => client.resolve().await.ok()?.context_window(model).await,
         }
     }
@@ -2507,6 +2548,7 @@ impl Model for Client {
             Self::PiMessages(client) => client.stream(request).await,
             Self::OpenAi(client) => client.stream(request).await,
             Self::Bedrock(client) => client.stream(request).await,
+            Self::Agy(client) => client.stream(request).await,
             Self::Deferred(_) => {
                 self.stream_with_headers(request, &HeaderMap::new(), false, None)
                     .await

@@ -62,6 +62,7 @@ pub(super) enum Credential {
     BedrockProfile(String),
     BedrockChain,
     VertexAdc(super::vertex_auth::Adc),
+    AgyCli,
 }
 
 type CommandResult = std::result::Result<String, &'static str>;
@@ -115,7 +116,8 @@ impl Credential {
             | Self::Xai
             | Self::BedrockProfile(_)
             | Self::BedrockChain
-            | Self::VertexAdc(_) => None,
+            | Self::VertexAdc(_)
+            | Self::AgyCli => None,
         }
     }
 
@@ -175,6 +177,11 @@ impl Credential {
             Self::GoogleAiUltra => {
                 return Err(Error::Config(
                     "Google AI Ultra credentials require the official Interactions route".into(),
+                ));
+            }
+            Self::AgyCli => {
+                return Err(Error::Config(
+                    "Google Antigravity (CLI) uses `agy login` instead of an API key".into(),
                 ));
             }
             Self::Invalid => return Err(Error::Config("Invalid model credential".into())),

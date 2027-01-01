@@ -69,6 +69,10 @@ const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
         pi_rs::google::AI_ULTRA_PROVIDER_ID,
         pi_rs::google::AI_ULTRA_DEFAULT_MODEL,
     ),
+    (
+        super::agy_client::AGY_PROVIDER_ID,
+        super::agy_client::AGY_DEFAULT_MODEL,
+    ),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
@@ -643,7 +647,7 @@ async fn catalog_with_lookup(
     probe: bool,
     lookup: CatalogLookup,
 ) -> Result<Catalog> {
-    if provider.is_google_ai_ultra() {
+    if provider.is_google_ai_ultra() || provider.is_agy() {
         return connected_catalog_with_lookup(args, provider, false, lookup).await;
     }
     if args.model_profiles.warning().is_some() {
@@ -690,6 +694,9 @@ async fn connected_catalog_with_lookup(
     if provider.is_google_ai_ultra() {
         args.model_profiles.check_google_ai_ultra_configuration()?;
         provider.check_google_ai_ultra_route(provider.adapter(), args.endpoint_for(&provider))?;
+        return Ok(Catalog::static_models(args, provider, models));
+    }
+    if provider.is_agy() {
         return Ok(Catalog::static_models(args, provider, models));
     }
     let mut listing_args;
@@ -777,7 +784,8 @@ async fn catalog_with_client(
                 | Credential::Xai
                 | Credential::VertexAdc(_)
                 | Credential::BedrockProfile(_)
-                | Credential::BedrockChain,
+                | Credential::BedrockChain
+                | Credential::AgyCli,
             ) => false,
             None
             | Some(
@@ -1026,6 +1034,10 @@ fn local_catalogs(args: &Cli, include_workspace_models: bool) -> Vec<Catalog> {
                         )
                         .is_ok())
                 .then(|| Catalog::static_models(args, provider, models));
+            }
+            if provider.is_agy() {
+                return (!models.is_empty() && args.model_profiles.agy_enabled())
+                    .then(|| Catalog::static_models(args, provider, models));
             }
             if include_workspace_models
                 && provider == Provider::Ollama

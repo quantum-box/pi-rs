@@ -13,6 +13,7 @@ or list the names under `extensions` in `settings.json`.
 
 | Name | Behavior |
 | --- | --- |
+| `agy` | *(pi-rs extension; not in upstream Pi)* Delegates tasks to the official Google Antigravity CLI (`agy`) via the `agy` tool and `/agy` command (`/agy <prompt>`, `/agy models`, `/agy status`), using the signed-in Antigravity account (such as Google AI Pro/Ultra with Gemini 4 Neon, Carbon, Hydrogen, or Helium). |
 | `claude-rules` | Lists the Markdown files in `.claude/rules/` in the system prompt, for the model to read as needed. |
 | `confirm-destructive` | Asks before `/new`, `/resume` or `/fork` leaves the session. It asks on every resume, where Pi asks only after a message was sent. |
 | `dirty-repo-guard` | Asks before those commands while `git status` shows uncommitted changes. Where no dialog can be shown, including RPC, the change is refused. |
@@ -57,5 +58,23 @@ totals are not ported.
 
 `permission-gate` and `protected-paths` are conveniences for a trusted
 directory. Neither is a sandbox.
+
+## Antigravity CLI (`agy`)
+
+`agy` is a pi-rs extension (not present in upstream Pi) that invokes the
+unmodified official Google Antigravity CLI (`agy`) binary in print mode
+(`--print --output-format json`). Install `agy` and sign in first:
+
+```sh
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy login
+pi --extension agy
+```
+
+In the terminal, use `/agy <prompt>`, `/agy --model gemini-4-neon-high <prompt>`,
+`/agy models`, or `/agy status`. The session model can also invoke the `agy`
+tool directly with `prompt` and optional `model`, `effort`, `mode`,
+`conversation`, `cwd`, and `sandbox` parameters. Set `PI_AGY_BIN` to override
+the executable path when `agy` is not on `PATH` or at `~/.local/bin/agy`.
 
 Ported code follows upstream Pi, under the MIT license in `PI-LICENSE`.

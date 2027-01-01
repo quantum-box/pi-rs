@@ -49,7 +49,12 @@ fn model(results: Sender<String>) -> String {
                     "stop",
                 )
             } else {
-                let (name, arguments) = if last.to_string().contains("delegate") {
+                let (name, arguments) = if last.to_string().contains("use agy") {
+                    (
+                        "agy",
+                        json!({"prompt":"check repo","model":"gemini-4-neon-high"}),
+                    )
+                } else if last.to_string().contains("delegate") {
                     ("subagent", json!({"agent":"scout","task":"look around"}))
                 } else if last.to_string().contains("hand off") {
                     (
@@ -412,4 +417,105 @@ fn a_conversation_command_answers_through_the_worker() {
             .any(|request| request["message"] == "No assistant messages found"),
         "{requests:?}"
     );
+}
+
+#[test]
+fn agy_extension_runs_tool_and_slash_command() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_directory, root) = workspace();
+    let fake_agy = root.join("fake-agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"login\" ] && [ \"$2\" = \"--status\" ]; then\n\
+           echo 'Signed in as fixture@example.com'\n\
+           exit 0\n\
+         fi\n\
+         printf '%s\\n' '{\"conversation_id\":\"conv-agy-1\",\"status\":\"SUCCESS\",\"response\":\"agy reply\\n\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (results, received) = channel();
+    let endpoint = model(results);
+    let mut command = pi(&root, &endpoint);
+    command
+        .env("PI_AGY_BIN", &fake_agy)
+        .args([
+            "--extension",
+            "agy",
+            "--terminal-managed-worker",
+            "--stdin-control",
+            "serve",
+        ]);
+    let mut worker = Worker::spawn(&mut command);
+
+    let requests = worker.turn("/agy status", "");
+    assert!(
+        requests
+            .iter()
+            .any(|request| request["message"] == "Signed in as fixture@example.com"),
+        "{requests:?}"
+    );
+
+    worker.turn("use agy", "");
+    let result = received.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(result.contains("agy reply"), "{result}");
+    assert!(result.contains("[agy conversation_id: conv-agy-1]"), "{result}");
+}
+
+#[test]
+fn agy_builtin_provider_works_without_extensions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_directory, root) = workspace();
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let fake_agy = root.join("fake-agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\n\
+         printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"conv-native-1\"}'\n\
+         printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Hello \"}}'\n\
+         printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Ultra\"}}'\n\
+         printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-native-1\",\"status\":\"SUCCESS\",\"response\":\"Hello Ultra\",\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let list = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args(["--mode", "json", "--list-models=agy"])
+        .current_dir(&root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home)
+        .env("PI_AGY_BIN", &fake_agy)
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(listed.contains("gemini-4-neon-high"), "{listed}");
+
+    let run = Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args([
+            "--print",
+            "--no-session",
+            "--provider",
+            "agy",
+            "--model",
+            "gemini-4-neon-high",
+            "say hello",
+        ])
+        .current_dir(&root)
+        .env("PI_RS_HOME", &home)
+        .env("HOME", &home)
+        .env("PI_AGY_BIN", &fake_agy)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "Hello Ultra");
 }

@@ -3,6 +3,7 @@
 //!
 //! None of them is on by default. A host selects one by the same name as the
 //! upstream file, for example `pi --extension permission-gate`.
+mod agy;
 mod ask;
 mod claude_rules;
 mod confirm_destructive;
@@ -31,6 +32,7 @@ use std::sync::Arc;
 
 use pi_rs_core::Extension;
 
+pub use agy::Agy;
 pub use claude_rules::ClaudeRules;
 pub use confirm_destructive::ConfirmDestructive;
 pub use dirty_repo_guard::DirtyRepoGuard;
@@ -68,6 +70,7 @@ pub struct Host {
 type Constructor = fn(&Host) -> Arc<dyn Extension>;
 
 const EXTENSIONS: &[(&str, Constructor)] = &[
+    ("agy", |host| Arc::new(Agy::new(host))),
     ("claude-rules", |host| {
         Arc::new(ClaudeRules::new(&host.workspace))
     }),

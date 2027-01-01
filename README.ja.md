@@ -168,6 +168,17 @@ pi --session /tmp/example-session.jsonl --extension notes \
   extension notes set 'Keep the public API compatible'
 ```
 
+Google AI Pro / Ultra などの Google アカウント契約で Gemini を使う場合は、公式の
+Google Antigravity CLI（`agy`）をインストールしてログインすると、`agy` プロバイダー（pi-rs 独自拡張）が自動で有効になり、他のプロバイダーと同じように `/model` や `--provider agy` からそのまま使えます。
+
+```sh
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+agy login
+pi --provider agy --model gemini-4-neon-high
+```
+
+別モデルを使っているセッションからサブエージェント的に `agy` を呼び出したい場合は、`--extension agy`（または `settings.json` の `extensions` に `"agy"`）で `/agy` コマンドと `agy` ツールも併用できます。
+
 拡張の一覧、設定方法、拡張の作成と登録に使う Rust API は
 [ネイティブ拡張ガイド](docs/native-extensions.md)を参照してください。
 Pi v1.5.0 との互換性について、実装済みの機能と今後の対応予定は
