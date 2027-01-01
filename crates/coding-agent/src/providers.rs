@@ -2266,7 +2266,46 @@ impl Client {
             Self::PiMessages(client) => Self::PiMessages(client.observe(progress)),
             Self::OpenAi(client) => Self::OpenAi(client),
             Self::Bedrock(client) => Self::Bedrock(client),
-            Self::Agy(client) => Self::Agy(client),
+            Self::Agy(client) => Self::Agy(client.with_observer(|event| match event {
+                super::agy_client::AgyObserverEvent::Progress(stage) => {
+                    progress(stage);
+                }
+                super::agy_client::AgyObserverEvent::ToolStart {
+                    id,
+                    tool_name,
+                    summary,
+                    arguments,
+                } => {
+                    super::output(json!({
+                        "type": "provider_tool_start",
+                        "provider": super::agy_client::AGY_PROVIDER_ID,
+                        "id": id,
+                        "toolName": tool_name,
+                        "summary": summary,
+                        "args": arguments,
+                    }));
+                }
+                super::agy_client::AgyObserverEvent::ToolEnd {
+                    id,
+                    tool_name,
+                    output,
+                    is_error,
+                    duration_ms,
+                } => {
+                    let mut payload = json!({
+                        "type": "provider_tool_end",
+                        "provider": super::agy_client::AGY_PROVIDER_ID,
+                        "id": id,
+                        "toolName": tool_name,
+                        "output": output,
+                        "isError": is_error,
+                    });
+                    if let Some(ms) = duration_ms {
+                        payload["durationMs"] = json!(ms);
+                    }
+                    super::output(payload);
+                }
+            })),
             Self::Deferred(mut client) => {
                 client.observed = true;
                 Self::Deferred(client)

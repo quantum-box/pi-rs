@@ -5607,6 +5607,52 @@ render_call_id: None,
                 self.append(&format!("Retry {}/{} · {} ms · {}", value["attempt"], value["maxAttempts"], value["delayMs"], value["errorMessage"].as_str().unwrap_or_default()));
             }
             Some("auto_retry_end") => { self.phase = None; }
+            Some("provider_tool_start") if !self.summarizing => {
+                let id = value["id"].as_str().unwrap_or_default().to_owned();
+                let tool_name = value["toolName"].as_str().unwrap_or("tool");
+                let provider = value["provider"].as_str().filter(|p| !p.is_empty());
+                let name = match provider {
+                    Some(provider) => format!("{provider}:{tool_name}"),
+                    None => tool_name.to_owned(),
+                };
+                let summary = value["summary"].as_str().unwrap_or_default();
+                let mut args = match value.get("args") {
+                    Some(Value::Object(map)) => Value::Object(map.clone()),
+                    _ => json!({}),
+                };
+                if !summary.is_empty()
+                    && let Some(map) = args.as_object_mut()
+                {
+                    map.insert("summary".into(), json!(summary));
+                }
+                self.phase = Some("ツール実行中");
+                self.lines.push(Entry::Tool {
+                    id,
+                    call_id: None,
+                    name,
+                    arguments: args.to_string(),
+                    output: String::new(),
+                    failed: false,
+                    finished: false,
+                    parts: Vec::new(),
+                    numbered_diff: None,
+                    render_records: None,
+                    render_call_id: None,
+                    rendered: None,
+                });
+            }
+            Some("provider_tool_end") if !self.summarizing => {
+                let id = value["id"].as_str().unwrap_or_default();
+                let output = value["output"].as_str().unwrap_or_default().to_owned();
+                let is_error = value["isError"] == true;
+                let outcome = pi_rs::Outcome::TextResult {
+                    output,
+                    details: None,
+                    is_error,
+                };
+                self.finish_tool(id, &outcome, None);
+                self.phase = Some("処理を継続中");
+            }
             Some("model_progress") => {
                 self.phase = Some(match value["stage"].as_str() {
                     Some("resolving_credentials") => "認証情報を取得中",
@@ -9557,7 +9603,9 @@ async fn run_terminal(
                             | "reasoning_item_end"
                             | "text_item_start"
                             | "text_item_delta"
-                            | "text_item_end",
+                            | "text_item_end"
+                            | "provider_tool_start"
+                            | "provider_tool_end",
                         ) => continue,
                         Some("error") => {
                             view.branch_error = value["message"].as_str().map(str::to_owned)
@@ -29490,6 +29538,100 @@ exit {exit}
         }
         assert!(view.streaming.is_empty());
         assert_eq!(view.tokens, 0);
+    }
+
+    #[test]
+    fn provider_tool_events_render_live_and_finished_tool_entries() {
+        let mut view = View::default();
+        view.receive(&json!({
+            "type": "provider_tool_start",
+            "provider": "agy",
+            "id": "agy-1-2",
+            "toolName": "read_file",
+            "summary": "Cargo.toml:1-40",
+            "args": {"Path": "/repo/Cargo.toml", "StartLine": 1, "EndLine": 40},
+        }));
+        assert_eq!(view.phase, Some("ツール実行中"));
+        assert!(matches!(
+            view.lines.last(),
+            Some(Entry::Tool {
+                id,
+                name,
+                finished: false,
+                failed: false,
+                ..
+            }) if id == "agy-1-2" && name == "agy:read_file"
+        ));
+
+        view.receive(&json!({
+            "type": "provider_tool_end",
+            "provider": "agy",
+            "id": "agy-1-2",
+            "toolName": "read_file",
+            "output": "40 lines, 1200 bytes",
+            "isError": false,
+        }));
+        assert_eq!(view.phase, Some("処理を継続中"));
+        assert!(matches!(
+            view.lines.last(),
+            Some(Entry::Tool {
+                id,
+                name,
+                output,
+                finished: true,
+                failed: false,
+                ..
+            }) if id == "agy-1-2" && name == "agy:read_file" && output == "40 lines, 1200 bytes"
+        ));
+        let rendered = view.lines[0]
+            .render(&Theme::system(), 80, false, true, TranscriptOptions::default())
+            .into_iter()
+            .map(|line| line.spans.into_iter().map(|s| s.text).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("agy:read_file Cargo.toml:1-40"), "{rendered}");
+        assert!(rendered.contains("40 lines, 1200 bytes"), "{rendered}");
+
+        view.receive(&json!({
+            "type": "provider_tool_start",
+            "provider": "agy",
+            "id": "agy-1-3",
+            "toolName": "run_command",
+            "summary": "ls -la",
+            "args": {"CommandLine": "ls -la"},
+        }));
+        view.receive(&json!({
+            "type": "provider_tool_end",
+            "provider": "agy",
+            "id": "agy-1-3",
+            "toolName": "run_command",
+            "output": "permission denied",
+            "isError": true,
+        }));
+        assert!(matches!(
+            view.lines.last(),
+            Some(Entry::Tool {
+                id,
+                name,
+                output,
+                finished: true,
+                failed: true,
+                ..
+            }) if id == "agy-1-3" && name == "agy:run_command" && output == "permission denied"
+        ));
+
+        // Ignored during summarization.
+        view.summarizing = true;
+        let count_before = view.lines.len();
+        view.receive(&json!({
+            "type": "provider_tool_start",
+            "provider": "agy",
+            "id": "agy-1-4",
+            "toolName": "read_file",
+            "summary": "ignored",
+            "args": {},
+        }));
+        assert_eq!(view.lines.len(), count_before);
     }
     #[test]
     fn editor_keeps_graphemes_intact() {

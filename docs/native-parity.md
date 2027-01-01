@@ -7995,7 +7995,12 @@ forwarding all unseen user messages and any updated system instructions; fresh
 or switched sessions include system instructions, assistant tool calls, and
 tool results in the reconstructed history. Selecting a thinking level on an
 effort-suffixed model (such as `gemini-4-neon-high`) maps to the corresponding
-suffixed model ID instead of passing a conflicting `--effort` flag. The optional
+suffixed model ID instead of passing a conflicting `--effort` flag. Tool steps
+emitted by `agy` (`step_type: "tool"`) are forwarded as live
+`provider_tool_start` / `provider_tool_end` events and rendered in the TUI as
+`agy:<tool>` entries (pending, succeeded, or failed with output/error details),
+while headless permission denials (`denied_actions`) are surfaced when `agy`
+returns an empty response. The optional
 `--extension agy` pack entry also exposes an `agy` tool and `/agy` command
 (`/agy <prompt>`, `/agy models`, `/agy status`) for delegating from sessions
 running another model.

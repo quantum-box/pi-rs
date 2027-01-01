@@ -4,9 +4,10 @@
 //! `agy` binary in `--input-format stream-json --output-format stream-json` mode
 //! so Antigravity handles its own authentication, execution history, and tool
 //! loops while pi-rs streams text, reasoning, and usage into a normal session.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_stream::try_stream;
@@ -234,6 +235,28 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgyObserverEvent {
+    Progress(&'static str),
+    ToolStart {
+        id: String,
+        tool_name: String,
+        summary: String,
+        arguments: serde_json::Value,
+    },
+    ToolEnd {
+        id: String,
+        tool_name: String,
+        output: String,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    },
+}
+
+type AgyObserver = Arc<dyn Fn(AgyObserverEvent) + Send + Sync>;
+
 #[derive(Clone, Debug)]
 struct SessionState {
     conversation_id: String,
@@ -248,6 +271,7 @@ pub struct AgyClient {
     thinking: Option<String>,
     mode: Option<String>,
     sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+    observer: Option<AgyObserver>,
 }
 
 impl AgyClient {
@@ -264,7 +288,16 @@ impl AgyClient {
             thinking: None,
             mode,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            observer: None,
         })
+    }
+
+    pub fn with_observer(
+        mut self,
+        observer: impl Fn(AgyObserverEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Arc::new(observer));
+        self
     }
 
     pub fn with_thinking(mut self, thinking: Option<&str>) -> Self {
@@ -342,6 +375,8 @@ impl AgyClient {
         let program = self.program.clone();
         let workspace = self.workspace.clone();
         let sessions = self.sessions.clone();
+        let observer = (!summary).then(|| self.observer.clone()).flatten();
+        let stream_id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
 
         let mut command = Command::new(&program);
         command
@@ -388,7 +423,11 @@ impl AgyClient {
             let mut active_conversation_id = conversation_id;
             let mut final_usage: Option<Usage> = None;
             let mut result_error: Option<String> = None;
+            let mut denied_actions: Vec<String> = Vec::new();
             let mut raw_fallback = Vec::new();
+            let mut active_tools = ActiveToolsGuard::new(observer.clone(), stream_id);
+            let mut last_stage: Option<&'static str> = None;
+            let mut fallback_step_index: u64 = 1_000_000;
 
             while let Some(line) = lines
                 .next_line()
@@ -420,16 +459,81 @@ impl AgyClient {
                             {
                                 active_conversation_id = Some(id.to_owned());
                             }
+                            let is_tool_step = update.step_type.as_deref() == Some("tool")
+                                || (update.step_type.is_none()
+                                    && (update.tool_name.is_some() || update.tool_info.is_some()));
+                            if is_tool_step {
+                                let step_index = update.step_index.unwrap_or_else(|| {
+                                    let idx = fallback_step_index;
+                                    fallback_step_index += 1;
+                                    idx
+                                });
+                                let tool_name = update
+                                    .tool_name
+                                    .as_deref()
+                                    .or_else(|| {
+                                        update
+                                            .tool_info
+                                            .as_ref()
+                                            .and_then(|info| info.name.as_deref())
+                                    })
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or("tool")
+                                    .to_owned();
+                                let params = update
+                                    .tool_info
+                                    .as_ref()
+                                    .and_then(|info| info.parameters.clone())
+                                    .unwrap_or_else(|| json!({}));
+                                let summary = format_tool_summary(&tool_name, &params, &workspace);
+                                let state = update.state.as_deref().unwrap_or("ACTIVE");
+                                if is_terminal_tool_state(state) {
+                                    let error_text = update
+                                        .tool_info
+                                        .as_ref()
+                                        .and_then(|info| info.error.as_ref())
+                                        .and_then(format_tool_error);
+                                    let is_error = !state.eq_ignore_ascii_case("DONE")
+                                        || error_text.is_some();
+                                    let output = error_text.unwrap_or_else(|| {
+                                        update
+                                            .tool_info
+                                            .as_ref()
+                                            .and_then(|info| info.output.as_ref())
+                                            .map(format_tool_output)
+                                            .unwrap_or_default()
+                                    });
+                                    let duration_ms = update
+                                        .duration_seconds
+                                        .filter(|d| d.is_finite() && *d >= 0.0)
+                                        .map(|d| (d * 1000.0).round() as u64);
+                                    active_tools.finish(
+                                        step_index,
+                                        tool_name,
+                                        summary,
+                                        params,
+                                        output,
+                                        is_error,
+                                        duration_ms,
+                                    );
+                                    last_stage = None;
+                                } else {
+                                    active_tools.start(step_index, tool_name, summary, params);
+                                    last_stage = None;
+                                }
+                            }
                             if let Some(thinking) = update
                                 .thought_delta
                                 .or(update.thinking_delta)
                                 .filter(|delta| !delta.is_empty())
                             {
+                                emit_stage(&observer, &mut last_stage, "thinking");
                                 yield ModelEvent::Reasoning(thinking);
                             }
                             if update.step_type.as_deref() == Some("agent_response")
                                 && let Some(delta) = update.text_delta.filter(|d| !d.is_empty())
                             {
+                                emit_stage(&observer, &mut last_stage, "generating");
                                 emitted_text = true;
                                 yield ModelEvent::Text(delta);
                             }
@@ -455,6 +559,18 @@ impl AgyClient {
                                     input_tokens: usage.input_tokens,
                                     output_tokens: usage.output_tokens,
                                 });
+                            }
+                            for denied in result.denied_actions {
+                                let label = denied
+                                    .display_name
+                                    .or(denied.action)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                if let Some(label) = label
+                                    && !denied_actions.contains(&label)
+                                {
+                                    denied_actions.push(label);
+                                }
                             }
                             let status_ok = result
                                 .status
@@ -494,6 +610,7 @@ impl AgyClient {
             let stderr_text = stderr_task.await.unwrap_or_default();
 
             if let Some(error) = result_error {
+                active_tools.finish_remaining(true, &error);
                 Err(Error::Model(append_login_hint(error)))?;
             }
             if !status.success() {
@@ -506,12 +623,22 @@ impl AgyClient {
                 } else {
                     format!("agy exited with {status}")
                 };
+                active_tools.finish_remaining(true, &detail);
                 Err(Error::Model(append_login_hint(format!(
                     "agy CLI failed: {detail}"
                 ))))?;
             }
+            active_tools.finish_remaining(false, "");
             if !emitted_text && !raw_fallback.is_empty() {
+                emitted_text = true;
                 yield ModelEvent::Text(raw_fallback.join("\n"));
+            }
+            if !emitted_text && !denied_actions.is_empty() {
+                yield ModelEvent::Text(format!(
+                    "agy stopped without a response because headless mode auto-denied permission for: {}. \
+                     Allow the action in ~/.gemini/antigravity-cli/settings.json (`permissions.allow`) or adjust PI_AGY_MODE.",
+                    denied_actions.join(", ")
+                ));
             }
             if let (Some(key), Some(id)) = (session_key, active_conversation_id) {
                 sessions.lock().expect("agy sessions").insert(
@@ -746,6 +873,288 @@ fn append_login_hint(mut message: String) -> String {
     message
 }
 
+struct ActiveTool {
+    id: String,
+    tool_name: String,
+}
+
+struct ActiveToolsGuard {
+    observer: Option<AgyObserver>,
+    stream_id: u64,
+    active: BTreeMap<u64, ActiveTool>,
+}
+
+impl ActiveToolsGuard {
+    fn new(observer: Option<AgyObserver>, stream_id: u64) -> Self {
+        Self {
+            observer,
+            stream_id,
+            active: BTreeMap::new(),
+        }
+    }
+
+    fn start(
+        &mut self,
+        step_index: u64,
+        tool_name: String,
+        summary: String,
+        arguments: serde_json::Value,
+    ) {
+        if self.active.contains_key(&step_index) {
+            return;
+        }
+        let id = format!("agy-{}-{step_index}", self.stream_id);
+        if let Some(observer) = &self.observer {
+            observer(AgyObserverEvent::ToolStart {
+                id: id.clone(),
+                tool_name: tool_name.clone(),
+                summary,
+                arguments,
+            });
+        }
+        self.active.insert(step_index, ActiveTool { id, tool_name });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        step_index: u64,
+        tool_name: String,
+        summary: String,
+        arguments: serde_json::Value,
+        output: String,
+        is_error: bool,
+        duration_ms: Option<u64>,
+    ) {
+        let entry = match self.active.remove(&step_index) {
+            Some(entry) => entry,
+            None => {
+                let id = format!("agy-{}-{step_index}", self.stream_id);
+                if let Some(observer) = &self.observer {
+                    observer(AgyObserverEvent::ToolStart {
+                        id: id.clone(),
+                        tool_name: tool_name.clone(),
+                        summary,
+                        arguments,
+                    });
+                }
+                ActiveTool { id, tool_name }
+            }
+        };
+        if let Some(observer) = &self.observer {
+            observer(AgyObserverEvent::ToolEnd {
+                id: entry.id,
+                tool_name: entry.tool_name,
+                output,
+                is_error,
+                duration_ms,
+            });
+        }
+    }
+
+    fn finish_remaining(&mut self, is_error: bool, output: &str) {
+        let remaining = std::mem::take(&mut self.active);
+        if let Some(observer) = &self.observer {
+            for (_, entry) in remaining {
+                observer(AgyObserverEvent::ToolEnd {
+                    id: entry.id,
+                    tool_name: entry.tool_name,
+                    output: output.to_owned(),
+                    is_error,
+                    duration_ms: None,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for ActiveToolsGuard {
+    fn drop(&mut self) {
+        if !self.active.is_empty() {
+            self.finish_remaining(true, "interrupted");
+        }
+    }
+}
+
+fn emit_stage(
+    observer: &Option<AgyObserver>,
+    last_stage: &mut Option<&'static str>,
+    stage: &'static str,
+) {
+    if *last_stage == Some(stage) {
+        return;
+    }
+    *last_stage = Some(stage);
+    if let Some(observer) = observer {
+        observer(AgyObserverEvent::Progress(stage));
+    }
+}
+
+fn is_terminal_tool_state(state: &str) -> bool {
+    state.eq_ignore_ascii_case("DONE")
+        || state.eq_ignore_ascii_case("ERROR")
+        || state.eq_ignore_ascii_case("FAILED")
+        || state.eq_ignore_ascii_case("CANCELLED")
+        || state.eq_ignore_ascii_case("CANCELED")
+}
+
+fn format_tool_summary(tool_name: &str, params: &serde_json::Value, workspace: &Path) -> String {
+    let str_param = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| {
+            params
+                .get(*key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    };
+    let u64_param = |keys: &[&str]| -> Option<u64> {
+        keys.iter()
+            .find_map(|key| params.get(*key).and_then(serde_json::Value::as_u64))
+    };
+
+    let raw = match tool_name {
+        "read_file" => str_param(&["Path", "path", "AbsolutePath", "TargetFile"]).map(|path| {
+            let rel = relativize_path(&path, workspace);
+            match (
+                u64_param(&["StartLine", "start_line"]),
+                u64_param(&["EndLine", "end_line"]),
+            ) {
+                (Some(start), Some(end)) => format!("{rel}:{start}-{end}"),
+                (Some(start), None) => format!("{rel}:{start}-"),
+                _ => rel,
+            }
+        }),
+        "edit_file"
+        | "write_file"
+        | "multi_replace_file_content"
+        | "sed_file"
+        | "notebook_edit" => {
+            str_param(&["Path", "path", "TargetFile", "NotebookPath", "file_path"])
+                .map(|path| relativize_path(&path, workspace))
+        }
+        "run_command" => str_param(&["CommandLine", "command", "Command"]),
+        "list_dir" => str_param(&["DirectoryPath", "path", "Path"])
+            .map(|path| relativize_path(&path, workspace)),
+        "grep_search" => str_param(&["Query", "query", "pattern"]).map(|query| {
+            if let Some(path) = str_param(&["SearchPath", "path"]) {
+                format!("{query} in {}", relativize_path(&path, workspace))
+            } else {
+                query
+            }
+        }),
+        "find_by_name" => str_param(&["Pattern", "pattern"]).map(|pattern| {
+            if let Some(dir) = str_param(&["SearchDirectory", "path"]) {
+                format!("{pattern} in {}", relativize_path(&dir, workspace))
+            } else {
+                pattern
+            }
+        }),
+        "search_web" => str_param(&["query", "Query"]),
+        "read_url_content" | "open_browser_url" => str_param(&["Url", "url"]),
+        "invoke_subagent" => str_param(&["Role", "TypeName", "Prompt"]),
+        "call_mcp_tool" => match (
+            str_param(&["ServerName", "server"]),
+            str_param(&["ToolName", "tool"]),
+        ) {
+            (Some(server), Some(tool)) => Some(format!("{server}/{tool}")),
+            (_, Some(tool)) => Some(tool),
+            (Some(server), None) => Some(server),
+            (None, None) => None,
+        },
+        "manage_task" => match (str_param(&["Action"]), str_param(&["TaskId"])) {
+            (Some(action), Some(task_id)) => Some(format!("{action} {task_id}")),
+            (Some(action), None) => Some(action),
+            _ => None,
+        },
+        _ => str_param(&[
+            "Path",
+            "path",
+            "CommandLine",
+            "command",
+            "Query",
+            "query",
+            "Pattern",
+            "pattern",
+            "DirectoryPath",
+            "TargetFile",
+            "Url",
+            "url",
+            "ToolName",
+            "Role",
+            "Description",
+            "Name",
+        ])
+        .map(|value| {
+            if value.starts_with('/') {
+                relativize_path(&value, workspace)
+            } else {
+                value
+            }
+        }),
+    };
+
+    raw.map(|text| collapse_inline(&text, 160))
+        .unwrap_or_default()
+}
+
+fn relativize_path(raw: &str, workspace: &Path) -> String {
+    let path = Path::new(raw);
+    if let Ok(rel) = path.strip_prefix(workspace) {
+        let rendered = rel.to_string_lossy();
+        if rendered.is_empty() {
+            ".".to_owned()
+        } else {
+            rendered.into_owned()
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn collapse_inline(text: &str, max_chars: usize) -> String {
+    let single_line = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = single_line.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}…")
+    } else {
+        truncated
+    }
+}
+
+fn format_tool_output(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Null => String::new(),
+        serde_json::Value::String(text) => text.trim_end().to_owned(),
+        other => other.to_string(),
+    }
+}
+
+fn format_tool_error(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        serde_json::Value::Object(map) => map
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| Some(value.to_string())),
+        other => Some(other.to_string()),
+    }
+}
+
 #[derive(Deserialize)]
 struct AgyStreamEvent {
     #[serde(default)]
@@ -763,7 +1172,17 @@ struct AgyStepUpdate {
     #[serde(default)]
     conversation_id: Option<String>,
     #[serde(default)]
+    step_index: Option<u64>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
     step_type: Option<String>,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default)]
+    tool_info: Option<AgyToolInfo>,
+    #[serde(default)]
+    duration_seconds: Option<f64>,
     #[serde(default)]
     text_delta: Option<String>,
     #[serde(default)]
@@ -772,6 +1191,26 @@ struct AgyStepUpdate {
     thinking_delta: Option<String>,
     #[serde(default)]
     usage: Option<AgyUsage>,
+}
+
+#[derive(Deserialize)]
+struct AgyToolInfo {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    parameters: Option<serde_json::Value>,
+    #[serde(default)]
+    output: Option<serde_json::Value>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct AgyDeniedAction {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -786,6 +1225,8 @@ struct AgyResult {
     error: Option<String>,
     #[serde(default)]
     usage: Option<AgyUsage>,
+    #[serde(default)]
+    denied_actions: Vec<AgyDeniedAction>,
 }
 
 #[derive(Deserialize)]
@@ -856,6 +1297,7 @@ mod tests {
             thinking: Some("low".into()),
             mode: Some("auto".into()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            observer: None,
         };
 
         let mut stream = client
@@ -962,6 +1404,7 @@ mod tests {
             thinking: None,
             mode: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            observer: None,
         };
         let messages = vec![
             Message::System {
@@ -1025,5 +1468,142 @@ mod tests {
         }));
         assert!(!enabled(|name| (name == "PI_AGY_BIN").then(String::new)));
         assert!(!enabled(|_| None));
+    }
+
+    #[tokio::test]
+    async fn emits_observer_events_for_tool_steps_and_denied_actions() {
+        let root = tempfile::tempdir().unwrap();
+        let cargo_path = root.path().join("Cargo.toml");
+        let program = fake_agy(
+            root.path(),
+            &format!(
+                "#!/bin/sh\n\
+                 cat >/dev/null\n\
+                 printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-tools-1\"}}'\n\
+                 printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-tools-1\",\"step_index\":2,\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"{}\",\"StartLine\":1,\"EndLine\":40}}}}}}}}'\n\
+                 printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-tools-1\",\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"read_file\",\"duration_seconds\":0.42,\"tool_info\":{{\"name\":\"read_file\",\"parameters\":{{\"Path\":\"{}\"}},\"output\":\"40 lines, 1200 bytes\"}}}}}}'\n\
+                 printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-tools-1\",\"step_index\":3,\"state\":\"ERROR\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"duration_seconds\":0.5,\"tool_info\":{{\"name\":\"run_command\",\"parameters\":{{\"CommandLine\":\"ls -la\"}},\"error\":{{\"type\":\"TOOL_ERROR\",\"message\":\"permission denied\"}}}}}}}}'\n\
+                 printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-tools-1\",\"step_index\":4,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Done\"}}}}'\n\
+                 printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-tools-1\",\"status\":\"SUCCESS\",\"response\":\"Done\"}}}}'\n",
+                cargo_path.display(),
+                cargo_path.display(),
+            ),
+        );
+        let observed = Arc::new(Mutex::new(Vec::<AgyObserverEvent>::new()));
+        let sink = observed.clone();
+        let client = AgyClient {
+            program,
+            workspace: root.path().to_path_buf(),
+            thinking: None,
+            mode: None,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            observer: None,
+        }
+        .with_observer(move |event| sink.lock().unwrap().push(event));
+
+        let mut stream = client
+            .stream_with_session(
+                ModelRequest {
+                    model: "gemini-4-neon-high".into(),
+                    messages: vec![Message::User {
+                        content: "inspect".into(),
+                    }],
+                    tools: Vec::new(),
+                    max_output_tokens: 1024,
+                },
+                false,
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let ModelEvent::Text(delta) = item.unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        assert_eq!(text, "Done");
+
+        let events = observed.lock().unwrap().clone();
+        assert_eq!(events.len(), 5, "{events:?}");
+        assert!(matches!(
+            &events[0],
+            AgyObserverEvent::ToolStart {
+                tool_name,
+                summary,
+                ..
+            } if tool_name == "read_file" && summary == "Cargo.toml:1-40"
+        ));
+        assert!(matches!(
+            &events[1],
+            AgyObserverEvent::ToolEnd {
+                tool_name,
+                output,
+                is_error: false,
+                duration_ms: Some(420),
+                ..
+            } if tool_name == "read_file" && output == "40 lines, 1200 bytes"
+        ));
+        // Step 3 jumped straight to ERROR without an ACTIVE frame; ToolStart is synthesized first.
+        assert!(matches!(
+            &events[2],
+            AgyObserverEvent::ToolStart {
+                tool_name,
+                summary,
+                ..
+            } if tool_name == "run_command" && summary == "ls -la"
+        ));
+        assert!(matches!(
+            &events[3],
+            AgyObserverEvent::ToolEnd {
+                tool_name,
+                output,
+                is_error: true,
+                duration_ms: Some(500),
+                ..
+            } if tool_name == "run_command" && output == "permission denied"
+        ));
+        assert_eq!(events[4], AgyObserverEvent::Progress("generating"));
+    }
+
+    #[tokio::test]
+    async fn surfaces_denied_actions_when_agy_returns_empty_response() {
+        let root = tempfile::tempdir().unwrap();
+        let program = fake_agy(
+            root.path(),
+            "#!/bin/sh\n\
+             cat >/dev/null\n\
+             printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"conv-deny-1\",\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{\"action\":\"command\",\"display_name\":\"Bash\"}]}}'\n",
+        );
+        let client = AgyClient {
+            program,
+            workspace: root.path().to_path_buf(),
+            thinking: None,
+            mode: None,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            observer: None,
+        };
+        let mut stream = client
+            .stream_with_session(
+                ModelRequest {
+                    model: "gemini-4-neon-high".into(),
+                    messages: vec![Message::User {
+                        content: "run ls".into(),
+                    }],
+                    tools: Vec::new(),
+                    max_output_tokens: 1024,
+                },
+                false,
+                Some("s1"),
+            )
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(item) = stream.next().await {
+            if let ModelEvent::Text(delta) = item.unwrap() {
+                text.push_str(&delta);
+            }
+        }
+        assert!(text.contains("auto-denied permission for: Bash"), "{text}");
     }
 }
