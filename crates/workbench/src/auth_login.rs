@@ -370,6 +370,11 @@ pub(super) async fn login(
         }
         openrouter_catalog::after_login(args, id).await;
     } else {
+        if provider.is_agy() {
+            return Err(Error::Config(
+                "Google Antigravity (CLI) uses `agy login` for authentication.".into(),
+            ));
+        }
         if provider.is_google_ai_ultra()
             || matches!(provider.id(), "openai-codex" | "openai-chatgpt")
         {

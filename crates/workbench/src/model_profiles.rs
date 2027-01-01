@@ -32,6 +32,7 @@ pub(super) struct Profiles {
     llama_router: Option<reqwest::Url>,
     google_ai_ultra_enabled: bool,
     google_ai_ultra_override_ignored: bool,
+    agy_enabled: bool,
     azure_api_version: Option<String>,
     azure_deployments: BTreeMap<String, String>,
     operations: super::operation_models::Catalogue,
@@ -746,6 +747,39 @@ static BUILTIN_MODELS: LazyLock<BTreeMap<String, Vec<ConfiguredModel>>> = LazyLo
             .expect("bundled Pi Bedrock models"),
     );
     models.insert(
+        super::agy_client::AGY_PROVIDER_ID.into(),
+        super::agy_client::agy_models()
+            .iter()
+            .map(|model| ConfiguredModel {
+                id: model.id.into(),
+                kind: None,
+                base_url: None,
+                api: None,
+                metadata: ModelMetadata {
+                    name: Some(model.name.into()),
+                    context_window: Some(super::agy_client::AGY_CONTEXT_WINDOW),
+                    max_tokens: Some(super::agy_client::AGY_MAX_TOKENS),
+                    reasoning: Some(true),
+                    cost: Some(ChatPrice::default()),
+                    input: Some(vec![Modality::Text]),
+                    thinking_level_map: super::model_thinking_levels::LEVELS
+                        .iter()
+                        .map(|&level| {
+                            (
+                                level.to_owned(),
+                                model
+                                    .thinking_levels
+                                    .contains(&level)
+                                    .then(|| level.to_owned()),
+                            )
+                        })
+                        .collect(),
+                    ..ModelMetadata::default()
+                },
+            })
+            .collect(),
+    );
+    models.insert(
         AI_ULTRA_PROVIDER_ID.into(),
         ai_ultra_models()
             .iter()
@@ -1233,9 +1267,13 @@ impl Profiles {
         if let Some(mapping) = env("AZURE_OPENAI_DEPLOYMENT_NAME_MAP") {
             profiles.azure_deployments = parse_azure_deployments(&mapping);
         }
-        profiles.google_ai_ultra_enabled = super::google_ai_ultra_auth::enabled(env);
+        profiles.google_ai_ultra_enabled = super::google_ai_ultra_auth::enabled(&env);
         if profiles.google_ai_ultra_enabled {
             profiles.revision.push_str(":google-ai-ultra");
+        }
+        profiles.agy_enabled = super::agy_client::enabled(&env);
+        if profiles.agy_enabled {
+            profiles.revision.push_str(":agy");
         }
         Ok(profiles)
     }
@@ -1630,6 +1668,7 @@ impl Profiles {
             llama_router: None,
             google_ai_ultra_enabled: false,
             google_ai_ultra_override_ignored,
+            agy_enabled: false,
             azure_api_version: None,
             azure_deployments: BTreeMap::new(),
             operations,
@@ -1696,6 +1735,9 @@ impl Profiles {
         if name.eq_ignore_ascii_case(AI_ULTRA_PROVIDER_ID) {
             return self.google_ai_ultra_enabled.then(Provider::google_ai_ultra);
         }
+        if name.eq_ignore_ascii_case(super::agy_client::AGY_PROVIDER_ID) {
+            return self.agy_enabled.then(Provider::agy);
+        }
         self.entries
             .get(&name.to_ascii_lowercase())
             .map(|profile| profile.provider.clone())
@@ -1704,6 +1746,10 @@ impl Profiles {
 
     pub fn google_ai_ultra_enabled(&self) -> bool {
         self.google_ai_ultra_enabled
+    }
+
+    pub fn agy_enabled(&self) -> bool {
+        self.agy_enabled
     }
 
     pub fn check_google_ai_ultra_configuration(&self) -> Result<()> {
@@ -1754,6 +1800,7 @@ impl Profiles {
                 self.provider("openai-chatgpt").expect("ChatGPT provider"),
             ))
             .chain(self.provider(AI_ULTRA_PROVIDER_ID))
+            .chain(self.provider(super::agy_client::AGY_PROVIDER_ID))
             .chain(builtin_chat::PROVIDERS.iter().map(|builtin| {
                 let provider = builtin.provider();
                 self.entries
@@ -2582,6 +2629,9 @@ impl Profiles {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
             return Vec::new();
         }
+        if provider.is_agy() && !self.agy_enabled {
+            return Vec::new();
+        }
         let mut ids: Vec<_> = self
             .configured_model_ids(provider)
             .map(str::to_owned)
@@ -2598,6 +2648,9 @@ impl Profiles {
 
     fn definition(&self, provider: &Provider, id: &str) -> Option<&ConfiguredModel> {
         if provider.is_google_ai_ultra() && !self.google_ai_ultra_enabled {
+            return None;
+        }
+        if provider.is_agy() && !self.agy_enabled {
             return None;
         }
         self.entries
@@ -2826,7 +2879,7 @@ fn endpoint_from_base(provider: &Provider, adapter: Adapter, base: &str) -> Resu
         Adapter::ChatCompletions | Adapter::MistralConversations => "/chat/completions",
         Adapter::OpenAiResponses | Adapter::AzureResponses => "/responses",
         Adapter::Anthropic | Adapter::PiMessages => "/messages",
-        Adapter::Bedrock => return Ok(url.to_string()),
+        Adapter::Bedrock | Adapter::AgyCli => return Ok(url.to_string()),
         Adapter::GoogleVertex => {
             let mut segments = base.trim_end_matches('/').rsplit('/');
             let has_version = segments.any(|part| {

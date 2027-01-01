@@ -25,6 +25,7 @@ const TASK_CAP: usize = 100 * 1024;
 /// Extensions a child must not inherit from settings: it cannot delegate
 /// again, has no one to ask, and must not run `!{...}` found in its task.
 const CHILD_DISABLED: &[&str] = &[
+    "agy",
     "inline-bash",
     "notify",
     "question",

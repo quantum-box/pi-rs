@@ -29,6 +29,7 @@ use uuid::Uuid;
 
 mod acp;
 mod agent_dir_arg;
+mod agy_client;
 mod anthropic_auth;
 mod anthropic_federation;
 mod attachments;
@@ -866,6 +867,11 @@ impl Cli {
                 .flatten()
                 .cloned();
         }
+        if provider.is_agy() {
+            return profiles
+                .agy_enabled()
+                .then_some(model_auth::Credential::AgyCli);
+        }
         let saved = self.model_keys.credential(provider, endpoint);
         if provider.id() == "llama.cpp"
             && let Some(expected) = profiles.llama_router(endpoint)
@@ -1012,6 +1018,12 @@ impl Cli {
         model: Option<&str>,
         direct: bool,
     ) -> Result<providers::Client> {
+        if provider.is_agy() {
+            return Ok(providers::Client::Agy(agy_client::AgyClient::new(
+                self.workspace.clone(),
+                self.trusted,
+            )?));
+        }
         let endpoint = self.model_endpoint_for(provider, model);
         let llama_router = (provider.id() == "llama.cpp")
             .then(|| self.model_profiles.llama_router(endpoint))

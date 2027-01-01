@@ -259,6 +259,12 @@ async fn resolve(
                 value: None,
             }));
         }
+        if matches!(credential, super::model_auth::Credential::AgyCli) {
+            return Ok((wanted.is_none()).then_some(Resolved {
+                kind: AuthType::OAuth,
+                value: None,
+            }));
+        }
         let kind = if args.model_keys.oauth(provider, endpoint) {
             AuthType::OAuth
         } else {
