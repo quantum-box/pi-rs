@@ -1,20 +1,19 @@
 //! Native workbench model adapter backed by the official Google Antigravity CLI (`agy`).
 //!
 //! Upstream Pi has no corresponding provider. This adapter runs the unmodified
-//! `agy` binary in print/stream-json mode so Antigravity handles its own
-//! authentication, execution history, and tool loops while pi-rs streams text,
-//! reasoning, and usage into a normal session.
+//! `agy` binary in `--input-format stream-json --output-format stream-json` mode
+//! so Antigravity handles its own authentication, execution history, and tool
+//! loops while pi-rs streams text, reasoning, and usage into a normal session.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 
 use async_stream::try_stream;
-use pi_rs::{
-    Error, Message, Model, ModelEvent, ModelRequest, ModelStream, Result, Usage,
-};
+use pi_rs::{Error, Message, Model, ModelEvent, ModelRequest, ModelStream, Result, Usage};
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 pub const AGY_PROVIDER_ID: &str = "agy";
@@ -175,7 +174,10 @@ pub fn enabled(env: impl Fn(&str) -> Option<String>) -> bool {
     let Some(home) = home else {
         return false;
     };
-    let has_state = home.join(".gemini").join("antigravity-unified-session").exists()
+    let has_state = home
+        .join(".gemini")
+        .join("antigravity-unified-session")
+        .exists()
         || home.join(".gemini").join("antigravity-cli").exists();
     if !has_state {
         return false;
@@ -236,6 +238,7 @@ fn is_executable_file(path: &Path) -> bool {
 struct SessionState {
     conversation_id: String,
     message_count: usize,
+    system_instructions: String,
 }
 
 #[derive(Clone)]
@@ -271,18 +274,13 @@ impl AgyClient {
             } else {
                 level
             };
-            VALID_EFFORTS
-                .contains(&mapped)
-                .then(|| mapped.to_owned())
+            VALID_EFFORTS.contains(&mapped).then(|| mapped.to_owned())
         });
         self
     }
 
     pub fn models(&self) -> Vec<String> {
-        agy_models()
-            .iter()
-            .map(|model| model.id.to_owned())
-            .collect()
+        agy_models().iter().map(|model| model.id.to_owned()).collect()
     }
 
     pub fn thinking_levels_for(&self, model: &str) -> Option<Vec<String>> {
@@ -305,26 +303,26 @@ impl AgyClient {
         summary: bool,
         session_key: Option<&str>,
     ) -> Result<ModelStream> {
-        let model = normalize_model_id(&request.model).to_owned();
-        if model.is_empty() {
+        let requested_model = normalize_model_id(&request.model);
+        if requested_model.is_empty() {
             return Err(Error::Config("agy model ID must not be empty".into()));
         }
-        let session_key = (!summary)
-            .then(|| session_key.unwrap_or("default").to_owned());
-        let (prompt, conversation_id) = self.build_prompt(&request.messages, session_key.as_deref())?;
+        let (model, effort) = resolve_model_and_effort(requested_model, self.thinking.as_deref());
+        let session_key = (!summary).then(|| session_key.unwrap_or("default").to_owned());
+        let (prompt, conversation_id, system_instructions) =
+            self.build_prompt(&request.messages, session_key.as_deref())?;
         let message_count = request.messages.len();
 
-        let encodes_effort = model_encodes_effort(&model);
         let mut args = vec![
             "--model".to_owned(),
             model,
+            "--input-format".to_owned(),
+            "stream-json".to_owned(),
             "--output-format".to_owned(),
             "stream-json".to_owned(),
         ];
-        if let Some(effort) = &self.thinking
-            && !encodes_effort
-        {
-            args.extend(["--effort".to_owned(), effort.clone()]);
+        if let Some(effort) = effort {
+            args.extend(["--effort".to_owned(), effort]);
         }
         if let Some(mode) = &self.mode {
             args.extend(["--mode".to_owned(), mode.clone()]);
@@ -332,7 +330,14 @@ impl AgyClient {
         if let Some(id) = &conversation_id {
             args.extend(["--conversation".to_owned(), id.clone()]);
         }
-        args.push(format!("--print={prompt}"));
+
+        let input_line = format!(
+            "{}\n",
+            json!({
+                "event": "user",
+                "message": { "content": prompt },
+            })
+        );
 
         let program = self.program.clone();
         let workspace = self.workspace.clone();
@@ -342,13 +347,17 @@ impl AgyClient {
         command
             .args(&args)
             .current_dir(&workspace)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = command
             .spawn()
             .map_err(|error| Error::Model(format!("failed to start agy CLI: {error}")))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| Error::Model("failed to capture agy stdin".into()))?;
         let stdout = child
             .stdout
             .take()
@@ -357,6 +366,14 @@ impl AgyClient {
             .stderr
             .take()
             .ok_or_else(|| Error::Model("failed to capture agy stderr".into()))?;
+
+        // Write the prompt asynchronously over stdin and close it to signal EOF,
+        // avoiding OS argv size limits (E2BIG) and pipe backpressure deadlocks.
+        let stdin_task = tokio::spawn(async move {
+            let result = stdin.write_all(input_line.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+            result
+        });
 
         let stderr_task = tokio::spawn(async move {
             let mut reader = stderr;
@@ -469,6 +486,7 @@ impl AgyClient {
                 }
             }
 
+            let stdin_result = stdin_task.await.ok();
             let status = child
                 .wait()
                 .await
@@ -483,6 +501,8 @@ impl AgyClient {
                     stderr_text.trim().to_owned()
                 } else if !raw_fallback.is_empty() {
                     raw_fallback.join("\n")
+                } else if let Some(Err(error)) = stdin_result {
+                    format!("failed writing prompt to agy stdin: {error}")
                 } else {
                     format!("agy exited with {status}")
                 };
@@ -500,6 +520,7 @@ impl AgyClient {
                         conversation_id: id,
                         // Account for the assistant turn that pi-rs will append.
                         message_count: message_count.saturating_add(1),
+                        system_instructions,
                     },
                 );
             }
@@ -516,7 +537,8 @@ impl AgyClient {
         &self,
         messages: &[Message],
         session_key: Option<&str>,
-    ) -> Result<(String, Option<String>)> {
+    ) -> Result<(String, Option<String>, String)> {
+        let system_instructions = collect_system_instructions(messages);
         let existing = session_key.and_then(|key| {
             self.sessions
                 .lock()
@@ -524,83 +546,149 @@ impl AgyClient {
                 .get(key)
                 .cloned()
         });
+
+        // Continue the existing agy conversation when all newly appended entries
+        // since the previous reply are user (or system) messages. Forward every
+        // unseen user message (e.g. QueueMode::All batches) and any updated
+        // system instructions.
         if let Some(previous) = existing
             && messages.len() > previous.message_count
-            && let Some(last_user) = messages.last().and_then(user_message_text)
         {
-            return Ok((last_user, Some(previous.conversation_id)));
+            let unseen = &messages[previous.message_count..];
+            let only_user_or_system = unseen.iter().all(|message| {
+                matches!(
+                    message,
+                    Message::User { .. } | Message::UserWithImages { .. } | Message::System { .. }
+                )
+            });
+            if only_user_or_system {
+                let unseen_users: Vec<String> = unseen
+                    .iter()
+                    .filter_map(format_user_message)
+                    .filter(|text| !text.is_empty())
+                    .collect();
+                if !unseen_users.is_empty() {
+                    let mut prompt = String::new();
+                    if system_instructions != previous.system_instructions
+                        && !system_instructions.is_empty()
+                    {
+                        prompt.push_str("Updated system instructions:\n");
+                        prompt.push_str(&system_instructions);
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&unseen_users.join("\n\n"));
+                    return Ok((prompt, Some(previous.conversation_id), system_instructions));
+                }
+            }
         }
 
         let conversation: Vec<(&str, String)> = messages
             .iter()
-            .filter_map(|message| match message {
-                Message::System { .. } => None,
-                Message::User { content } => Some(("User", content.trim().to_owned())),
-                Message::UserWithImages { content, images } => {
-                    let mut text = content.trim().to_owned();
-                    if !images.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
-                        }
-                        text.push_str(&format!(
-                            "[Note: {} image attachment(s) omitted by agy CLI bridge]",
-                            images.len()
-                        ));
-                    }
-                    Some(("User", text))
-                }
-                Message::Assistant { content, .. } => {
-                    let trimmed = content.trim();
-                    (!trimmed.is_empty()).then(|| ("Assistant", trimmed.to_owned()))
-                }
-                Message::Tool { .. } => None,
-            })
+            .filter_map(format_history_entry)
             .filter(|(_, text)| !text.is_empty())
             .collect();
 
         if conversation.is_empty() {
-            let system_fallback: Vec<&str> = messages
-                .iter()
-                .filter_map(|message| match message {
-                    Message::System { content } if !content.trim().is_empty() => {
-                        Some(content.trim())
-                    }
-                    _ => None,
-                })
-                .collect();
-            if system_fallback.is_empty() {
+            if system_instructions.is_empty() {
                 return Err(Error::Config("agy request has no message content".into()));
             }
-            return Ok((system_fallback.join("\n\n"), None));
+            return Ok((system_instructions.clone(), None, system_instructions));
+        }
+
+        let mut prompt = String::new();
+        if !system_instructions.is_empty() {
+            prompt.push_str("System instructions:\n");
+            prompt.push_str(&system_instructions);
+            prompt.push_str("\n\n");
         }
         if conversation.len() == 1 && conversation[0].0 == "User" {
-            return Ok((conversation[0].1.clone(), None));
+            prompt.push_str(&conversation[0].1);
+            return Ok((prompt, None, system_instructions));
         }
-        let mut rendered = String::from(
-            "Previous conversation context from this session:\n\n",
-        );
+
+        prompt.push_str("Previous conversation context from this session:\n\n");
         for (index, (role, text)) in conversation.iter().enumerate() {
             if index + 1 == conversation.len() && *role == "User" {
-                rendered.push_str("\nCurrent request:\n");
-                rendered.push_str(text);
+                prompt.push_str("\nCurrent request:\n");
+                prompt.push_str(text);
             } else {
-                rendered.push_str(role);
-                rendered.push_str(": ");
-                rendered.push_str(text);
-                rendered.push_str("\n\n");
+                prompt.push_str(role);
+                prompt.push_str(": ");
+                prompt.push_str(text);
+                prompt.push_str("\n\n");
             }
         }
-        Ok((rendered, None))
+        Ok((prompt, None, system_instructions))
     }
 }
 
-fn user_message_text(message: &Message) -> Option<String> {
+fn collect_system_instructions(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System { content } => {
+                let trimmed = content.trim();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn format_user_message(message: &Message) -> Option<String> {
     match message {
-        Message::User { content } if !content.trim().is_empty() => Some(content.trim().to_owned()),
-        Message::UserWithImages { content, .. } if !content.trim().is_empty() => {
-            Some(content.trim().to_owned())
+        Message::User { content } => Some(content.trim().to_owned()),
+        Message::UserWithImages { content, images } => {
+            let mut text = content.trim().to_owned();
+            if !images.is_empty() {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!(
+                    "[Note: {} image attachment(s) omitted by agy CLI bridge]",
+                    images.len()
+                ));
+            }
+            Some(text)
         }
         _ => None,
+    }
+}
+
+fn format_history_entry(message: &Message) -> Option<(&'static str, String)> {
+    match message {
+        Message::System { .. } => None,
+        Message::User { .. } | Message::UserWithImages { .. } => {
+            format_user_message(message).map(|text| ("User", text))
+        }
+        Message::Assistant { content, calls, .. } => {
+            let mut parts = Vec::new();
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_owned());
+            }
+            for call in calls {
+                parts.push(format!(
+                    "[Tool call {}: {}({})]",
+                    call.id, call.name, call.arguments
+                ));
+            }
+            (!parts.is_empty()).then(|| ("Assistant", parts.join("\n")))
+        }
+        Message::Tool {
+            call_id,
+            content,
+            is_error,
+            ..
+        } => {
+            let status = if *is_error { ", error" } else { "" };
+            let trimmed = content.trim();
+            Some((
+                "Tool",
+                format!("[Tool result {call_id}{status}]: {trimmed}"),
+            ))
+        }
     }
 }
 
@@ -612,13 +700,37 @@ fn normalize_model_id(model: &str) -> &str {
         .unwrap_or(model)
 }
 
-/// Models whose IDs already end with an effort suffix (e.g. `gemini-4-neon-high`)
-/// reject an explicit `--effort` flag in `agy`.
-fn model_encodes_effort(model: &str) -> bool {
+/// Resolve the effective `(model_id, optional --effort)` pair for `agy`.
+///
+/// Effort-suffixed models (e.g. `gemini-4-neon-high`) reject an explicit
+/// `--effort` flag in `agy`. When the user selects another thinking level
+/// (e.g. `low`), map to the matching sibling suffixed model if present in the
+/// catalog; otherwise pass `--effort` only for unsuffixed models.
+fn resolve_model_and_effort(model: &str, thinking: Option<&str>) -> (String, Option<String>) {
+    if let Some((base, _current_suffix)) = split_effort_suffix(model) {
+        if let Some(level) = thinking {
+            let candidate = format!("{base}-{level}");
+            if let Some(entry) = agy_models()
+                .iter()
+                .find(|entry| entry.id.eq_ignore_ascii_case(&candidate))
+            {
+                return (entry.id.to_owned(), None);
+            }
+        }
+        return (model.to_owned(), None);
+    }
+    (model.to_owned(), thinking.map(str::to_owned))
+}
+
+fn split_effort_suffix(model: &str) -> Option<(&str, &str)> {
     let lower = model.to_ascii_lowercase();
-    ["-none", "-low", "-medium", "-high", "-xhigh", "-max"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
+    for suffix in ["-none", "-low", "-medium", "-high", "-xhigh", "-max"] {
+        if lower.ends_with(suffix) {
+            let split = model.len() - suffix.len();
+            return Some((&model[..split], &model[split + 1..]));
+        }
+    }
+    None
 }
 
 fn append_login_hint(mut message: String) -> String {
@@ -688,7 +800,7 @@ struct AgyUsage {
 impl Model for AgyClient {
     fn context_identity(&self) -> Option<String> {
         pi_rs::protected_model_fingerprint(&(
-            "agy-cli-v1",
+            "agy-cli-v2",
             self.program.to_string_lossy().as_ref(),
             self.workspace.to_string_lossy().as_ref(),
             &self.thinking,
@@ -709,6 +821,7 @@ impl Model for AgyClient {
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+    use pi_rs::ToolCall;
     use std::os::unix::fs::PermissionsExt;
 
     fn fake_agy(dir: &Path, script: &str) -> PathBuf {
@@ -719,25 +832,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streams_text_usage_and_continues_conversation_across_turns() {
+    async fn streams_over_stdin_preserves_system_and_batches_new_user_messages() {
         let root = tempfile::tempdir().unwrap();
-        let log = root.path().join("invocations.log");
+        let args_log = root.path().join("args.log");
+        let stdin_log = root.path().join("stdin.log");
         let program = fake_agy(
             root.path(),
             &format!(
                 "#!/bin/sh\n\
                  printf 'ARGS:%s\\n' \"$*\" >> '{}'\n\
+                 cat >> '{}'\n\
                  printf '%s\\n' '{{\"event\":\"init\",\"conversation_id\":\"conv-1\"}}'\n\
                  printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Hel\"}}}}'\n\
                  printf '%s\\n' '{{\"event\":\"step_update\",\"step_update\":{{\"conversation_id\":\"conv-1\",\"step_type\":\"agent_response\",\"text_delta\":\"lo\"}}}}'\n\
                  printf '%s\\n' '{{\"event\":\"result\",\"result\":{{\"conversation_id\":\"conv-1\",\"status\":\"SUCCESS\",\"response\":\"Hello\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":2}}}}}}'\n",
-                log.display()
+                args_log.display(),
+                stdin_log.display()
             ),
         );
         let client = AgyClient {
             program,
             workspace: root.path().to_path_buf(),
-            thinking: Some("high".into()),
+            thinking: Some("low".into()),
             mode: Some("auto".into()),
             sessions: Arc::new(Mutex::new(HashMap::new())),
         };
@@ -746,9 +862,14 @@ mod tests {
             .stream_with_session(
                 ModelRequest {
                     model: "agy/gemini-4-neon-high".into(),
-                    messages: vec![Message::User {
-                        content: "first".into(),
-                    }],
+                    messages: vec![
+                        Message::System {
+                            content: "Always answer briefly.".into(),
+                        },
+                        Message::User {
+                            content: "first".into(),
+                        },
+                    ],
                     tools: vec![],
                     max_output_tokens: 1024,
                 },
@@ -769,11 +890,15 @@ mod tests {
         assert_eq!(text, "Hello");
         assert_eq!(usage.unwrap().input_tokens, 10);
 
+        // Next turn has updated system instructions and two queued user messages.
         let mut stream2 = client
             .stream_with_session(
                 ModelRequest {
                     model: "gemini-4-neon-high".into(),
                     messages: vec![
+                        Message::System {
+                            content: "Now answer in JSON.".into(),
+                        },
                         Message::User {
                             content: "first".into(),
                         },
@@ -783,7 +908,10 @@ mod tests {
                             replay: None,
                         },
                         Message::User {
-                            content: "second".into(),
+                            content: "second-a".into(),
+                        },
+                        Message::User {
+                            content: "second-b".into(),
                         },
                     ],
                     tools: vec![],
@@ -797,16 +925,97 @@ mod tests {
         while let Some(event) = stream2.next().await {
             event.unwrap();
         }
-        let recorded = std::fs::read_to_string(&log).unwrap();
-        let lines: Vec<_> = recorded.lines().collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("--model gemini-4-neon-high"));
-        assert!(!lines[0].contains("--effort"));
-        assert!(lines[0].contains("--mode auto"));
-        assert!(lines[0].contains("--print=first"));
-        assert!(!lines[0].contains("--conversation"));
-        assert!(lines[1].contains("--conversation conv-1"));
-        assert!(lines[1].contains("--print=second"));
+
+        let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+        let arg_lines: Vec<_> = recorded_args.lines().collect();
+        assert_eq!(arg_lines.len(), 2);
+        // Selecting `low` on `gemini-4-neon-high` maps to `gemini-4-neon-low` without `--effort`.
+        assert!(arg_lines[0].contains("--model gemini-4-neon-low"), "{}", arg_lines[0]);
+        assert!(arg_lines[0].contains("--input-format stream-json"));
+        assert!(arg_lines[0].contains("--output-format stream-json"));
+        assert!(!arg_lines[0].contains("--effort"));
+        assert!(!arg_lines[0].contains("--print"));
+        assert!(!arg_lines[0].contains("--conversation"));
+        assert!(arg_lines[1].contains("--conversation conv-1"));
+
+        let recorded_stdin = std::fs::read_to_string(&stdin_log).unwrap();
+        let stdin_lines: Vec<serde_json::Value> = recorded_stdin
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(stdin_lines.len(), 2);
+        let first_content = stdin_lines[0]["message"]["content"].as_str().unwrap();
+        assert!(first_content.contains("Always answer briefly."), "{first_content}");
+        assert!(first_content.contains("first"), "{first_content}");
+
+        let second_content = stdin_lines[1]["message"]["content"].as_str().unwrap();
+        assert!(second_content.contains("Now answer in JSON."), "{second_content}");
+        assert!(second_content.contains("second-a"), "{second_content}");
+        assert!(second_content.contains("second-b"), "{second_content}");
+    }
+
+    #[test]
+    fn preserves_tool_calls_and_results_when_reconstructing_history() {
+        let client = AgyClient {
+            program: PathBuf::from("/bin/true"),
+            workspace: PathBuf::from("."),
+            thinking: None,
+            mode: None,
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let messages = vec![
+            Message::System {
+                content: "Stay accurate.".into(),
+            },
+            Message::User {
+                content: "Check version".into(),
+            },
+            Message::Assistant {
+                content: "Checking".into(),
+                calls: vec![ToolCall {
+                    id: "call-1".into(),
+                    name: "read".into(),
+                    arguments: json!({"path": "Cargo.toml"}).to_string(),
+                }],
+                replay: None,
+            },
+            Message::Tool {
+                call_id: "call-1".into(),
+                content: "version = \"0.1.4\"".into(),
+                is_error: false,
+                is_structured: None,
+            },
+            Message::User {
+                content: "What version was that?".into(),
+            },
+        ];
+        let (prompt, conv, system) = client.build_prompt(&messages, Some("s")).unwrap();
+        assert!(conv.is_none());
+        assert_eq!(system, "Stay accurate.");
+        assert!(prompt.contains("System instructions:\nStay accurate."));
+        assert!(prompt.contains("[Tool call call-1: read("));
+        assert!(prompt.contains("[Tool result call-1]: version = \"0.1.4\""));
+        assert!(prompt.contains("Current request:\nWhat version was that?"));
+    }
+
+    #[test]
+    fn maps_thinking_levels_to_suffixed_models_or_effort_flag() {
+        assert_eq!(
+            resolve_model_and_effort("gemini-4-neon-high", Some("low")),
+            ("gemini-4-neon-low".into(), None)
+        );
+        assert_eq!(
+            resolve_model_and_effort("gemini-4-neon-high", Some("xhigh")),
+            ("gemini-4-neon-xhigh".into(), None)
+        );
+        assert_eq!(
+            resolve_model_and_effort("gemini-4-carbon-high", Some("xhigh")),
+            ("gemini-4-carbon-high".into(), None)
+        );
+        assert_eq!(
+            resolve_model_and_effort("gemini-pro-orchestrator-neon", Some("high")),
+            ("gemini-pro-orchestrator-neon".into(), Some("high".into()))
+        );
     }
 
     #[test]
@@ -816,8 +1025,5 @@ mod tests {
         }));
         assert!(!enabled(|name| (name == "PI_AGY_BIN").then(String::new)));
         assert!(!enabled(|_| None));
-        assert!(model_encodes_effort("gemini-4-neon-high"));
-        assert!(model_encodes_effort("gemini-4-hydrogen-xhigh"));
-        assert!(!model_encodes_effort("gemini-pro-orchestrator-neon"));
     }
 }

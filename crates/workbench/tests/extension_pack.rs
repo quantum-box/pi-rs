@@ -477,6 +477,7 @@ fn agy_builtin_provider_works_without_extensions() {
     std::fs::write(
         &fake_agy,
         "#!/bin/sh\n\
+         cat >/dev/null\n\
          printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"conv-native-1\"}'\n\
          printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Hello \"}}'\n\
          printf '%s\\n' '{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"conv-native-1\",\"step_type\":\"agent_response\",\"text_delta\":\"Ultra\"}}'\n\

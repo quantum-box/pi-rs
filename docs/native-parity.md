@@ -7981,20 +7981,24 @@ and account. [Google pilot guide](https://aistudio.google.com/docs/google-ai-pla
 Upstream Pi has no built-in `agy` provider or extension (and removed its direct
 Gemini CLI / Antigravity OAuth providers). pi-rs provides an intentional
 extension that drives the unmodified official Google Antigravity CLI (`agy`)
-binary in `--print` / `--output-format stream-json` mode so users signed in
-with `agy login` (including personal Google AI Pro/Ultra accounts) can select
+binary in `--input-format stream-json --output-format stream-json` mode (writing
+each prompt over `stdin` to avoid `argv` size limits) so users signed in with
+`agy login` (including personal Google AI Pro/Ultra accounts) can select
 Antigravity models directly under the `agy` provider (`--provider agy`,
 `/model`) without extracting OAuth tokens for direct API calls.
 
 Workbench enables the `agy` provider automatically when `PI_AGY_BIN` is set to
 a non-empty path or when `agy` is installed alongside Antigravity CLI/session
 state under `~/.gemini/` (set `PI_AGY_BIN=""` to opt out). Subsequent turns in
-the same session reuse `agy`'s `conversation_id` via `--conversation`, and
-model IDs that encode an effort suffix (such as `gemini-4-neon-high`) omit
-`--effort` to avoid CLI flag conflicts. The optional `--extension agy` pack
-entry also exposes an `agy` tool and `/agy` command (`/agy <prompt>`,
-`/agy models`, `/agy status`) for delegating from sessions running another
-model.
+the same session reuse `agy`'s `conversation_id` via `--conversation` while
+forwarding all unseen user messages and any updated system instructions; fresh
+or switched sessions include system instructions, assistant tool calls, and
+tool results in the reconstructed history. Selecting a thinking level on an
+effort-suffixed model (such as `gemini-4-neon-high`) maps to the corresponding
+suffixed model ID instead of passing a conflicting `--effort` flag. The optional
+`--extension agy` pack entry also exposes an `agy` tool and `/agy` command
+(`/agy <prompt>`, `/agy models`, `/agy status`) for delegating from sessions
+running another model.
 
 ### Interactive MCP sign-in checkpoint
 
