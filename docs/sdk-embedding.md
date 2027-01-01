@@ -9,12 +9,12 @@ and model services. Rust embeddings supply their own tools, settings, and
 credential policy. Native hosts can opt into
 [configured package installation and reload](#configured-package-installation-and-reload)
 and [model and credential snapshots](#reload-saved-keys-and-model-routes)
-through `pi-rs-workbench`.
+through `pi-rs-coding-agent`.
 [Upstream SDK factory](https://github.com/earendil-works/pi/blob/67bc0815c9f733b2a75d0b877a02402e90ab1da4/packages/coding-agent/src/core/sdk.ts#L191-L206)
 
 ## Embedding the native workbench
 
-A standalone Cargo project that depends on `pi-rs-workbench` by path needs
+A standalone Cargo project that depends on `pi-rs-coding-agent` by path needs
 the two vendored `reqwest` patches in its own workspace root. Cargo does
 not inherit patches from a path dependency. For a Tauri host whose Rust
 workspace and the pi-rs checkout are sibling directories, use the following
@@ -23,7 +23,7 @@ entries. Adjust the paths relative to the manifest containing each entry.
 ```toml
 # In the host crate
 [dependencies]
-pi-rs-workbench = { path = "../pi-rs/crates/workbench" }
+pi-rs-coding-agent = { path = "../pi-rs/crates/coding-agent" }
 
 # In the host workspace root
 [patch.crates-io]
@@ -37,14 +37,14 @@ The workbench uses the vendored HTTP client's `observe_post_status` hook.
 
 ## Installing native packages
 
-`pi_rs_workbench::package_install::install_or_reuse` prepares an exact
+`pi_rs_coding_agent::package_install::install_or_reuse` prepares an exact
 host-approved source in an existing private cache directory. Call it before
 resource discovery with a local directory, a Git URL and full commit, or a
 Cargo crate and exact version from the crates.io source. Use a separate cache
 if the host changes its registry source configuration.
 
 ```rust,ignore
-use pi_rs_workbench::package_install::{
+use pi_rs_coding_agent::package_install::{
     PackageInstallPermissions, PackageSource, PackageTool, install_or_reuse,
 };
 
@@ -353,7 +353,7 @@ file load and snapshot methods.
 
 ### Reload saved keys and model routes
 
-Native hosts using the workspace's `pi-rs-workbench` crate can rebuild a
+Native hosts using the workspace's `pi-rs-coding-agent` crate can rebuild a
 catalog with `AuthFileReadGrants` and `ModelClientFactory`. The file reader
 loads saved API keys from a granted Pi-format `auth.json` for exact provider
 and endpoint pairs. Prepare those grants and the complete set of model
@@ -362,7 +362,7 @@ client from that credential snapshot.
 
 ```rust,no_run
 use pi_rs::ModelCatalog;
-use pi_rs_workbench::{
+use pi_rs_coding_agent::{
     auth_factory::AuthFileReadGrants,
     model_factory::{ModelClientFactory, NativeModelDefinition},
 };
@@ -656,7 +656,7 @@ the declaration as a JSON string or object. The resource factory combines the
 selected files with directly granted resources.
 
 ```rust,ignore
-use pi_rs_workbench::{
+use pi_rs_coding_agent::{
     package_resources::{PackageReadGrant, PackageResourceFilters},
     resource_factory::{ResourceFactory, ResourceReadGrants},
 };
@@ -686,7 +686,7 @@ the user base, and the workspace's `.pi` directory as the project base.
 Omit the project layer when the host has not admitted its settings.
 
 ```rust,ignore
-use pi_rs_workbench::package_resources::{
+use pi_rs_coding_agent::package_resources::{
     PackageSettingsLayer, resolve_local_package_grants,
 };
 
@@ -738,7 +738,7 @@ Pass the templates from a resource snapshot or from
 `TemplateReadGrants::load()` to the command helper.
 
 ```rust,ignore
-use pi_rs_workbench::template_resources::expand_prompt_template;
+use pi_rs_coding_agent::template_resources::expand_prompt_template;
 
 let expanded = expand_prompt_template(
     r#"/review "src/main.rs" tests"#,
@@ -1259,7 +1259,7 @@ let (snapshot, loaded) = factory.load_with_resource_provenance(
 ```
 
 Import `resolve_extension_resources` and the approval types from
-`pi_rs_workbench::extension_resources`. Path resolution is lexical and fits
+`pi_rs_coding_agent::extension_resources`. Path resolution is lexical and fits
 the approval step before any resource is opened. Each approved
 `ExtensionResourceGrant` records a candidate and the file or directory
 access the host selected. Review directory scans and symlink targets using
@@ -1299,7 +1299,7 @@ complete native journal backup.
 
 ## Native HTML export
 
-Use `pi_rs_workbench::session_html::export_agent_session(&session, &path)`
+Use `pi_rs_coding_agent::session_html::export_agent_session(&session, &path)`
 from the native host to export the selected branch. The host chooses the
 destination, for example through a native save dialog in a Tauri command.
 Both disk-backed and in-memory sessions use the CLI and RPC renderer. Export

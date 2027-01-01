@@ -135,7 +135,7 @@ fn project(
                     let default_metadata = Default::default();
                     let metadata = summary.usage_metadata.as_ref().unwrap_or(&default_metadata);
                     let mut usage =
-                        pi_rs_workbench::native_pi_messages::usage_value(usage, metadata);
+                        pi_rs_coding_agent::native_pi_messages::usage_value(usage, metadata);
                     if metadata.cost_usd.is_none()
                         && let Some(total) = metadata
                             .cost_breakdown

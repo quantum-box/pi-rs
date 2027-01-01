@@ -14,11 +14,11 @@ experimental-graph-scope = ["durable-store/experimental-graph-scope"]
 experimental-graph-revision = ["durable-store/experimental-graph-revision"]
 # Explicitly enabled only by synchronization tests.
 test-hooks = []
-coding-tools = ["dep:pi-rs-workbench"]
+coding-tools = ["dep:pi-rs-coding-agent"]
 builtin-images = ["dep:image"]
 openai-responses = ["dep:async-stream", "dep:eventsource-stream", "dep:reqwest"]
 anthropic-messages = ["dep:async-stream", "dep:eventsource-stream", "dep:reqwest"]
-text-cli = ["builtin-images", "coding-tools", "openai-responses", "anthropic-messages", "dep:chrono", "dep:clap", "dep:pi-rs-workbench", "serde_json/raw_value", "tokio/signal"]
+text-cli = ["builtin-images", "coding-tools", "openai-responses", "anthropic-messages", "dep:chrono", "dep:clap", "dep:pi-rs-coding-agent", "serde_json/raw_value", "tokio/signal"]
 
 [[bin]]
 name = "pi-rs-durable"
@@ -39,7 +39,7 @@ serde_json = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 pi-rs-core = { path = "../core" }
-pi-rs-workbench = { path = "../workbench", optional = true }
+pi-rs-coding-agent = { path = "../coding-agent", optional = true }
 futures-util = "0.3"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time", "net", "process"] }
 durable-store = { path = "../durable-store" }

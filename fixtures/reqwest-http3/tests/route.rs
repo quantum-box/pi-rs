@@ -4,11 +4,11 @@ use tokio::time::timeout;
 fn endpoint() -> quinn::Endpoint {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cert = rustls::pki_types::CertificateDer::from(
-        include_bytes!("../../../crates/workbench/tests/fixtures/bedrock-proxy-tls/server.der")
+        include_bytes!("../../../crates/coding-agent/tests/fixtures/bedrock-proxy-tls/server.der")
             .to_vec(),
     );
     let key = rustls::pki_types::PrivateKeyDer::try_from(
-        include_bytes!("../../../crates/workbench/tests/fixtures/bedrock-proxy-tls/server-key.der")
+        include_bytes!("../../../crates/coding-agent/tests/fixtures/bedrock-proxy-tls/server-key.der")
             .to_vec(),
     )
     .unwrap();

@@ -24,7 +24,7 @@ Install Rust 1.89 or newer with [rustup](https://rustup.rs/), then run the
 following commands. Cargo builds `pi` from source, which can take several minutes.
 
 ```sh
-cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-workbench --bin pi
+cargo install --locked --git https://github.com/quantum-box/pi-rs.git pi-rs-coding-agent --bin pi
 pi --version
 ```
 
@@ -40,7 +40,7 @@ The default is `~/.cargo/bin` on macOS and Linux and
 To install from an existing checkout, run this from the repository root.
 
 ```sh
-cargo install --locked --path crates/workbench --bin pi
+cargo install --locked --path crates/coding-agent --bin pi
 ```
 
 ## Interactive terminal
@@ -204,7 +204,7 @@ workbench's fixed command tool uses `/usr/bin/wc` on macOS or Linux.
 
 ```sh
 ollama pull qwen2.5:7b
-cargo build --locked --release -p pi-rs-workbench
+cargo build --locked --release -p pi-rs-coding-agent
 
 state="$(mktemp -d)"
 workspace="$(mktemp -d)"
@@ -258,7 +258,7 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-The [workbench extension crate](crates/workbench/src/lib.rs) provides tool
+The [coding-agent crate](crates/coding-agent/src/lib.rs) provides tool
 registration, a command policy, and a versioned context extension.
 [Evaluation and adoption](docs/evaluation.md) records the pinned Pi comparison
 and the boundaries with AIP, Field, and Workspace Runtime.

@@ -190,13 +190,13 @@ class BuildVersionTests(Repository):
 
     def setUp(self):
         super().setUp()
-        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/workbench"]\nresolver = "3"\n')
-        self.write("crates/workbench/Cargo.toml",
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/coding-agent"]\nresolver = "3"\n')
+        self.write("crates/coding-agent/Cargo.toml",
                    '[package]\nname = "build-version-fixture"\nversion = "1.2.3"\nedition = "2024"\n')
-        self.write("crates/workbench/build.rs", "mod build_version;\nfn main() { build_version::emit(); }\n")
-        source = ROOT / "crates/workbench/build_version.rs"
-        shutil.copyfile(source, self.repo / "crates/workbench/build_version.rs")
-        self.write("crates/workbench/src/main.rs",
+        self.write("crates/coding-agent/build.rs", "mod build_version;\nfn main() { build_version::emit(); }\n")
+        source = ROOT / "crates/coding-agent/build_version.rs"
+        shutil.copyfile(source, self.repo / "crates/coding-agent/build_version.rs")
+        self.write("crates/coding-agent/src/main.rs",
                    'fn main() { println!("{}", env!("PI_RS_CLI_VERSION")); }\n')
         self.command("cargo", "generate-lockfile", "--offline")
         self.head = self.commit()
