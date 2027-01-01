@@ -3,7 +3,7 @@
 //!
 //! Upstream Pi has no corresponding provider. Keeping this inside
 //! `pi-rs-extension-pack` follows upstream Pi's `registerProvider()` boundary
-//! so `pi-rs-core` and `pi-rs-workbench` stay free of `agy`-specific code.
+//! so `pi-rs-core` and `pi-rs-coding-agent` stay free of `agy`-specific code.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;

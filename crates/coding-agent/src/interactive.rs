@@ -1931,6 +1931,7 @@ struct View {
     summarizing: bool,
     hide_thinking: bool,
     streaming: String,
+    flushed_assistant_prefix: String,
     streaming_tools: std::collections::BTreeMap<u64, StreamingTool>,
     editor: Editor,
     editor_width: usize,
@@ -5603,11 +5604,36 @@ render_call_id: None,
                 self.finish_tool(value["executionId"].as_str().unwrap_or_default(), &outcome, note);
             }
             Some("auto_retry_start") => {
+                self.flushed_assistant_prefix.clear();
                 self.phase = Some("再試行待ち");
                 self.append(&format!("Retry {}/{} · {} ms · {}", value["attempt"], value["maxAttempts"], value["delayMs"], value["errorMessage"].as_str().unwrap_or_default()));
             }
             Some("auto_retry_end") => { self.phase = None; }
             Some("provider_tool_start") if !self.summarizing => {
+                self.clear_streaming_markdown_cache();
+                self.markdown_assistant = None;
+                self.markdown_thinking = None;
+                if self
+                    .markdown_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.context.is_streaming)
+                {
+                    self.markdown_pending = None;
+                }
+                let thinking = std::mem::take(&mut self.thinking);
+                self.thinking_items.clear();
+                if !thinking.is_empty() {
+                    self.lines.push(Entry::Thinking {
+                        text: thinking.into(),
+                        expanded: self.thinking_expanded.take(),
+                    });
+                }
+                let streamed = std::mem::take(&mut self.streaming);
+                self.text_items.clear();
+                if !streamed.is_empty() {
+                    self.flushed_assistant_prefix.push_str(&streamed);
+                    self.lines.push(Entry::Assistant(streamed.into()));
+                }
                 let id = value["id"].as_str().unwrap_or_default().to_owned();
                 let tool_name = value["toolName"].as_str().unwrap_or("tool");
                 let provider = value["provider"].as_str().filter(|p| !p.is_empty());
@@ -5670,6 +5696,7 @@ render_call_id: None,
                 self.thinking_expanded = None;
                 self.thinking_items.clear();
                 self.streaming.clear();
+                self.flushed_assistant_prefix.clear();
                 self.text_items.clear();
                 self.streaming_tools.clear();
             }
@@ -5836,6 +5863,7 @@ render_call_id: None,
                     Some("model_requested") => {
                         self.clear_streaming_markdown_cache();
                         self.streaming_tools.clear();
+                        self.flushed_assistant_prefix.clear();
                         self.markdown_assistant = None;
                         self.markdown_thinking = None;
                         if self.markdown_pending.as_ref().is_some_and(|pending| pending.context.is_streaming) {
@@ -5856,7 +5884,11 @@ render_call_id: None,
                         } else {
                             self.thinking_expanded = None;
                         }
-                        let content = event["content"].as_str().unwrap_or_default();
+                        let flushed = std::mem::take(&mut self.flushed_assistant_prefix);
+                        let full_content = event["content"].as_str().unwrap_or_default();
+                        let content = full_content
+                            .strip_prefix(flushed.as_str())
+                            .unwrap_or(full_content);
                         if !content.is_empty() {
                             self.lines.push(Entry::Assistant(content.into()));
                         }
@@ -29635,6 +29667,45 @@ exit {exit}
             "args": {},
         }));
         assert_eq!(view.lines.len(), count_before);
+
+        // Preserves chronological order when narration/thinking precedes and follows tool cards.
+        let mut ordered = View::default();
+        ordered.receive(&json!({"type": "record", "record": {"event": {"type": "model_requested"}}}));
+        ordered.receive(&json!({"type": "reasoning_delta", "delta": "first thought"}));
+        ordered.receive(&json!({"type": "text_delta", "delta": "I'll read Cargo.toml.\n"}));
+        ordered.receive(&json!({
+            "type": "provider_tool_start",
+            "provider": "custom",
+            "id": "ext-2-1",
+            "toolName": "read_file",
+            "summary": "Cargo.toml",
+            "args": {},
+        }));
+        ordered.receive(&json!({
+            "type": "provider_tool_end",
+            "provider": "custom",
+            "id": "ext-2-1",
+            "toolName": "read_file",
+            "output": "41 lines",
+            "isError": false,
+        }));
+        ordered.receive(&json!({"type": "reasoning_delta", "delta": "second thought"}));
+        ordered.receive(&json!({"type": "text_delta", "delta": "Here's the result."}));
+        ordered.receive(&json!({
+            "type": "record",
+            "record": {
+                "event": {
+                    "type": "assistant",
+                    "content": "I'll read Cargo.toml.\nHere's the result."
+                }
+            }
+        }));
+        assert_eq!(ordered.lines.len(), 5, "{:?}", ordered.lines.len());
+        assert!(matches!(&ordered.lines[0], Entry::Thinking { text, .. } if text.original == "first thought"));
+        assert!(matches!(&ordered.lines[1], Entry::Assistant(text) if text.original == "I'll read Cargo.toml.\n"));
+        assert!(matches!(&ordered.lines[2], Entry::Tool { name, finished: true, .. } if name == "custom:read_file"));
+        assert!(matches!(&ordered.lines[3], Entry::Thinking { text, .. } if text.original == "second thought"));
+        assert!(matches!(&ordered.lines[4], Entry::Assistant(text) if text.original == "Here's the result."));
     }
     #[test]
     fn editor_keeps_graphemes_intact() {

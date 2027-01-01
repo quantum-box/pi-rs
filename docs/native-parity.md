@@ -7983,7 +7983,7 @@ Following upstream Pi's `pi.registerProvider()` boundary
 register custom model providers through `Extension::providers()`
 (`ExtensionProvider` / `ExtensionModel` in `pi-rs-core`). Registered providers
 participate in startup model selection, `/model`, and `--list-models` only when
-their extension is enabled, keeping `pi-rs-core` and `pi-rs-workbench` free of
+their extension is enabled, keeping `pi-rs-core` and `pi-rs-coding-agent` free of
 provider-specific harness code. Provider streams can also emit
 `ExtensionStreamNotice` (`Progress`, `ExternalToolStart`, `ExternalToolEnd`),
 which Workbench forwards as `model_progress` and
