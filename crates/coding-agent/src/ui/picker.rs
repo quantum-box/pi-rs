@@ -3008,12 +3008,13 @@ fn render_model_row(
             "accent",
         ));
     }
-    let mut id_span = Span::themed(id, theme, if selected { "accent" } else { "text" });
+    let display_id = crate::model_selection::display_model_id(provider, id);
+    let mut id_span = Span::themed(display_id, theme, if selected { "accent" } else { "text" });
     id_span.strikethrough = unavailable;
     spans.push(id_span);
     if let Some(name) = metadata
         .and_then(|metadata| metadata.name.as_deref())
-        .and_then(|name| distinct_model_name(id, name))
+        .and_then(|name| distinct_model_name(display_id, name))
     {
         spans.push(Span::themed(format!(" ({name})"), theme, "muted"));
     }

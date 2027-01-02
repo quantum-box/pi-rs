@@ -1506,6 +1506,8 @@ impl Cli {
         Ok(selected)
     }
     fn configured_model_name(&self, model: &str) -> String {
+        let provider = self.provider.id();
+        let model = model_selection::display_model_id(provider, model);
         match &self.provider {
             Provider::Ollama => model.into(),
             provider => format!("{}/{model}", provider.id()),

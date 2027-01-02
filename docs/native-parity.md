@@ -11537,6 +11537,13 @@ label, and the provider. Their search includes names and labels, tokenizes
 whitespace and slashes, and applies Pi's five-point score penalty per rank
 step. An empty query keeps the existing order.
 
+Intentional pi-rs difference: Fireworks model IDs omit the
+`accounts/fireworks/models/` and `accounts/fireworks/routers/` namespace in
+human-readable displays (model pickers, the terminal model footer, and the
+`--list-models` table). Wire requests, configuration, session data, JSON
+output, and search continue to use the full ID. Upstream Pi's
+`model-selector.ts` and `footer.ts` display the full model ID.
+
 ### Messages quota retry classification
 
 Anthropic-compatible Messages requests inspect bounded retryable HTTP error

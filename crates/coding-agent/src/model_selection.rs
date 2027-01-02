@@ -52,6 +52,19 @@ pub fn qualified_model<'a>(
     Some((profiles.provider(provider)?, model))
 }
 
+/// Human-facing model ID. Fireworks routes carry the account namespace in
+/// their wire ID; the provider badge already identifies the provider, so show
+/// only the model portion. Wire requests, configuration, and search keep the
+/// full ID.
+pub fn display_model_id<'a>(provider: &str, id: &'a str) -> &'a str {
+    if provider != "fireworks" {
+        return id;
+    }
+    id.strip_prefix("accounts/fireworks/models/")
+        .or_else(|| id.strip_prefix("accounts/fireworks/routers/"))
+        .unwrap_or(id)
+}
+
 // The order is Pi's startup preference across authenticated providers.
 const PROVIDER_DEFAULTS: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
@@ -3318,5 +3331,34 @@ mod tests {
         args.thinking = Some("off".into());
         args.restore_model_selection("beta:4b".into(), Some("low".into()), None, false);
         assert_eq!(args.thinking.as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn fireworks_display_ids_strip_the_account_namespace() {
+        assert_eq!(
+            super::display_model_id(
+                "fireworks",
+                "accounts/fireworks/models/deepseek-v4p1-flash"
+            ),
+            "deepseek-v4p1-flash"
+        );
+        assert_eq!(
+            super::display_model_id(
+                "fireworks",
+                "accounts/fireworks/routers/deepseek-v4p1-flash-spot"
+            ),
+            "deepseek-v4p1-flash-spot"
+        );
+        assert_eq!(
+            super::display_model_id("fireworks", "custom-model"),
+            "custom-model"
+        );
+        assert_eq!(
+            super::display_model_id(
+                "openrouter",
+                "accounts/fireworks/models/deepseek-v4p1-flash"
+            ),
+            "accounts/fireworks/models/deepseek-v4p1-flash"
+        );
     }
 }

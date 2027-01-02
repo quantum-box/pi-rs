@@ -195,7 +195,7 @@ fn capability(value: Option<bool>) -> &'static str {
 fn table_row(provider: &str, model: String, info: Option<&ModelDetails>) -> [String; 6] {
     [
         provider.into(),
-        model,
+        model_selection::display_model_id(provider, &model).into(),
         info.and_then(|info| info.context_window)
             .map_or_else(|| "?".into(), format_tokens),
         info.and_then(|info| info.max_output_tokens)
