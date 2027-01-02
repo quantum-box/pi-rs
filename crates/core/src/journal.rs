@@ -4432,7 +4432,7 @@ impl Session {
                 .truncate(false)
                 .open(lock_path)?;
             lock.try_lock()
-                .map_err(|error| Error::Session(format!("cannot lock journal: {error}")))?;
+                .map_err(|error| lock_journal_error(destination, error))?;
             lock
         };
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
@@ -4449,7 +4449,7 @@ impl Session {
         temporary
             .as_file()
             .try_lock()
-            .map_err(|error| Error::Session(format!("cannot lock journal: {error}")))?;
+            .map_err(|error| lock_journal_error(destination, error))?;
         let file = temporary
             .persist_noclobber(destination)
             .map_err(|error| Error::Io(error.error))?;
@@ -5180,6 +5180,25 @@ fn validated_head(records: &[Record]) -> Result<u64> {
     Ok(head)
 }
 
+/// Map a failed exclusive journal lock to a distinguishable session error.
+///
+/// `TryLockError::WouldBlock` means another process already holds the journal
+/// (for example, a running `pi --session <path>` or its worker). That is a
+/// benign, retryable contention state, not corruption, so the message states
+/// what happened and what to do: close the other instance, then retry.
+/// Other lock failures keep the underlying OS error for diagnosis.
+fn lock_journal_error(path: &Path, error: std::fs::TryLockError) -> Error {
+    match error {
+        std::fs::TryLockError::WouldBlock => Error::Session(format!(
+            "this session is already open in another pi process: {}. Close that pi window (or quit it with Ctrl+C) and try again.",
+            path.display()
+        )),
+        std::fs::TryLockError::Error(error) => {
+            Error::Session(format!("cannot lock journal: {error}"))
+        }
+    }
+}
+
 struct FileStore {
     path: std::path::PathBuf,
     loaded: Option<record_cache::LoadedPrefix>,
@@ -5228,10 +5247,10 @@ impl FileStore {
         #[cfg(windows)]
         lock_file
             .try_lock()
-            .map_err(|err| Error::Session(format!("cannot lock journal: {err}")))?;
+            .map_err(|err| lock_journal_error(path, err))?;
         #[cfg(not(windows))]
         file.try_lock()
-            .map_err(|err| Error::Session(format!("cannot lock journal: {err}")))?;
+            .map_err(|err| lock_journal_error(path, err))?;
         Ok(Self {
             file,
             path: path.into(),
@@ -7606,6 +7625,32 @@ mod session_metadata_tests {
         let session = Session::open(&path).unwrap();
         drop(session);
         drop(duplicate);
+    }
+
+    #[test]
+    fn second_open_reports_journal_in_use_instead_of_would_block() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("session.jsonl");
+        let first = Session::open(&path).unwrap();
+        let error = match Session::open(&path) {
+            Ok(_) => panic!("second open must fail while the journal is locked"),
+            Err(error) => error.to_string(),
+        };
+        // The raw OS error ("operation would block") must not leak: the
+        // caller needs to know another process holds the session, and how
+        // to fix it.
+        assert!(!error.contains("would block"), "error: {error}");
+        assert!(
+            error.contains("this session is already open in another pi process"),
+            "error: {error}"
+        );
+        assert!(error.contains("Close that pi window"), "error: {error}");
+        assert!(
+            error.contains(&path.display().to_string()),
+            "error: {error}"
+        );
+        drop(first);
+        assert!(Session::open(&path).is_ok());
     }
 
     #[test]
